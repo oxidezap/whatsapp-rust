@@ -1839,6 +1839,7 @@ impl Drop for LidQueryLease {
 #[derive(Clone)]
 pub(crate) struct ColdLidScope {
     generation: u64,
+    account_revision: u64,
     account_pn: Option<Jid>,
     account_lid: Option<Jid>,
     shutdown: wacore::runtime::ShutdownSignal,
@@ -1850,6 +1851,7 @@ pub(crate) struct ColdLidScope {
 /// at flight claim and at learn time.
 struct ColdLidScopeRef<'a> {
     generation: u64,
+    account_revision: u64,
     account_pn: Option<&'a Jid>,
     account_lid: Option<&'a Jid>,
     shutdown: wacore::runtime::ShutdownSignal,
@@ -1859,32 +1861,12 @@ impl ColdLidScopeRef<'_> {
     fn to_owned(&self) -> ColdLidScope {
         ColdLidScope {
             generation: self.generation,
+            account_revision: self.account_revision,
             account_pn: self.account_pn.map(|jid| jid.to_non_ad()),
             account_lid: self.account_lid.map(|jid| jid.to_non_ad()),
             shutdown: self.shutdown.clone(),
         }
     }
-}
-
-/// Identity comparison on the non-addressing fields: user, server and
-/// integrator, with matching Some/None. Device and agent do not
-/// participate, matching `to_non_ad` semantics without cloning.
-fn cold_identity_matches(
-    a_pn: Option<&Jid>,
-    a_lid: Option<&Jid>,
-    b_pn: Option<&Jid>,
-    b_lid: Option<&Jid>,
-) -> bool {
-    fn same(a: Option<&Jid>, b: Option<&Jid>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.user == b.user && a.server == b.server && a.integrator == b.integrator
-            }
-            _ => false,
-        }
-    }
-    same(a_pn, b_pn) && same(a_lid, b_lid)
 }
 
 impl Client {
@@ -4615,36 +4597,41 @@ impl Client {
 
     #[cfg(test)]
     fn cold_lid_scope(&self) -> ColdLidScope {
-        let snapshot = self.persistence_manager.get_device_snapshot();
-        self.cold_lid_scope_from_snapshot(snapshot.pn.as_ref(), snapshot.lid.as_ref())
+        let (device, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        self.cold_lid_scope_from_snapshot(&device, account_revision)
             .to_owned()
     }
 
-    /// Scope bound to one already-read device snapshot, so a DM send's
-    /// fanout identity and its LID lookup always describe the same
-    /// account even if the live device changes during the cache await.
-    /// Borrows the snapshot fields; clones nothing.
+    /// Scope bound to one published snapshot, so a DM send's fanout
+    /// identity and its LID lookup always describe the same account even
+    /// if the live device changes during the cache await. Borrows the
+    /// snapshot fields and copies only the revision; clones no Jids.
     fn cold_lid_scope_from_snapshot<'a>(
         &self,
-        account_pn: Option<&'a Jid>,
-        account_lid: Option<&'a Jid>,
+        device: &'a crate::store::Device,
+        account_revision: u64,
     ) -> ColdLidScopeRef<'a> {
         ColdLidScopeRef {
             generation: self
                 .connection_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-            account_pn,
-            account_lid,
+            account_revision,
+            account_pn: device.pn.as_ref(),
+            account_lid: device.lid.as_ref(),
             shutdown: self.connection_shutdown_signal(),
         }
     }
 
-    /// The one scope validity check: generation unchanged, identity
-    /// fields unchanged against the live snapshot, and the captured
-    /// connection signal not fired. Reads the live snapshot once.
+    /// The one scope validity check: generation and account revision
+    /// unchanged, identity fields unchanged against the live snapshot,
+    /// and the captured connection signal not fired. Reads the live
+    /// published snapshot once.
     fn cold_lid_scope_is_current(
         &self,
         generation: u64,
+        account_revision: u64,
         account_pn: Option<&Jid>,
         account_lid: Option<&Jid>,
         shutdown: &wacore::runtime::ShutdownSignal,
@@ -4652,15 +4639,18 @@ impl Client {
         if shutdown.is_fired() {
             return false;
         }
-        let snapshot = self.persistence_manager.get_device_snapshot();
+        let (device, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         self.connection_generation
             .load(std::sync::atomic::Ordering::Acquire)
             == generation
-            && cold_identity_matches(
+            && revision == account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
                 account_pn,
                 account_lid,
-                snapshot.pn.as_ref(),
-                snapshot.lid.as_ref(),
+                device.pn.as_ref(),
+                device.lid.as_ref(),
             )
     }
 
@@ -4670,6 +4660,7 @@ impl Client {
     ) -> Result<(), SendError> {
         if self.cold_lid_scope_is_current(
             scope.generation,
+            scope.account_revision,
             scope.account_pn,
             scope.account_lid,
             &scope.shutdown,
@@ -4689,6 +4680,7 @@ impl Client {
         let registry = std::sync::Arc::clone(self.adv_bootstrap());
         let key = (
             scope.generation,
+            scope.account_revision,
             scope.account_pn.map(|jid| jid.to_non_ad()),
             scope.account_lid.map(|jid| jid.to_non_ad()),
             to.to_non_ad(),
@@ -4724,6 +4716,7 @@ impl Client {
             None => true,
             Some(scope) => self.cold_lid_scope_is_current(
                 scope.generation,
+                scope.account_revision,
                 scope.account_pn.as_ref(),
                 scope.account_lid.as_ref(),
                 &scope.shutdown,
@@ -4741,6 +4734,7 @@ impl Client {
     ) -> Result<(), SendError> {
         if self.cold_lid_scope_is_current(
             scope.generation,
+            scope.account_revision,
             scope.account_pn.as_ref(),
             scope.account_lid.as_ref(),
             &scope.shutdown,
@@ -4748,6 +4742,28 @@ impl Client {
             Ok(())
         } else {
             Err(ClientError::StaleConnectionGeneration.into())
+        }
+    }
+
+    /// Completes with the stale error when this scope retires. Each round
+    /// registers on the shared save notification before checking scope,
+    /// so a publish landing in between is seen by that check. A wakeup
+    /// only prompts the next check: fresh work that captured the new
+    /// revision after the snapshot swap keeps waiting even if the notify
+    /// call lands later, unrelated publishes rearm and keep waiting,
+    /// and a round trip back to the same identity still fails on the
+    /// revision.
+    async fn wait_cold_lid_scope_retired(&self, scope: &ColdLidScopeRef<'_>) -> SendError {
+        use futures::FutureExt as _;
+        loop {
+            let changed = self.persistence_manager.save_notification().listen();
+            if let Err(error) = self.ensure_cold_lid_scope_ref_current(scope) {
+                return error;
+            }
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {}
+                _ = changed.fuse() => {}
+            }
         }
     }
 
@@ -4772,16 +4788,18 @@ impl Client {
             self.ensure_cold_lid_scope_ref_current(scope)?;
             match self.claim_cold_lid_query(scope, to) {
                 ColdLidClaim::Leader(lease) => {
-                    // Race the fetch against the captured shutdown
-                    // signal, biased to retirement. Dropping the fetch
-                    // future here never cancels the detached learn
-                    // worker if it was already spawned; the lease drop
-                    // on return wakes joiners unpublished.
+                    // Race the fetch against scope retirement, biased to
+                    // retirement. Dropping the fetch future here never
+                    // cancels the detached learn worker if it was already
+                    // spawned; the lease drop on return wakes joiners
+                    // unpublished.
+                    let fetch = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse();
+                    futures::pin_mut!(fetch);
                     let outcome = futures::select_biased! {
-                        _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {
-                            return Err(ClientError::StaleConnectionGeneration.into());
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
                         }
-                        outcome = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse() => outcome?,
+                        result = fetch.as_mut() => result?,
                     };
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                     *lease
@@ -4793,7 +4811,9 @@ impl Client {
                 }
                 ColdLidClaim::Joined(flight) => {
                     let published = futures::select_biased! {
-                        _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => None,
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
+                        }
                         _ = flight.released.recv().fuse() =>
                             *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
                     };
@@ -4955,7 +4975,10 @@ impl Client {
                 }
             }
 
-            let device_snapshot = self.persistence_manager.get_device_snapshot();
+            let (device_snapshot_owned, account_revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let device_snapshot = &device_snapshot_owned;
             let own_jid = device_snapshot
                 .pn
                 .as_ref()
@@ -4979,10 +5002,7 @@ impl Client {
             // cache hit must not proceed with this sender after a move.
             let mut cold_lid_outcome = None;
             if to.is_pn() {
-                let scope = self.cold_lid_scope_from_snapshot(
-                    device_snapshot.pn.as_ref(),
-                    device_snapshot.lid.as_ref(),
-                );
+                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
                 let cached = self.lid_pn_cache.get_current_lid(&to.user).await;
                 self.ensure_cold_lid_scope_ref_current(&scope)?;
                 if cached.is_none() {

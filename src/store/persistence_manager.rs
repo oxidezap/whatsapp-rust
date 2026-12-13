@@ -50,7 +50,7 @@ pub struct PersistenceManager {
     /// `modify_device` so it can never lag a committed mutation. Turns every
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
     /// Device clone (the snapshot is read on every inbound message).
-    device_snapshot: std::sync::RwLock<Arc<Device>>,
+    device_snapshot: std::sync::RwLock<PublishedDeviceSnapshot>,
     dirty: AtomicBool,
     /// Readreceipts publication scopes, boxed only while tickets are
     /// alive. One lock serializes admission, settlement, release, and
@@ -258,6 +258,36 @@ pub(crate) struct DeviceOwnershipGuard<'a> {
     _save: MutexGuard<'a, Option<PendingDeviceSave>>,
 }
 
+/// One published device snapshot plus the account revision it carries.
+/// The revision increments only when the paired PN/LID identity changes,
+/// so equality of identity fields alone never proves an account stayed
+/// put across a round trip away and back.
+struct PublishedDeviceSnapshot {
+    device: Arc<Device>,
+    account_revision: u64,
+}
+
+/// Paired identity equality on non-addressing fields only (user, server,
+/// integrator, Some or None), matching `to_non_ad` semantics with no
+/// clones. Shared by publication and scope validation.
+pub(crate) fn paired_identity_matches(
+    a_pn: Option<&wacore_binary::Jid>,
+    a_lid: Option<&wacore_binary::Jid>,
+    b_pn: Option<&wacore_binary::Jid>,
+    b_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    fn same(a: Option<&wacore_binary::Jid>, b: Option<&wacore_binary::Jid>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.user == b.user && a.server == b.server && a.integrator == b.integrator
+            }
+            _ => false,
+        }
+    }
+    same(a_pn, b_pn) && same(a_lid, b_lid)
+}
+
 /// Publish even when an advanced modifier unwinds or its future is cancelled.
 /// The guard never escapes the manager, so no live mutation can bypass this path.
 struct DeviceMutation<'a> {
@@ -279,7 +309,24 @@ impl Drop for DeviceMutation<'_> {
                 .device_snapshot
                 .write()
                 .expect("snapshot publication only swaps prepared Arcs");
-            std::mem::replace(&mut *published, snapshot)
+            let identity_changed = !paired_identity_matches(
+                published.device.pn.as_ref(),
+                published.device.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            );
+            let account_revision = if identity_changed {
+                published.account_revision.wrapping_add(1)
+            } else {
+                published.account_revision
+            };
+            std::mem::replace(
+                &mut *published,
+                PublishedDeviceSnapshot {
+                    device: snapshot,
+                    account_revision,
+                },
+            )
         };
         drop(previous);
         // Broadcast, not a single permit: the background saver and any
@@ -340,7 +387,10 @@ impl PersistenceManager {
             #[cfg(feature = "mobile-core")]
             mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
-            device_snapshot: std::sync::RwLock::new(snapshot),
+            device_snapshot: std::sync::RwLock::new(PublishedDeviceSnapshot {
+                device: snapshot,
+                account_revision: 0,
+            }),
             backend: BackendLease::new(backend),
             dirty: AtomicBool::new(false),
             read_receipts_pref: std::sync::Mutex::new(None),
@@ -614,7 +664,17 @@ impl PersistenceManager {
         self.device_snapshot
             .read()
             .expect("snapshot publication only swaps prepared Arcs")
+            .device
             .clone()
+    }
+
+    /// Snapshot device and account revision read coherently under one lock.
+    pub(crate) fn get_device_snapshot_and_account_revision(&self) -> (Arc<Device>, u64) {
+        let snapshot = self
+            .device_snapshot
+            .read()
+            .expect("snapshot publication only swaps prepared Arcs");
+        (snapshot.device.clone(), snapshot.account_revision)
     }
 
     /// Fires on every device snapshot publication beside the saver's own

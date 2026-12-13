@@ -937,7 +937,9 @@ impl Client {
     /// calls this inline under device ownership, where admission plus
     /// ownership serialization is the protection and a retirement
     /// during persistence must not strand the admitted pair's token.
-    /// Scope is still checked before the touch and delete writes.
+    /// The sender-timestamp touch completes with the token bytes as
+    /// part of that admitted pair. Scope is still checked, together
+    /// with a full re-read, before the PN delete.
     async fn migrate_tc_token_guarded(
         &self,
         pn: &str,
@@ -970,9 +972,6 @@ impl Client {
                 .await
         {
             warn!("tc token migration: writing LID-keyed token failed: {e}");
-            return;
-        }
-        if !self.cold_lid_scope_valid(scope) {
             return;
         }
         if let Some(timestamp) = entry.sender_timestamp
@@ -1550,20 +1549,24 @@ impl Client {
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).
             match self.signal_cache.checkout_session(&pn_proto, backend).await {
                 Ok((Some(session), checkout)) => {
-                    if !self.cold_lid_scope_valid(scope) {
-                        // Return ownership untouched. Dropping the record
-                        // alone would strand the CheckedOut marker and
-                        // make the PN session unusable for later sends.
-                        // Restore is synchronous and token-checked, and
-                        // queues itself when the cache lock is contended.
-                        let _ = self
-                            .signal_cache
-                            .restore_session_from_checkout(&pn_proto, session, checkout, true);
+                    // One sessions-lock acquisition moves the session. The
+                    // guard rechecks scope inside that lock, so retirement
+                    // during the wait restores the donor checkout untouched
+                    // and writes no LID session.
+                    let applied = self
+                        .signal_cache
+                        .move_checked_out_session_guarded(
+                            &pn_proto,
+                            &lid_proto,
+                            session,
+                            checkout,
+                            || self.cold_lid_scope_valid(scope),
+                        )
+                        .await;
+                    if !applied {
                         return outcome;
                     }
                     outcome.total += 1;
-                    self.signal_cache.put_session(&lid_proto, session).await;
-                    self.signal_cache.delete_session(&pn_proto).await;
                     outcome.migrated += 1;
                     info!(
                         "Migrated session {} -> {} (PN wins on conflict)",
@@ -1617,49 +1620,81 @@ impl Client {
                 Ok(Some(identity_data)) => {
                     match self.signal_cache.get_identity(&lid_proto, backend).await {
                         Ok(destination) => {
-                            // Rechecked here, after the destination read:
-                            // the account can move during that await, and
-                            // no identity write may follow it.
-                            if !self.cold_lid_scope_valid(scope) {
-                                return outcome;
-                            }
+                            use wacore::store::signal_cache::GuardedIdentityMove;
+                            // Both moves recheck scope under the identities
+                            // lock, after the reads above and before any
+                            // entry changes, so a retirement during the
+                            // lock wait writes neither side.
                             let expected: Option<&[u8; 32]> =
                                 identity_data.as_ref().try_into().ok();
-                            if known_primary_alias
+                            enum Disposition {
+                                Migrated,
+                                Discarded,
+                            }
+                            // The known-alias branch keeps counting from the
+                            // destination read. The fallback counts from the
+                            // helper outcome, so a destination that appeared
+                            // after the read counts as discarded.
+                            let disposition = if known_primary_alias
                                 && destination
                                     .as_deref()
                                     .is_none_or(|key| key == identity_data.as_ref())
                                 && let Some(expected) = expected
                             {
-                                if !self
+                                match self
                                     .signal_cache
-                                    .move_identity_to_known_alias(&pn_proto, &lid_proto, expected)
+                                    .move_identity_to_known_alias_guarded(
+                                        &pn_proto,
+                                        &lid_proto,
+                                        expected,
+                                        || self.cold_lid_scope_valid(scope),
+                                    )
                                     .await
                                 {
-                                    outcome.skipped_identities += 1;
-                                    continue;
+                                    GuardedIdentityMove::Moved => {
+                                        if destination.is_none() {
+                                            Disposition::Migrated
+                                        } else {
+                                            Disposition::Discarded
+                                        }
+                                    }
+                                    GuardedIdentityMove::NotApplied => return outcome,
+                                    GuardedIdentityMove::ProofFailed
+                                    | GuardedIdentityMove::Discarded => {
+                                        outcome.skipped_identities += 1;
+                                        continue;
+                                    }
                                 }
                             } else {
-                                if destination.is_none() {
-                                    self.signal_cache
-                                        .put_identity(&lid_proto, &identity_data)
-                                        .await;
+                                match self
+                                    .signal_cache
+                                    .move_identity_guarded(
+                                        &pn_proto,
+                                        &lid_proto,
+                                        &identity_data,
+                                        destination.as_deref(),
+                                        || self.cold_lid_scope_valid(scope),
+                                    )
+                                    .await
+                                {
+                                    GuardedIdentityMove::Moved => Disposition::Migrated,
+                                    GuardedIdentityMove::Discarded => Disposition::Discarded,
+                                    GuardedIdentityMove::NotApplied
+                                    | GuardedIdentityMove::ProofFailed => return outcome,
                                 }
-                                if !self.cold_lid_scope_valid(scope) {
-                                    return outcome;
+                            };
+                            match disposition {
+                                Disposition::Migrated => {
+                                    outcome.migrated_identities += 1;
+                                    info!(
+                                        "Migrated identity {} -> {}",
+                                        pn_jid.observe(),
+                                        lid_jid.observe()
+                                    );
                                 }
-                                // Divergent or unproven aliases retain primary retirement.
-                                self.signal_cache.delete_identity(&pn_proto).await;
-                            }
-                            if destination.is_none() {
-                                outcome.migrated_identities += 1;
-                                info!(
-                                    "Migrated identity {} -> {}",
-                                    pn_jid.observe(),
-                                    lid_jid.observe()
-                                );
-                            } else {
-                                outcome.discarded_identities += 1;
+                                Disposition::Discarded => {
+                                    outcome.discarded_identities += 1;
+                                }
                             }
                         }
                         Err(e) => {

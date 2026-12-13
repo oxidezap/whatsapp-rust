@@ -156,10 +156,11 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     let query = {
         let client = client.clone();
         let peer = peer_pn.clone();
-        let snapshot = client.persistence_manager.get_device_snapshot();
+        let (device, account_revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         tokio::spawn(async move {
-            let scope =
-                client.cold_lid_scope_from_snapshot(snapshot.pn.as_ref(), snapshot.lid.as_ref());
+            let scope = client.cold_lid_scope_from_snapshot(&device, account_revision);
             client.cold_query_lid_for_pn(&peer, &scope).await
         })
     };
@@ -180,10 +181,11 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     let query = {
         let client = client.clone();
         let peer = peer_pn.clone();
-        let snapshot = client.persistence_manager.get_device_snapshot();
+        let (device, account_revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         tokio::spawn(async move {
-            let scope =
-                client.cold_lid_scope_from_snapshot(snapshot.pn.as_ref(), snapshot.lid.as_ref());
+            let scope = client.cold_lid_scope_from_snapshot(&device, account_revision);
             client.cold_query_lid_for_pn(&peer, &scope).await
         })
     };
@@ -204,10 +206,11 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     let query = {
         let client = client.clone();
         let peer = peer_pn.clone();
-        let snapshot = client.persistence_manager.get_device_snapshot();
+        let (device, account_revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         tokio::spawn(async move {
-            let scope =
-                client.cold_lid_scope_from_snapshot(snapshot.pn.as_ref(), snapshot.lid.as_ref());
+            let scope = client.cold_lid_scope_from_snapshot(&device, account_revision);
             client.cold_query_lid_for_pn(&peer, &scope).await
         })
     };
@@ -229,10 +232,11 @@ async fn cold_lid_query_reports_whether_the_server_answered() {
     let query = {
         let client = client.clone();
         let peer = peer_pn.clone();
-        let snapshot = client.persistence_manager.get_device_snapshot();
+        let (device, account_revision) = client
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
         tokio::spawn(async move {
-            let scope =
-                client.cold_lid_scope_from_snapshot(snapshot.pn.as_ref(), snapshot.lid.as_ref());
+            let scope = client.cold_lid_scope_from_snapshot(&device, account_revision);
             client.cold_query_lid_for_pn(&peer, &scope).await
         })
     };
@@ -761,18 +765,18 @@ async fn lid_joiner_stops_when_generation_moves_and_leader_cancelled() {
     );
 }
 
-/// Account replacement under the same generation, with a resolving
-/// answer to the old fetch: both original sends stop with the
-/// stale-connection error, the mapping from that answer is never
-/// learned, and neither old send issues another IQ or message. A
-/// genuinely new public send under the replacement account then
-/// resolves and learns the mapping correctly.
+/// Account replacement under the same generation while the old fetch
+/// is still in flight: both original sends observe the snapshot change
+/// and stop with the stale-connection error before any answer arrives,
+/// no mapping is learned, and neither old send issues another IQ or
+/// message. A genuinely new public send under the replacement account
+/// then resolves and learns the mapping correctly.
 #[tokio::test]
 async fn lid_sends_stop_on_account_replacement_without_learning() {
     let (client, transport, peer_pn) = pn_recipient_client(true).await;
 
     let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_ACCT_1");
-    let leader_query = request_id_of(&transport, 0).await;
+    let _leader_query = request_id_of(&transport, 0).await;
     let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_ACCT_2");
     wait_for_lid_joiner(&client).await;
 
@@ -797,13 +801,6 @@ async fn lid_sends_stop_on_account_replacement_without_learning() {
         .await
         .unwrap();
 
-    crate::test_utils::answer_iq(
-        &client,
-        &leader_query,
-        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
-    )
-    .await;
-
     let first = finish_send(send1).await;
     let second = finish_send(send2).await;
     assert!(
@@ -823,7 +820,7 @@ async fn lid_sends_stop_on_account_replacement_without_learning() {
     assert_eq!(
         client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
         None,
-        "the resolving old answer must not be learned"
+        "no mapping may be learned for the replaced account"
     );
     assert_eq!(
         transport.sent_count(),
@@ -1054,6 +1051,7 @@ async fn pn_recipient_client_with_runtime_backend(
 struct SpawnCountingRuntime {
     inner: Arc<dyn wacore::runtime::Runtime>,
     detached: Arc<portable_atomic::AtomicU64>,
+    completed: Arc<portable_atomic::AtomicU64>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1083,7 +1081,11 @@ impl wacore::runtime::Runtime for SpawnCountingRuntime {
     fn spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) {
         self.detached
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.inner.spawn_detached(future);
+        let completed = self.completed.clone();
+        self.inner.spawn_detached(Box::pin(async move {
+            future.await;
+            completed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
     }
 
     fn sleep(&self, duration: std::time::Duration) -> wacore::runtime::BoxFuture<'static, ()> {
@@ -1117,6 +1119,7 @@ async fn queued_lid_worker_drops_write_when_scope_moves_before_admission() {
         let runtime = Arc::new(SpawnCountingRuntime {
             inner: Arc::new(crate::TokioRuntime),
             detached: detached.clone(),
+            completed: Arc::new(portable_atomic::AtomicU64::new(0)),
         });
         let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
             Arc::new(wacore::store::InMemoryBackend::new()),
@@ -1174,8 +1177,12 @@ async fn queued_lid_worker_drops_write_when_scope_moves_before_admission() {
                 .persistence_manager
                 .process_command(DeviceCommand::SetLid(Some(other_lid)))
                 .await;
+            // Identity change alone must also wake both callers before
+            // the held mutation lock is released, not after admission.
+            let first = finish_send(send1).await;
+            let second = finish_send(send2).await;
             drop(mutation);
-            (finish_send(send1).await, finish_send(send2).await)
+            (first, second)
         };
         assert!(
             matches!(
@@ -1214,7 +1221,240 @@ async fn queued_lid_worker_drops_write_when_scope_moves_before_admission() {
             1,
             "retire_signal={retire_signal}: no replacement query or message"
         );
+
+        // A genuinely new send under the current account and connection
+        // proceeds with its own fresh scope and learns normally. Seed the
+        // swapped account's own device list the fixture only seeded for
+        // the original account, so fan-out resolution needs no extra IQ.
+        if retire_signal {
+            client.reset_connection_shutdown();
+        } else {
+            client
+                .update_device_list(wacore::store::traits::DeviceListRecord {
+                    user: Arc::from("13025550109"),
+                    devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                })
+                .await
+                .unwrap();
+        }
+        let index = transport.sent_count();
+        let fresh = spawn_public_send(&client, peer_pn.clone(), "LID_QUEUE_FRESH");
+        let fresh_query = request_id_of(&transport, index).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &fresh_query,
+            &lid_answer(&fresh_query, &peer_pn, Some(PEER_LID)),
+        )
+        .await;
+        let fresh = finish_send(fresh).await;
+        assert!(
+            fresh.is_ok(),
+            "retire_signal={retire_signal}: fresh send must succeed: {fresh:?}"
+        );
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_current_lid(&peer_pn.user)
+                .await
+                .as_deref(),
+            Some(PEER_LID),
+            "retire_signal={retire_signal}: fresh send learns under its own scope"
+        );
     }
+}
+
+/// An unrelated snapshot publish while the flight is parked must not
+/// retire either caller. The wait stays armed through the publish, the
+/// answer still lands, and both sends succeed and learn the mapping.
+#[tokio::test]
+async fn lid_flight_survives_unrelated_snapshot_change() {
+    let (client, transport, peer_pn) = pn_recipient_client(true).await;
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_UNREL_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_UNREL_2");
+    wait_for_lid_joiner(&client).await;
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetPushName(
+            "unrelated snapshot change".into(),
+        ))
+        .await;
+
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    let first = finish_send(send1).await;
+    let second = finish_send(send2).await;
+    assert!(
+        first.is_ok(),
+        "leader must survive the unrelated publish: {first:?}"
+    );
+    assert!(
+        second.is_ok(),
+        "joiner must survive the unrelated publish: {second:?}"
+    );
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&peer_pn.user)
+            .await
+            .as_deref(),
+        Some(PEER_LID),
+        "the flight still learns after the unrelated publish"
+    );
+}
+
+/// Rapid account round trip A to B and back to A while both callers are
+/// parked on the in-flight query, before either repolls: the original
+/// sends must still stop stale. Equality with the captured identity at
+/// repoll time is not enough, because the account moved away and back
+/// under the fetch. No answer is sent, so only the identity wake can
+/// finish either caller.
+#[tokio::test]
+async fn lid_sends_stop_on_account_round_trip_before_answer() {
+    let (client, transport, peer_pn) = pn_recipient_client(true).await;
+    let original = client.persistence_manager.get_device_snapshot();
+    let original_pn = original.pn.clone();
+    let original_lid = original.lid.clone();
+    drop(original);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_RT_1");
+    let _leader_query = request_id_of(&transport, 0).await;
+    let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_RT_2");
+    wait_for_lid_joiner(&client).await;
+
+    let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
+    let other_lid: Jid = "100000000000109@lid".parse().unwrap();
+    for command in [
+        DeviceCommand::SetId(Some(other_pn)),
+        DeviceCommand::SetLid(Some(other_lid)),
+        DeviceCommand::SetId(original_pn),
+        DeviceCommand::SetLid(original_lid),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let first = finish_send(send1).await;
+    let second = finish_send(send2).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "leader must stop stale on the round trip, got {first:?}"
+    );
+    assert!(
+        matches!(
+            second,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "joiner must stop stale on the round trip, got {second:?}"
+    );
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
+        None,
+        "no mapping may be learned for the round-tripped sends"
+    );
+    assert_eq!(transport.sent_count(), 1, "only the original query");
+}
+
+/// Queued detached worker plus an account round trip: the reply queues
+/// the learn worker on the held mapping lock under account A, both
+/// callers stop stale on the move to B, and the account returns to A
+/// under the same generation before the lock releases. The detached
+/// worker has no listener, so only its captured account revision can
+/// keep it from learning and persisting after admission finally runs.
+/// The counting runtime completion receipt after release is the
+/// barrier that admission ran.
+#[tokio::test]
+async fn queued_lid_worker_drops_write_on_account_round_trip_before_admission() {
+    let detached = Arc::new(portable_atomic::AtomicU64::new(0));
+    let completed = Arc::new(portable_atomic::AtomicU64::new(0));
+    let runtime = Arc::new(SpawnCountingRuntime {
+        inner: Arc::new(crate::TokioRuntime),
+        detached: detached.clone(),
+        completed: completed.clone(),
+    });
+    let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
+        Arc::new(wacore::store::InMemoryBackend::new()),
+        runtime,
+    )
+    .await;
+    let backend = client.persistence_manager.backend();
+
+    let mutation = client.lid_pn_cache.lock_mutation().await;
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_QRT_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_QRT_2");
+    wait_for_lid_joiner(&client).await;
+    let detached_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    crate::test_utils::poll_until("lid learn worker submitted", || {
+        detached.load(std::sync::atomic::Ordering::SeqCst) > detached_baseline
+    })
+    .await;
+    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
+
+    let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
+    let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
+    let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
+    let other_lid: Jid = "100000000000109@lid".parse().unwrap();
+    for command in [
+        DeviceCommand::SetId(Some(other_pn)),
+        DeviceCommand::SetLid(Some(other_lid)),
+        DeviceCommand::SetId(Some(own_pn)),
+        DeviceCommand::SetLid(Some(own_lid)),
+    ] {
+        client.persistence_manager.process_command(command).await;
+    }
+
+    let first = finish_send(send1).await;
+    let second = finish_send(send2).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "leader must stop stale on the round trip, got {first:?}"
+    );
+    assert!(
+        matches!(
+            second,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "joiner must stop stale on the round trip, got {second:?}"
+    );
+
+    drop(mutation);
+    // Completion barrier: admission is impossible until the lock drops,
+    // and the counting runtime records the detached worker finishing.
+    crate::test_utils::poll_until("queued lid worker completed", || {
+        completed.load(std::sync::atomic::Ordering::SeqCst) > completed_baseline
+    })
+    .await;
+    assert_eq!(
+        client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
+        None,
+        "queued worker must not record after the round trip"
+    );
+    assert!(
+        backend.get_lid_mapping(PEER_LID).await.unwrap().is_none(),
+        "queued worker must not persist after the round trip"
+    );
+    assert_eq!(transport.sent_count(), 1, "only the original query");
 }
 
 /// A learn already admitted and parked inside the backend put holds
@@ -2392,7 +2632,6 @@ async fn lid_leader_and_joiner_stop_on_retirement_during_parked_put() {
     );
 }
 
-/// Cache store that parks the first armed PN-namespace read, so a test
 /// Gated backend client ready for a first scoped learn that parks in
 /// its persist put, with a PN tc token already filed.
 async fn parked_first_learn_setup() -> (
@@ -2402,6 +2641,49 @@ async fn parked_first_learn_setup() -> (
     Arc<dyn wacore::store::traits::Backend>,
     async_channel::Sender<()>,
     async_channel::Receiver<()>,
+) {
+    let (client, transport, peer_pn, raw, release, arrived, _, _) =
+        parked_first_learn_setup_inner(false).await;
+    (client, transport, peer_pn, raw, release, arrived)
+}
+
+/// Same setup, additionally parking the token write that follows the put.
+async fn parked_first_learn_setup_gated_token() -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+    Arc<dyn wacore::store::traits::Backend>,
+    async_channel::Sender<()>,
+    async_channel::Receiver<()>,
+    async_channel::Sender<()>,
+    async_channel::Receiver<()>,
+) {
+    let (client, transport, peer_pn, raw, release, arrived, token_release, token_arrived) =
+        parked_first_learn_setup_inner(true).await;
+    (
+        client,
+        transport,
+        peer_pn,
+        raw,
+        release,
+        arrived,
+        token_release.expect("token gate configured"),
+        token_arrived.expect("token gate configured"),
+    )
+}
+
+#[allow(clippy::type_complexity)]
+async fn parked_first_learn_setup_inner(
+    gate_token_write: bool,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+    Arc<dyn wacore::store::traits::Backend>,
+    async_channel::Sender<()>,
+    async_channel::Receiver<()>,
+    Option<async_channel::Sender<()>>,
+    Option<async_channel::Receiver<()>>,
 ) {
     use crate::store::release::tests::ProbeBackend;
 
@@ -2415,6 +2697,22 @@ async fn parked_first_learn_setup() -> (
     probe.entered = Some(entered);
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
+    let mut token_release = None;
+    let mut token_arrived = None;
+    let mut arm_token_gate = None;
+    if gate_token_write {
+        let (release2, gate2) = async_channel::unbounded();
+        let (entered2, arrived2) = async_channel::unbounded();
+        probe.second_gate_method = "store_received_tc_token";
+        probe.second_gate_once = true;
+        probe.second_gate = Some(gate2);
+        probe.second_entered = Some(entered2);
+        let arm_token = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        probe.second_gate_enabled = Some(arm_token.clone());
+        token_release = Some(release2);
+        token_arrived = Some(arrived2);
+        arm_token_gate = Some(arm_token);
+    }
     let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
     raw.store_received_tc_token(PEER_PN, b"old-token", wacore::time::now_secs())
         .await
@@ -2439,12 +2737,24 @@ async fn parked_first_learn_setup() -> (
         .unwrap();
     crate::test_utils::seed_peer_session(&client, &peer_lid).await;
     arm_gate.store(true, std::sync::atomic::Ordering::Release);
+    if let Some(arm_token) = &arm_token_gate {
+        arm_token.store(true, std::sync::atomic::Ordering::Release);
+    }
     client
         .persistence_manager
         .process_command(DeviceCommand::SetLidMigrated(true))
         .await;
     let raw_backend: Arc<dyn wacore::store::traits::Backend> = raw;
-    (client, transport, peer_pn, raw_backend, release, arrived)
+    (
+        client,
+        transport,
+        peer_pn,
+        raw_backend,
+        release,
+        arrived,
+        token_release,
+        token_arrived,
+    )
 }
 
 async fn park_first_learn(
@@ -2478,6 +2788,10 @@ async fn park_first_learn(
 #[tokio::test]
 async fn scoped_first_learn_token_survives_same_account_reconnect() {
     let (client, transport, peer_pn, raw, release, mut arrived) = parked_first_learn_setup().await;
+    let sender_ts = wacore::time::now_secs();
+    raw.touch_tc_token_sender_timestamp(PEER_PN, sender_ts)
+        .await
+        .unwrap();
     let send1 = park_first_learn(
         &client,
         &transport,
@@ -2538,6 +2852,15 @@ async fn scoped_first_learn_token_survives_same_account_reconnect() {
         .unwrap()
         .expect("token repaired to LID by the admitted learn");
     assert_eq!(lid_token.token.as_slice(), b"old-token");
+    assert_eq!(
+        lid_token.sender_timestamp,
+        Some(sender_ts),
+        "sender timestamp copied along with the token bytes"
+    );
+    assert!(
+        raw.get_tc_token(PEER_PN).await.unwrap().is_some(),
+        "retirement during the repair leaves the PN copy in place"
+    );
 
     let fresh = spawn_public_send(&client, peer_pn.clone(), "LID_TOK_FRESH");
     let result = finish_send(fresh).await;
@@ -2552,15 +2875,117 @@ async fn scoped_first_learn_token_survives_same_account_reconnect() {
         Some(b"old-token".to_vec()),
         "fresh send attaches the repaired LID tc token"
     );
+    // The copied sender timestamp is in the current bucket, so the fresh
+    // send scheduled no redundant issuance. Assert the scheduling
+    // predicate itself: a spawned issuance task may not have run yet when
+    // the send returns, so frame counts alone prove nothing here.
+    let tc_config = client.tc_token_config().await;
+    assert!(
+        !wacore::iq::tctoken::should_send_new_tc_token_with_at(
+            lid_token.sender_timestamp,
+            &tc_config,
+            wacore::time::now_secs(),
+        ),
+        "copied sender bucket must suppress same-bucket reissuance"
+    );
+}
+
+/// Sender-only variant of the reconnect control: the PN row carries no
+/// token bytes, only a current sender timestamp. Retirement during the
+/// admitted put must not strand that bucket on the PN key. The repair
+/// copies the timestamp to the LID row, leaves the PN row in place
+/// (retirement still gates the delete), and a fresh send needs no LID
+/// query and schedules no issuance.
+#[tokio::test]
+async fn scoped_first_learn_sender_only_token_survives_same_account_reconnect() {
+    let (client, transport, peer_pn, raw, release, mut arrived) = parked_first_learn_setup().await;
+    raw.delete_tc_token(PEER_PN).await.unwrap();
+    let sender_ts = wacore::time::now_secs();
+    raw.touch_tc_token_sender_timestamp(PEER_PN, sender_ts)
+        .await
+        .unwrap();
+    let send1 = park_first_learn(
+        &client,
+        &transport,
+        &peer_pn,
+        "LID_TOK_SENDER_1",
+        &mut arrived,
+    )
+    .await;
+
+    client.notify_connection_shutdown();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::Acquire);
+    client.reset_connection_shutdown();
+    let first = finish_send(send1).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "original send must stop stale after retirement, got {first:?}"
+    );
+    release.send(()).await.unwrap();
+    {
+        let guard = client.lid_pn_cache.lock_mutation().await;
+        drop(guard);
+    }
+    let lid_token = raw
+        .get_tc_token(PEER_LID)
+        .await
+        .unwrap()
+        .expect("sender timestamp copied to LID by the admitted learn");
+    assert!(
+        lid_token.token.is_empty(),
+        "sender-only row carries no token bytes"
+    );
+    assert_eq!(
+        lid_token.sender_timestamp,
+        Some(sender_ts),
+        "sender timestamp copied along with the admitted repair"
+    );
+    assert!(
+        raw.get_tc_token(PEER_PN).await.unwrap().is_some(),
+        "retirement during the repair leaves the PN row in place"
+    );
+
+    let queries_before = count_lid_queries(&transport).await;
+    let fresh = spawn_public_send(&client, peer_pn.clone(), "LID_TOK_SENDER_FRESH");
+    let result = finish_send(fresh).await;
+    assert!(result.is_ok(), "fresh send must succeed: {result:?}");
+    assert_eq!(
+        count_lid_queries(&transport).await,
+        queries_before,
+        "fresh send needs no LID query"
+    );
+    assert_eq!(
+        message_tctoken_content(&transport, "LID_TOK_SENDER_FRESH").await,
+        None,
+        "sender-only row attaches no token bytes"
+    );
+    let tc_config = client.tc_token_config().await;
+    assert!(
+        !wacore::iq::tctoken::should_send_new_tc_token_with_at(
+            lid_token.sender_timestamp,
+            &tc_config,
+            wacore::time::now_secs(),
+        ),
+        "copied sender bucket must suppress same-bucket reissuance"
+    );
 }
 
 /// Changed-account control: the identity swap queues behind device
-/// ownership while the admitted learn is parked in its put, so the
-/// token repair completes under the original account first and the
-/// swap applies only afterwards.
+/// ownership while the admitted learn is parked first in its put and
+/// then in the token write that follows it, so the token repair
+/// completes under the original account first and the swap applies
+/// only afterwards. Each park is witnessed directly: ownership try-lock
+/// fails and the swap future is still Pending, with no waiting loop.
 #[tokio::test]
 async fn scoped_first_learn_token_repairs_before_identity_swap_lands() {
-    let (client, _transport, _peer_pn, raw, release, arrived) = parked_first_learn_setup().await;
+    let (client, _transport, _peer_pn, raw, release, arrived, token_release, token_arrived) =
+        parked_first_learn_setup_gated_token().await;
+    let original_pn = client.persistence_manager.get_device_snapshot().pn.clone();
     let scope = client.cold_lid_scope();
     let relearn = {
         let client = client.clone();
@@ -2594,18 +3019,49 @@ async fn scoped_first_learn_token_repairs_before_identity_swap_lands() {
             .process_command(DeviceCommand::SetLid(Some(other_lid)))
             .await;
     });
-    for _ in 0..64 {
-        assert!(
-            matches!(futures::poll!(swap.as_mut()), std::task::Poll::Pending),
-            "identity swap completed while the admitted put held ownership"
-        );
-        tokio::task::yield_now().await;
-    }
+    assert!(
+        matches!(futures::poll!(swap.as_mut()), std::task::Poll::Pending),
+        "identity swap completed while the admitted put held ownership"
+    );
+    assert!(
+        client
+            .persistence_manager
+            .try_lock_device_ownership()
+            .is_none(),
+        "put park must hold device ownership"
+    );
+    assert_eq!(
+        client.persistence_manager.get_device_snapshot().pn,
+        original_pn,
+        "swap must not land during the put park"
+    );
 
     release.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), token_arrived.recv())
+        .await
+        .expect("relearn must reach the parked token write")
+        .unwrap();
+    assert!(
+        matches!(futures::poll!(swap.as_mut()), std::task::Poll::Pending),
+        "identity swap completed while the token write held ownership"
+    );
+    assert!(
+        client
+            .persistence_manager
+            .try_lock_device_ownership()
+            .is_none(),
+        "token-write park must still hold device ownership"
+    );
+    assert_eq!(
+        client.persistence_manager.get_device_snapshot().pn,
+        original_pn,
+        "swap must not land during the token-write park"
+    );
+
+    token_release.send(()).await.unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), swap)
         .await
-        .expect("swap must complete after the admitted write lands");
+        .expect("swap must complete after the admitted repair lands");
     let relearn = tokio::time::timeout(std::time::Duration::from_secs(5), relearn)
         .await
         .expect("relearn must finish")
