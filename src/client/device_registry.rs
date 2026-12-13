@@ -1172,6 +1172,13 @@ impl Client {
         let mut failure = None;
         let lookup = self.resolve_lookup_keys(user).await;
 
+        // Writers invalidate before refetching, so no remembered verdict
+        // for this account may survive into that refetch.
+        for key in lookup.all_keys() {
+            self.forget_group_identity_miss(&Jid::pn(key));
+            self.forget_group_identity_miss(&Jid::lid(key));
+        }
+
         for key in lookup.all_keys() {
             self.device_registry_cache.invalidate(guard, key).await;
             // Also delete from DB so get_devices_from_registry doesn't
