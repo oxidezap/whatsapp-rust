@@ -91,6 +91,119 @@ pub struct UnscheduledSendResult {
     pub acknowledgement: ScheduledAcknowledgement,
 }
 
+/// Identity of one caller-issued unschedule: the verified account that
+/// issued it, the original message and the reveal key id the caller
+/// retained for it. Identifiers only. Reveal key bytes never enter this
+/// key or the result it maps to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct ScheduledCancelKey {
+    owner: Jid,
+    chat: Jid,
+    target: MessageId,
+    sender: Option<Jid>,
+    reveal_key_id: String,
+}
+
+/// Sender spelling for the cancel record key. Self is `None` in every
+/// spelling, since the verified account already sits in the outer key.
+/// DM references carry no sender on the wire, so all DM spellings are
+/// self here. Group own references arrive with no sender (a prepared
+/// schedule) or with the captured own author under either addressing
+/// mode (a send result). Both PN and LID snapshot identities count as
+/// self, compared as exact chats so crossed PN and LID digits stay
+/// distinct. An explicit sender for a different author stays distinct.
+fn canonical_cancel_sender(
+    target: &MessageRef<'_>,
+    snapshot: &crate::store::Device,
+) -> Option<Jid> {
+    if !target.chat().is_group() {
+        return None;
+    }
+    let sender = target.sender()?;
+    let is_own = snapshot
+        .pn
+        .as_ref()
+        .is_some_and(|me| sender.is_same_chat_as(me))
+        || snapshot
+            .lid
+            .as_ref()
+            .is_some_and(|me| sender.is_same_chat_as(me));
+    if is_own { None } else { Some(sender.clone()) }
+}
+
+/// Bounded record of Accepted unschedule results, keyed by
+/// [`ScheduledCancelKey`]. Each entry retains the full original result,
+/// including its shared message. Only the most recent
+/// `SCHEDULED_CANCEL_RECORDS_CAPACITY` distinct keys are kept. Eviction
+/// forgets the oldest entry, so a repeat after eviction sends again.
+/// Lazily allocated by the persistence manager on the first Accepted
+/// unschedule that reaches its caller.
+#[derive(Default)]
+pub(crate) struct ScheduledCancelRecords {
+    queue: std::collections::VecDeque<(ScheduledCancelKey, UnscheduledSendResult)>,
+}
+
+const SCHEDULED_CANCEL_RECORDS_CAPACITY: usize = 64;
+
+impl ScheduledCancelRecords {
+    fn get(&self, key: &ScheduledCancelKey) -> Option<UnscheduledSendResult> {
+        self.queue
+            .iter()
+            .find(|(queued, _)| queued == key)
+            .map(|(_, result)| result.clone())
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Record the result only when the key is absent, so concurrent calls
+    /// keep the first completed result. Returns whether it recorded.
+    fn insert_first(&mut self, key: ScheduledCancelKey, result: UnscheduledSendResult) -> bool {
+        if self.queue.iter().any(|(queued, _)| queued == &key) {
+            return false;
+        }
+        if self.queue.len() >= SCHEDULED_CANCEL_RECORDS_CAPACITY {
+            self.queue.pop_front();
+        }
+        self.queue.push_back((key, result));
+        true
+    }
+}
+
+impl crate::store::persistence_manager::PersistenceManager {
+    pub(crate) fn scheduled_cancel_result(
+        &self,
+        key: &ScheduledCancelKey,
+    ) -> Option<UnscheduledSendResult> {
+        self.scheduled_cancels.get().and_then(|records| {
+            records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .get(key)
+        })
+    }
+
+    fn record_scheduled_cancel(&self, key: ScheduledCancelKey, result: UnscheduledSendResult) {
+        let records = self
+            .scheduled_cancels
+            .get_or_init(|| Box::new(std::sync::Mutex::new(ScheduledCancelRecords::default())));
+        records
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert_first(key, result);
+    }
+
+    pub(crate) fn scheduled_cancel_record_count(&self) -> usize {
+        self.scheduled_cancels.get().map_or(0, |records| {
+            records
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .len()
+        })
+    }
+}
+
 pub struct Scheduled<'a> {
     client: &'a Client,
 }
@@ -247,6 +360,22 @@ impl<'a> Scheduled<'a> {
 
     /// Cancel an already scheduled message using its original own-message
     /// reference and the reveal key ID returned when it was scheduled.
+    ///
+    /// A repeat call with the same target and reveal key ID after an
+    /// Accepted acknowledgement sends nothing and returns the first
+    /// completed result for this account, identifiers included. Two calls
+    /// in flight at once both send. The first Accepted result to complete
+    /// and be recorded is the one a later repeat returns. A result is
+    /// recorded only when this call returns it to the caller and the
+    /// signed-in account is still the one that started the call. Only the
+    /// 64 most recent distinct Accepted unschedules are remembered.
+    /// Eviction forgets the oldest, so a repeat after eviction sends
+    /// again. The record is bounded in-memory state that dies with this
+    /// client, so the durable copy stays with the caller. Drop the
+    /// retained reveal key ID once an acknowledgement is Accepted, as
+    /// WA Web drops its stored reveal key after a successful unschedule.
+    /// A Rejected or Indeterminate acknowledgement records nothing, so a
+    /// retry sends again.
     pub async fn unschedule(
         &self,
         target: &MessageRef<'_>,
@@ -260,9 +389,27 @@ impl<'a> Scheduled<'a> {
         if reveal_key_id.is_empty() {
             return Err(ScheduledError::EmptyRevealKeyId);
         }
-        let key = self.client.message_ref_addon_key(target).await?;
+        let snapshot = self.client.persistence_manager.get_device_snapshot();
+        let owner = snapshot.pn.clone().ok_or_else(|| {
+            ScheduledError::Send(SendError::from(crate::ClientError::NotLoggedIn))
+        })?;
+        let cancel_key = ScheduledCancelKey {
+            owner: owner.clone(),
+            chat: target.chat().clone(),
+            target: target.id().clone(),
+            sender: canonical_cancel_sender(target, &snapshot),
+            reveal_key_id: reveal_key_id.to_string(),
+        };
+        if let Some(cached) = self
+            .client
+            .persistence_manager
+            .scheduled_cancel_result(&cancel_key)
+        {
+            return Ok(cached);
+        }
+        let addon_key = self.client.message_ref_addon_key(target).await?;
         let mut protocol = wa::message::ProtocolMessage::default();
-        protocol.key = Some(key).into();
+        protocol.key = Some(addon_key).into();
         protocol.r#type = Some(wa::message::protocol_message::Type::MESSAGE_UNSCHEDULE);
         let mut message = wa::Message::default();
         message.protocol_message = Some(protocol).into();
@@ -282,10 +429,21 @@ impl<'a> Scheduled<'a> {
                 },
             )
             .await?;
-        Ok(UnscheduledSendResult {
+        let result = UnscheduledSendResult {
             send,
             acknowledgement,
-        })
+        };
+        if result.acknowledgement == ScheduledAcknowledgement::Accepted
+            && self
+                .client
+                .require_pn()
+                .is_ok_and(|current| current.is_same_user_as(&owner))
+        {
+            self.client
+                .persistence_manager
+                .record_scheduled_cancel(cancel_key, result.clone());
+        }
+        Ok(result)
     }
 
     async fn send(
@@ -965,5 +1123,73 @@ mod tests {
                 Err(ScheduledError::UnsupportedChat)
             ));
         }
+    }
+
+    fn dummy_cancel_key(reveal_key_id: &str) -> ScheduledCancelKey {
+        ScheduledCancelKey {
+            owner: Jid::pn("100000000001"),
+            chat: Jid::pn("100000000002"),
+            target: MessageId::new("ORIGINAL1").unwrap(),
+            sender: None,
+            reveal_key_id: reveal_key_id.to_string(),
+        }
+    }
+
+    fn dummy_cancel_result(stanza_id: &str) -> UnscheduledSendResult {
+        UnscheduledSendResult {
+            send: SendResult {
+                message_id: MessageId::new(stanza_id).unwrap(),
+                to: Jid::pn("100000000002"),
+                recipient_fanout: None,
+                message: Arc::new(wa::Message::default()),
+            },
+            acknowledgement: ScheduledAcknowledgement::Accepted,
+        }
+    }
+
+    #[test]
+    fn cancel_records_keep_the_first_completed_result_and_evict_oldest() {
+        let mut records = ScheduledCancelRecords::default();
+        let first_key = dummy_cancel_key("rkid-0");
+        assert!(records.insert_first(first_key.clone(), dummy_cancel_result("FIRST1")));
+        assert!(!records.insert_first(first_key.clone(), dummy_cancel_result("SECOND1")));
+        assert_eq!(
+            records.get(&first_key).unwrap().send.message_id.as_str(),
+            "FIRST1"
+        );
+
+        for index in 1..=SCHEDULED_CANCEL_RECORDS_CAPACITY {
+            let key = dummy_cancel_key(&format!("rkid-{index}"));
+            assert!(records.insert_first(key, dummy_cancel_result(&format!("ID{index}"))));
+        }
+        assert_eq!(records.len(), SCHEDULED_CANCEL_RECORDS_CAPACITY);
+        assert!(records.get(&first_key).is_none());
+        assert!(
+            records
+                .get(&dummy_cancel_key(&format!(
+                    "rkid-{SCHEDULED_CANCEL_RECORDS_CAPACITY}"
+                )))
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_records_start_absent_on_a_fresh_client() {
+        let client = crate::test_utils::create_test_client().await;
+        let manager = &client.persistence_manager;
+        let key = dummy_cancel_key("rkid-0");
+        assert!(manager.scheduled_cancels.get().is_none());
+        assert!(manager.scheduled_cancel_result(&key).is_none());
+
+        manager.record_scheduled_cancel(key.clone(), dummy_cancel_result("FIRST1"));
+        assert_eq!(
+            manager
+                .scheduled_cancel_result(&key)
+                .unwrap()
+                .send
+                .message_id
+                .as_str(),
+            "FIRST1"
+        );
     }
 }

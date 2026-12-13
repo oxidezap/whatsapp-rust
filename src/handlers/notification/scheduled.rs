@@ -86,36 +86,46 @@ mod tests {
         client.subscribe_handler(collector.clone()).detach();
         let key = [0xfb; 32];
 
-        for (op, payload) in [
-            (
-                "NotificationScheduledMessageReveal",
-                json!({"data": {"xwa2_notify_scheduled_message_reveal": {
-                    "chat_jid": "123456789012345@g.us", "rkid": "key-id", "st": 12345, "rk": URL_SAFE_NO_PAD.encode(key),
-                }}}),
-            ),
-            (
-                "NotificationScheduledMessagePost",
-                json!({"data": {"xwa2_notify_scheduled_message_post": {
-                    "rkid": "key-id", "status": "SUCCESS",
-                }}}),
-            ),
-        ] {
-            let node = NodeBuilder::new("notification")
-                .attr("type", "mex")
-                .attr("from", "s.whatsapp.net")
-                .attr("id", op)
-                .children([NodeBuilder::new("update")
-                    .attr("op_name", op)
-                    .bytes(payload.to_string().into_bytes())
-                    .build()])
-                .build();
-            let mut cancelled = false;
-            assert!(
-                NotificationHandler
-                    .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
-                    .await
-            );
-            assert!(!cancelled);
+        // Each notification is delivered twice, as a redelivery would be.
+        // The SDK cannot tell whether handling of the first copy committed,
+        // because the consumer owns the retained envelope and its durable
+        // store. So every copy dispatches its typed event and raw twin
+        // again, and every copy still answers the transport ack path.
+        // Deduplication belongs to the consumer after durable processing.
+        // This mirrors Web, where the reveal key record is deleted only
+        // after a successful insert and kept when the insert fails.
+        for _ in 0..2 {
+            for (op, payload) in [
+                (
+                    "NotificationScheduledMessageReveal",
+                    json!({"data": {"xwa2_notify_scheduled_message_reveal": {
+                        "chat_jid": "123456789012345@g.us", "rkid": "key-id", "st": 12345, "rk": URL_SAFE_NO_PAD.encode(key),
+                    }}}),
+                ),
+                (
+                    "NotificationScheduledMessagePost",
+                    json!({"data": {"xwa2_notify_scheduled_message_post": {
+                        "rkid": "key-id", "status": "SUCCESS",
+                    }}}),
+                ),
+            ] {
+                let node = NodeBuilder::new("notification")
+                    .attr("type", "mex")
+                    .attr("from", "s.whatsapp.net")
+                    .attr("id", op)
+                    .children([NodeBuilder::new("update")
+                        .attr("op_name", op)
+                        .bytes(payload.to_string().into_bytes())
+                        .build()])
+                    .build();
+                let mut cancelled = false;
+                assert!(
+                    NotificationHandler
+                        .handle(client.clone(), node_to_owned_ref(&node), &mut cancelled)
+                        .await
+                );
+                assert!(!cancelled);
+            }
         }
 
         let events = collector.events();
@@ -125,6 +135,28 @@ mod tests {
         assert!(matches!(&*events[1], Event::MexNotification(_)));
         assert!(matches!(&*events[2], Event::ScheduledMessagePosted(e) if e.was_posted()));
         assert!(matches!(&*events[3], Event::MexNotification(_)));
+        assert_eq!(events.len(), 8);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.as_ref(), Event::ScheduledMessageRevealed(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.as_ref(), Event::ScheduledMessagePosted(_)))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.as_ref(), Event::MexNotification(_)))
+                .count(),
+            4
+        );
     }
 
     #[test]

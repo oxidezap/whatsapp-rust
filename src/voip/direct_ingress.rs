@@ -1185,6 +1185,8 @@ mod tests {
         learned: Mutex<Vec<(Jid, Jid, bool, bool)>>,
         receipt_gate: Mutex<Option<Gate>>,
         alias_gate: Mutex<Option<Gate>>,
+        learn_gate: Mutex<Option<Gate>>,
+        fail_next_learn: AtomicBool,
     }
 
     impl Host {
@@ -1197,6 +1199,8 @@ mod tests {
                 learned: Mutex::new(Vec::new()),
                 receipt_gate: Mutex::new(None),
                 alias_gate: Mutex::new(None),
+                learn_gate: Mutex::new(None),
+                fail_next_learn: AtomicBool::new(false),
             })
         }
     }
@@ -1228,6 +1232,14 @@ mod tests {
             offline: bool,
             has_username: bool,
         ) -> Result<(), CallError> {
+            let gate = self.learn_gate.lock().expect("gate").take();
+            if let Some(gate) = gate {
+                gate.entered.send(()).await.expect("observe learn");
+                gate.release.recv().await.expect("release learn");
+            }
+            if self.fail_next_learn.swap(false, Ordering::AcqRel) {
+                return Err(CallError::Setup("injected learn failure".into()));
+            }
             self.learned.lock().expect("learned").push((
                 lid.clone(),
                 pn.clone(),
@@ -1985,6 +1997,156 @@ mod tests {
             [CallNotice::EndedElsewhere(_)]
         ));
         assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+    }
+
+    // WA Web dedups its stale missed log only by enc fingerprint, and only for a
+    // nonempty direct `<enc>` child. A repeated encrypted stale offer surfaces one
+    // notice per host; an enc-less redelivery surfaces every time. Learning stays
+    // per delivery. The fingerprint set survives a reconnect, and a second host
+    // (another account scope) makes its own claim.
+    #[tokio::test]
+    async fn duplicate_stale_offer_dedups_by_enc_fingerprint() {
+        use crate::voip::call_ingress::CallNotice;
+
+        let stale = |stanza_id: &str, enc: Option<&[u8]>| {
+            let mut children = Vec::new();
+            if let Some(enc) = enc {
+                children.push(NodeBuilder::new("enc").bytes(enc.to_vec()).build());
+            }
+            NodeBuilder::new("call")
+                .attr("id", stanza_id)
+                .attr("from", peer())
+                .attr("offline", "1")
+                .attr("e", "45")
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-id", "DIRECT-STALE-DUP")
+                    .attr("call-creator", peer())
+                    .attr("caller_pn", "15550000002@s.whatsapp.net")
+                    .children(children)
+                    .build()])
+                .build()
+        };
+        let enc_a = Some(&b"synthetic-enc-a"[..]);
+        let host = Host::new();
+        let mut missed = 0;
+        for (stanza_id, enc) in [
+            ("OFFLINE-DUP-1", enc_a),
+            ("OFFLINE-DUP-1", enc_a),
+            ("OFFLINE-DUP-2", enc_a),
+            ("OFFLINE-DUP-3", Some(&b"synthetic-enc-b"[..])),
+            ("OFFLINE-LESS-1", None),
+            ("OFFLINE-LESS-2", None),
+        ] {
+            let ingested = ingest_call(host.clone(), &stale(stanza_id, enc).as_node_ref())
+                .await
+                .expect("stale offer");
+            assert!(ingested.call.is_none());
+            assert_eq!(
+                ingested.ack,
+                AckOwnership::Host,
+                "each delivery keeps its own ack ownership"
+            );
+            missed += ingested
+                .notices
+                .iter()
+                .filter(|notice| matches!(notice, CallNotice::Missed(_)))
+                .count();
+        }
+        assert_eq!(
+            missed, 4,
+            "one notice per enc payload, plus every enc-less delivery"
+        );
+        assert_eq!(
+            host.learned.lock().expect("learned").len(),
+            6,
+            "learning stays per delivery; only the notice dedups"
+        );
+
+        crate::voip::direct::disconnect(&*host);
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-DUP-4", enc_a).as_node_ref())
+            .await
+            .expect("stale offer after reconnect");
+        assert!(ingested.notices.is_empty());
+        assert_eq!(host.learned.lock().expect("learned").len(), 7);
+
+        let other_host = Host::new();
+        let ingested = ingest_call(
+            other_host.clone(),
+            &stale("OFFLINE-DUP-1", enc_a).as_node_ref(),
+        )
+        .await
+        .expect("stale offer on another host");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+    }
+
+    // The claim lands after learning, with no await in between. A delivery
+    // cancelled while learning claims nothing, so its redelivery surfaces. A
+    // transient learn failure still surfaces and claims, and the next duplicate
+    // learns again without surfacing a second notice.
+    #[tokio::test]
+    async fn stale_claim_survives_cancellation_during_learning() {
+        use crate::voip::call_ingress::CallNotice;
+
+        let stale = |stanza_id: &str| {
+            NodeBuilder::new("call")
+                .attr("id", stanza_id)
+                .attr("from", peer())
+                .attr("offline", "1")
+                .attr("e", "45")
+                .attr("t", "1766847151")
+                .children([NodeBuilder::new("offer")
+                    .attr("call-id", "DIRECT-STALE-CANCEL")
+                    .attr("call-creator", peer())
+                    .attr("caller_pn", "15550000002@s.whatsapp.net")
+                    .children([NodeBuilder::new("enc")
+                        .bytes(b"synthetic-enc-a".to_vec())
+                        .build()])
+                    .build()])
+                .build()
+        };
+        let host = Host::new();
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (release, release_rx) = async_channel::bounded(1);
+        *host.learn_gate.lock().expect("gate") = Some(Gate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let cancelled_host = host.clone();
+        let node = stale("OFFLINE-CANCEL-1");
+        let task =
+            tokio::spawn(async move { ingest_call(cancelled_host, &node.as_node_ref()).await });
+        entered.recv().await.expect("learn entered");
+        task.abort();
+        assert!(task.await.is_err(), "delivery cancelled during learning");
+        assert!(host.learned.lock().expect("learned").is_empty());
+
+        host.fail_next_learn.store(true, Ordering::Release);
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-CANCEL-2").as_node_ref())
+            .await
+            .expect("redelivery after cancellation");
+        assert!(matches!(
+            ingested.notices.as_slice(),
+            [CallNotice::Missed(_)]
+        ));
+        assert!(
+            host.learned.lock().expect("learned").is_empty(),
+            "learn failed transiently on the redelivery"
+        );
+
+        let ingested = ingest_call(host.clone(), &stale("OFFLINE-CANCEL-3").as_node_ref())
+            .await
+            .expect("duplicate after failed learn");
+        assert!(ingested.notices.is_empty());
+        assert_eq!(
+            host.learned.lock().expect("learned").len(),
+            1,
+            "the duplicate learns again and recovers the mapping"
+        );
+        drop(release);
     }
 
     #[tokio::test]

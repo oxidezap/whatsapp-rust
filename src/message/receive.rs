@@ -282,6 +282,21 @@ impl std::fmt::Debug for PlaintextHandleError {
     }
 }
 
+/// Values of the `<unavailable>` `type` attribute that WA Web's parser
+/// flags separately. `sender_drop` is the ACP fanout. It stays internal
+/// because the public `UnavailableType` event payload has no ACP arm, so a
+/// `sender_drop` stub still reports as `Unknown` there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, wacore::WireEnum)]
+enum UnavailableFanoutAttr {
+    #[wire_default]
+    #[wire = "unknown"]
+    Unknown,
+    #[wire = "view_once"]
+    ViewOnce,
+    #[wire = "sender_drop"]
+    SenderDrop,
+}
+
 impl Client {
     async fn preseed_sender_retry_count(&self, info: &MessageInfo, sender_count: u8) {
         if sender_count == 0 {
@@ -573,7 +588,9 @@ impl Client {
     #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_incoming_message(self: Arc<Self>, node: Arc<OwnedNodeRef>) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        self.handle_incoming_message_scoped(node, generation).await
+        let shutdown = self.connection_shutdown_signal();
+        self.handle_incoming_message_scoped(node, generation, shutdown)
+            .await
     }
 
     /// `lane_generation` is the generation the CALLER validated (the chat-lane
@@ -588,6 +605,7 @@ impl Client {
         self: Arc<Self>,
         node: Arc<OwnedNodeRef>,
         lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) {
         // Classification is not side-effect-free (newsletter dispatch,
         // unavailable-only acks, PDO scheduling), so a stale stanza must be
@@ -602,7 +620,10 @@ impl Client {
         // Phase 1: classify borrows the node tree, extracts owned payloads, returns quickly.
         // Phase 2: process_classified_message holds no node borrows across heavy .await points,
         // keeping the async state machine small.
-        let classified = match self.classify_incoming_message(&node).await {
+        let classified = match self
+            .classify_incoming_message_scoped(&node, lane_generation, shutdown)
+            .await
+        {
             Some(c) => c,
             None => return,
         };
@@ -612,16 +633,33 @@ impl Client {
             .await;
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
-    )]
+    #[cfg(test)]
     pub(crate) async fn classify_incoming_message(
         self: &Arc<Self>,
         node: &OwnedNodeRef,
     ) -> Option<ClassifiedMessage> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let shutdown = self.connection_shutdown_signal();
+        self.classify_incoming_message_scoped(node, generation, shutdown)
+            .await
+    }
+
+    /// Classification scoped to the lane that queued the stanza. The
+    /// generation and shutdown signal are the lane worker's own, captured
+    /// when it dequeued the message, so a reset between classification and
+    /// any response cannot swap in a replacement connection's scope.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
+    )]
+    pub(crate) async fn classify_incoming_message_scoped(
+        self: &Arc<Self>,
+        node: &OwnedNodeRef,
+        lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+    ) -> Option<ClassifiedMessage> {
         let nr = node.get();
-        let classification_generation = self.connection_generation.load(Ordering::Acquire);
+        let classification_generation = lane_generation;
 
         // The `<enc>` nodes are enumerated before the parse so the media type
         // they declare lands on `MessageInfo` while it is still owned. Every
@@ -746,8 +784,29 @@ impl Client {
         }
 
         // Newsletters use <plaintext> instead of <enc> because they are not E2E encrypted.
+        // This branch owns their transport ack: dispatch cancelled the generic
+        // enqueue ack, so the ack goes out only after handling reaches a
+        // terminal outcome, and never for a retired generation. A withheld
+        // ack leaves the stanza for server redelivery. Eligibility stays
+        // pinned to the dispatch predicate, so a stanza whose parsed chat is
+        // a newsletter only through our own from plus a recipient attr gets
+        // no ack, exactly as it got no generic ack before.
         if info.source.chat.is_newsletter() {
-            self.handle_newsletter_message(nr, &info).await;
+            let acknowledge = self.handle_newsletter_message(nr, &info).await;
+            let eligible = Self::should_ack_stanza(
+                wacore::stanza::wire_tags::StanzaTag::try_from(nr.tag.as_ref()).ok(),
+                nr,
+            );
+            if acknowledge
+                && eligible
+                && self.connection_generation.load(Ordering::Acquire) == classification_generation
+            {
+                let offline = self
+                    .offline_batch
+                    .track_extra_ack(classification_generation, nr);
+                self.maybe_deferred_ack_borrowed(node, &shutdown, offline)
+                    .await;
+            }
             return None;
         }
 
@@ -795,40 +854,48 @@ impl Client {
         if let Some(unavailable) = unavailable_node
             && all_enc_nodes.is_empty()
         {
-            // WA Web never placeholder-resends bot, hosted or view-once
-            // <unavailable> fanouts (WAWebNonMessageDataRequestPlaceholderMessageResendUtils
-            // skips those subtypes). The phone won't share that content with a
-            // companion, so a resend to our own device only comes back empty and
-            // surfaces a spurious "Finished syncing" notification for each one.
-            // Detect the three the way WA Web's parser does (bot via a <bot>
-            // child, hosted via the `hosted` attr, view-once via the `type`
-            // attr) and skip the PDO for them, still dispatching the event and
-            // acking. A plain fanout (Unknown) stays recoverable via PDO.
+            // WA Web skips placeholder resend for bot, hosted, view-once and
+            // ACP fanouts, because the phone will not share that content with
+            // a companion. Detect them as its parser does and ack directly,
+            // still dispatching the event. Sender_drop has no public event
+            // arm, so it reports as Unknown. A plain fanout stays recoverable.
             let is_bot = nr.get_optional_child("bot").is_some();
             // `hosted` is a wire boolean (server sends "true"/"1"), so coerce it
             // instead of matching one spelling and misclassifying the rest.
             let is_hosted = unavailable.attrs().optional_bool("hosted");
-            let is_view_once = unavailable.get_attr("type").map(|v| v.as_str()).as_deref()
-                == Some(crate::types::events::UnavailableType::ViewOnce.as_str());
+            let unavailable_attr = unavailable
+                .get_attr("type")
+                .map(|v| v.as_str())
+                .as_deref()
+                .and_then(|value| UnavailableFanoutAttr::try_from(value).ok())
+                .unwrap_or_default();
+            let is_view_once = unavailable_attr == UnavailableFanoutAttr::ViewOnce;
+            let is_sender_drop = unavailable_attr == UnavailableFanoutAttr::SenderDrop;
             let unavailable_type = crate::types::events::UnavailableType::from_fanout_flags(
                 is_bot,
                 is_hosted,
                 is_view_once,
             );
-            let unrecoverable = unavailable_type.is_unrecoverable_fanout();
+            // WA Web ranks ACP after bot, hosted and view_once. A bot or
+            // hosted marker already makes the subtype unrecoverable, and one
+            // `type` attr cannot be both view_once and sender_drop, so this
+            // OR keeps that precedence for the event type above.
+            let unrecoverable = unavailable_type.is_unrecoverable_fanout() || is_sender_drop;
 
             if unrecoverable {
                 log::info!(
-                    "[msg:{}] Message has unrecoverable <unavailable> child (type: {:?}); \
+                    "[msg:{}] Message has unrecoverable <unavailable> child (type: {:?}, attr: {:?}); \
                      skipping futile PDO placeholder-resend and acking directly",
                     ObservedId::new(info.id.as_str()),
                     unavailable_type,
+                    unavailable_attr,
                 );
             } else {
                 log::info!(
-                    "[msg:{}] Message has <unavailable> child (type: {:?}), requesting from phone via PDO",
+                    "[msg:{}] Message has <unavailable> child (type: {:?}, attr: {:?}), requesting from phone via PDO",
                     ObservedId::new(info.id.as_str()),
                     unavailable_type,
+                    unavailable_attr,
                 );
             }
 
@@ -3652,7 +3719,7 @@ impl Client {
         if let Some(history_sync) = history_sync_taken {
             if info.source.is_from_me
                 && info.source.sender.device == 0
-                && self.history_sync_durability_hook.get().is_none()
+                && self.history_sync_durability_hook().is_none()
             {
                 self.handle_history_sync(info.id.to_string(), history_sync)
                     .await;

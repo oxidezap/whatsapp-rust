@@ -14,6 +14,7 @@ use wacore::voip_control::registry::CallRegistry;
 use wacore_binary::{Jid, Node};
 
 use crate::client::CallError;
+use crate::handlers::call::pending_offers::StaleOfferClaims;
 
 const ANSWER_TRANSITION_LANES: usize = 16;
 
@@ -132,6 +133,10 @@ pub struct DirectCallState {
     /// Serializes call-link joins until the ACK reveals which call id owns any admission state
     /// buffered during the request, so a bounded overflow stays tied to one join.
     pub(crate) pending_call_link_join_lane: AsyncMutex<()>,
+    /// Stale-notice digests already surfaced on this host, allocated lazily on
+    /// the first encrypted stale offer. Kept beside the registry because the
+    /// stale branch registers no call to consume it.
+    pub(crate) stale_offer_claims: Mutex<Option<Box<StaleOfferClaims>>>,
 }
 
 impl DirectCallState {
@@ -143,7 +148,18 @@ impl DirectCallState {
             answer_transition_locks: OnceLock::new(),
             pending_call_link_joins: Arc::new(Mutex::new(Default::default())),
             pending_call_link_join_lane: AsyncMutex::new(()),
+            stale_offer_claims: Mutex::new(None),
         }
+    }
+
+    /// Claim one stale-notice digest on this host. False only for a redelivery.
+    /// Retained across reconnects, matching WA Web's module-level set.
+    pub(crate) fn claim_stale_offer_notice(&self, key: u64) -> bool {
+        let mut guard = self
+            .stale_offer_claims
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get_or_insert_with(Box::default).claim(key)
     }
 
     pub(crate) fn epoch(&self) -> u64 {

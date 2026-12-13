@@ -17,13 +17,15 @@ pub fn retain_skdm_distribution_targets(devices: &mut Vec<Jid>, own_sending_jid:
 /// tracking without re-resolving devices.
 pub struct PreparedGroupStanza {
     pub node: Node,
-    /// Full SKDM distribution target set. After the server ACK the persist step
-    /// (`update_sender_key_devices`) marks `has_key=true`, mirroring WA Web
-    /// `markHasSenderKey(x, M)`: the whole target `M`, not only the devices that
-    /// encrypted successfully, so a failed external device (406 / no bundle) isn't
-    /// re-targeted every send (the retry-receipt path repairs any alive-but-keyless
-    /// one). Own devices are filtered out at persist time (WA Web `!isMeDevice`), so
-    /// own companions are never memoized and get a fresh SKDM every send.
+    /// Devices the caller may mark `has_key=true` once the send settles.
+    /// A regular group reports the full SKDM target set, minus any primary
+    /// that got no distribution, mirroring WA Web `markHasSenderKey(x, M)`,
+    /// so a failed external device (406 / no bundle) is not re-targeted every
+    /// send. A status broadcast reports only the devices that encrypted
+    /// successfully, mirroring WA Web `markStatusHasSenderKey` over its
+    /// `keyedDevices`. Own devices are filtered out at persist time
+    /// (WA Web `!isMeDevice`), so own companions are never memoized and get a
+    /// fresh SKDM every send.
     pub skdm_devices: Vec<Jid>,
     /// Users whose device registry should be invalidated because their
     /// devices returned 406 (unregistered) during SKDM prekey fetch.
@@ -824,8 +826,13 @@ async fn prepare_group_stanza_inner(
         group_info,
     );
 
-    let mut skdm_devices = distribution_list.unwrap_or_default();
-    retain_reportable_sender_key_devices(&mut skdm_devices, &skdm_encrypted_devices);
+    let skdm_devices = if is_status_broadcast {
+        skdm_encrypted_devices
+    } else {
+        let mut skdm_devices = distribution_list.unwrap_or_default();
+        retain_reportable_sender_key_devices(&mut skdm_devices, &skdm_encrypted_devices);
+        skdm_devices
+    };
 
     Ok(PreparedGroupStanza {
         node: stanza,
@@ -838,6 +845,8 @@ async fn prepare_group_stanza_inner(
 }
 
 /// Reduce a distribution list to the devices a send may report as keyed.
+///
+/// Regular groups only. Status uses the encrypted subset instead.
 ///
 /// The whole target set is reported rather than the encrypted subset, matching
 /// WA Web `markHasSenderKey(x, M)`, so a companion with no bundle is not

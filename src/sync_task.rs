@@ -39,7 +39,7 @@ impl HistorySyncActivity {
                 generation,
                 state: Mutex::new(HistorySyncTaskState {
                     payload_bytes,
-                    durable_key: None,
+                    durable_context: None,
                     processing_permits: None,
                 }),
             }),
@@ -100,11 +100,19 @@ struct HistorySyncTaskTrackerInner {
     state: Mutex<HistorySyncTaskState>,
 }
 
+/// Recovery context for one durable task. The digest covers account-scoped
+/// identity and the complete notification wire, so only an exact copy can
+/// match a completed record. Boxing keeps ordinary tasks at their old size.
+pub(crate) struct DurableTaskContext {
+    pub(crate) key: crate::HistorySyncKey,
+    pub(crate) on_demand_digest: Option<[u8; 32]>,
+}
+
 struct HistorySyncTaskState {
     payload_bytes: usize,
     // Recovery context follows this one task through the existing public queue
     // shape. It must not be keyed globally by the non-unique stanza ID.
-    durable_key: Option<Box<crate::HistorySyncKey>>,
+    durable_context: Option<Box<DurableTaskContext>>,
     // A blocking parser/encoder keeps a lease after its async caller is
     // cancelled. Keep both limits in one lease so a detached replay cannot
     // release its replay slot while still occupying global processing capacity.
@@ -150,12 +158,19 @@ impl HistorySyncTaskTracker {
         self.state().processing_permits = None;
     }
 
-    pub(crate) fn set_durable_key(&mut self, key: crate::HistorySyncKey) {
-        self.state().durable_key = Some(Box::new(key));
+    pub(crate) fn set_durable_context(
+        &mut self,
+        key: crate::HistorySyncKey,
+        on_demand_digest: Option<[u8; 32]>,
+    ) {
+        self.state().durable_context = Some(Box::new(DurableTaskContext {
+            key,
+            on_demand_digest,
+        }));
     }
 
-    pub(crate) fn take_durable_key(&mut self) -> Option<Box<crate::HistorySyncKey>> {
-        self.state().durable_key.take()
+    pub(crate) fn take_durable_context(&mut self) -> Option<Box<DurableTaskContext>> {
+        self.state().durable_context.take()
     }
 
     pub(crate) fn set_payload_bytes(&mut self, payload_bytes: usize) {
@@ -252,5 +267,11 @@ mod tests {
         drop(current_tracker);
         assert_eq!(activity.tasks(), 0);
         assert_eq!(activity.snapshot().payload_bytes, 0);
+    }
+
+    #[test]
+    fn history_task_state_keeps_the_digest_slot_small() {
+        let bytes = size_of::<HistorySyncTaskState>();
+        assert!(bytes <= 24, "history task state grew to {bytes} bytes");
     }
 }
