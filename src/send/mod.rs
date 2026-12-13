@@ -15979,27 +15979,35 @@ mod tests {
             )
             .unwrap();
         let id = prepared.message_ref().unwrap().id().clone();
-        let capture = client.wait_for_sent_node(
-            NodeFilter::tag("message")
-                .attr("id", id.as_str())
-                .with_child("meta"),
-        );
         let mut publish = Box::pin(prepared.publish());
+        // Witness the real transport frame, not the pre-enqueue marshal
+        // capture. Persistence is still gated, so once the frame lands
+        // the publish can only park in its post-write persistence wait.
+        let frame_witness = async {
+            let mut index = 0;
+            loop {
+                while index < fixture.transport.sent_count() {
+                    let node = fixture.stanza(index).await;
+                    index += 1;
+                    let node = node.get();
+                    if node.attrs().optional_string("id").as_deref() == Some(id.as_str())
+                        && node.get_optional_child("meta").is_some()
+                    {
+                        return;
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+        };
         tokio::time::timeout(Duration::from_secs(10), async {
             tokio::select! {
                 biased;
                 done = &mut publish => panic!("publish finished before the drop: {done:?}"),
-                stanza = capture => {
-                    let stanza = stanza.expect("capture must survive");
-                    assert_eq!(
-                        stanza.attrs().optional_string("id").as_deref(),
-                        Some(id.as_str())
-                    );
-                }
+                _ = frame_witness => {}
             }
         })
         .await
-        .expect("publish stanza must reach the wire");
+        .expect("publish stanza must reach the transport");
         assert!(futures::poll!(&mut publish).is_pending());
         assert_ne!(
             fixture.member_has_sender_key().await,
