@@ -678,6 +678,10 @@ mod tests {
     use crate::mediaconn::{MediaConn, MediaConnHost};
     use async_lock::Mutex;
     use std::sync::Arc;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(not(target_arch = "wasm32"))]
+    use wacore::runtime::Runtime;
     use wacore::time::Instant;
 
     fn media_conn(auth: &str, hosts: &[&str]) -> MediaConn {
@@ -1012,8 +1016,8 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     struct GateHttp {
         behavior: GateBehavior,
-        attempts: std::sync::atomic::AtomicUsize,
-        copied: std::sync::atomic::AtomicUsize,
+        attempts: AtomicUsize,
+        copied: AtomicUsize,
         hosts: std::sync::Mutex<Vec<String>>,
         bodies: std::sync::Mutex<Vec<Vec<u8>>>,
     }
@@ -1023,8 +1027,8 @@ mod tests {
         fn new(behavior: GateBehavior) -> Arc<Self> {
             Arc::new(Self {
                 behavior,
-                attempts: std::sync::atomic::AtomicUsize::new(0),
-                copied: std::sync::atomic::AtomicUsize::new(0),
+                attempts: AtomicUsize::new(0),
+                copied: AtomicUsize::new(0),
                 hosts: std::sync::Mutex::new(Vec::new()),
                 bodies: std::sync::Mutex::new(Vec::new()),
             })
@@ -1052,7 +1056,6 @@ mod tests {
             _content_length: u64,
         ) -> Result<HttpResponse, crate::http::HttpError> {
             use std::io::Read;
-            use std::sync::atomic::Ordering;
             let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
             self.hosts
                 .lock()
@@ -1114,7 +1117,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn dropping_upload_stream_cancels_the_body_read() {
-        use std::sync::atomic::Ordering;
         let (entered_tx, entered_rx) = async_channel::bounded(1);
         let (completed_tx, completed_rx) = async_channel::bounded(1);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
@@ -1163,7 +1165,6 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn upload_stream_fails_over_after_first_host_transport_error() {
-        use std::sync::atomic::Ordering;
         let http = GateHttp::new(GateBehavior::Failover);
         let client =
             crate::test_utils::create_test_client_with_http("upload-stream-failover", http.clone())
@@ -1198,6 +1199,109 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         assert_eq!(bodies, vec![fixture.clone(), fixture]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    type BlockingJob = Box<dyn FnOnce() + Send>;
+
+    /// Delegates to the Tokio runtime except for the first blocking job
+    /// submitted while the capture slot is populated. That job is handed to
+    /// the test instead of running, so the test can drop the caller first.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct QueuedRuntime {
+        slot: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<BlockingJob>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Runtime for QueuedRuntime {
+        fn spawn(
+            &self,
+            future: wacore::runtime::BoxFuture<'static, ()>,
+        ) -> wacore::runtime::AbortHandle {
+            crate::TokioRuntime.spawn(future)
+        }
+
+        fn sleep(&self, duration: std::time::Duration) -> wacore::runtime::BoxFuture<'static, ()> {
+            crate::TokioRuntime.sleep(duration)
+        }
+
+        fn spawn_blocking(&self, job: BlockingJob) -> wacore::runtime::BoxFuture<'static, ()> {
+            let captured = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match captured {
+                Some(tx) => {
+                    let _ = tx.send(job);
+                    Box::pin(futures::future::pending())
+                }
+                None => crate::TokioRuntime.spawn_blocking(job),
+            }
+        }
+
+        fn yield_now(&self) -> Option<wacore::runtime::BoxFuture<'static, ()>> {
+            crate::TokioRuntime.yield_now()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct CountingSource {
+        inner: Arc<[u8]>,
+        opens: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl wacore::upload::UploadSource for CountingSource {
+        fn len(&self) -> u64 {
+            wacore::upload::UploadSource::len(&self.inner)
+        }
+
+        fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            wacore::upload::UploadSource::reader_from(&self.inner, offset)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn dropping_upload_before_blocking_job_runs_never_opens_the_source() {
+        let (job_tx, mut job_rx) = tokio::sync::oneshot::channel::<BlockingJob>();
+        let runtime = Arc::new(QueuedRuntime {
+            slot: std::sync::Mutex::new(None),
+        });
+        let http = GateHttp::new(GateBehavior::Failover);
+        let client = crate::test_utils::create_test_client_with_config_and_runtime(
+            "upload-stream-queued",
+            http.clone(),
+            crate::cache_config::CacheConfig::default(),
+            runtime.clone(),
+        )
+        .await;
+        *client.media_conn.write().await = Some(media_conn("auth", &["cdn.example.com"]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: vec![7u8; 26].into(),
+            opens: Arc::clone(&opens),
+        };
+
+        *runtime
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job_tx);
+        let mut attempt = Box::pin(client.upload_stream(source, stream_info(26), MediaType::Image));
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        let job = job_rx
+            .try_recv()
+            .expect("upload should submit its blocking job on first poll");
+        drop(attempt);
+        job();
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "source must never open");
+        assert_eq!(
+            http.attempts.load(Ordering::SeqCst),
+            0,
+            "HTTP must never run"
+        );
     }
 }
 
