@@ -2899,6 +2899,12 @@ mod tests {
         let (client, transport) = authed_iq_client().await;
         let pn = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
+        // One gated socket for the whole test, installed before warmup
+        // and open, so the parked read, the accepted update and the
+        // follow-up read all share its scope. Nothing retires, so the
+        // epoch bump is the only thing that can stale the parked read.
+        let gated = Arc::new(GatedTransport::new(transport.clone()));
+        install_gated_socket(&client, Arc::clone(&gated));
         let task = {
             let client = client.clone();
             tokio::spawn(async move { client.blocking().get_blocklist().await })
@@ -2913,21 +2919,21 @@ mod tests {
             let client = client.clone();
             tokio::spawn(async move { client.blocking().get_blocklist().await })
         };
-        let (_request, parked_id) = pending_iq(&transport, 1).await;
+        let (request, parked_id) = pending_iq(&transport, 1).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
 
-        let gated = Arc::new(GatedTransport::new(transport.clone()));
-        install_gated_socket(&client, Arc::clone(&gated));
+        // Close the gate only after the parked read reached the
+        // transport, then baseline the entered count so the witness
+        // below is an advance over it, not an absolute count.
         gated.close();
-
-        // The update is accepted into the sender batch and stalls at
-        // the transport gate, before any response can arrive.
+        let entered_before = gated.entered.load(Ordering::SeqCst);
         let update = {
             let client = client.clone();
             let lid = lid.clone();
             tokio::spawn(async move { client.blocking().unblock(&lid).await })
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while gated.entered.load(Ordering::SeqCst) < 1 {
+            while gated.entered.load(Ordering::SeqCst) <= entered_before {
                 tokio::task::yield_now().await;
             }
         })
@@ -2937,8 +2943,7 @@ mod tests {
         assert!(update.await.is_err(), "the accepted update was cancelled");
 
         // Acceptance was real, so the parked read is stale and the next
-        // read goes out unconditional. The gated update frame, counter 0
-        // on the replacement socket, lands first after release.
+        // read goes out unconditional on the same socket.
         answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
         await_stale(parked).await;
         gated.open();
@@ -2947,20 +2952,11 @@ mod tests {
             let client = client.clone();
             tokio::spawn(async move { client.blocking().get_blocklist().await })
         };
-        let request = decode_frame_with_counter(&transport, 3, 1).await;
-        assert_eq!(sent_dhash(&request), None);
-        let id = request
-            .get()
-            .attrs()
-            .optional_string("id")
-            .unwrap()
-            .into_owned();
-        answer_iq(
-            &client,
-            &id,
-            &list_response(&id, "2:hash2", std::slice::from_ref(&pn)),
-        )
+        let request = answer_next(&client, &transport, 3, |id| {
+            list_response(id, "2:hash2", std::slice::from_ref(&pn))
+        })
         .await;
+        assert_eq!(sent_dhash(&request), None);
         assert!(task.await.unwrap().is_ok());
         assert_eq!(transport.sent().len(), 4);
     }
@@ -3183,51 +3179,77 @@ mod tests {
             "cancellation before acceptance leaves the flag false"
         );
 
-        // Release the writer and drain. A fresh encoded execute is
-        // accepted promptly and completes once answered. Nine filler
-        // frames precede it on this socket, at counters 0-8.
+        // Drain the negative phase completely before the positive
+        // control, which runs on an independent gated client.
         gated.open();
         drop(first_filler.await.unwrap().expect("first filler enqueue"));
         for filler in fillers {
             filler.await.unwrap();
         }
+
+        // Positive control: observe acceptance while the transport
+        // write is still blocked at the gate, before any completion.
+        let (client2, transport2) = authed_iq_client().await;
+        let gated2 = Arc::new(GatedTransport::new(transport2.clone()));
+        install_gated_socket(&client2, Arc::clone(&gated2));
+        gated2.close();
+        let scope = client2.capture_connection_scope().expect("scope capture");
         let accepted = std::sync::atomic::AtomicBool::new(false);
-        let scope = client.capture_connection_scope().expect("scope capture");
         let mut execute =
-            Box::pin(client.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
-        for _ in 0..10_000 {
-            if accepted.load(Ordering::SeqCst) {
-                break;
-            }
-            match execute.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(result) => {
-                    result.expect("encoded execute should succeed after acceptance");
-                    break;
+            Box::pin(client2.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match execute.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(result) => {
+                        result.expect("encoded execute should not finish before release");
+                        break;
+                    }
+                    std::task::Poll::Pending => {
+                        if gated2.entered.load(Ordering::SeqCst) >= 1 {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
                 }
-                std::task::Poll::Pending => tokio::task::yield_now().await,
             }
-        }
+        })
+        .await
+        .expect("bounded wait for the gated transport entry");
+        assert!(
+            matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "the write is still blocked at the gate"
+        );
         assert!(
             accepted.load(Ordering::SeqCst),
-            "accepted right after enqueue"
+            "acceptance is set while the write is still blocked"
         );
-        let request = decode_frame_with_counter(&transport, 9, 9).await;
+        assert!(
+            transport2.sent().is_empty(),
+            "no completed write while gated"
+        );
+
+        gated2.open();
+        let request = decode_sent_iq(&transport2, 0).await;
         let id = request
             .get()
             .attrs()
             .optional_string("id")
             .unwrap()
             .into_owned();
-        answer_iq(&client, &id, &bare_result(&id)).await;
-        loop {
-            match execute.as_mut().poll(&mut cx) {
-                std::task::Poll::Ready(result) => {
-                    result.expect("encoded execute should succeed");
-                    break;
+        answer_iq(&client2, &id, &bare_result(&id)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match execute.as_mut().poll(&mut cx) {
+                    std::task::Poll::Ready(result) => {
+                        result.expect("encoded execute should succeed");
+                        break;
+                    }
+                    std::task::Poll::Pending => tokio::task::yield_now().await,
                 }
-                std::task::Poll::Pending => tokio::task::yield_now().await,
             }
-        }
+        })
+        .await
+        .expect("encoded execute should finish after release");
         assert!(accepted.load(Ordering::SeqCst));
     }
 
