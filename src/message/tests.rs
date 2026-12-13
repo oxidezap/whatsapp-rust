@@ -444,6 +444,7 @@ async fn test_empty_session_record_treated_as_session_not_found() {
     let (client, _sync_rx) = build_message_test_client("empty_session")
         .await
         .into_parts();
+    let _transport = install_fresh_capturing_socket(&client);
 
     let sender_jid: Jid = "0000000000000@s.whatsapp.net"
         .parse()
@@ -4005,6 +4006,7 @@ async fn migration_plaintext_failure_nacks_without_signal_retry() {
 #[tokio::test]
 async fn test_badmac_preserves_session() {
     let client = crate::test_utils::create_test_client_with_name("badmac_preserves").await;
+    let _transport = install_fresh_capturing_socket(&client);
     let mut alice = AlicePeer::new("1111111111111@s.whatsapp.net").await;
     let alice_addr = alice.address.clone();
 
@@ -4162,6 +4164,7 @@ async fn await_retry_receipt(
 #[tokio::test]
 async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
     let client = crate::test_utils::create_test_client_with_name("prod_archive").await;
+    let _transport = install_fresh_capturing_socket(&client);
     let mut alice = AlicePeer::new("3333333333333@s.whatsapp.net").await;
 
     // X3DH round 1 — Alice initiates with Bob's bundle, sends pkmsg.
@@ -7256,6 +7259,7 @@ async fn test_parse_edit_attribute_missing() {
 #[tokio::test]
 async fn test_revoked_message_still_retries() {
     let client = create_test_client_for_retry_with_id("revoke_retry").await;
+    let transport = install_fresh_capturing_socket(&client);
 
     let mut info = create_test_message_info(
         "status@broadcast",
@@ -7270,7 +7274,7 @@ async fn test_revoked_message_still_retries() {
     client.spawn_retry_receipt(&info, RetryReason::NoSession);
 
     // Wait for the spawned task to execute
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
 
     let cache_key = client
         .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
@@ -7283,6 +7287,11 @@ async fn test_revoked_message_still_retries() {
             .map(|(c, _)| c),
         Some(1),
         "revoked message should still have retry count 1 (WA Web retries all messages)"
+    );
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![("1".to_string(), (RetryReason::NoSession as u8).to_string())],
+        "the revoked message retry must reach the wire at count 1"
     );
 }
 
