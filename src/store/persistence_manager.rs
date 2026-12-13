@@ -6,6 +6,7 @@ use async_lock::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use event_listener::Event;
 use futures::FutureExt;
 use log::{debug, error};
+use portable_atomic::AtomicU64;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -50,7 +51,14 @@ pub struct PersistenceManager {
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
     /// Device clone (the snapshot is read on every inbound message).
     device_snapshot: std::sync::RwLock<Arc<Device>>,
-    dirty: Arc<AtomicBool>,
+    dirty: AtomicBool,
+    /// Current readreceipts publication scope. Allocated lazily while
+    /// tickets are alive, never in the idle footprint.
+    read_receipts_pref: std::sync::Mutex<Option<Box<ReadReceiptsPrefState>>>,
+    /// Scope token source, incremented only under the slot lock. It
+    /// cannot live in the boxed state: an emptied slot must not restart
+    /// tokens while replaced scopes still have live tickets.
+    read_receipts_pref_next_token: AtomicU64,
     /// The manager, not a flush caller, owns an initiated save. Cancellation
     /// releases the driver lock but retains the future, including a backend's
     /// spawned I/O, so the next caller resumes it before writing a newer snapshot.
@@ -65,6 +73,56 @@ pub struct PersistenceManager {
     // Last: mutable/cached Devices and cancellation-retained saves must release
     // their raw backend references before the manager releases its lease.
     backend: BackendLease,
+}
+
+/// Ordering state for one publication scope, boxed in the slot only
+/// while tickets reference it.
+struct ReadReceiptsPrefState {
+    token: u64,
+    generation: u64,
+    pn: Option<wacore_binary::Jid>,
+    lid: Option<wacore_binary::Jid>,
+    next_ticket: u64,
+    last_applied_set_ticket: u64,
+    pending_sets: u64,
+    live_tickets: u64,
+}
+
+/// One publication attempt. Sets carry a ticket number over zero, fetches
+/// carry zero plus the applied stamp from their start. Dropping settles
+/// the set and releases the scope at the last live ticket.
+pub(crate) struct ReadReceiptsPrefTicket {
+    manager: Arc<PersistenceManager>,
+    token: u64,
+    ticket: u64,
+    applied_at_start: u64,
+}
+
+impl ReadReceiptsPrefTicket {
+    fn is_set(&self) -> bool {
+        self.ticket != 0
+    }
+}
+
+impl Drop for ReadReceiptsPrefTicket {
+    fn drop(&mut self) {
+        let mut slot = self
+            .manager
+            .read_receipts_pref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = slot.as_mut()
+            && state.token == self.token
+        {
+            if self.is_set() {
+                state.pending_sets = state.pending_sets.saturating_sub(1);
+            }
+            state.live_tickets = state.live_tickets.saturating_sub(1);
+            if state.live_tickets == 0 && state.pending_sets == 0 {
+                *slot = None;
+            }
+        }
+    }
 }
 
 /// Prevent managed paired-account mutations through a trust publication ACK.
@@ -154,7 +212,9 @@ impl PersistenceManager {
             device: Arc::new(RwLock::new(device)),
             device_snapshot: std::sync::RwLock::new(snapshot),
             backend: BackendLease::new(backend),
-            dirty: Arc::new(AtomicBool::new(false)),
+            dirty: AtomicBool::new(false),
+            read_receipts_pref: std::sync::Mutex::new(None),
+            read_receipts_pref_next_token: AtomicU64::new(0),
             pending_save: Mutex::new(None),
             save_notify: Arc::new(Event::new()),
             saver_halted: Arc::new(AtomicBool::new(false)),
@@ -711,6 +771,176 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
 }
 
 impl PersistenceManager {
+    /// Take a fetch ticket in the scope for `generation` and the current
+    /// account identity, creating that scope if needed.
+    pub(crate) fn begin_read_receipts_fetch(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> ReadReceiptsPrefTicket {
+        self.begin_read_receipts_ticket(generation, false)
+    }
+
+    /// Take a set ticket in the current scope. The set counts as pending
+    /// until its ticket drops, at publication or on any earlier exit.
+    pub(crate) fn begin_read_receipts_set(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> ReadReceiptsPrefTicket {
+        self.begin_read_receipts_ticket(generation, true)
+    }
+
+    fn begin_read_receipts_ticket(
+        self: &Arc<Self>,
+        generation: u64,
+        is_set: bool,
+    ) -> ReadReceiptsPrefTicket {
+        let mut slot = self
+            .read_receipts_pref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Admission reads the identity it binds to from the device as it
+        // stands now, inside the lock, not from when the caller started.
+        let snapshot = self.get_device_snapshot();
+
+        enum Admission {
+            Joined,
+            Stale,
+            Fresh,
+        }
+        let admission = match slot.as_ref() {
+            Some(state)
+                if state.generation == generation
+                    && state.pn == snapshot.pn
+                    && state.lid == snapshot.lid =>
+            {
+                Admission::Joined
+            }
+            // Older-generation begins get a detached token-zero ticket
+            // and never displace the live scope.
+            Some(state) if generation < state.generation => Admission::Stale,
+            _ => Admission::Fresh,
+        };
+
+        let (token, ticket, applied_at_start) = match admission {
+            Admission::Joined => {
+                let state = slot.as_mut().expect("joined scope exists");
+                state.live_tickets += 1;
+                if is_set {
+                    state.next_ticket += 1;
+                    state.pending_sets += 1;
+                    (state.token, state.next_ticket, 0)
+                } else {
+                    (state.token, 0, state.last_applied_set_ticket)
+                }
+            }
+            Admission::Stale => (0, if is_set { 1 } else { 0 }, 0),
+            Admission::Fresh => {
+                let token = self
+                    .read_receipts_pref_next_token
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+                let mut state = Box::new(ReadReceiptsPrefState {
+                    token,
+                    generation,
+                    pn: snapshot.pn.clone(),
+                    lid: snapshot.lid.clone(),
+                    next_ticket: 0,
+                    last_applied_set_ticket: 0,
+                    pending_sets: 0,
+                    live_tickets: 1,
+                });
+                let ticket = if is_set {
+                    state.next_ticket = 1;
+                    state.pending_sets = 1;
+                    1
+                } else {
+                    0
+                };
+                *slot = Some(state);
+                (token, ticket, 0)
+            }
+        };
+
+        ReadReceiptsPrefTicket {
+            manager: Arc::clone(self),
+            token,
+            ticket,
+            applied_at_start,
+        }
+    }
+
+    /// Publish at the device mutation point, consuming the ticket.
+    /// Token, generation, and locked identity are re-checked after the
+    /// fence and device locks, in the section that stamps and mutates.
+    /// The ticket drops before the flush, settling pending once.
+    pub(crate) async fn publish_read_receipts(
+        &self,
+        ticket: ReadReceiptsPrefTicket,
+        generation: &AtomicU64,
+        value: bool,
+    ) {
+        let changed = {
+            let _ownership = self.pending_save.lock().await;
+            let device = self.device.write().await;
+
+            let mut slot = self
+                .read_receipts_pref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let gate = device.core.read_receipts_disabled;
+            let decision = match slot.as_mut() {
+                Some(state)
+                    if state.token == ticket.token
+                        && generation.load(Ordering::Acquire) == state.generation
+                        && device.pn == state.pn
+                        && device.lid == state.lid =>
+                {
+                    let decision = if ticket.is_set() {
+                        ticket.ticket > state.last_applied_set_ticket
+                    } else if state.last_applied_set_ticket != ticket.applied_at_start
+                        && value != gate
+                    {
+                        false
+                    } else if state.pending_sets > 0 && !value && gate {
+                        // Opening the gate while a set is pending could
+                        // enact a stale snapshot over a value the pending
+                        // set is about to confirm, or over the disabled
+                        // state it falls back to when the set fails.
+                        false
+                    } else {
+                        true
+                    };
+                    if decision && ticket.is_set() {
+                        state.last_applied_set_ticket = ticket.ticket;
+                    }
+                    decision
+                }
+                _ => false,
+            };
+
+            if decision && value != gate {
+                // Only a changing publication earns a DeviceMutation.
+                // Stamp and mutation land together, lock-held, sync.
+                let mut mutation = DeviceMutation {
+                    manager: self,
+                    device,
+                };
+                wacore::store::commands::apply_command_to_device(
+                    &mut mutation.device.core,
+                    DeviceCommand::SetReadReceiptsDisabled(value),
+                );
+                true
+            } else {
+                false
+            }
+        };
+
+        drop(ticket);
+        if changed && let Err(e) = self.flush().await {
+            error!("Failed to persist readreceipts privacy: {e:?}");
+        }
+    }
+
     /// Apply a command, rejecting invalid mobile updates without publishing them.
     /// Use [`Self::try_process_command`] when the caller needs the validation error.
     pub async fn process_command(&self, command: DeviceCommand) {
@@ -1051,6 +1281,33 @@ mod tests {
                 .primary_state
                 .is_none()
         );
+    }
+
+    /// Publication parks on the device lock. Retiring the generation
+    /// during that wait must stop the publish when the lock frees,
+    /// because the predicate runs on the locked device, not before it.
+    #[tokio::test]
+    async fn publication_rechecks_generation_after_waiting_for_the_device_lock() {
+        let manager = Arc::new(
+            PersistenceManager::new(Arc::new(wacore::store::InMemoryBackend::new()))
+                .await
+                .unwrap(),
+        );
+        let generation = Arc::new(AtomicU64::new(0));
+        let ticket = manager.begin_read_receipts_fetch(0);
+
+        let device_guard = manager.device.write().await;
+        let mut publish = Box::pin(manager.publish_read_receipts(ticket, &generation, true));
+        assert!(futures::poll!(publish.as_mut()).is_pending());
+
+        generation.store(1, Ordering::SeqCst);
+        drop(device_guard);
+        let before = manager.get_device_snapshot();
+
+        publish.await;
+
+        assert!(!manager.get_device_snapshot().read_receipts_disabled);
+        assert!(Arc::ptr_eq(&before, &manager.get_device_snapshot()));
     }
 
     #[tokio::test]
