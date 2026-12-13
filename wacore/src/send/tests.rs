@@ -5152,6 +5152,459 @@ mod mark_full_distribution_list {
         );
     }
 
+    fn find_device_error(error: &GroupStanzaError) -> Option<&DeviceEncryptionError> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(found) = err.downcast_ref::<DeviceEncryptionError>() {
+                return Some(found);
+            }
+            current = err.source();
+        }
+        None
+    }
+
+    fn find_signal_error(
+        error: &GroupStanzaError,
+    ) -> Option<&crate::libsignal::protocol::SignalProtocolError> {
+        let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+        while let Some(err) = current {
+            if let Some(found) =
+                err.downcast_ref::<crate::libsignal::protocol::SignalProtocolError>()
+            {
+                return Some(found);
+            }
+            current = err.source();
+        }
+        None
+    }
+
+    /// Under `PrimaryRequired` the typed failure must keep the concrete
+    /// encrypt failure of the primary it names, so a caller can tell a
+    /// missing session (crypto) from a server refusal (406) without guessing.
+    /// The counts alone made those two indistinguishable.
+    #[tokio::test]
+    async fn primary_required_preserves_the_primary_encrypt_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new();
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let result = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "PRIMARYCAUSE",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone(), b_companion.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert!(
+            failure.stale_device_users().is_empty(),
+            "no 406 was involved, so no user is stale: {:?}",
+            failure.stale_device_users()
+        );
+        let device_error = find_device_error(&error)
+            .expect("the primary encrypt failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's own encrypt error, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// One `PrimaryRequired` prepare over fresh in-memory stores. `garbled`
+    /// names a device whose stored session record is replaced with bytes
+    /// that no longer load. The store still answers `has_session` for it, so
+    /// session setup leaves it alone and its encrypt fails in the fan-out.
+    async fn prepare_primary_required(
+        established: &[&Jid],
+        garbled: Option<&Jid>,
+        targets: Vec<Jid>,
+        resolver: &MockSendContextResolver,
+        to: &Jid,
+    ) -> Result<PreparedGroupStanza, GroupStanzaError> {
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let (mut ss, mut is) = established_stores_for(established).await;
+        if let Some(device) = garbled {
+            ss.0.lock()
+                .unwrap()
+                .insert(device.to_protocol_address(), vec![0xFF; 8]);
+        }
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let mut participants: Vec<Jid> = targets.iter().map(|target| target.to_non_ad()).collect();
+        crate::types::jid::sort_dedup_by_user(&mut participants);
+        participants.push(own_jid.to_non_ad());
+        let group_info = GroupRoutingInfo::new(participants, AddressingMode::Pn);
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to,
+                message: &msg,
+                message_id: "PRIMARYREQUIRED",
+                force_distribution: false,
+                distribution_targets: Some(targets),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+    }
+
+    /// The companion is encrypted first and fails first, so it owns the
+    /// fan-out's first error. The primary fails after it. The typed failure
+    /// must carry the primary's own concrete failure, not the companion's
+    /// and not nothing.
+    #[tokio::test]
+    async fn primary_required_preserves_the_primary_failure_behind_a_companion_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a],
+            None,
+            vec![a.clone(), b_companion.clone(), b_primary.clone()],
+            &MockSendContextResolver::new(),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's, not the earlier companion's, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// The prekey fetch batch holds only the companion, because the primary
+    /// still has a stored session record. The batch refusal is recorded
+    /// first and belongs to no primary. The primary's record no longer
+    /// loads, so its encrypt fails later, and that later failure is the one
+    /// the typed refusal carries.
+    #[tokio::test]
+    async fn primary_required_keeps_the_primary_failure_behind_a_companion_only_batch_refusal() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+        let b_companion: Jid = "559933334444:12@s.whatsapp.net".parse().unwrap();
+
+        let result = prepare_primary_required(
+            &[&a, &b_primary],
+            Some(&b_primary),
+            vec![a.clone(), b_companion.clone(), b_primary.clone()],
+            &MockSendContextResolver::new().with_prekey_error(406),
+            &group,
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert_eq!(
+            failure.stale_device_users(),
+            [b_primary.user.as_str()],
+            "the batch refusal still names the unkeyed user as stale"
+        );
+        let device_error =
+            find_device_error(&error).expect("the primary's own failure stays in the source chain");
+        assert!(
+            matches!(
+                device_error,
+                DeviceEncryptionError::Encrypt { address, .. }
+                    if address == &b_primary.to_protocol_address().to_string()
+            ),
+            "the preserved failure is the primary's encrypt failure, not the batch refusal, got {device_error}"
+        );
+        assert!(
+            find_signal_error(&error).is_some(),
+            "the Signal failure under the device error stays reachable"
+        );
+    }
+
+    /// A batch 406 on the prekey fetch is the concrete cause when the
+    /// primary needing a bundle is in the refused batch. It stays in the
+    /// chain as the server code, and the primary's user is the stale one.
+    #[tokio::test]
+    async fn primary_required_preserves_a_batch_406_for_a_primary() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new().with_prekey_error(406);
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let result = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "PRIMARY406",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("an unkeyed primary must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(matches!(
+            failure.cause(),
+            RequiredDistributionCause::PrimaryIncomplete {
+                encrypted: 1,
+                required: 2
+            }
+        ));
+        assert_eq!(
+            failure.stale_device_users(),
+            [b_primary.user.as_str()],
+            "the refused primary is the stale user"
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            Some(406),
+            "the batch refusal stays classified as 406: {error:#}"
+        );
+        assert!(
+            matches!(
+                find_device_error(&error),
+                Some(DeviceEncryptionError::Resolver(_))
+            ),
+            "the batch refusal is the preserved device failure: {error:#}"
+        );
+    }
+
+    /// A non-406 prekey fetch failure aborts session setup batch-wide. Under
+    /// `PrimaryRequired` that stays the `SessionSetup` cause, with its
+    /// server code reachable, rather than being reclassified.
+    #[tokio::test]
+    async fn primary_required_keeps_the_session_setup_cause_for_a_batch_failure() {
+        let group: Jid = "120363000000000001@g.us".parse().unwrap();
+        let own_jid: Jid = "559900000000@s.whatsapp.net".parse().unwrap();
+        let own_lid: Jid = "100000000000000@lid".parse().unwrap();
+        let a: Jid = "559911112222:0@s.whatsapp.net".parse().unwrap();
+        let b_primary: Jid = "559933334444:0@s.whatsapp.net".parse().unwrap();
+
+        let (mut ss, mut is) = established_stores(&a).await;
+        let mut sks = MemSenderKeyStore::default();
+        let mut pks = UnusedPreKeyStore;
+        let spks = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sks,
+            session_store: &mut ss,
+            identity_store: &mut is,
+            prekey_store: &mut pks,
+            signed_prekey_store: &spks,
+        };
+        let resolver = MockSendContextResolver::new().with_prekey_error(503);
+        let group_info = GroupRoutingInfo::new(
+            vec![own_jid.to_non_ad(), a.to_non_ad(), b_primary.to_non_ad()],
+            AddressingMode::Pn,
+        );
+        let msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+
+        let result = prepare_group_stanza(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            GroupStanzaRequest {
+                group: &group_info,
+                own_jid: &own_jid,
+                own_lid: &own_lid,
+                account: None,
+                to: &group,
+                message: &msg,
+                message_id: "PRIMARYSETUP",
+                force_distribution: false,
+                distribution_targets: Some(vec![a.clone(), b_primary.clone()]),
+                distribution_policy: SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: None,
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await;
+        let Err(error) = result else {
+            panic!("a batch setup failure must fail the send");
+        };
+        let GroupStanzaError::RequiredDistribution(failure) = &error else {
+            panic!("the failure stays typed: {error}");
+        };
+        assert!(
+            matches!(failure.cause(), RequiredDistributionCause::SessionSetup(_)),
+            "the cause stays session setup: {}",
+            failure.cause()
+        );
+        assert_eq!(
+            crate::request::ServerErrorCode::find(&error).map(|server| server.code),
+            Some(503),
+            "the server code stays reachable: {error:#}"
+        );
+    }
+
     /// What a device the server returns no bundle for costs, measured on both
     /// halves: it gets no SKDM, and it produces no refresh signal either, since
     /// `stale_users_for` only reports users once a device came back 406. So the

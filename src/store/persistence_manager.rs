@@ -282,7 +282,10 @@ impl Drop for DeviceMutation<'_> {
             std::mem::replace(&mut *published, snapshot)
         };
         drop(previous);
-        self.manager.save_notify.notify(1);
+        // Broadcast, not a single permit: the background saver and any
+        // registered identity watchers all wake on a publication, and the
+        // saver's loop rechecks the dirty flag after every wake.
+        self.manager.save_notify.notify(usize::MAX);
     }
 }
 
@@ -612,6 +615,13 @@ impl PersistenceManager {
             .read()
             .expect("snapshot publication only swaps prepared Arcs")
             .clone()
+    }
+
+    /// Fires on every device snapshot publication beside the saver's own
+    /// wakeup. Register a listener before reading the snapshot so a
+    /// publication between the read and the park cannot be missed.
+    pub(crate) fn save_notification(&self) -> &Arc<Event> {
+        &self.save_notify
     }
 
     pub(crate) async fn lock_device_ownership(&self) -> DeviceOwnershipGuard<'_> {
@@ -2097,6 +2107,64 @@ mod tests {
                 "recovered"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn identity_publication_wakes_saver_and_registered_waiters() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+        let runtime: Arc<dyn Runtime> = Arc::new(TokioRuntime);
+        let shutdown = wacore::runtime::ShutdownNotifier::new();
+        let handle = pm.clone().run_background_saver(
+            runtime,
+            Duration::from_secs(3600),
+            shutdown.subscribe(),
+        );
+        // A waiter registered before the identity change, like the
+        // on-demand history waiter. Both listeners must be parked before
+        // the change, or the saver's initial flush alone could satisfy
+        // the backend assertion below.
+        let mut waiter = Box::pin(pm.save_notify.listen());
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+        crate::test_utils::wait_for_notifier_listeners(&pm.save_notify, 2).await;
+
+        pm.process_command(DeviceCommand::SetId(Some(
+            "15550000002:1@s.whatsapp.net".parse().unwrap(),
+        )))
+        .await;
+
+        tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("the registered waiter wakes on publication");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let saved = backend.load().await.unwrap().unwrap();
+                if saved
+                    .pn
+                    .as_ref()
+                    .is_some_and(|pn| pn.user.as_str() == "15550000002")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the saver flushed the new identity");
+        assert_eq!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .pn
+                .unwrap()
+                .user
+                .as_str(),
+            "15550000002"
+        );
+        shutdown.notify();
+        drop(handle);
     }
 
     #[tokio::test]

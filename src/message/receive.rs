@@ -197,6 +197,10 @@ pub(super) struct PlaintextSlot<'a> {
     pub annotations: EncNodeAnnotations<'a>,
     pub producer: raw_pending::StanzaOrigin,
     pub receipt: Option<Arc<live_retention::ReceiptScope>>,
+    // True when this slot replays retained plaintext instead of genuine
+    // first decryption. History slot completion keys on it, so a replay
+    // cannot complete an ask made after the first answer.
+    pub history_replay: bool,
 }
 
 #[inline(never)]
@@ -2039,6 +2043,7 @@ impl Client {
                         },
                         producer: stanza_origin,
                         receipt: prefix_receipt.clone(),
+                        history_replay: false,
                     },
                     info,
                 )
@@ -3204,6 +3209,7 @@ impl Client {
                                 annotations: payload.annotations(),
                                 producer: stanza_origin,
                                 receipt: None,
+                                history_replay: false,
                             },
                             info,
                         )
@@ -3480,6 +3486,7 @@ impl Client {
                 annotations,
                 producer: raw_pending::StanzaOrigin::new(),
                 receipt: None,
+                history_replay: false,
             },
             info,
         )
@@ -3499,6 +3506,7 @@ impl Client {
             annotations,
             producer: stanza_origin,
             receipt,
+            history_replay,
         } = slot;
         let origin = raw_pending::DeliveryOrigin {
             stanza: stanza_origin,
@@ -3545,6 +3553,18 @@ impl Client {
         let (original_msg, history_sync_taken) =
             wacore::messages::decode_unpadded_detached_history_sync(source)
                 .inspect_err(|_| self.finish_retained_raw(origin))?;
+        // Genuine trusted live intake completes the matching on-demand
+        // slot immediately after decode, before any auxiliary handling
+        // below can fail or return and strand the answered ask in its
+        // slot until expiry. Retained raw replay carries provenance
+        // instead, so redelivery cannot complete a fresh ask.
+        if !history_replay
+            && info.source.is_from_me
+            && info.source.sender.device == 0
+            && let Some(history_sync) = history_sync_taken.as_ref()
+        {
+            crate::history_sync::complete_on_demand_history_slot(self, history_sync);
+        }
         log::debug!(
             "[msg:{}] Successfully decrypted message from {}: type={} [batch path]",
             ObservedId::new(info.id.as_str()),
