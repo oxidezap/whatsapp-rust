@@ -1,4 +1,4 @@
-use crate::client::Client;
+use crate::client::{Client, global_iq_outcome};
 use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
 use serde::Deserialize;
@@ -145,6 +145,26 @@ enum RecheckDecision {
     Settled,
 }
 
+/// Buckets decide: skipped stays owed here, retryable transfers to the
+/// scheduler, anything else settles at its snapshot.
+fn recheck_decisions(
+    owed: &[WAPatchName],
+    outcome: &crate::client::BatchedSyncOutcome,
+) -> Vec<(WAPatchName, RecheckDecision)> {
+    owed.iter()
+        .map(|name| {
+            let decision = if outcome.skipped.contains(name) {
+                RecheckDecision::Skipped
+            } else if outcome.retryable.contains(name) {
+                RecheckDecision::Retryable
+            } else {
+                RecheckDecision::Settled
+            };
+            (*name, decision)
+        })
+        .collect()
+}
+
 /// Runner ownership for claimed recheck marks.
 ///
 /// Dropping the guard releases every mark still owned, which covers the
@@ -185,7 +205,7 @@ impl Drop for ServerSyncRecheckGuard {
 }
 
 /// The heavy half of the `server_sync` task, kept out of the spawned future's
-/// layout on purpose. Awaiting `sync_collections_batched` inline unified its
+/// layout on purpose. Awaiting the batched sync inline unified its
 /// ~8 KiB state machine into the task every notification allocates, so the
 /// dispatch site awaits this through a boxed `dyn Future`: the no-op path
 /// that only checks versions pays nothing, and the box is allocated solely
@@ -211,13 +231,21 @@ async fn run_server_sync_collections(
         return;
     }
     let requested: Vec<WAPatchName> = announced.iter().map(|(name, _)| *name).collect();
-    let result = client.sync_collections_batched(requested, sync_scope).await;
+    let (outcome, error) = client
+        .sync_collections_batched_attempt(requested, sync_scope)
+        .await;
     // Borrow the outcome for the names only. The full outcome moves into the
     // report below, and cloning it on every notification would allocate its
-    // buckets even when nothing was skipped.
-    let skipped: Vec<WAPatchName> = match &result {
-        Ok(outcome) => outcome.skipped.clone(),
-        Err(_) => Vec::new(),
+    // buckets even when nothing was skipped. An unclassified failure hands
+    // every name to the scheduler, so claiming skipped names too would
+    // fetch them twice.
+    let unclassified = error
+        .as_ref()
+        .is_some_and(|error| global_iq_outcome(error).is_none());
+    let skipped: Vec<WAPatchName> = if unclassified {
+        Vec::new()
+    } else {
+        outcome.skipped.clone()
     };
 
     // Claim before reporting, because a handler the report wakes runs
@@ -248,18 +276,18 @@ async fn run_server_sync_collections(
     // The report reads the requested names only on the error arm, so the
     // common path rebuilds nothing for it. They are collected from the
     // announcements only when a failure actually needs them.
-    let report_requested: Vec<WAPatchName> = if result.is_err() {
+    let report_requested: Vec<WAPatchName> = if error.is_some() {
         announced.iter().map(|(name, _)| *name).collect()
     } else {
         Vec::new()
     };
     if !client.is_shutting_down() && scope.is_current(&client) {
-        client.report_background_sync(
+        client.report_background_attempt(
             "app state sync from server_sync",
             sync_scope,
             crate::client::SyncSettles::JustTheCollections,
             &report_requested,
-            result,
+            (outcome, error),
         );
     }
 
@@ -376,43 +404,36 @@ async fn run_server_sync_collections(
             &owed_spill
         };
 
-        let result = client
-            .sync_collections_batched(owed_names, sync_scope)
+        let (outcome, error) = client
+            .sync_collections_batched_attempt(owed_names, sync_scope)
             .await;
         // Decide from the borrowed outcome before the report consumes it.
         // Only the disposition of the owed names is kept, one small entry
-        // per name, instead of cloning the whole outcome.
-        let failed = result.is_err();
-        let decisions: Vec<(WAPatchName, RecheckDecision)> = match &result {
-            Ok(outcome) => owed_saved
-                .iter()
-                .map(|name| {
-                    let decision = if outcome.skipped.contains(name) {
-                        RecheckDecision::Skipped
-                    } else if outcome.retryable.contains(name) {
-                        RecheckDecision::Retryable
-                    } else {
-                        RecheckDecision::Settled
-                    };
-                    (*name, decision)
-                })
-                .collect(),
-            Err(_) => Vec::new(),
+        // per name, instead of cloning the whole outcome. A classified
+        // global outcome decides by bucket like a clean one. Only an
+        // unclassified failure falls back to handing every name over.
+        let failed = error
+            .as_ref()
+            .is_some_and(|error| global_iq_outcome(error).is_none());
+        let decisions: Vec<(WAPatchName, RecheckDecision)> = if failed {
+            Vec::new()
+        } else {
+            recheck_decisions(owed_saved, &outcome)
         };
         if !client.is_shutting_down() && scope.is_current(&client) {
-            client.report_background_sync(
+            client.report_background_attempt(
                 "app state sync from server_sync",
                 sync_scope,
                 crate::client::SyncSettles::JustTheCollections,
                 if failed { owed_saved } else { &[] },
-                result,
+                (outcome, error),
             );
         }
 
         if failed {
-            // The report handed these to the retry scheduler, which fetches
-            // to the server head when it runs. The mark goes with it so the
-            // runner cannot duplicate the scheduler's attempt.
+            // Unclassified only: the report handed every name to the retry
+            // scheduler. The mark goes with it so the runner cannot
+            // duplicate the scheduler's attempt.
             for name in owed_saved {
                 client
                     .app_state_syncing
@@ -1812,6 +1833,141 @@ mod tests {
             3,
             "the second pass discharges the newer announcement and stops"
         );
+    }
+
+    fn global_error_response(id: &str, code: &str) -> Node {
+        NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", code)
+                .attr("text", "global")
+                .build()])
+            .build()
+    }
+
+    /// A global fatal on the v2 recheck settles only v2. A v3 announcement
+    /// raised behind it keeps its mark and gets a pass of its own.
+    #[tokio::test]
+    async fn a_higher_version_announced_during_a_fatal_recheck_gets_its_own_pass() {
+        use crate::client::batch_result;
+
+        let (client, transport, collector) = held_sync_then_server_syncs(1, 2, false).await;
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+
+        let node = server_sync_node(&[("regular", 3)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the newer announcement to register its mark", || {
+            skipped_event_count(&collector, &["regular"]) >= 2
+        })
+        .await;
+
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &global_error_response(&recheck_id, "400"),
+        )
+        .await;
+        crate::test_utils::poll_until("the v3 recheck IQ to reach the wire", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "the v3 announcement gets one pass of its own"
+        );
+
+        let (_, second_id) = sent_iq_id(&transport, 2).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &second_id,
+            &batch_result(&second_id, &[("regular", None)]),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(transport.sent().len(), 3);
+    }
+
+    /// A global fatal on the recheck with nothing newer announced ends that
+    /// trigger. The mark clears and nothing is re-asked.
+    #[tokio::test]
+    async fn a_fatal_recheck_with_no_newer_announcement_ends_without_reask() {
+        let (client, transport, _collector) = held_sync_then_server_syncs(1, 2, false).await;
+        crate::test_utils::poll_until("the recheck IQ to reach the wire", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let (_, recheck_id) = sent_iq_id(&transport, 1).await;
+
+        crate::test_utils::answer_iq(
+            &client,
+            &recheck_id,
+            &global_error_response(&recheck_id, "400"),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the fatal recheck ends the trigger with no re-ask"
+        );
+    }
+
+    /// An unclassified failure on the initial attempt hands every name to
+    /// the retry scheduler. The runner must not also claim the skipped
+    /// names, or the holder release would fetch them twice.
+    #[tokio::test]
+    async fn an_unclassified_initial_failure_does_not_claim_skipped_names() {
+        use crate::client::{SyncHolder, batch_result};
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::Sync)
+            .expect("hold regular_low behind an equivalent sync");
+
+        let node = server_sync_node(&[("regular_low", 2), ("regular", 2)]);
+        dispatch_server_sync(&client, &node);
+        crate::test_utils::poll_until("the initial IQ to reach the wire", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        let (_, initial_id) = sent_iq_id(&transport, 0).await;
+
+        // A typeless IQ classifies as neither fatal nor retryable-global.
+        let response = NodeBuilder::new("iq")
+            .attr("id", &initial_id)
+            .attr("from", "s.whatsapp.net")
+            .build();
+        crate::test_utils::answer_iq(&client, &initial_id, &response).await;
+
+        // The scheduler owns the retry after its budget sleep. Its frame
+        // proves the report ran, and no server-sync mark may exist beside it.
+        drop(held);
+        crate::test_utils::poll_until("the scheduler retry IQ", || transport.sent().len() >= 2)
+            .await;
+        assert!(
+            !client
+                .app_state_syncing
+                .has_server_sync_mark(WAPatchName::RegularLow),
+            "skipped names stay with the scheduler fallback, not the runner"
+        );
+
+        let (_, retry_id) = sent_iq_id(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None), ("regular_low", None)]),
+        )
+        .await;
+        assert_eq!(transport.sent().len(), 2, "only the scheduler fetched");
     }
 
     /// Dropping the runner guard releases ownership without discharging, so

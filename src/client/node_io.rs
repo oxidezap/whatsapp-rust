@@ -2379,7 +2379,7 @@ impl Client {
         check_generation!();
         let critical_scope = self.sync_scope(Some(critical_deadline));
         let result = self
-            .sync_collections_batched(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
+            .sync_collections_batched_attempt(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
             .await;
 
         // Whatever it says, this is the answer the watchdog was waiting
@@ -2414,8 +2414,14 @@ impl Client {
         // this point `set_passive(false)` has already been sent and
         // offline stanzas are being delivered to a consumer that still
         // believes nothing ever connected.
-        let outcome = match result {
-            Ok(outcome) => {
+        // A global refusal carries its classification with it. Flattening
+        // every error into retryable would re-ask a fatal refusal in the
+        // background sync below, and would send that sync immediately behind
+        // a server-directed backoff.
+        let mut critical_retry_floor = Duration::ZERO;
+        let (outcome, error) = result;
+        let outcome = match error {
+            None => {
                 if !outcome.all_synced() {
                     warn!(
                         target: "Client/AppState",
@@ -2425,9 +2431,18 @@ impl Client {
                 }
                 outcome
             }
-            Err(e) => {
+            Some(e) => {
                 self.log_sync_error("critical app state sync", &e);
-                BatchedSyncOutcome::all_retryable(&CRITICAL_COLLECTIONS)
+                match global_iq_outcome(&e) {
+                    // The attempt outcome already buckets the refused page
+                    // and keeps anything the run finished before it.
+                    Some(app_state::GlobalIqOutcome::Fatal) => outcome,
+                    Some(app_state::GlobalIqOutcome::RetryAfter(floor)) => {
+                        critical_retry_floor = floor;
+                        outcome
+                    }
+                    None => BatchedSyncOutcome::all_retryable(&CRITICAL_COLLECTIONS),
+                }
             }
         };
         let plan = CriticalSyncPlan::from_outcome(&outcome);
@@ -2447,14 +2462,40 @@ impl Client {
         let sync_generation = task_generation;
         #[cfg(feature = "bench-harness")]
         let sync_startup = startup_task.child();
-        self.runtime
-            .spawn_detached(Box::pin(sync_client.run_background_app_state_sync(
-                sync_generation,
-                critical_retry,
-                critical_refused,
-                #[cfg(feature = "bench-harness")]
-                sync_startup,
-            )));
+        if critical_retry_floor.is_zero() {
+            self.runtime
+                .spawn_detached(Box::pin(sync_client.run_background_app_state_sync(
+                    sync_generation,
+                    critical_retry,
+                    critical_refused,
+                    #[cfg(feature = "bench-harness")]
+                    sync_startup,
+                )));
+        } else {
+            // Weak across the directed delay, for the same reason the retry
+            // schedulers are: holding the client through it would pin the
+            // whole graph after the application lets go. The generation
+            // check at the top of the background sync drops work whose
+            // connection retired during the wait.
+            let weak_client = Arc::downgrade(&sync_client);
+            let runtime = self.runtime.clone();
+            self.runtime.spawn_detached(Box::pin(async move {
+                runtime.sleep(critical_retry_floor).await;
+                let Some(client) = weak_client.upgrade() else {
+                    debug!(target: "Client/AppState", "Background app state sync cancelled: client is gone");
+                    return;
+                };
+                client
+                    .run_background_app_state_sync(
+                        sync_generation,
+                        critical_retry,
+                        critical_refused,
+                        #[cfg(feature = "bench-harness")]
+                        sync_startup,
+                    )
+                    .await;
+            }));
+        }
     }
 
     async fn run_background_app_state_sync(
@@ -2481,10 +2522,10 @@ impl Client {
         ]);
         let requested = to_sync.clone();
         let scope = self.sync_scope(None);
-        let result = Box::pin(self.sync_collections_batched(to_sync, scope)).await;
+        let (outcome, error) =
+            Box::pin(self.sync_collections_batched_attempt(to_sync, scope)).await;
 
-        let complete =
-            !critical_refused && result.as_ref().is_ok_and(|outcome| outcome.all_synced());
+        let complete = !critical_refused && error.is_none() && outcome.all_synced();
 
         // Settled before the report, because reporting dispatches to
         // consumer handlers synchronously and one of them
@@ -2499,13 +2540,13 @@ impl Client {
         // never will be retried, but it is why the bootstrap is
         // unfinished. Handing that to the scheduler keeps a later
         // clean round from standing the gate down on its behalf.
-        self.report_background_sync_stranded(
+        self.report_background_attempt_stranded(
             "non-critical app state sync",
             scope,
             SyncSettles::InitialSync,
             &requested,
             critical_refused,
-            result,
+            (outcome, error),
         );
     }
 
@@ -4306,6 +4347,170 @@ mod tests {
             )
             .await;
         assert_eq!(client.needs_initial_full_sync.is_armed(), armed_before);
+    }
+
+    fn spawn_initial_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        first_code: &'static str,
+        first_backoff: Option<&'static str>,
+        hold_first_answer: bool,
+        answers: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::test_utils::spawn_scripted_iq_server(
+            client,
+            transport,
+            vec![
+                crate::test_utils::ScriptStep::Error(first_code, first_backoff),
+                crate::test_utils::ScriptStep::Clean,
+            ],
+            if hold_first_answer { 0 } else { usize::MAX },
+            answers,
+        )
+    }
+
+    async fn asked_collections(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        frame: usize,
+    ) -> Vec<String> {
+        crate::test_utils::asked_collections(transport, frame).await
+    }
+
+    fn prepare_initial_client(client: &Client) {
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        client
+            .initial_app_state_keys_received
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// A global 400 on the critical sync is fatal for those collections. The
+    /// background sync that follows must not re-ask them, the consumer hears
+    /// the refusal in `fatal`, and the bootstrap gate stays armed.
+    #[tokio::test]
+    async fn initial_global_400_is_fatal_for_critical_and_not_retried_in_background() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        prepare_initial_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+        let server = spawn_initial_server(
+            &client,
+            &transport,
+            "400",
+            None,
+            false,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        #[cfg(feature = "bench-harness")]
+        let startup_task = client.bench_startup.begin();
+        client
+            .run_initial_app_state_sync(
+                generation,
+                false,
+                false,
+                #[cfg(feature = "bench-harness")]
+                &startup_task,
+            )
+            .await;
+
+        crate::test_utils::poll_until("the background frame", || transport.sent().len() >= 2).await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            !asked.iter().any(|name| name.starts_with("critical_")),
+            "fatal critical collections must not be re-asked, asked {asked:?}"
+        );
+        assert!(asked.iter().any(|name| name == "regular_low"));
+
+        crate::test_utils::poll_until("the fatal report", || !recorder.records().is_empty()).await;
+        let records = recorder.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].fatal,
+            vec![
+                "critical_block".to_owned(),
+                "critical_unblock_low".to_owned(),
+            ]
+        );
+        assert!(records[0].retryable.is_empty());
+        crate::test_utils::yield_to_spawned().await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "a clean background round must not settle a fatally refused critical bootstrap"
+        );
+        server.abort();
+    }
+
+    /// A retryable global answer with a backoff hint floors the background
+    /// sync that carries the critical retry. The hint is seconds, and the
+    /// critical collections are still in that retry once it goes out.
+    #[tokio::test]
+    async fn initial_global_503_backoff_floors_the_background_sync() {
+        let runtime = crate::test_utils::GatedSleepRuntime::new();
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        prepare_initial_client(&client);
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = spawn_initial_server(
+            &client,
+            &transport,
+            "503",
+            Some("30"),
+            true,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_client = Arc::clone(&client);
+        let initial = tokio::spawn(async move {
+            #[cfg(feature = "bench-harness")]
+            let startup_task = initial_client.bench_startup.begin();
+            initial_client
+                .run_initial_app_state_sync(
+                    generation,
+                    false,
+                    false,
+                    #[cfg(feature = "bench-harness")]
+                    &startup_task,
+                )
+                .await;
+        });
+
+        crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty()).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the directed background delay", || {
+            !runtime.recorded().is_empty()
+        })
+        .await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(30)]);
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "the background sync waits out the hint"
+        );
+
+        runtime.release(1);
+        crate::test_utils::poll_until("the background frame", || transport.sent().len() >= 2).await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            asked.iter().any(|name| name == "critical_block"),
+            "a retryable critical refusal stays in the background retry, asked {asked:?}"
+        );
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the bootstrap to settle on a clean round", || {
+            !client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        initial.abort();
+        server.abort();
     }
 
     /// One streaming IQ on a client whose transport is a channel the test

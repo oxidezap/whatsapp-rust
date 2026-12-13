@@ -141,12 +141,12 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                                 WAPatchName::RegularHigh,
                                 WAPatchName::Regular,
                             ];
-                            let result = client_clone
-                                .sync_collections_batched(requested.clone(), scope)
+                            let (outcome, error) = client_clone
+                                .sync_collections_batched_attempt(requested.clone(), scope)
                                 .await;
                             // Rebound again after the batch. The scope was
                             // pinned before it, so a reconnect during the sync
-                            // would have `report_background_sync` discard the
+                            // would have the report discard the
                             // outcome — and with it the retry — for collections
                             // whose dirty bit the server already considers
                             // clean. Reporting against the live connection keeps
@@ -165,12 +165,12 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                             // ask again. The scheduler rebinds once the
                             // replacement is live.
                             if !client_clone.is_terminal() {
-                                client_clone.report_background_sync(
+                                client_clone.report_background_attempt(
                                     "app state re-sync after dirty notification",
                                     scope,
                                     crate::client::SyncSettles::JustTheCollections,
                                     &requested,
-                                    result,
+                                    (outcome, error),
                                 );
                             }
                         }

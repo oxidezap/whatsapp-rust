@@ -9,10 +9,10 @@ mod guarded_labels_tests;
 use super::*;
 pub(crate) use wacore::sync_engine::app_state::{
     BatchedSyncOutcome, BatchedSyncRequest, BootstrapState, CollectionDisposition,
-    CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RecoveryCollection,
-    RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget, RetryProgress, ScopeLost,
-    StandDown, SyncHolder, SyncOutcome, SyncScope, SyncSettles, Unaccounted,
-    initial_key_retry as initial_app_state_key_retry, next_key_retry,
+    CollectionRetryState, CriticalSyncPlan, MAX_SYNC_PAGES, Pagination, RETRY_BACKOFF_MAX,
+    RecoveryCollection, RecoveryRequest, ReservationSkip, ReservationWait, RetryBudget,
+    RetryProgress, ScopeLost, StandDown, SyncHolder, SyncOutcome, SyncScope, SyncSettles,
+    Unaccounted, initial_key_retry as initial_app_state_key_retry, next_key_retry,
 };
 
 use crate::features::{AppStateError, AppStateResyncMode, AppStateResyncReport};
@@ -198,6 +198,52 @@ fn from_processing_error(
         AppStateProcessingErrorKind::Sync(error) => error.into(),
         AppStateProcessingErrorKind::AppState(error) => error.into(),
         other => AppStateProcessingError::new(other).into(),
+    }
+}
+
+/// What a global app-state IQ refusal asks the retry schedulers to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GlobalIqOutcome {
+    /// Web maps these codes to its fatal syncd error. The affected work ends
+    /// for this trigger instead of spending the retry budget on it.
+    Fatal,
+    /// Retryable, with the server-directed delay as a floor under the local
+    /// budget delay. Zero when the server sent no hint.
+    RetryAfter(Duration),
+}
+
+/// Classify a failure that came from the sync IQ itself, before any
+/// per-collection buckets exist.
+///
+/// Only a direct [`AppStateSyncFailureKind::Iq`] counts. A nested refusal
+/// (media, store, conflict recovery) has its own handling.
+///
+/// Backoff is seconds here by SDK contract. Web syncd never sees its hint:
+/// the error stores `backoff`, the mapping reads `errorBackoff`, and the
+/// timer falls back to zero. The one-hour cap bounds the hint.
+pub(crate) fn global_iq_outcome(error: &AppStateSyncFailure) -> Option<GlobalIqOutcome> {
+    let (code, backoff) = match error.kind() {
+        AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError {
+            code, backoff, ..
+        }) => (*code, *backoff),
+        AppStateSyncFailureKind::Iq(crate::request::IqError::Unclassified(
+            wacore::request::IqError::ServerError { code, backoff, .. },
+        )) => (*code, *backoff),
+        _ => return None,
+    };
+    if matches!(code, 400 | 404 | 405 | 406) {
+        return Some(GlobalIqOutcome::Fatal);
+    }
+    let floor = backoff
+        .map(|secs| Duration::from_secs(u64::from(secs)).min(RETRY_BACKOFF_MAX))
+        .unwrap_or_default();
+    Some(GlobalIqOutcome::RetryAfter(floor))
+}
+
+fn global_fatal_outcome(collections: &[WAPatchName]) -> BatchedSyncOutcome {
+    BatchedSyncOutcome {
+        fatal: collections.to_vec(),
+        ..Default::default()
     }
 }
 
@@ -1905,8 +1951,11 @@ impl Client {
                 // Waits for any holder: this is a consumer asking for one named
                 // collection, and a sync already in flight is not necessarily
                 // fetching what it asked for.
+                // Kept so the answer can be revalidated against the asking
+                // connection below.
+                let scope = self.sync_scope(None);
                 let _guard = match self
-                    .reserve_for_sync(name, ReservationWait::Always, self.sync_scope(None))
+                    .reserve_for_sync(name, ReservationWait::Always, scope)
                     .await
                 {
                     Ok(guard) => guard,
@@ -1941,8 +1990,22 @@ impl Client {
                     }
                     Ok(SyncOutcome::Completed) => {}
                 }
-                if sync_still_owed(&outcome) {
-                    self.schedule_app_state_task_retry(name, full_sync);
+                let global = outcome.as_ref().err().and_then(global_iq_outcome);
+                // A retired or finished connection's refusal takes the
+                // owed-retry path below, not a fatal dispatch.
+                let current = self.admits(scope).is_ok() && !self.is_terminal();
+                if current && matches!(global, Some(GlobalIqOutcome::Fatal)) {
+                    drop(_guard);
+                    self.dispatch_app_state_sync_failed(
+                        &global_fatal_outcome(&[name]),
+                        self.session_ready_reached(Ordering::Relaxed),
+                    );
+                } else if sync_still_owed(&outcome) {
+                    let floor = match global {
+                        Some(GlobalIqOutcome::RetryAfter(floor)) if current => floor,
+                        _ => Duration::ZERO,
+                    };
+                    self.schedule_app_state_task_retry_with_delay_floor(name, full_sync, floor);
                 }
             }
         }
@@ -2065,42 +2128,48 @@ impl Client {
     /// force a recovery — on the live session.
     ///
     /// `requested` is what the sync was asked to cover. It is only needed for
-    /// the failure arm: a top-level error produces no outcome at all, so there
-    /// are no per-collection buckets to retry from, and for a dirty-bit request
-    /// the trigger is already consumed — nothing would ask again.
-    pub(crate) fn report_background_sync(
+    /// a failure with no global classification: such an error carries no
+    /// per-collection buckets to retry from, and for a dirty-bit request the
+    /// trigger is already consumed — nothing would ask again.
+    pub(crate) fn report_background_attempt(
         self: &Arc<Self>,
         label: &str,
         scope: SyncScope,
         settles: SyncSettles,
         requested: &[WAPatchName],
-        result: Result<BatchedSyncOutcome, AppStateSyncFailure>,
+        attempt: (BatchedSyncOutcome, Option<AppStateSyncFailure>),
     ) {
-        self.report_background_sync_stranded(label, scope, settles, requested, false, result)
+        self.report_background_attempt_stranded(label, scope, settles, requested, false, attempt)
     }
 
-    /// [`report_background_sync`](Self::report_background_sync) for a caller that
-    /// already knows something is unrecoverable outside this result.
+    /// [`report_background_attempt`](Self::report_background_attempt) for a
+    /// caller that already knows something is unrecoverable outside this run.
     ///
     /// A collection the server refused is not in `requested` — retrying it is
     /// pointless — but it is still why the bootstrap is unfinished, and a later
     /// clean round would otherwise settle the gate on its behalf.
-    pub(crate) fn report_background_sync_stranded(
+    pub(crate) fn report_background_attempt_stranded(
         self: &Arc<Self>,
         label: &str,
         scope: SyncScope,
         settles: SyncSettles,
         requested: &[WAPatchName],
         stranded_elsewhere: bool,
-        result: Result<BatchedSyncOutcome, AppStateSyncFailure>,
+        attempt: (BatchedSyncOutcome, Option<AppStateSyncFailure>),
     ) {
+        let (outcome, error) = attempt;
         if let Err(lost) = self.admits(scope) {
             debug!(target: "Client/AppState", "{label}: outcome dropped ({lost:?})");
             return;
         }
-        match result {
-            Ok(outcome) if outcome.all_synced() => {}
-            Ok(outcome) => {
+        // Finished on this generation mid-flight: publish and schedule
+        // nothing, whatever shape the outcome took.
+        if self.is_terminal() {
+            debug!(target: "Client/AppState", "{label}: outcome dropped (client finished)");
+            return;
+        }
+        let Some(error) = error else {
+            if !outcome.all_synced() {
                 warn!(
                     target: "Client/AppState",
                     "{label}: incomplete (fatal={:?} retryable={:?} skipped={:?})",
@@ -2119,18 +2188,68 @@ impl Client {
                     stranded_elsewhere || !outcome.fatal.is_empty() || !outcome.skipped.is_empty();
                 self.schedule_app_state_retry(outcome.retryable, scope, settles, already_stranded);
             }
-            Err(e) => {
-                self.log_sync_error(label, &e);
-                // An IQ timeout, a malformed response, a failed blob fetch or a
-                // store error takes the whole batch down without producing
-                // buckets, so nothing above reaches the scheduler. Retry what
+            return;
+        };
+
+        self.log_sync_error(label, &error);
+        // A global refusal is classified before the retry question. Web ends
+        // the affected collections on the fatal codes instead of spending
+        // its retry budget on them, and the bootstrap stays armed either
+        // way because they never synced. The outcome already carries the
+        // refusal in the right bucket, placed there by the attempt that
+        // produced it. Siblings the refusal did not touch keep the bucket
+        // they earned: an earlier retryable sibling is still scheduled
+        // here, on the ordinary budget, seeded with what the outcome
+        // stranded.
+        match global_iq_outcome(&error) {
+            Some(GlobalIqOutcome::Fatal) => {
+                let mut recovery = CollectionRetryState::new(settles, stranded_elsewhere);
+                recovery.observe(&outcome);
+                if settles == SyncSettles::InitialSync {
+                    self.settle_bootstrap(scope, recovery.stranded());
+                }
+                if !outcome.all_synced() {
+                    self.dispatch_app_state_sync_failed(
+                        &outcome,
+                        self.session_ready_reached(Ordering::Relaxed),
+                    );
+                }
+                if !outcome.retryable.is_empty() {
+                    self.schedule_app_state_retry(
+                        outcome.retryable,
+                        scope,
+                        settles,
+                        recovery.stranded(),
+                    );
+                }
+            }
+            Some(GlobalIqOutcome::RetryAfter(floor)) => {
+                // An earlier per-collection fatal must not hide behind a
+                // later global refusal. Pure retryable outcomes keep the
+                // established shape: no dispatch at report time, the retry
+                // rounds report for themselves.
+                if !outcome.fatal.is_empty() || !outcome.skipped.is_empty() {
+                    self.dispatch_app_state_sync_failed(
+                        &outcome,
+                        self.session_ready_reached(Ordering::Relaxed),
+                    );
+                }
+                let mut recovery = CollectionRetryState::new(settles, stranded_elsewhere);
+                recovery.observe(&outcome);
+                self.schedule_app_state_retry_with_delay_floor(
+                    outcome.retryable,
+                    scope,
+                    settles,
+                    recovery.stranded(),
+                    floor,
+                );
+            }
+            None => {
+                // An IQ timeout, a malformed response, a failed blob fetch
+                // or a store error takes the whole batch down. Retry what
                 // was asked for: the collections are no less stale for the
-                // failure having been global, and the request that prompted it
-                // is not coming back.
-                //
-                // Unasserted: the observable is a detached task that sleeps
-                // before doing anything, and the two probes tried for it both
-                // passed with the requeue removed.
+                // failure having been global, and the request that prompted
+                // it is not coming back.
                 self.schedule_app_state_retry(
                     requested.to_vec(),
                     scope,
@@ -2575,6 +2694,28 @@ impl Client {
                 if let Err(e) = &outcome {
                     drop(guard);
                     client.log_sync_error("app state task retry", e);
+                    // Ungated refusals fall through to the owed check
+                    // below and rebind on the next round.
+                    if client.admits(scope).is_ok() && !client.is_terminal() {
+                        match global_iq_outcome(e) {
+                            Some(GlobalIqOutcome::Fatal) => {
+                                client.dispatch_app_state_sync_failed(
+                                    &global_fatal_outcome(&[name]),
+                                    client.session_ready_reached(Ordering::Relaxed),
+                                );
+                                return;
+                            }
+                            Some(GlobalIqOutcome::RetryAfter(next_floor)) => {
+                                let _ = shared.merge(
+                                    &[],
+                                    None,
+                                    None,
+                                    retry_not_before(&runtime, next_floor),
+                                );
+                            }
+                            None => {}
+                        }
+                    }
                 }
                 // The callee says which happened, so this no longer
                 // reconstructs it from lifecycle flags. That proxy read `Ok(())`
@@ -2919,8 +3060,8 @@ impl Client {
                 // it. A skipped outcome has no retryable names, so the
                 // recovery state would complete and drop the owed work
                 // when the holder retires without applying anything.
-                let result = client
-                    .sync_collections_batched_with(
+                let (outcome, error) = client
+                    .sync_collections_batched_with_outcome(
                         pending.clone(),
                         scope,
                         BatchedSyncRequest {
@@ -2933,10 +3074,7 @@ impl Client {
                 // where every collection was held by another writer sent no IQ;
                 // eight of those in a row would otherwise spend the whole budget
                 // on someone else's patch send and drop a consumed trigger.
-                let reached_server = match &result {
-                    Ok(outcome) => outcome.reached_server(),
-                    Err(_) => true,
-                };
+                let reached_server = outcome.reached_server() || error.is_some();
                 if reached_server {
                     budget.record_attempt();
                 }
@@ -2950,77 +3088,117 @@ impl Client {
                     continue;
                 }
 
-                match result {
-                    Ok(outcome) => {
-                        if !outcome.all_synced() {
-                            client.dispatch_app_state_sync_failed(
-                                &outcome,
-                                client.session_ready_reached(Ordering::Relaxed),
-                            );
+                // Finished on this generation mid-round: publish, settle,
+                // and floor nothing, whatever shape the outcome took.
+                if client.is_terminal() {
+                    return;
+                }
+
+                let mut floor_to_merge: Option<Duration> = None;
+                if let Some(e) = &error {
+                    client.log_sync_error("app state retry", e);
+                    match global_iq_outcome(e) {
+                        Some(GlobalIqOutcome::Fatal) => {
+                            if !outcome.all_synced() {
+                                client.dispatch_app_state_sync_failed(
+                                    &outcome,
+                                    client.session_ready_reached(Ordering::Relaxed),
+                                );
+                            }
                         }
-                        // Absorb merges that landed during the round before
-                        // deciding completion. The settles upgrade is tagged
-                        // with its report's generation and only counts while
-                        // this scope is still that generation, mirroring the
-                        // authority `rebind` revokes on a reconnect.
-                        let (stranded_generation, merged_settles, settlement_pending) =
-                            shared.drain_upgrades(scope.generation);
-                        let merged_stranded = stranded_generation == Some(scope.generation);
-                        if let Some(pending) = settlement_pending {
-                            attach_settlement(&mut obligation, pending);
+                        Some(GlobalIqOutcome::RetryAfter(next_floor)) => {
+                            // An earlier per-collection fatal must not hide
+                            // behind a later global refusal.
+                            if !outcome.fatal.is_empty() || !outcome.skipped.is_empty() {
+                                client.dispatch_app_state_sync_failed(
+                                    &outcome,
+                                    client.session_ready_reached(Ordering::Relaxed),
+                                );
+                            }
+                            floor_to_merge = Some(next_floor);
                         }
-                        let settles_upgrade = match merged_settles {
-                            Some((settles, generation)) if generation == scope.generation => {
-                                settles
-                            }
-                            _ => SyncSettles::JustTheCollections,
-                        };
-                        recovery.absorb(settles_upgrade, merged_stranded);
-                        slice_stranded |= merged_stranded
-                            || !outcome.fatal.is_empty()
-                            || !outcome.skipped.is_empty();
-                        let progress = recovery.observe(&outcome);
-                        pending = outcome.retryable;
-                        if let RetryProgress::Complete { bootstrap_outstanding } = progress {
-                            // Close before settling: a merge that landed
-                            // during the round must be fetched by another
-                            // round here, not settled over and dropped.
-                            if !registry.close_retry_scheduler(&shared) {
-                                debug!(target: "Client/AppState", "App state retry completed its round with merged work pending; continuing");
-                                continue;
-                            }
-                            if let Some(pending) = shared.take_settlement(scope.generation) {
-                                attach_settlement(&mut obligation, pending);
-                            }
-                            match obligation.take() {
-                                Some(arc) if arc.generation() == scope.generation => {
-                                    // Dirty is this generation's own stranded
-                                    // evidence, including facts from before the
-                                    // split attached. A since-attachment flag
-                                    // would open the gate over a collection
-                                    // stranded earlier on this generation.
-                                    if let Some(outstanding) =
-                                        arc.report(slice_stranded, scope.generation)
-                                    {
-                                        client.settle_bootstrap(scope, outstanding);
-                                    }
-                                }
-                                // A retired obligation settles nothing and
-                                // must not suppress this owner's own current
-                                // settlement authority. The recovery outcome
-                                // is the authority (its stranded fact is
-                                // sticky across rebinds by design); the value
-                                // is this generation's own stranded evidence.
-                                _ => {
-                                    if bootstrap_outstanding.is_some() {
-                                        client.settle_bootstrap(scope, slice_stranded);
-                                    }
-                                }
-                            }
-                            return;
+                        None => {
+                            // A failure with no buckets to act on: the pending
+                            // names stay queued for the next round, exactly as
+                            // an unclassified error always behaved here.
+                            continue;
                         }
                     }
-                    Err(e) => client.log_sync_error("app state retry", &e),
+                } else if !outcome.all_synced() {
+                    client.dispatch_app_state_sync_failed(
+                        &outcome,
+                        client.session_ready_reached(Ordering::Relaxed),
+                    );
+                }
+
+                if let Some(next_floor) = floor_to_merge {
+                    let _ = shared.merge(
+                        &[],
+                        None,
+                        None,
+                        retry_not_before(&runtime, next_floor),
+                    );
+                }
+                // Absorb merges that landed during the round before
+                // deciding completion. The settles upgrade is tagged
+                // with its report's generation and only counts while
+                // this scope is still that generation, mirroring the
+                // authority `rebind` revokes on a reconnect.
+                let (stranded_generation, merged_settles, settlement_pending) =
+                    shared.drain_upgrades(scope.generation);
+                let merged_stranded = stranded_generation == Some(scope.generation);
+                if let Some(pending) = settlement_pending {
+                    attach_settlement(&mut obligation, pending);
+                }
+                let settles_upgrade = match merged_settles {
+                    Some((settles, generation)) if generation == scope.generation => {
+                        settles
+                    }
+                    _ => SyncSettles::JustTheCollections,
+                };
+                recovery.absorb(settles_upgrade, merged_stranded);
+                slice_stranded |= merged_stranded
+                    || !outcome.fatal.is_empty()
+                    || !outcome.skipped.is_empty();
+                let progress = recovery.observe(&outcome);
+                pending = outcome.retryable;
+                if let RetryProgress::Complete { bootstrap_outstanding } = progress {
+                    // Close before settling: a merge that landed
+                    // during the round must be fetched by another
+                    // round here, not settled over and dropped.
+                    if !registry.close_retry_scheduler(&shared) {
+                        debug!(target: "Client/AppState", "App state retry completed its round with merged work pending; continuing");
+                        continue;
+                    }
+                    if let Some(pending) = shared.take_settlement(scope.generation) {
+                        attach_settlement(&mut obligation, pending);
+                    }
+                    match obligation.take() {
+                        Some(arc) if arc.generation() == scope.generation => {
+                            // Dirty is this generation's own stranded
+                            // evidence, including facts from before the
+                            // split attached. A since-attachment flag
+                            // would open the gate over a collection
+                            // stranded earlier on this generation.
+                            if let Some(outstanding) =
+                                arc.report(slice_stranded, scope.generation)
+                            {
+                                client.settle_bootstrap(scope, outstanding);
+                            }
+                        }
+                        // A retired obligation settles nothing and
+                        // must not suppress this owner's own current
+                        // settlement authority. The recovery outcome
+                        // is the authority (its stranded fact is
+                        // sticky across rebinds by design); the value
+                        // is this generation's own stranded evidence.
+                        _ => {
+                            if bootstrap_outstanding.is_some() {
+                                client.settle_bootstrap(scope, slice_stranded);
+                            }
+                        }
+                    }
+                    return;
                 }
             }
             // Fold anything merged in after the last drain into the exhausted
@@ -3212,6 +3390,7 @@ impl Client {
     /// Not instrumented itself: it forwards to
     /// [`Self::sync_collections_batched_with`], whose span would otherwise nest
     /// inside an identical one.
+    #[cfg(test)]
     pub(crate) async fn sync_collections_batched(
         &self,
         collections: Vec<WAPatchName>,
@@ -3276,6 +3455,11 @@ impl Client {
 
     /// [`Self::sync_collections_batched`] with the two decisions a background
     /// trigger takes for granted spelled out — see [`BatchedSyncRequest`].
+    ///
+    /// A failed run reports only the error, as it always has. Callers that
+    /// act on the outcome of a failed run use
+    /// [`Self::sync_collections_batched_with_outcome`] instead, which keeps
+    /// the per-collection buckets the run accumulated before it failed.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.sync_batched", level = "debug", skip_all, fields(count = collections.len(), rebuild = request.rebuild), err(Debug)))]
     pub(crate) async fn sync_collections_batched_with(
         &self,
@@ -3283,13 +3467,41 @@ impl Client {
         scope: SyncScope,
         request: BatchedSyncRequest,
     ) -> Result<BatchedSyncOutcome, AppStateSyncFailure> {
-        let authoritative = self.authoritative_app_state()?;
-        if authoritative && request.rebuild {
-            return Err(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into());
+        let (outcome, error) = self
+            .sync_collections_batched_with_outcome(collections, scope, request)
+            .await;
+        match error {
+            Some(error) => Err(error),
+            None => Ok(outcome),
         }
+    }
+
+    /// [`Self::sync_collections_batched_with`] keeping the outcome on failure.
+    ///
+    /// When the failing IQ carried a global refusal, the collections on
+    /// that page are already bucketed by the refusal's disposition.
+    /// Everything else keeps the bucket it earned, so a fatal page cannot
+    /// relabel a collection that synced on an earlier page or was never
+    /// asked about because another sync held it.
+    pub(crate) async fn sync_collections_batched_with_outcome(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+        request: BatchedSyncRequest,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
         let mut outcome = BatchedSyncOutcome::default();
+        let authoritative = match self.authoritative_app_state() {
+            Ok(authoritative) => authoritative,
+            Err(error) => return (outcome, Some(error)),
+        };
+        if authoritative && request.rebuild {
+            return (
+                outcome,
+                Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
+            );
+        }
         if collections.is_empty() {
-            return Ok(outcome);
+            return (outcome, None);
         }
 
         // In-flight dedup. The guards release on every exit path, including
@@ -3395,17 +3607,20 @@ impl Client {
         }
 
         if pending.is_empty() {
-            return Ok(outcome);
+            return (outcome, None);
         }
 
-        Box::pin(self.sync_collections_batched_inner(
+        let inner_result = Box::pin(self.sync_collections_batched_inner(
             pending,
             scope,
             request.rebuild,
             &mut outcome,
             None,
         ))
-        .await?;
+        .await;
+        if let Err(error) = inner_result {
+            return (outcome, Some(error));
+        }
 
         // A run that crossed its deadline is not a clean one, even if every
         // collection it touched came back applied. Reporting it as fully synced
@@ -3426,7 +3641,26 @@ impl Client {
             outcome.retryable.extend(applied);
         }
 
-        Ok(outcome)
+        (outcome, None)
+    }
+
+    /// A default batched sync that keeps its outcome when it fails.
+    ///
+    /// The outcome of a failed run is only useful to a caller that acts on
+    /// it, which today means the global-refusal handling in the report and
+    /// scheduler paths. Direct callers keep using
+    /// [`Self::sync_collections_batched_with`] and its error-only contract.
+    pub(crate) async fn sync_collections_batched_attempt(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
+        self.sync_collections_batched_with_outcome(
+            collections,
+            scope,
+            BatchedSyncRequest::default(),
+        )
+        .await
     }
 
     async fn sync_collections_batched_inner(
@@ -3583,7 +3817,22 @@ impl Client {
                     outcome.retryable.extend(pending);
                     return Ok(());
                 }
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    let failure: AppStateSyncFailure = e.into();
+                    // Bucket only the names this page actually sent, so a
+                    // refusal cannot relabel held or already-synced siblings.
+                    if let Some(global) = global_iq_outcome(&failure) {
+                        let refused = pending
+                            .iter()
+                            .filter(|name| requested.contains(**name))
+                            .copied();
+                        match global {
+                            GlobalIqOutcome::Fatal => outcome.fatal.extend(refused),
+                            GlobalIqOutcome::RetryAfter(_) => outcome.retryable.extend(refused),
+                        }
+                    }
+                    return Err(failure);
+                }
             };
 
             // The IQ can outrun the scope, so the round is re-admitted before
@@ -9510,6 +9759,1510 @@ mod duplicate_collection_tests {
 }
 
 #[cfg(test)]
+mod global_iq_tests {
+    use super::*;
+    use crate::test_utils::GatedSleepRuntime;
+    use crate::types::events::Subscription;
+
+    type FailureRecord = crate::test_utils::AppStateFailureRecord;
+    type FailureRecorder = crate::test_utils::AppStateFailureRecorder;
+
+    type GlobalStep = crate::test_utils::ScriptStep;
+
+    /// Answers frames from `script`, holding every answer from `hold_from`
+    /// until the test adds a permit. The hold is what lets a test re-arm the
+    /// sleep gate while a retry attempt is parked on its answer, instead of
+    /// racing the answer and the next scheduler sleep.
+    fn spawn_global_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        script: Vec<GlobalStep>,
+        hold_from: usize,
+        answer_gate: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::test_utils::spawn_scripted_iq_server(
+            client,
+            transport,
+            script,
+            hold_from,
+            answer_gate,
+        )
+    }
+
+    fn answer_gate() -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(0))
+    }
+
+    async fn gated_client() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+        Arc<GatedSleepRuntime>,
+    ) {
+        let runtime = GatedSleepRuntime::new();
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        (client, transport, runtime)
+    }
+
+    fn recorder_for(client: &Client) -> (FailureRecorder, Subscription) {
+        let recorder = FailureRecorder::default();
+        let subscription = recorder.subscribe(client);
+        (recorder, subscription)
+    }
+
+    async fn first_global_error(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        script: Vec<GlobalStep>,
+        answers: &Arc<tokio::sync::Semaphore>,
+        code: u16,
+        backoff: Option<u32>,
+    ) -> (
+        SyncScope,
+        BatchedSyncOutcome,
+        AppStateSyncFailure,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server = spawn_global_server(client, transport, script, 1, Arc::clone(answers));
+        let sync_client = Arc::clone(client);
+        let (scope, attempt) = tokio::spawn(async move {
+            let scope = sync_client.sync_scope(None);
+            let attempt = sync_client
+                .sync_collections_batched_attempt(vec![WAPatchName::Regular], scope)
+                .await;
+            (scope, attempt)
+        })
+        .await
+        .expect("the sync task should not panic");
+        let (outcome, error) = attempt;
+        let err = error.expect("a global IQ error surfaces");
+        match err.kind() {
+            AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError {
+                code: got_code,
+                backoff: got_backoff,
+                ..
+            }) => {
+                assert_eq!(*got_code, code);
+                assert_eq!(*got_backoff, backoff);
+            }
+            other => panic!("expected the typed global IQ error, got {other:?}"),
+        }
+        (scope, outcome, err, server)
+    }
+
+    async fn await_sleeps(runtime: &GatedSleepRuntime, count: usize) {
+        crate::test_utils::poll_until("the gated scheduler sleeps to be recorded", || {
+            runtime.recorded().len() >= count
+        })
+        .await;
+    }
+
+    async fn await_frames(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        count: usize,
+    ) {
+        crate::test_utils::poll_until("the expected frame on the wire", || {
+            transport.sent().len() >= count
+        })
+        .await;
+    }
+
+    /// A floor wait records the remainder of a real-clock deadline, so the
+    /// recorded duration is the hint minus however long the test took to
+    /// reach the wait. It must never exceed the hint or drop a second low.
+    fn assert_floor(recorded: &[Duration], index: usize, hint_secs: u64) {
+        let hint = Duration::from_secs(hint_secs);
+        let actual = recorded[index];
+        assert!(
+            actual <= hint && actual > hint.saturating_sub(Duration::from_secs(1)),
+            "recorded[{index}] {actual:?} should floor at {hint:?}"
+        );
+    }
+
+    fn claim_present(client: &Client, key: RetryClaimKey) -> bool {
+        let claims = client
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        matches!(
+            claims.entries.get(&SyncRegistryKey::Claim(key)),
+            Some(SyncRegistryEntry::Claim(_))
+        )
+    }
+
+    /// Scheduler completion is claim release: the guard removes its claims
+    /// when the scheduler future ends, whatever path ended it.
+    async fn await_claim_released(client: &Arc<Client>, key: RetryClaimKey) {
+        crate::test_utils::poll_until("the retry claim to release", || !claim_present(client, key))
+            .await;
+    }
+
+    /// Web's global classification maps 400 to a fatal syncd error. A refused
+    /// collection must be reported in `fatal`, nothing may be retried, and an
+    /// initial sync must never settle its bootstrap on the back of it.
+    #[tokio::test]
+    async fn global_400_report_is_terminal_and_keeps_bootstrap_armed() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None)],
+            &answers,
+            400,
+            None,
+        )
+        .await;
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+
+        client.report_background_attempt(
+            "test global 400",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular".to_owned()],
+                retryable: Vec::new(),
+                skipped: Vec::new(),
+                connected: false,
+            }]
+        );
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "a fatal global error is not retried"
+        );
+        assert!(runtime.recorded().is_empty(), "nothing was scheduled");
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "a fatal refusal must not settle the bootstrap"
+        );
+        server.abort();
+    }
+
+    /// A global fatal that arrives on a retired connection is dropped whole:
+    /// no event, no schedule, no second frame.
+    #[tokio::test]
+    async fn retired_global_400_report_publishes_and_schedules_nothing() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None)],
+            &answers,
+            400,
+            None,
+        )
+        .await;
+        client.set_generation_for_test(scope.generation() + 1, Ordering::SeqCst);
+        runtime.arm_next_sleep();
+
+        client.report_background_attempt(
+            "test retired global 400",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+        crate::test_utils::yield_to_spawned().await;
+
+        assert!(recorder.records().is_empty());
+        assert!(runtime.recorded().is_empty());
+        assert_eq!(transport.sent().len(), 1);
+        server.abort();
+    }
+
+    /// Control: a retryable global error with no backoff hint keeps the local
+    /// budget delay. One second is the first step of that budget.
+    #[tokio::test]
+    async fn global_503_without_backoff_keeps_the_local_retry_delay() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("503", None)],
+            &answers,
+            503,
+            None,
+        )
+        .await;
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test global 503",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert_eq!(transport.sent().len(), 1, "the retry waits for its delay");
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        assert!(
+            recorder.records().is_empty(),
+            "a clean retry reports nothing"
+        );
+        server.abort();
+    }
+
+    /// The `backoff` attribute is seconds in this SDK's IQ contract, so a hint
+    /// of 30 floors the first retry at 30 seconds, and a hint on that retry
+    /// floors the next one again. The local budget only ever raises the floor.
+    #[tokio::test]
+    async fn global_503_backoff_in_seconds_floors_retry_after_retry() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", Some("2")),
+                GlobalStep::Error("503", Some("3")),
+                GlobalStep::Clean,
+            ],
+            &answers,
+            503,
+            Some(2),
+        )
+        .await;
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test global 503 backoff",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert_eq!(transport.sent().len(), 1);
+
+        runtime.release(1);
+        await_sleeps(&runtime, 2).await;
+        assert_floor(&runtime.recorded(), 1, 2);
+        crate::test_utils::yield_to_spawned().await;
+        assert_eq!(transport.sent().len(), 1, "the floor holds the first retry");
+
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        await_sleeps(&runtime, 3).await;
+        assert_eq!(runtime.recorded()[2], Duration::from_secs(2));
+        assert_eq!(transport.sent().len(), 2);
+
+        runtime.release(1);
+        await_sleeps(&runtime, 4).await;
+        assert_floor(&runtime.recorded(), 3, 3);
+        crate::test_utils::yield_to_spawned().await;
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the second floor holds the retry"
+        );
+
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        assert!(
+            recorder.records().is_empty(),
+            "a clean retry reports nothing"
+        );
+        assert_eq!(runtime.recorded().len(), 4);
+        server.abort();
+    }
+
+    /// Classification applies inside the scheduler too, not only at report
+    /// time. A retry that meets a global 400 ends the schedule there.
+    #[tokio::test]
+    async fn global_400_during_a_batched_retry_is_terminal() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", None),
+                GlobalStep::Error("400", None),
+                GlobalStep::Clean,
+            ],
+            &answers,
+            503,
+            None,
+        )
+        .await;
+        client.settle_bootstrap(scope, true);
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test retry then global 400",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular".to_owned()],
+                retryable: Vec::new(),
+                skipped: Vec::new(),
+                connected: false,
+            }]
+        );
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "no frame follows the fatal retry"
+        );
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "a fatal retry must not settle the bootstrap"
+        );
+        server.abort();
+    }
+
+    /// The single-collection task path classifies its first answer too. A
+    /// global 400 is reported fatal and never becomes a task retry.
+    #[tokio::test]
+    async fn task_global_400_is_terminal() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None), GlobalStep::Clean],
+            0,
+            Arc::clone(&answers),
+        );
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular".to_owned()],
+                retryable: Vec::new(),
+                skipped: Vec::new(),
+                connected: false,
+            }]
+        );
+        assert_eq!(transport.sent().len(), 1);
+        assert!(runtime.recorded().is_empty());
+        server.abort();
+    }
+
+    /// A retryable global answer to a task sync carries its backoff through
+    /// the task scheduler, including a hint that arrives on a later retry.
+    #[tokio::test]
+    async fn task_global_503_backoff_floors_retry_after_retry() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", Some("2")),
+                GlobalStep::Error("503", Some("3")),
+                GlobalStep::Error("400", None),
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert_eq!(transport.sent().len(), 1);
+
+        runtime.release(1);
+        await_sleeps(&runtime, 2).await;
+        assert_floor(&runtime.recorded(), 1, 2);
+        crate::test_utils::yield_to_spawned().await;
+        assert_eq!(transport.sent().len(), 1, "the floor holds the first retry");
+
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        await_sleeps(&runtime, 3).await;
+        assert_eq!(runtime.recorded()[2], Duration::from_secs(2));
+        assert_eq!(transport.sent().len(), 2);
+
+        runtime.release(1);
+        await_sleeps(&runtime, 4).await;
+        assert_floor(&runtime.recorded(), 3, 3);
+        crate::test_utils::yield_to_spawned().await;
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the second floor holds the retry"
+        );
+
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular".to_owned()],
+                retryable: Vec::new(),
+                skipped: Vec::new(),
+                connected: false,
+            }],
+            "the final retry meets a global 400 and ends the schedule"
+        );
+        assert_eq!(transport.sent().len(), 3);
+        assert_eq!(runtime.recorded().len(), 4);
+        server.abort();
+    }
+
+    /// A held collection was never in the failing IQ. Labelling every
+    /// requested name fatal strands it under the wrong bucket and loses the
+    /// skip that says another sync covers it.
+    #[tokio::test]
+    async fn held_collection_is_skipped_not_fatal_on_global_400() {
+        let (client, transport, _runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let _held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::Sync)
+            .expect("hold regular_low behind an equivalent sync");
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None)],
+            1,
+            Arc::clone(&answers),
+        );
+        let scope = client.sync_scope(None);
+        let requesting = Arc::clone(&client);
+        let (outcome, error) = tokio::spawn(async move {
+            requesting
+                .sync_collections_batched_attempt(
+                    vec![WAPatchName::RegularLow, WAPatchName::Regular],
+                    scope,
+                )
+                .await
+        })
+        .await
+        .expect("the sync task should not panic");
+        assert_eq!(outcome.skipped, vec![WAPatchName::RegularLow]);
+        assert_eq!(outcome.fatal, vec![WAPatchName::Regular]);
+        assert!(outcome.retryable.is_empty());
+        let err = error.expect("the one asked collection meets a global 400");
+        assert!(matches!(
+            err.kind(),
+            AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError { code: 400, .. })
+        ));
+
+        client.report_background_attempt(
+            "test held plus global 400",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::RegularLow, WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+
+        let records = recorder.records();
+        assert_eq!(records.len(), 1, "one fatal report: {records:?}");
+        assert_eq!(records[0].fatal, vec!["regular".to_owned()]);
+        assert_eq!(records[0].skipped, vec!["regular_low".to_owned()]);
+        assert!(records[0].retryable.is_empty());
+        server.abort();
+    }
+
+    /// A refusal on a later page reaches only the collections that page
+    /// asked about. A sibling that finished on page one is synced, not
+    /// fatal.
+    #[tokio::test]
+    async fn later_page_global_400_is_fatal_only_for_refetching_collection() {
+        let (client, transport, _runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let server_client = Arc::clone(&client);
+        let server_transport = Arc::clone(&transport);
+        let server = tokio::spawn(async move {
+            let mut frame = 0usize;
+            loop {
+                let node = crate::test_utils::decode_sent_iq(&server_transport, frame).await;
+                let node = node.get().to_owned();
+                let id = node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("every IQ carries an id")
+                    .into_owned();
+                let response = if frame == 0 {
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([
+                                NodeBuilder::new("collection")
+                                    .attr("name", "regular")
+                                    .attr("has_more_patches", "true")
+                                    .build(),
+                                NodeBuilder::new("collection")
+                                    .attr("name", "regular_high")
+                                    .build(),
+                            ])
+                            .build()])
+                        .build()
+                } else {
+                    NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "400")
+                            .attr("text", "global")
+                            .build()])
+                        .build()
+                };
+                crate::test_utils::answer_iq(&server_client, &id, &response).await;
+                frame += 1;
+            }
+        });
+        let scope = client.sync_scope(None);
+        let requesting = Arc::clone(&client);
+        let (outcome, error) = tokio::spawn(async move {
+            requesting
+                .sync_collections_batched_attempt(
+                    vec![WAPatchName::Regular, WAPatchName::RegularHigh],
+                    scope,
+                )
+                .await
+        })
+        .await
+        .expect("the sync task should not panic");
+        assert_eq!(outcome.synced, vec![WAPatchName::RegularHigh]);
+        assert_eq!(outcome.fatal, vec![WAPatchName::Regular]);
+        assert!(outcome.retryable.is_empty() && outcome.skipped.is_empty());
+        let err = error.expect("the second page meets a global 400");
+        assert!(matches!(
+            err.kind(),
+            AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError { code: 400, .. })
+        ));
+
+        client.report_background_attempt(
+            "test second page global 400",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+
+        let records = recorder.records();
+        assert_eq!(records.len(), 1, "one fatal report: {records:?}");
+        assert_eq!(
+            records[0].fatal,
+            vec!["regular".to_owned()],
+            "regular_high finished on page one and is not refused"
+        );
+        assert!(records[0].retryable.is_empty());
+        assert!(records[0].skipped.is_empty());
+        server.abort();
+    }
+
+    /// A task answer that lands after its connection retired belongs to the
+    /// retired socket. It must not dispatch fatal or cancel the task: the
+    /// retry scheduler rebinds and carries the request to the replacement.
+    #[tokio::test]
+    async fn task_global_400_after_generation_change_is_not_terminal() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None), GlobalStep::Clean],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        // Model the replacement connection authenticating: can_reach_server
+        // reads the authenticated generation, and no <success> lands in
+        // this fixture on its own.
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1)],
+            "the retry is scheduled on the local budget with no hint applied"
+        );
+        assert!(
+            recorder.records().is_empty(),
+            "a retired connection's refusal must not be published"
+        );
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        answers.add_permits(1);
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert!(recorder.records().is_empty());
+        server.abort();
+    }
+
+    /// The task retry revalidates its attempt scope on the way back, just
+    /// like the initial task. A fatal answer that lands after generation
+    /// change does not dispatch and does not end the schedule: the loop
+    /// rebinds and carries the task to the replacement connection.
+    #[tokio::test]
+    async fn task_retry_global_400_after_generation_change_does_not_terminate() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", None),
+                GlobalStep::Error("400", None),
+                GlobalStep::Clean,
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        answers.add_permits(1);
+
+        await_sleeps(&runtime, 2).await;
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1), Duration::from_secs(2)],
+            "the retired answer neither dispatches nor floors the next retry"
+        );
+        crate::test_utils::yield_to_spawned().await;
+        assert_eq!(transport.sent().len(), 2);
+        assert!(recorder.records().is_empty());
+
+        runtime.release(1);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(
+            &client,
+            RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            },
+        )
+        .await;
+        assert!(recorder.records().is_empty());
+        server.abort();
+    }
+
+    /// Same-generation shutdown is revalidated the same way: a fatal answer
+    /// that lands after the client finished is not published. The task is
+    /// still handed to the scheduler, which exits on its terminal check.
+    #[tokio::test]
+    async fn task_global_400_after_shutdown_is_not_published() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None), GlobalStep::Clean],
+            0,
+            Arc::clone(&answers),
+        );
+        let task_client = Arc::clone(&client);
+        let task = tokio::spawn(async move {
+            task_client
+                .process_sync_task(MajorSyncTask::AppStateSync {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                })
+                .await;
+        });
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        client.signal_shutdown_sync();
+        answers.add_permits(1);
+        task.await.expect("the task sync should not panic");
+
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert!(
+            recorder.records().is_empty(),
+            "a refusal that lands after shutdown is not published"
+        );
+        assert_eq!(transport.sent().len(), 1);
+        server.abort();
+    }
+
+    /// The manual resync contract is unchanged by the attempt path: a
+    /// global refusal still surfaces as the typed IQ error inside the
+    /// public error, code and hint intact.
+    #[tokio::test]
+    async fn manual_resync_global_error_keeps_its_typed_source() {
+        let (client, transport, _runtime) = gated_client().await;
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("503", Some("30"))],
+            usize::MAX,
+            Arc::clone(&answers),
+        );
+        let resync_client = Arc::clone(&client);
+        let result = tokio::spawn(async move {
+            resync_client
+                .resync_app_state([WAPatchName::Regular], AppStateResyncMode::Incremental)
+                .await
+        })
+        .await
+        .expect("the resync task should not panic");
+        let err = result.expect_err("a global refusal reaches no report bucket here");
+        assert!(matches!(err, AppStateError::Internal(_)), "got {err:?}");
+        let iq = crate::error::ErrorChainExt::sources(&err)
+            .find_map(|source| source.downcast_ref::<crate::request::IqError>())
+            .expect("the typed IQ error stays in the public error chain");
+        assert!(
+            matches!(
+                iq,
+                crate::request::IqError::ServerError {
+                    code: 503,
+                    backoff: Some(30),
+                    ..
+                }
+            ),
+            "got {iq:?}"
+        );
+        server.abort();
+    }
+
+    #[derive(Clone, Copy)]
+    enum MixedStep {
+        Global(&'static str, Option<&'static str>),
+        /// Page one: `regular` asks for another page, `regular_high` carries
+        /// a per-collection error with this code.
+        MixedPage(&'static str),
+        Clean,
+    }
+
+    fn spawn_mixed_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        script: Vec<MixedStep>,
+        hold_from: usize,
+        answer_gate: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        let client = Arc::clone(client);
+        let transport = Arc::clone(transport);
+        tokio::spawn(async move {
+            let mut frame = 0usize;
+            loop {
+                let node = crate::test_utils::decode_sent_iq(&transport, frame).await;
+                let node = node.get().to_owned();
+                let id = node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("every IQ carries an id")
+                    .into_owned();
+                if frame >= hold_from {
+                    answer_gate
+                        .clone()
+                        .acquire_owned()
+                        .await
+                        .expect("answer gate semaphore is never closed")
+                        .forget();
+                }
+                let response = match script.get(frame) {
+                    Some(MixedStep::MixedPage(sibling_code)) => NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([
+                                NodeBuilder::new("collection")
+                                    .attr("name", "regular")
+                                    .attr("has_more_patches", "true")
+                                    .build(),
+                                NodeBuilder::new("collection")
+                                    .attr("name", "regular_high")
+                                    .attr("type", "error")
+                                    .children([NodeBuilder::new("error")
+                                        .attr("code", *sibling_code)
+                                        .attr("text", "")
+                                        .build()])
+                                    .build(),
+                            ])
+                            .build()])
+                        .build(),
+                    Some(MixedStep::Global(code, backoff)) => {
+                        let mut error = NodeBuilder::new("error")
+                            .attr("code", *code)
+                            .attr("text", "global");
+                        if let Some(backoff) = backoff {
+                            error = error.attr("backoff", *backoff);
+                        }
+                        NodeBuilder::new("iq")
+                            .attr("type", "error")
+                            .attr("id", &id)
+                            .attr("from", "s.whatsapp.net")
+                            .children([error.build()])
+                            .build()
+                    }
+                    _ => {
+                        let collections: Vec<_> = node
+                            .get_optional_child("sync")
+                            .expect("sync child")
+                            .get_children_by_tag("collection")
+                            .map(|collection| {
+                                NodeBuilder::new("collection")
+                                    .attr(
+                                        "name",
+                                        collection
+                                            .attrs()
+                                            .optional_string("name")
+                                            .expect("every collection is named")
+                                            .into_owned(),
+                                    )
+                                    .build()
+                            })
+                            .collect();
+                        NodeBuilder::new("iq")
+                            .attr("type", "result")
+                            .attr("id", &id)
+                            .attr("from", "s.whatsapp.net")
+                            .children([NodeBuilder::new("sync").children(collections).build()])
+                            .build()
+                    }
+                };
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+                frame += 1;
+            }
+        })
+    }
+
+    async fn mixed_attempt(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        script: Vec<MixedStep>,
+        hold_from: usize,
+        answers: &Arc<tokio::sync::Semaphore>,
+    ) -> (
+        SyncScope,
+        BatchedSyncOutcome,
+        Option<AppStateSyncFailure>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let server = spawn_mixed_server(client, transport, script, hold_from, Arc::clone(answers));
+        let requesting = Arc::clone(client);
+        let (scope, attempt) = tokio::spawn(async move {
+            let scope = requesting.sync_scope(None);
+            let attempt = requesting
+                .sync_collections_batched_attempt(
+                    vec![WAPatchName::Regular, WAPatchName::RegularHigh],
+                    scope,
+                )
+                .await;
+            (scope, attempt)
+        })
+        .await
+        .expect("the sync task should not panic");
+        let (outcome, error) = attempt;
+        (scope, outcome, error, server)
+    }
+
+    /// A global fatal on page two ends only its own collections. An earlier
+    /// retryable sibling stays owed and is scheduled on the ordinary budget.
+    #[tokio::test]
+    async fn report_global_400_schedules_earlier_retryable_sibling() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, error, server) = mixed_attempt(
+            &client,
+            &transport,
+            vec![
+                MixedStep::MixedPage("500"),
+                MixedStep::Global("400", None),
+                MixedStep::Clean,
+            ],
+            2,
+            &answers,
+        )
+        .await;
+        assert_eq!(outcome.fatal, vec![WAPatchName::Regular]);
+        assert_eq!(outcome.retryable, vec![WAPatchName::RegularHigh]);
+        let err = error.expect("page two meets a global 400");
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test fatal with retryable sibling",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+        let records = recorder.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fatal, vec!["regular".to_owned()]);
+        assert_eq!(records[0].retryable, vec!["regular_high".to_owned()]);
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1)],
+            "the retryable sibling is scheduled on the ordinary budget"
+        );
+
+        runtime.release(1);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
+        assert_eq!(transport.sent().len(), 3);
+        assert_eq!(
+            recorder.records().len(),
+            1,
+            "no second dispatch on clean completion"
+        );
+        server.abort();
+    }
+
+    /// The scheduler form of the same case: its retry meets the fatal page
+    /// two answer and must keep the earlier retryable sibling queued.
+    #[tokio::test]
+    async fn scheduler_global_400_continues_with_earlier_retryable_sibling() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, error, server) = mixed_attempt(
+            &client,
+            &transport,
+            vec![
+                MixedStep::Global("503", None),
+                MixedStep::MixedPage("500"),
+                MixedStep::Global("400", None),
+                MixedStep::Clean,
+            ],
+            1,
+            &answers,
+        )
+        .await;
+        assert_eq!(
+            outcome.retryable,
+            vec![WAPatchName::Regular, WAPatchName::RegularHigh]
+        );
+        let err = error.expect("the first answer is a global 503");
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test scheduler fatal sibling",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        answers.add_permits(1);
+        await_frames(&transport, 3).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+
+        let records = recorder.records();
+        assert_eq!(
+            records.len(),
+            1,
+            "the fatal page dispatched once: {records:?}"
+        );
+        assert_eq!(records[0].fatal, vec!["regular".to_owned()]);
+        assert_eq!(records[0].retryable, vec!["regular_high".to_owned()]);
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1), Duration::from_secs(2)],
+            "the sibling continues on the ordinary budget"
+        );
+
+        runtime.release(1);
+        await_frames(&transport, 4).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// The converse: a later global 503 must not hide an earlier
+    /// per-collection fatal. The fatal fact is dispatched, and the refused
+    /// page is scheduled behind its hint.
+    #[tokio::test]
+    async fn report_global_503_dispatches_earlier_fatal_sibling() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, error, server) = mixed_attempt(
+            &client,
+            &transport,
+            vec![
+                MixedStep::MixedPage("404"),
+                MixedStep::Global("503", Some("2")),
+                MixedStep::Clean,
+            ],
+            2,
+            &answers,
+        )
+        .await;
+        assert_eq!(outcome.fatal, vec![WAPatchName::RegularHigh]);
+        assert_eq!(outcome.retryable, vec![WAPatchName::Regular]);
+        let err = error.expect("page two meets a global 503");
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test retryable with fatal sibling",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+        let records = recorder.records();
+        assert_eq!(
+            records.len(),
+            1,
+            "the earlier fatal is published: {records:?}"
+        );
+        assert_eq!(records[0].fatal, vec!["regular_high".to_owned()]);
+        assert_eq!(records[0].retryable, vec!["regular".to_owned()]);
+        await_sleeps(&runtime, 1).await;
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+
+        runtime.release(1);
+        await_sleeps(&runtime, 2).await;
+        assert_floor(&runtime.recorded(), 1, 2);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// The scheduler form of the converse case.
+    #[tokio::test]
+    async fn scheduler_global_503_dispatches_earlier_fatal_sibling() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, error, server) = mixed_attempt(
+            &client,
+            &transport,
+            vec![
+                MixedStep::Global("503", None),
+                MixedStep::MixedPage("404"),
+                MixedStep::Global("503", Some("2")),
+                MixedStep::Clean,
+            ],
+            1,
+            &answers,
+        )
+        .await;
+        let err = error.expect("the first answer is a global 503");
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test scheduler retryable fatal sibling",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        answers.add_permits(1);
+        await_frames(&transport, 3).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        await_sleeps(&runtime, 2).await;
+        assert_eq!(runtime.recorded()[1], Duration::from_secs(2));
+
+        runtime.release(1);
+        await_sleeps(&runtime, 3).await;
+        assert_floor(&runtime.recorded(), 2, 2);
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+
+        let records = recorder.records();
+        assert_eq!(
+            records.len(),
+            1,
+            "the earlier fatal is published: {records:?}"
+        );
+        assert_eq!(records[0].fatal, vec!["regular_high".to_owned()]);
+        assert_eq!(records[0].retryable, vec!["regular".to_owned()]);
+
+        await_frames(&transport, 4).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// A scheduler that rebounds to a replacement connection loses its
+    /// authority to settle that connection's bootstrap. A fatal answer on
+    /// the rebound attempt must not re-arm a gate the replacement already
+    /// settled clean.
+    #[tokio::test]
+    async fn rebound_scheduler_fatal_does_not_rearm_settled_bootstrap() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_global_server(
+            &client,
+            &transport,
+            vec![GlobalStep::Error("400", None)],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+
+        runtime.arm_next_sleep();
+        client.schedule_app_state_retry(
+            vec![WAPatchName::Regular],
+            scope,
+            SyncSettles::InitialSync,
+            false,
+        );
+        await_sleeps(&runtime, 1).await;
+
+        // The replacement connection authenticates and its bootstrap
+        // settles clean while the old scheduler is still sleeping.
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        client.settle_bootstrap(client.sync_scope(None), false);
+        assert!(!client.needs_initial_full_sync.is_armed());
+
+        runtime.release(1);
+        await_frames(&transport, 1).await;
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+
+        let records = recorder.records();
+        assert_eq!(
+            records.len(),
+            1,
+            "the fatal is still dispatched: {records:?}"
+        );
+        assert_eq!(records[0].fatal, vec!["regular".to_owned()]);
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the rebound scheduler must not re-arm the replacement bootstrap"
+        );
+        server.abort();
+    }
+
+    /// A directed refusal after reconnect: the rebound scheduler meets a
+    /// global fatal with an earlier retryable sibling. The sibling still
+    /// gets its retry, and the replacement bootstrap stays settled.
+    #[tokio::test]
+    async fn rebound_scheduler_fatal_sibling_continues_without_rearming() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_mixed_server(
+            &client,
+            &transport,
+            vec![
+                MixedStep::MixedPage("500"),
+                MixedStep::Global("400", None),
+                MixedStep::Clean,
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+
+        runtime.arm_next_sleep();
+        client.schedule_app_state_retry(
+            vec![WAPatchName::Regular, WAPatchName::RegularHigh],
+            scope,
+            SyncSettles::InitialSync,
+            false,
+        );
+        await_sleeps(&runtime, 1).await;
+
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        client.settle_bootstrap(client.sync_scope(None), false);
+        assert!(!client.needs_initial_full_sync.is_armed());
+
+        runtime.release(1);
+        await_frames(&transport, 1).await;
+        answers.add_permits(1);
+        await_frames(&transport, 2).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+
+        await_sleeps(&runtime, 2).await;
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1), Duration::from_secs(2)],
+            "the sibling continues on the ordinary budget"
+        );
+        crate::test_utils::poll_until("the fatal dispatch", || !recorder.records().is_empty())
+            .await;
+        let records = recorder.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].fatal, vec!["regular".to_owned()]);
+        assert_eq!(records[0].retryable, vec!["regular_high".to_owned()]);
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the rebound fatal must not re-arm the replacement bootstrap"
+        );
+
+        runtime.release(1);
+        await_frames(&transport, 3).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
+        assert!(!client.needs_initial_full_sync.is_armed());
+        assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    /// Same-generation shutdown on the batched scheduler path: a fatal
+    /// answer that lands after the client finished is not published.
+    #[tokio::test]
+    async fn scheduler_global_400_after_shutdown_is_not_published() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, err, server) = first_global_error(
+            &client,
+            &transport,
+            vec![
+                GlobalStep::Error("503", None),
+                GlobalStep::Error("400", None),
+            ],
+            &answers,
+            503,
+            None,
+        )
+        .await;
+
+        runtime.arm_next_sleep();
+        client.report_background_attempt(
+            "test batched shutdown",
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (outcome, Some(err)),
+        );
+        await_sleeps(&runtime, 1).await;
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        client.signal_shutdown_sync();
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown is not published: {:?}",
+            recorder.records()
+        );
+        server.abort();
+    }
+
+    fn failure(code: u16, backoff: Option<u32>) -> AppStateSyncFailure {
+        AppStateSyncFailure::new(AppStateSyncFailureKind::Iq(
+            crate::test_utils::server_error_iq(code, "global", None, backoff),
+        ))
+    }
+
+    #[test]
+    fn global_fatal_codes_are_terminal_and_conflicts_are_not() {
+        for code in [400, 404, 405, 406] {
+            assert_eq!(
+                global_iq_outcome(&failure(code, Some(30))),
+                Some(GlobalIqOutcome::Fatal),
+                "global {code} is fatal even with a backoff hint"
+            );
+        }
+        for code in [409, 500, 503] {
+            assert_eq!(
+                global_iq_outcome(&failure(code, None)),
+                Some(GlobalIqOutcome::RetryAfter(Duration::ZERO)),
+                "global {code} stays retryable"
+            );
+        }
+    }
+
+    #[test]
+    fn backoff_hint_is_seconds_capped_at_the_local_maximum() {
+        assert_eq!(
+            global_iq_outcome(&failure(503, Some(30))),
+            Some(GlobalIqOutcome::RetryAfter(Duration::from_secs(30)))
+        );
+        assert_eq!(
+            global_iq_outcome(&failure(503, Some(0))),
+            Some(GlobalIqOutcome::RetryAfter(Duration::ZERO))
+        );
+        assert_eq!(
+            global_iq_outcome(&failure(503, Some(u32::MAX))),
+            Some(GlobalIqOutcome::RetryAfter(RETRY_BACKOFF_MAX)),
+            "an absurd hint clamps instead of overflowing the timer"
+        );
+    }
+
+    #[test]
+    fn a_nested_iq_refusal_is_not_a_global_sync_refusal() {
+        let nested = AppStateSyncFailure::new(AppStateSyncFailureKind::Iq(
+            crate::test_utils::server_error_iq(400, "global", None, Some(30)),
+        ));
+        let wrapped =
+            AppStateSyncFailure::new(AppStateSyncFailureKind::PatchConflictRecoveryFailed {
+                collection: "regular".to_owned(),
+                version: 1,
+                source: nested,
+            });
+        assert_eq!(global_iq_outcome(&wrapped), None);
+    }
+
+    #[test]
+    fn an_unclassified_core_server_error_keeps_its_code_and_hint() {
+        let failure = AppStateSyncFailure::new(AppStateSyncFailureKind::Iq(
+            crate::request::IqError::Unclassified(wacore::request::IqError::ServerError {
+                code: 503,
+                text: "global".to_owned(),
+                error_type: None,
+                backoff: Some(12),
+            }),
+        ));
+        assert_eq!(
+            global_iq_outcome(&failure),
+            Some(GlobalIqOutcome::RetryAfter(Duration::from_secs(12)))
+        );
+    }
+}
+
+#[cfg(test)]
 mod background_report_tests {
     use super::*;
     use crate::types::events::{EventHandler, EventInterest, EventKind};
@@ -9544,12 +11297,12 @@ mod background_report_tests {
 
         // The connection this sync belonged to is gone.
         client.set_generation_for_test(retired_scope.generation() + 1, Ordering::SeqCst);
-        client.report_background_sync(
+        client.report_background_attempt(
             "test",
             retired_scope,
             SyncSettles::JustTheCollections,
             &[],
-            Ok(outcome.clone()),
+            (outcome.clone(), None),
         );
         assert_eq!(
             seen.load(Ordering::Relaxed),
@@ -9558,12 +11311,12 @@ mod background_report_tests {
         );
 
         // The live one still reports.
-        client.report_background_sync(
+        client.report_background_attempt(
             "test",
             client.sync_scope(None),
             SyncSettles::JustTheCollections,
             &[],
-            Ok(outcome),
+            (outcome, None),
         );
         assert_eq!(seen.load(Ordering::Relaxed), 1);
     }
@@ -9627,12 +11380,12 @@ mod retry_scheduler_coalescing_tests {
             retryable: collections.to_vec(),
             ..Default::default()
         };
-        client.report_background_sync(
+        client.report_background_attempt(
             "retry coalescing test",
             client.sync_scope(None),
             settles,
             collections,
-            Ok(outcome),
+            (outcome, None),
         );
     }
 
@@ -11492,12 +13245,12 @@ mod retry_scheduler_coalescing_tests {
                 .chain(std::iter::once(&WAPatchName::RegularHigh))
                 .copied()
                 .collect();
-            client.report_background_sync(
+            client.report_background_attempt(
                 "replacement with fatal sibling",
                 client.sync_scope(None),
                 SyncSettles::InitialSync,
                 &requested,
-                Ok(outcome),
+                (outcome, None),
             );
 
             clock.inner.advance(Duration::from_secs(2)).unwrap();

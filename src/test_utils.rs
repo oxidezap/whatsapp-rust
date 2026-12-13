@@ -351,6 +351,275 @@ pub async fn wait_for_notifier_listeners(notifier: &event_listener::Event, count
     .await;
 }
 
+/// A runtime whose next sleep is a barrier the test releases by permit.
+///
+/// Arming is one-shot by design. Other work on the same runtime sleeps too,
+/// most importantly the IQ deadline that races every request, and those calls
+/// must keep the real clock. A test arms the gate at the point where the next
+/// sleep is the scheduler sleep under test, then reads the recorded duration
+/// instead of waiting it out. From the first arm on, short sleeps are also
+/// recorded without gating: a merged floor wait re-reads a real monotonic
+/// deadline, so it cannot be frozen on this runtime and instead runs for
+/// real, and its recorded duration is the observable that it started. The
+/// ten-second bound keeps the 30s and 75s IQ deadlines out of the record.
+#[cfg(test)]
+pub(crate) struct GatedSleepRuntime {
+    inner: TokioRuntime,
+    armed: std::sync::atomic::AtomicBool,
+    recording: std::sync::atomic::AtomicBool,
+    recorded: Arc<Mutex<Vec<std::time::Duration>>>,
+    permits: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(test)]
+impl GatedSleepRuntime {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: TokioRuntime,
+            armed: std::sync::atomic::AtomicBool::new(false),
+            recording: std::sync::atomic::AtomicBool::new(false),
+            recorded: Arc::new(Mutex::new(Vec::new())),
+            permits: Arc::new(tokio::sync::Semaphore::new(0)),
+        })
+    }
+
+    pub(crate) fn arm_next_sleep(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.recording
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn recorded(&self) -> Vec<std::time::Duration> {
+        self.recorded.lock().expect("recorded sleeps mutex").clone()
+    }
+
+    pub(crate) fn release(&self, count: usize) {
+        self.permits.add_permits(count);
+    }
+}
+
+#[cfg(test)]
+impl wacore::runtime::Runtime for GatedSleepRuntime {
+    fn spawn(
+        &self,
+        future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> wacore::runtime::AbortHandle {
+        self.inner.spawn(future)
+    }
+
+    fn sleep(
+        &self,
+        duration: std::time::Duration,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        if self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.recorded
+                .lock()
+                .expect("recorded sleeps mutex")
+                .push(duration);
+            let permits = Arc::clone(&self.permits);
+            return Box::pin(async move {
+                // Forget the permit: dropping it would return it to the
+                // semaphore and let the next gated sleep straight through.
+                permits
+                    .acquire_owned()
+                    .await
+                    .expect("sleep gate semaphore is never closed")
+                    .forget();
+            });
+        }
+        if self.recording.load(std::sync::atomic::Ordering::SeqCst)
+            && duration <= std::time::Duration::from_secs(10)
+        {
+            self.recorded
+                .lock()
+                .expect("recorded sleeps mutex")
+                .push(duration);
+        }
+        self.inner.sleep(duration)
+    }
+
+    fn spawn_blocking(
+        &self,
+        f: Box<dyn FnOnce() + Send + 'static>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+        self.inner.spawn_blocking(f)
+    }
+
+    fn yield_now(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.inner.yield_now()
+    }
+}
+
+/// One `AppStateSyncFailed` dispatch, captured whole for assertions.
+#[cfg(test)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AppStateFailureRecord {
+    pub(crate) fatal: Vec<String>,
+    pub(crate) retryable: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) connected: bool,
+}
+
+/// Records every `AppStateSyncFailed` event on a client.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AppStateFailureRecorder {
+    records: Arc<Mutex<Vec<AppStateFailureRecord>>>,
+}
+
+#[cfg(test)]
+impl AppStateFailureRecorder {
+    pub(crate) fn records(&self) -> Vec<AppStateFailureRecord> {
+        self.records.lock().expect("failure recorder mutex").clone()
+    }
+
+    pub(crate) fn subscribe(&self, client: &Client) -> crate::types::events::Subscription {
+        struct Handler(Arc<Mutex<Vec<AppStateFailureRecord>>>);
+        impl EventHandler for Handler {
+            fn handle_event(&self, event: Arc<Event>) {
+                if let Event::AppStateSyncFailed(failed) = &*event {
+                    self.0
+                        .lock()
+                        .expect("failure recorder mutex")
+                        .push(AppStateFailureRecord {
+                            fatal: failed.fatal.clone(),
+                            retryable: failed.retryable.clone(),
+                            skipped: failed.skipped.clone(),
+                            connected: failed.connected,
+                        });
+                }
+            }
+        }
+        client.subscribe(
+            EventInterest::of(&[EventKind::AppStateSyncFailed]),
+            Arc::new(Handler(Arc::clone(&self.records))),
+        )
+    }
+}
+
+/// One scripted answer for [`spawn_scripted_iq_server`].
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum ScriptStep {
+    /// A global `<iq type="error">` with this code and optional backoff hint.
+    Error(&'static str, Option<&'static str>),
+    /// A clean result naming every collection the request asked about.
+    Clean,
+}
+
+/// Answers captured IQ frames from `script`, one step per frame and clean
+/// once the script runs out. Answers from `hold_from` onwards wait for a
+/// permit on `answer_gate` before they are sent, which lets a test hold an
+/// attempt in flight while it changes generation or re-arms a sleep gate.
+/// Held permits are consumed, never returned.
+#[cfg(test)]
+pub(crate) fn spawn_scripted_iq_server(
+    client: &Arc<Client>,
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    script: Vec<ScriptStep>,
+    hold_from: usize,
+    answer_gate: Arc<tokio::sync::Semaphore>,
+) -> tokio::task::JoinHandle<()> {
+    use wacore_binary::builder::NodeBuilder;
+    let client = Arc::clone(client);
+    let transport = Arc::clone(transport);
+    tokio::spawn(async move {
+        let mut frame = 0usize;
+        loop {
+            let node = decode_sent_iq(&transport, frame).await;
+            let node = node.get().to_owned();
+            let id = node
+                .attrs()
+                .optional_string("id")
+                .expect("every IQ carries an id")
+                .into_owned();
+            if frame >= hold_from {
+                answer_gate
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .expect("answer gate semaphore is never closed")
+                    .forget();
+            }
+            let response = match script.get(frame) {
+                Some(ScriptStep::Error(code, backoff)) => {
+                    let mut error = NodeBuilder::new("error")
+                        .attr("code", *code)
+                        .attr("text", "global");
+                    if let Some(backoff) = backoff {
+                        error = error.attr("backoff", *backoff);
+                    }
+                    NodeBuilder::new("iq")
+                        .attr("type", "error")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([error.build()])
+                        .build()
+                }
+                _ => {
+                    let collections: Vec<_> = node
+                        .get_optional_child("sync")
+                        .expect("sync child")
+                        .get_children_by_tag("collection")
+                        .map(|collection| {
+                            NodeBuilder::new("collection")
+                                .attr(
+                                    "name",
+                                    collection
+                                        .attrs()
+                                        .optional_string("name")
+                                        .expect("every collection is named")
+                                        .into_owned(),
+                                )
+                                .build()
+                        })
+                        .collect();
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", &id)
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync").children(collections).build()])
+                        .build()
+                }
+            };
+            answer_iq(&client, &id, &response).await;
+            frame += 1;
+        }
+    })
+}
+
+/// The collection names a captured sync IQ asked about, in wire order.
+#[cfg(test)]
+pub(crate) async fn asked_collections(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    frame: usize,
+) -> Vec<String> {
+    let node = decode_sent_iq(transport, frame).await;
+    node.get()
+        .get_optional_child("sync")
+        .expect("sync child")
+        .get_children_by_tag("collection")
+        .map(|collection| {
+            collection
+                .attrs()
+                .optional_string("name")
+                .expect("every collection is named")
+                .into_owned()
+        })
+        .collect()
+}
+
+/// Let work spawned on the current-thread test runtime run to its next
+/// parking point. One yield reschedules the test task behind every task
+/// already queued, so a wrongly spawned scheduler reaches its first sleep
+/// call, recording it, before the test resumes. Used only where completion
+/// itself has no observable event; everywhere else tests poll the actual
+/// sleep, dispatch, frame, or gate state.
+#[cfg(test)]
+pub(crate) async fn yield_to_spawned() {
+    tokio::task::yield_now().await;
+}
+
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
 use crate::runtime_impl::TokioRuntime;
 use crate::store::SqliteStore;
