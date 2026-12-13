@@ -1634,6 +1634,28 @@ impl GroupMetadataGuard<'_> {
             }
         }
     }
+
+    /// Drop only the warm entry, leaving the persisted blob in place.
+    ///
+    /// The caller holds the lane, so a cold reader queues behind this guard
+    /// and rechecks the cache after it. A warm reader must not keep serving
+    /// the snapshot this publish is about to replace while the put is in
+    /// flight, and a cache-preferred read does not take the lane.
+    pub(crate) async fn evict_current(&self) {
+        self.client.get_group_cache().invalidate(self.jid).await;
+    }
+
+    /// Evict, then publish with no further scope admission check. Callers
+    /// recheck scope immediately before calling, while holding the lane, so
+    /// an admitted write finishes eviction, durable publish, and cache
+    /// installation even if the scope retires while they are in flight.
+    pub(crate) async fn evict_and_publish(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+    ) -> Result<(), GroupMetadataStoreError> {
+        self.evict_current().await;
+        self.publish_scoped(info, None).await
+    }
 }
 
 /// Groups whose persisted snapshot an invalidation failed to delete.
