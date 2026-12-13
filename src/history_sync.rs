@@ -380,6 +380,16 @@ impl HistoryMsgSecretRecordVisitor for &mut HistorySecretSeedCollector {
     }
 }
 
+/// Outcome of one inner history run. Replay treats both processed outcomes
+/// as success, keeping ancillary writes best-effort there. Only `Processed`
+/// makes a live copy eligible for duplicate coalescing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HistoryTaskOutcome {
+    Processed,
+    ProcessedWithAncillaryFailure,
+    Failed,
+}
+
 impl Client {
     pub(crate) fn history_sync_durability_hook(
         &self,
@@ -493,9 +503,10 @@ impl Client {
         else {
             return Ok(());
         };
-        if !self
+        if self
             .process_history_sync_task_inner(key.id.clone(), notification, &mut tracker, Some(key))
             .await
+            == HistoryTaskOutcome::Failed
         {
             return Err(HistorySyncError::ProcessingIncomplete);
         }
@@ -795,13 +806,15 @@ impl Client {
             }
             return;
         }
-        // Only a run that reached the end of the inner processor has captured,
-        // parsed, dispatched, and receipted this copy. A failed, stopped, or
-        // cancelled run leaves no record, so a redelivered copy can retry.
-        // Recording here happens before this tracker drops and signals idle.
+        // Only a fully successful run has also persisted its ancillary
+        // writes. A failed, stopped, or cancelled run, and a run whose
+        // secret or tc-token write failed, leaves no record, so a redelivered
+        // copy can retry. Recording here happens before this tracker drops
+        // and signals idle.
         if self
             .process_history_sync_task_inner(message_id, notification, tracker, key.as_ref())
             .await
+            == HistoryTaskOutcome::Processed
             && let Some(digest) = on_demand_digest
         {
             self.record_completed_on_demand(digest);
@@ -814,7 +827,7 @@ impl Client {
         notification: DetachedHistorySyncNotification,
         tracker: &mut crate::sync_task::HistorySyncTaskTracker,
         durable_key: Option<&HistorySyncKey>,
-    ) -> bool {
+    ) -> HistoryTaskOutcome {
         let recovery = if durable_key.is_some() {
             HistoryRecovery::Durable
         } else {
@@ -822,7 +835,7 @@ impl Client {
         };
         if recovery.stopped(|| self.is_shutting_down(), || self.is_permanently_stopped()) {
             log::debug!("Aborting history sync {} before processing", message_id);
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
         let inline_payload_len = notification.inline_payload.as_ref().map(Bytes::len);
@@ -861,7 +874,7 @@ impl Client {
                 message_id,
                 publication.receipt_at(HistoryReceiptPoint::BeforePayload)
             );
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
         // Use take() to avoid cloning large payloads - moves ownership instead
@@ -881,7 +894,7 @@ impl Client {
                     "Aborting history sync {} before blob download: client disconnected",
                     message_id
                 );
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             // The native in-memory downloader streams decryption and safely
             // pre-sizes its fresh retry buffer from the declared file length.
@@ -914,7 +927,7 @@ impl Client {
                     } else {
                         log::error!("Failed to download history sync blob: {:?}", e);
                     }
-                    return false;
+                    return HistoryTaskOutcome::Failed;
                 }
             }
         };
@@ -922,7 +935,7 @@ impl Client {
 
         if let Some(key) = durable_key {
             let Some(hook) = self.history_sync_durability_hook() else {
-                return false;
+                return HistoryTaskOutcome::Failed;
             };
             let metadata = HistorySyncMetadata {
                 sync_type: notification.sync_type.map(|kind| kind as i32),
@@ -937,7 +950,7 @@ impl Client {
                 .await
             {
                 log::warn!("History sync chunk was not durable; withholding receipt: {error:?}");
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
         }
 
@@ -956,7 +969,7 @@ impl Client {
                     message_id,
                     e
                 );
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             if publication.receipt_at(HistoryReceiptPoint::Captured) {
                 self.send_protocol_receipt(
@@ -1005,9 +1018,10 @@ impl Client {
                 "Aborting history sync {} after parse during shutdown",
                 message_id
             );
-            return false;
+            return HistoryTaskOutcome::Failed;
         }
 
+        let outcome;
         match parse_result {
             Some((Ok(sync_result), secret_entries)) => {
                 if publication.receipt_at(HistoryReceiptPoint::Parsed) {
@@ -1076,13 +1090,27 @@ impl Client {
                     .await;
                 }
 
-                // Store tctokens extracted during streaming (move to avoid cloning)
+                // Store tctokens extracted during streaming (move to avoid cloning).
+                // A failed write does not stop later candidates or the secret
+                // batch below. It only keeps this copy eligible for redelivery.
+                let mut ancillary_ok = true;
                 for candidate in sync_result.tc_token_candidates {
-                    self.store_tc_token_candidate(candidate).await;
+                    if !self.store_tc_token_candidate(candidate).await {
+                        ancillary_ok = false;
+                    }
                 }
 
-                self.store_history_sync_msg_secret_entries(secret_entries, secret_seed_config)
-                    .await;
+                if !self
+                    .store_history_sync_msg_secret_entries(secret_entries, secret_seed_config)
+                    .await
+                {
+                    ancillary_ok = false;
+                }
+                outcome = if ancillary_ok {
+                    HistoryTaskOutcome::Processed
+                } else {
+                    HistoryTaskOutcome::ProcessedWithAncillaryFailure
+                };
 
                 // One canonical identity snapshot for the entire chunk, before
                 // any host callback can change it. This is the same predicate
@@ -1144,14 +1172,14 @@ impl Client {
             }
             Some((Err(e), _)) => {
                 log::error!("Failed to process HistorySync data: {:?}", e);
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
             None => {
                 log::error!("History sync blocking task was cancelled");
-                return false;
+                return HistoryTaskOutcome::Failed;
             }
         }
-        true
+        outcome
     }
 
     #[cfg_attr(
@@ -1167,14 +1195,14 @@ impl Client {
         &self,
         entries: Vec<MsgSecretEntry>,
         seed_config: HistorySecretSeedConfig,
-    ) -> usize {
+    ) -> bool {
         if !seed_config.enabled {
             // Opt-out of the pairing-time seed; live capture still runs.
             log::debug!(
                 target: "Client/MsgSecret",
                 "Skipping history-sync msg_secret seed (seed_msg_secrets_from_history = false)"
             );
-            return 0;
+            return true;
         }
         if !seed_config.policy.persists() {
             // Disabled: rely on the resolver / app store, seed nothing.
@@ -1183,11 +1211,11 @@ impl Client {
                 "Skipping history-sync msg_secret seed (policy = {:?})",
                 seed_config.policy
             );
-            return 0;
+            return true;
         }
 
         if entries.is_empty() {
-            return 0;
+            return true;
         }
 
         // This is already the final owned batch. Routing it through the live
@@ -1200,10 +1228,10 @@ impl Client {
             .put_msg_secrets(entries)
             .await
         {
-            Ok(stored) => stored,
+            Ok(_) => true,
             Err(e) => {
                 log::warn!("failed to persist history-sync messageSecrets: {e:?}");
-                0
+                false
             }
         }
     }
@@ -1239,10 +1267,12 @@ impl Client {
     }
 
     /// Store a tctoken candidate extracted during history sync streaming.
-    async fn store_tc_token_candidate(&self, candidate: TcTokenCandidate) {
+    /// An unparseable candidate id is ignored without failing the copy. Only
+    /// a failed persistence attempt reports false.
+    async fn store_tc_token_candidate(&self, candidate: TcTokenCandidate) -> bool {
         let jid: Jid = match candidate.id.parse() {
             Ok(j) => j,
-            Err(_) => return,
+            Err(_) => return true,
         };
 
         if let Err(e) = self
@@ -1260,9 +1290,10 @@ impl Client {
             .await
         {
             log::warn!(target: "Client/TcToken", "Failed to store history sync tctoken for {}: {e}", jid.observe());
-            return;
+            return false;
         }
         log::debug!(target: "Client/TcToken", "Stored tctoken from history sync for {} (t={})", jid.observe(), candidate.tc_token_timestamp);
+        true
     }
 }
 
@@ -3817,6 +3848,70 @@ mod tests {
         let stored = backend.get_tc_token("555000998").await.unwrap().unwrap();
         assert_eq!(stored.token, vec![0x01]);
         assert_eq!(stored.sender_timestamp, Some(1500));
+    }
+
+    #[tokio::test]
+    async fn history_secret_store_noop_paths_report_success() {
+        use crate::cache_config::MsgSecretPolicy;
+        let client = seeded_client("seed_noop_success", MsgSecretPolicy::Full).await;
+        let enabled = HistorySecretSeedConfig {
+            enabled: true,
+            policy: MsgSecretPolicy::Full,
+            retention: MsgSecretRetention::default(),
+            now: 0,
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(Vec::new(), enabled)
+                .await,
+            "an empty seed batch writes nothing and succeeds"
+        );
+        let entry = MsgSecretEntry {
+            chat: "5511777776666@s.whatsapp.net".into(),
+            sender: "5511777776666@s.whatsapp.net".into(),
+            msg_id: "M".into(),
+            secret: [0x44; 32],
+            expires_at: 0,
+            message_ts: 0,
+        };
+        let seed_disabled = HistorySecretSeedConfig {
+            enabled: false,
+            ..enabled
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(vec![entry.clone()], seed_disabled)
+                .await,
+            "the opt-out seed path writes nothing and succeeds"
+        );
+        let policy_disabled = HistorySecretSeedConfig {
+            enabled: true,
+            policy: MsgSecretPolicy::Disabled,
+            ..enabled
+        };
+        assert!(
+            client
+                .store_history_sync_msg_secret_entries(vec![entry], policy_disabled)
+                .await,
+            "a non-persisting policy writes nothing and succeeds"
+        );
+    }
+
+    #[tokio::test]
+    async fn tc_candidate_with_unparseable_id_does_not_block_completion() {
+        let client =
+            crate::test_utils::create_test_client_with_name("history_tctoken_bad_id").await;
+        assert!(
+            client
+                .store_tc_token_candidate(TcTokenCandidate {
+                    id: "not a jid".into(),
+                    tc_token: smallvec::smallvec![0x01],
+                    tc_token_timestamp: 1000,
+                    tc_token_sender_timestamp: None,
+                })
+                .await,
+            "an ignored candidate must not make the copy look incomplete"
+        );
     }
 }
 

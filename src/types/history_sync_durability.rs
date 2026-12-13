@@ -47,8 +47,9 @@ impl HistorySyncKey {
 /// `on_notification` still run for each accepted delivery, and the completion
 /// receipt is attempted again, but an exact completed live `ON_DEMAND` copy
 /// does not repeat `on_compressed_chunk`, the independent capture callback, or
-/// the history event. A copy whose chunk or capture callback failed is not
-/// completed in this sense and processes in full on redelivery.
+/// the history event. A copy whose chunk callback, capture callback, or
+/// ancillary secret or tc-token write failed is not completed in this sense
+/// and processes in full on redelivery.
 /// Notifications contain media keys and possibly inline history: protect them
 /// as account data, and do not log their contents.
 ///

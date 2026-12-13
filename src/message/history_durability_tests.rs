@@ -1865,3 +1865,273 @@ async fn on_demand_failed_capture_with_durability_still_processes_on_redelivery(
         1
     );
 }
+
+fn on_demand_payload_notification(
+    conversations: Vec<wa::Conversation>,
+) -> wa::message::HistorySyncNotification {
+    let mut history = wa::HistorySync::default();
+    history.sync_type = wa::history_sync::HistorySyncType::ON_DEMAND;
+    history.conversations = conversations;
+    let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
+    encoder
+        .write_all(&waproto::codec::history_sync_to_vec(&history))
+        .unwrap();
+    let compressed = encoder.finish().unwrap();
+    let mut notification = wa::message::HistorySyncNotification::default();
+    notification.sync_type = Some(wa::message::HistorySyncType::ON_DEMAND);
+    notification.file_length = Some(compressed.len() as u64);
+    notification.chunk_order = Some(0);
+    notification.progress = Some(50);
+    notification.peer_data_request_session_id = Some("synthetic-ondemand-session".into());
+    notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+    notification
+}
+
+fn secret_history_message(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::HistorySyncMsg {
+    let mut proto_value = wa::HistorySyncMsg::default();
+    proto_value.message = waproto::protobuf::MessageField::some({
+        let mut proto_value = wa::WebMessageInfo::default();
+        proto_value.key = waproto::protobuf::MessageField::some({
+            let mut proto_value = wa::MessageKey::default();
+            proto_value.remote_jid = Some(chat.to_string());
+            proto_value.from_me = Some(false);
+            proto_value.id = Some(msg_id.to_string());
+            proto_value
+        });
+        proto_value.message = waproto::protobuf::MessageField::some({
+            let mut proto_value = wa::Message::default();
+            proto_value.conversation = Some("historical".to_string());
+            proto_value
+        });
+        proto_value.message_secret = Some(secret.to_vec());
+        proto_value.message_timestamp = Some(wacore::time::now_secs() as u64 - 60);
+        proto_value
+    });
+    proto_value.msg_order_id = Some(1);
+    proto_value
+}
+
+fn secret_conversation(chat: &str, msg_id: &str, secret: &[u8; 32]) -> wa::Conversation {
+    let mut conversation = wa::Conversation::default();
+    conversation.id = chat.into();
+    conversation.messages = vec![secret_history_message(chat, msg_id, secret)];
+    conversation
+}
+
+#[tokio::test]
+async fn on_demand_failed_secret_write_retries_on_redelivery_then_coalesces() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("put_msg_secrets", failing.clone()));
+    let (client, hook, transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat = "15550000002@s.whatsapp.net";
+    let secret = [0x44u8; 32];
+    let notification =
+        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let dup_info = info("ONDEMAND_SECRET_FAIL");
+
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None,
+        "the failed write must not persist"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        1
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        Some(secret.to_vec()),
+        "the identical redelivery must retry the failed write"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        2
+    );
+
+    assert!(receive(&client, &dup_info, notification).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        hist_receipt_count(&transport, "ONDEMAND_SECRET_FAIL").await,
+        3
+    );
+}
+
+#[tokio::test]
+async fn on_demand_failed_tc_token_retries_and_later_work_continues() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("store_received_tc_token", failing.clone()));
+    let (entered_tx, entered_rx) = async_channel::unbounded::<()>();
+    let (gate_tx, gate_rx) = async_channel::unbounded::<()>();
+    let gate_enabled = Arc::new(AtomicBool::new(true));
+    probe.gate_method = "store_received_tc_token";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(gate_rx);
+    let (client, hook, transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat_a = "15550000011@s.whatsapp.net";
+    let chat_b = "15550000012@s.whatsapp.net";
+    let secret = [0x55u8; 32];
+    let mut conversation_a = secret_conversation(chat_a, "SECRET_A", &secret);
+    conversation_a.tc_token = Some(vec![0xa1, 0xa2]);
+    conversation_a.tc_token_timestamp = Some(1000);
+    let mut conversation_b = secret_conversation(chat_b, "HIST_B", &[0x66u8; 32]);
+    conversation_b.tc_token = Some(vec![0xb1, 0xb2]);
+    conversation_b.tc_token_timestamp = Some(1001);
+    // The second conversation carries no secret seeding expectation; its
+    // message secret would seed under the same rules, so clear it to keep
+    // this test about tc candidates plus the first conversation's secret.
+    conversation_b.messages[0]
+        .message
+        .as_option_mut()
+        .unwrap()
+        .message_secret = None;
+    let notification = on_demand_payload_notification(vec![conversation_a, conversation_b]);
+    let dup_info = info("ONDEMAND_TC_FAIL");
+
+    let operation = tokio::spawn({
+        let client = client.clone();
+        let dup_info = dup_info.clone();
+        let notification = notification.clone();
+        async move { receive(&client, &dup_info, notification).await }
+    });
+    // Both candidates are attempted even though the first write fails.
+    for _ in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("tc token write should be attempted")
+            .unwrap();
+        gate_tx.send(()).await.unwrap();
+    }
+    assert!(operation.await.unwrap());
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert!(
+        backend.get_tc_token("15550000011").await.unwrap().is_none(),
+        "the first failed tc write must not persist"
+    );
+    assert!(backend.get_tc_token("15550000012").await.unwrap().is_none());
+    assert_eq!(
+        backend
+            .get_msg_secret(chat_a, chat_a, "SECRET_A")
+            .await
+            .unwrap(),
+        Some(secret.to_vec()),
+        "secret seeding still runs after tc failures in the same delivery"
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 1);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 1);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 1);
+    assert!(entered_rx.try_recv().is_err(), "no third tc write attempt");
+
+    gate_enabled.store(false, Ordering::SeqCst);
+    failing.store(false, Ordering::SeqCst);
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        backend
+            .get_tc_token("15550000011")
+            .await
+            .unwrap()
+            .unwrap()
+            .token,
+        vec![0xa1, 0xa2],
+        "the identical redelivery must retry the failed tc write"
+    );
+    assert_eq!(
+        backend
+            .get_tc_token("15550000012")
+            .await
+            .unwrap()
+            .unwrap()
+            .token,
+        vec![0xb1, 0xb2]
+    );
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 2);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 2);
+
+    assert!(receive(&client, &dup_info, notification).await);
+    history_idle(&client).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(hook.notifications.load(Ordering::SeqCst), 3);
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(hist_receipt_count(&transport, "ONDEMAND_TC_FAIL").await, 3);
+}
+
+#[tokio::test]
+async fn on_demand_replay_keeps_best_effort_secret_write_result() {
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("put_msg_secrets", failing.clone()));
+    let (client, hook, _transport) = client(Arc::new(probe)).await;
+    let backend = client.persistence_manager.backend();
+    let chat = "15550000002@s.whatsapp.net";
+    let secret = [0x44u8; 32];
+    let notification =
+        on_demand_payload_notification(vec![secret_conversation(chat, "SECRET_MSG", &secret)]);
+    let dup_info = info("ONDEMAND_REPLAY_BEST_EFFORT");
+    assert!(receive(&client, &dup_info, notification.clone()).await);
+    history_idle(&client).await;
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None
+    );
+
+    hook.require_journal.store(false, Ordering::SeqCst);
+    let wire = waproto::codec::history_sync_notification_to_vec(&notification);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    assert_eq!(hook.chunks.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        None,
+        "replay keeps its best-effort result for ancillary writes"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    client
+        .replay_history_sync_notification(&key(&dup_info), &wire)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend
+            .get_msg_secret(chat, chat, "SECRET_MSG")
+            .await
+            .unwrap(),
+        Some(secret.to_vec())
+    );
+}
