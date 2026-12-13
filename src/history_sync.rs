@@ -140,6 +140,26 @@ fn encode_history_sync_notification(
     (notification, encoded, tracker, digest)
 }
 
+/// Frees the outbound on-demand slot a live notification answers, if this
+/// client has one pending for that session. Intake only: durable replay
+/// reaches the inner processor without passing either live entry point, so
+/// it never frees a slot here, and nothing about how the notification
+/// itself is admitted or processed changes.
+pub(crate) fn complete_on_demand_history_slot(
+    client: &Client,
+    notification: &DetachedHistorySyncNotification,
+) {
+    if notification.notification.sync_type
+        == Some(waproto::whatsapp::message::HistorySyncType::ON_DEMAND)
+        && let Some(session_id) = notification
+            .notification
+            .peer_data_request_session_id
+            .as_deref()
+    {
+        client.complete_on_demand_history_request(session_id);
+    }
+}
+
 fn history_sync_metadata<'a>(
     notification: &'a DetachedHistorySyncNotification,
 ) -> HistorySyncMetadata<'a> {
