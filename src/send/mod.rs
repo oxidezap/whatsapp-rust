@@ -7185,16 +7185,15 @@ mod tests {
         let mut publish = Box::pin(prepared.publish());
         // The publish future holds a clone of the session lock only once it
         // has taken the wire and parked on the lock inside the DM branch.
-        for _ in 0..1000 {
-            if Arc::strong_count(&lock) > baseline {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = wait_for_lock_waiter(&lock, baseline) => {}
             }
-            assert!(
-                futures::poll!(&mut publish).is_pending(),
-                "publish must park before the write while the session lock is held"
-            );
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("publish must reach the session lock before the drop");
         assert!(
             Arc::strong_count(&lock) > baseline,
             "publish must reach the session lock before the drop"
@@ -7300,19 +7299,17 @@ mod tests {
         let mut capture = client
             .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
         let mut publish = Box::pin(prepared.publish());
-        let mut enqueued = false;
-        for _ in 0..1000 {
-            if matches!(capture.try_recv(), Ok(Some(_))) {
-                enqueued = true;
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = crate::test_utils::poll_until("publish to enqueue its job", || {
+                    matches!(capture.try_recv(), Ok(Some(_)))
+                }) => {}
             }
-            assert!(
-                futures::poll!(&mut publish).is_pending(),
-                "publish must park on its queued job response"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(enqueued, "publish must enqueue its job before the drop");
+        })
+        .await
+        .expect("publish must enqueue its job before the drop");
         assert!(futures::poll!(&mut publish).is_pending());
         assert_eq!(
             scheduled_message_frame_count(&transport, id.as_str()).await,
@@ -7332,19 +7329,17 @@ mod tests {
         let mut capture = client
             .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
         let mut retry = Box::pin(prepared.publish());
-        let mut enqueued = false;
-        for _ in 0..1000 {
-            if matches!(capture.try_recv(), Ok(Some(_))) {
-                enqueued = true;
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut retry => panic!("retry finished before the gate opened: {done:?}"),
+                _ = crate::test_utils::poll_until("retry to enqueue its job", || {
+                    matches!(capture.try_recv(), Ok(Some(_)))
+                }) => {}
             }
-            assert!(
-                futures::poll!(&mut retry).is_pending(),
-                "retry must park on its queued job response"
-            );
-            tokio::task::yield_now().await;
-        }
-        assert!(enqueued, "retry must enqueue its job");
+        })
+        .await
+        .expect("retry must enqueue its job");
         assert_eq!(
             scheduled_message_frame_count(&transport, id.as_str()).await,
             0
@@ -7432,16 +7427,17 @@ mod tests {
         // sends_started increments inside transport.send, which the worker
         // only reaches after claiming the job, encrypting it, and calling
         // the observer sending hook.
-        for _ in 0..1000 {
-            if transport.sends_started() == 1 {
-                break;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
+                _ = crate::test_utils::poll_until("worker to reach the gated write", || {
+                    transport.sends_started() == 1
+                }) => {}
             }
-            assert!(
-                futures::poll!(&mut publish).is_pending(),
-                "publish must park while its write is gated"
-            );
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("worker must reach the gated write");
         assert_eq!(
             transport.sends_started(),
             1,
