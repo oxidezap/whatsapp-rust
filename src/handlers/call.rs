@@ -5098,22 +5098,23 @@ mod tests {
                 .build()
         };
 
-        let mut cancelled = false;
         let deliver = |node: wacore_binary::Node| {
             let client = client.clone();
             async move {
+                let mut cancelled = false;
                 assert!(
                     CallHandler
                         .handle(client, node_to_owned_ref(&node), &mut cancelled)
                         .await
                 );
+                cancelled
             }
         };
         let enc_a = Some(&b"synthetic-enc-a"[..]);
         let enc_b = Some(&b"synthetic-enc-b"[..]);
         // Enc-less redeliveries surface every time, as WA Web's fingerprint guard does.
         for stanza_id in ["STANZA-ID-0001", "STANZA-ID-0001", "STANZA-ID-0002"] {
-            deliver(offer(
+            let cancelled = deliver(offer(
                 fake_caller_lid(),
                 fake_caller_lid(),
                 "CALL-ID-STALE-LESS",
@@ -5127,7 +5128,7 @@ mod tests {
         }
         // The same encrypted stale offer surfaces once, same stanza id or new.
         for stanza_id in ["STANZA-ID-0010", "STANZA-ID-0010", "STANZA-ID-0011"] {
-            deliver(offer(
+            let cancelled = deliver(offer(
                 fake_caller_lid(),
                 fake_caller_lid(),
                 "CALL-ID-STALE-DUP",
