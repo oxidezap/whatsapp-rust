@@ -26,6 +26,27 @@ impl Client {
         Ok(())
     }
 
+    /// Send pre-marshaled bytes on a captured socket, after rechecking
+    /// that its generation is still the live one. The scoped counterpart
+    /// of [`send_raw_bytes`](Client::send_raw_bytes) for callers that
+    /// captured their connection before waiting on other work.
+    pub(crate) async fn send_raw_bytes_in_scope(
+        &self,
+        plaintext: Vec<u8>,
+        generation: u64,
+        socket: Arc<NoiseSocket>,
+    ) -> Result<(), ClientError> {
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.authenticated_generation.load(Ordering::SeqCst) != generation
+            || !self.can_reach_server()
+        {
+            return Err(ClientError::StaleConnectionGeneration);
+        }
+        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        socket.encrypt_and_send(plaintext.into()).await?;
+        Ok(())
+    }
+
     /// Receivers a burst holds without allocating. Both callers cap their batch
     /// at 4 ([`MAX_ACK_BURST`](Self::MAX_ACK_BURST) and
     /// [`MAX_RECEIPT_BURST`](Self::MAX_RECEIPT_BURST)), so a real burst fits.

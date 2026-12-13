@@ -518,13 +518,19 @@ mod tests {
 
     #[test]
     fn test_conditional_request_without_hash_has_no_item_child() {
-        assert_eq!(
-            conditional_item_dhash(&GetBlocklistConditionalSpec::unconditional()),
-            None
+        // No hash means no content at all, not an empty <item/>. Reading
+        // the dhash back out would accept either shape.
+        assert!(
+            GetBlocklistConditionalSpec::unconditional()
+                .build_iq()
+                .content
+                .is_none()
         );
-        assert_eq!(
-            conditional_item_dhash(&GetBlocklistConditionalSpec::new(Some(Box::from("")))),
-            None
+        assert!(
+            GetBlocklistConditionalSpec::new(Some(Box::from("")))
+                .build_iq()
+                .content
+                .is_none()
         );
     }
 

@@ -7,7 +7,6 @@ use crate::client::Client;
 use crate::request::IqError;
 use log::debug;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use thiserror::Error;
 pub use wacore::iq::blocklist::BlocklistEntry;
 use wacore::iq::blocklist::{
@@ -63,8 +62,9 @@ impl BlocklistCacheCell {
 }
 
 /// Whether a mismatch may enter the cache. Two fetches can share an
-/// epoch (only block/unblock bumps it), so admission also needs the hash
-/// lineage check in `store_blocklist_cache`.
+/// epoch (only block/unblock bumps it), so admission also needs the
+/// captured-pair lineage check in `admit_blocklist_mismatch`.
+#[derive(Debug, PartialEq, Eq)]
 enum BlocklistStoreOutcome {
     Stored,
     /// A concurrent fetch already stored a newer pair for this account.
@@ -72,17 +72,31 @@ enum BlocklistStoreOutcome {
     AlreadyNewer,
     /// Account, connection, shutdown or epoch moved under the fetch.
     Superseded,
+    /// Nothing cacheable was offered (no hash, or over the size bound).
+    /// Admission still decided whether the fetch was superseded.
+    NotCacheable,
 }
 
-/// Identity, generation, shutdown, epoch and hash captured when a fetch
+/// The exact pair a conditional fetch sent its hash for, captured under
+/// the cache lock as one unit. A match answer serves this list to this
+/// reader even if a sibling fetch has since cleared or replaced the
+/// cache slot. It is never written back from a match.
+struct BlocklistCapturedPair {
+    dhash: Box<str>,
+    entries: Arc<Vec<BlocklistEntry>>,
+}
+
+/// Identity, generation, shutdown, epoch and captured pair when a fetch
 /// goes out. The outcome is accepted only if every part still matches when
 /// the answer arrives.
-struct BlocklistFetchContext {
+struct BlocklistFetchContext<'a> {
     owner: (Option<Jid>, Option<Jid>),
-    generation: u64,
-    shutdown: wacore::runtime::ShutdownSignal,
     epoch: u64,
-    sent_dhash: Option<Box<str>>,
+    captured: Option<BlocklistCapturedPair>,
+    /// Connection bound before the pair was read. Its generation,
+    /// shutdown and socket are the connection half of every admission
+    /// check, so the context carries no separate copies of them.
+    scope: crate::client::BoundConnection<'a>,
 }
 
 /// Retention bound for the cached list copy. Past this estimate the fetch
@@ -251,26 +265,40 @@ impl<'a> Blocking<'a> {
     pub(crate) async fn get_blocklist_shared(
         &self,
     ) -> Result<Arc<Vec<BlocklistEntry>>, BlockingError> {
-        let ctx = self.client.blocklist_fetch_context();
+        let ctx = self.client.blocklist_fetch_context()?;
+        self.execute_blocklist_fetch(ctx).await
+    }
+
+    /// Send and admit one fetch under a context captured earlier. Split
+    /// from capture so a caller can hold the exact state a fetch was
+    /// issued under, which the socket-replacement regression test does.
+    async fn execute_blocklist_fetch(
+        &self,
+        mut ctx: BlocklistFetchContext<'_>,
+    ) -> Result<Arc<Vec<BlocklistEntry>>, BlockingError> {
         // Admission check immediately before the conditional send. Anything
         // captured has already moved on, so this fetch must not put the
         // captured hash on the wire for the new state.
         if self.client.blocklist_superseded(&ctx) {
             return Err(BlockingError::Stale);
         }
-        // The context keeps its hash for the bookkeeping below. This clone
-        // into the spec is the only copy of it the round trip makes.
-        let spec = GetBlocklistConditionalSpec::new(ctx.sent_dhash.clone());
-        let outcome = match self.client.execute(spec).await {
+        // The hash moves into the spec. Only the entries `Arc` travels on
+        // into admission, where pointer identity does the comparing.
+        let (sent_dhash, captured_entries) = match ctx.captured.take() {
+            Some(pair) => (Some(pair.dhash), Some(pair.entries)),
+            None => (None, None),
+        };
+        let spec = GetBlocklistConditionalSpec::new(sent_dhash);
+        let outcome = match self.client.execute_in_scope(spec, &ctx.scope).await {
             Ok(outcome) => outcome,
             Err(error) => {
                 if self.client.blocklist_superseded(&ctx) {
                     return Err(BlockingError::Stale);
                 }
                 // Only the pair this fetch actually sent may be dropped. A
-                // newer pair stored in the meantime (same epoch, different
-                // hash) survives a late failure here.
-                self.client.clear_blocklist_cache_if_matches(&ctx);
+                // newer pair stored in the meantime survives a late failure.
+                self.client
+                    .clear_blocklist_cache_if_matches(&ctx, captured_entries.as_ref());
                 return Err(error.into());
             }
         };
@@ -278,42 +306,35 @@ impl<'a> Blocking<'a> {
             return Err(BlockingError::Stale);
         }
         match outcome {
-            GetBlocklistOutcome::Match => self
-                .client
-                .cached_blocklist_entries(&ctx)
-                .ok_or(BlockingError::Stale),
+            // Serve this reader’s captured list. The slot may have been
+            // cleared or replaced by a sibling fetch since capture, and
+            // neither changes what this match attests. Nothing is written
+            // back from a match.
+            GetBlocklistOutcome::Match => captured_entries.ok_or(BlockingError::Stale),
             GetBlocklistOutcome::Mismatch(mismatch) => {
                 let entries = Arc::new(mismatch.entries);
-                let estimate = mismatch.dhash.as_deref().map(|dhash| {
-                    blocklist_cache_estimate(&entries, entries.capacity(), dhash, &ctx.owner)
+                let to_store = mismatch.dhash.and_then(|dhash| {
+                    let estimated_bytes =
+                        blocklist_cache_estimate(&entries, entries.capacity(), &dhash, &ctx.owner);
+                    (estimated_bytes <= MAX_CACHED_BLOCKLIST_BYTES).then_some((
+                        dhash,
+                        Arc::clone(&entries),
+                        estimated_bytes,
+                    ))
                 });
-                match (mismatch.dhash, estimate) {
-                    (Some(dhash), Some(estimated_bytes))
-                        if estimated_bytes <= MAX_CACHED_BLOCKLIST_BYTES =>
-                    {
-                        match self.client.store_blocklist_cache(
-                            &ctx,
-                            dhash,
-                            Arc::clone(&entries),
-                            estimated_bytes,
-                        ) {
-                            // A concurrent fetch already stored a newer
-                            // pair. This caller still succeeds with the
-                            // list the server sent it. Only supersession
-                            // by account, connection or update fails it.
-                            BlocklistStoreOutcome::Stored | BlocklistStoreOutcome::AlreadyNewer => {
-                                Ok(entries)
-                            }
-                            BlocklistStoreOutcome::Superseded => Err(BlockingError::Stale),
-                        }
-                    }
-                    _ => {
-                        // No hash to offer next time, or this pair is too
-                        // large to retain. Either way the pair we sent must
-                        // not be offered again.
-                        self.client.clear_blocklist_cache_if_matches(&ctx);
-                        Ok(entries)
-                    }
+                match self.client.admit_blocklist_mismatch(
+                    &ctx,
+                    captured_entries.as_ref(),
+                    to_store,
+                ) {
+                    // A concurrent fetch already stored a newer pair, or
+                    // nothing here was cacheable. This caller still
+                    // succeeds with the list the server sent it. Only
+                    // supersession by account, connection or update fails it.
+                    BlocklistStoreOutcome::Stored
+                    | BlocklistStoreOutcome::AlreadyNewer
+                    | BlocklistStoreOutcome::NotCacheable => Ok(entries),
+                    BlocklistStoreOutcome::Superseded => Err(BlockingError::Stale),
                 }
             }
         }
@@ -373,12 +394,20 @@ impl Client {
             .get_or_init(|| Box::new(BlocklistCacheCell::new()))
     }
 
-    /// Capture the state a fetch is issued under. Reads the cell with
+    /// Capture the state a fetch is issued under. The connection scope is
+    /// bound first, before the cached pair is read, so admission can
+    /// reject a socket replaced after capture. Reads the cell with
     /// `get`, never `get_or_init`, so observing or fetching hashless
     /// allocates nothing.
-    fn blocklist_fetch_context(&self) -> BlocklistFetchContext {
+    fn blocklist_fetch_context(&self) -> Result<BlocklistFetchContext<'_>, BlockingError> {
+        // Capture failure is typed NotConnected, matching what the send
+        // would have returned. There is no context to fall back to, so
+        // no unscoped send happens from here.
+        let scope = self
+            .capture_connection_scope()
+            .map_err(|_| BlockingError::Iq(IqError::NotConnected))?;
         let owner = self.blocklist_owner();
-        let (epoch, sent_dhash) = match self.blocklist_cache_cell() {
+        let (epoch, captured) = match self.blocklist_cache_cell() {
             Some(cell) => {
                 let state = cell.lock();
                 (
@@ -387,28 +416,28 @@ impl Client {
                         .entry
                         .as_ref()
                         .filter(|entry| entry.owner == owner)
-                        .map(|entry| entry.dhash.clone()),
+                        .map(|entry| BlocklistCapturedPair {
+                            dhash: entry.dhash.clone(),
+                            entries: Arc::clone(&entry.entries),
+                        }),
                 )
             }
             None => (0, None),
         };
-        BlocklistFetchContext {
+        Ok(BlocklistFetchContext {
             owner,
-            generation: self.connection_generation.load(Ordering::Acquire),
-            shutdown: self.connection_shutdown_signal(),
             epoch,
-            sent_dhash,
-        }
+            captured,
+            scope,
+        })
     }
 
-    /// The account, generation and shutdown parts of the context, checked
+    /// The bound connection and account parts of the context, checked
     /// again inside the cache lock wherever a serve or a mutation is
     /// admitted there. The epoch is checked by the caller under the same
     /// lock.
-    fn blocklist_ctx_current(&self, ctx: &BlocklistFetchContext) -> bool {
-        !ctx.shutdown.is_fired()
-            && self.connection_generation.load(Ordering::Acquire) == ctx.generation
-            && self.blocklist_owner() == ctx.owner
+    fn blocklist_ctx_current(&self, ctx: &BlocklistFetchContext<'_>) -> bool {
+        ctx.scope.ensure_current().is_ok() && self.blocklist_owner() == ctx.owner
     }
 
     /// True when anything the fetch was issued under has moved on: the
@@ -425,66 +454,94 @@ impl Client {
     /// The cached hash, only for the account this client currently holds.
     #[cfg(test)]
     pub(crate) fn cached_blocklist_dhash(&self) -> Option<Box<str>> {
-        self.blocklist_fetch_context().sent_dhash
-    }
-
-    /// The cached list for the hash the fetch sent, still under the same
-    /// epoch and owner. `None` once either has moved.
-    fn cached_blocklist_entries(
-        &self,
-        ctx: &BlocklistFetchContext,
-    ) -> Option<Arc<Vec<BlocklistEntry>>> {
-        let dhash = ctx.sent_dhash.as_deref()?;
+        let owner = self.blocklist_owner();
         let cell = self.blocklist_cache_cell()?;
-        let state = cell.lock();
-        if state.epoch != ctx.epoch || !self.blocklist_ctx_current(ctx) {
-            return None;
-        }
-        state
+        cell.lock()
             .entry
             .as_ref()
-            .filter(|entry| entry.owner == ctx.owner && &*entry.dhash == dhash)
-            .map(|entry| Arc::clone(&entry.entries))
+            .filter(|entry| entry.owner == owner)
+            .map(|entry| entry.dhash.clone())
     }
 
-    /// Store `entries` under the fetching account and epoch, when this
-    /// fetch is still the newest authority for that account. Admission is
-    /// by hash lineage under the lock: a fetch may replace the pair it
-    /// sent a hash for, or an empty slot, or a foreign account’s pair. It
-    /// may not overwrite a same-account pair a concurrent fetch stored
-    /// after this one went out, however the answers were ordered.
-    fn store_blocklist_cache(
+    /// Decide one mismatch under the cache lock. The same decision covers
+    /// a cacheable pair and an oversize or hashless one, so supersession
+    /// by account, generation, shutdown, socket or epoch fails the caller
+    /// whichever path the size estimate took. A cacheable pair may
+    /// replace the exact pair this fetch captured, or an empty slot, or a
+    /// foreign account’s pair. It may not overwrite a same-account pair a
+    /// concurrent fetch stored after this one went out, however the
+    /// answers were ordered. Pointer identity also means a same-hash
+    /// replacement stored in the meantime counts as newer, never as this
+    /// fetch’s own pair. An uncacheable mismatch clears the captured
+    /// pair under the same lock. With no cell yet and nothing to store,
+    /// this allocates nothing.
+    fn admit_blocklist_mismatch(
         &self,
-        ctx: &BlocklistFetchContext,
-        dhash: Box<str>,
-        entries: Arc<Vec<BlocklistEntry>>,
-        estimated_bytes: u64,
+        ctx: &BlocklistFetchContext<'_>,
+        captured_entries: Option<&Arc<Vec<BlocklistEntry>>>,
+        to_store: Option<(Box<str>, Arc<Vec<BlocklistEntry>>, u64)>,
     ) -> BlocklistStoreOutcome {
-        let mut state = self.blocklist_cache_cell_or_init().lock();
+        // Pick the cell first. Only a cacheable offer may build it, and
+        // first initialization then joins the same locked decision below
+        // instead of skipping the lineage check a competing caller could
+        // race between the first read and the lock.
+        let cell = match (to_store.is_some(), self.blocklist_cache_cell()) {
+            (true, Some(cell)) => cell,
+            (true, None) => self.blocklist_cache_cell_or_init(),
+            (false, Some(cell)) => cell,
+            (false, None) => {
+                // No cell exists yet, so the epoch is still the captured
+                // zero. Decide currentness without allocating one.
+                return if ctx.epoch == 0 && self.blocklist_ctx_current(ctx) {
+                    BlocklistStoreOutcome::NotCacheable
+                } else {
+                    BlocklistStoreOutcome::Superseded
+                };
+            }
+        };
+        let mut state = cell.lock();
         if state.epoch != ctx.epoch || !self.blocklist_ctx_current(ctx) {
             return BlocklistStoreOutcome::Superseded;
         }
-        if let Some(existing) = &state.entry
-            && existing.owner == ctx.owner
-            && ctx.sent_dhash.as_deref() != Some(&*existing.dhash)
-        {
-            return BlocklistStoreOutcome::AlreadyNewer;
+        match to_store {
+            Some((dhash, entries, estimated_bytes)) => {
+                if let Some(existing) = &state.entry
+                    && existing.owner == ctx.owner
+                    && !captured_entries
+                        .is_some_and(|captured| Arc::ptr_eq(&existing.entries, captured))
+                {
+                    return BlocklistStoreOutcome::AlreadyNewer;
+                }
+                state.entry = Some(BlocklistCacheEntry {
+                    owner: ctx.owner.clone(),
+                    dhash,
+                    entries,
+                    estimated_bytes,
+                });
+                BlocklistStoreOutcome::Stored
+            }
+            None => {
+                if let (Some(existing), Some(captured)) = (&state.entry, captured_entries)
+                    && Arc::ptr_eq(&existing.entries, captured)
+                {
+                    state.entry = None;
+                }
+                BlocklistStoreOutcome::NotCacheable
+            }
         }
-        state.entry = Some(BlocklistCacheEntry {
-            owner: ctx.owner.clone(),
-            dhash,
-            entries,
-            estimated_bytes,
-        });
-        BlocklistStoreOutcome::Stored
     }
 
-    /// Drop the cached pair only when it is still the pair this fetch
-    /// sent under the same epoch, with the captured account, generation
-    /// and shutdown still current. Never builds the lazy cell, and never
-    /// clears a pair a concurrent fetch stored after this one went out.
-    fn clear_blocklist_cache_if_matches(&self, ctx: &BlocklistFetchContext) {
-        let Some(dhash) = ctx.sent_dhash.as_deref() else {
+    /// Drop the cached pair only when it is still the exact pair this
+    /// fetch captured, under the same epoch, with the captured account,
+    /// generation and shutdown still current. Never builds the lazy cell,
+    /// and never clears a same-hash replacement a concurrent fetch
+    /// stored after this one went out.
+    fn clear_blocklist_cache_if_matches(
+        &self,
+        ctx: &BlocklistFetchContext<'_>,
+        captured_entries: Option<&Arc<Vec<BlocklistEntry>>>,
+    ) {
+        let Some(captured_entries) = captured_entries else {
             return;
         };
         let Some(cell) = self.blocklist_cache_cell() else {
@@ -496,7 +553,7 @@ impl Client {
             && state
                 .entry
                 .as_ref()
-                .is_some_and(|entry| &*entry.dhash == dhash)
+                .is_some_and(|entry| Arc::ptr_eq(&entry.entries, captured_entries))
         {
             state.entry = None;
         }
@@ -539,11 +596,24 @@ mod tests {
     use super::*;
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
     use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
+    use std::sync::atomic::Ordering;
     use wacore_binary::builder::NodeBuilder;
+
+    /// IQ fixture client, authenticated the way the startup path is:
+    /// blocklist reads capture a bound connection, which requires the
+    /// authenticated generation to be published first.
+    async fn authed_iq_client() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let (client, transport) = create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        (client, transport)
+    }
 
     #[tokio::test]
     async fn invalid_query_rejected_before_iq() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         for target in ["15555550100@g.us", "status@broadcast", "123@newsletter"] {
             let jid = target.parse().unwrap();
             let result = tokio::time::timeout(
@@ -591,7 +661,7 @@ mod tests {
 
     #[tokio::test]
     async fn blocklist_query_preserves_namespace_and_resolves_explicit_mapping() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let pn = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
         let cases = [
@@ -700,7 +770,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_calls_send_stored_dhash_and_match_reuses_the_full_list() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
 
         let task = {
@@ -743,7 +813,7 @@ mod tests {
 
     #[tokio::test]
     async fn mismatch_replaces_the_cached_list_and_hash() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let first = Jid::pn("15555550100");
         let second = Jid::pn("15555550101");
 
@@ -780,7 +850,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_warm_call_errors_instead_of_serving_cache_and_refetches_unconditionally() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
 
         let task = {
@@ -827,7 +897,7 @@ mod tests {
 
     #[tokio::test]
     async fn block_and_unblock_invalidate_the_cached_hash() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let pn = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
 
@@ -930,7 +1000,7 @@ mod tests {
 
     #[tokio::test]
     async fn identity_change_during_fetch_is_stale_and_never_caches_under_new_owner() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -977,7 +1047,7 @@ mod tests {
 
     #[tokio::test]
     async fn generation_bump_during_fetch_is_stale_and_not_cached() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -998,7 +1068,7 @@ mod tests {
 
     #[tokio::test]
     async fn connection_shutdown_during_fetch_is_stale_and_not_cached() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1014,7 +1084,7 @@ mod tests {
 
     #[tokio::test]
     async fn warm_match_after_unblock_invalidation_is_stale_without_second_query() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
         let task = {
@@ -1065,7 +1135,7 @@ mod tests {
 
     #[tokio::test]
     async fn delayed_mismatch_after_failed_unblock_is_stale_and_does_not_repopulate() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let first = Jid::pn("15555550100");
         let second = Jid::pn("15555550101");
         let lid = Jid::lid("100000000000001");
@@ -1104,7 +1174,7 @@ mod tests {
 
     #[tokio::test]
     async fn late_error_after_newer_store_does_not_clear_newer_pair() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let first = Jid::pn("15555550100");
         let second = Jid::pn("15555550101");
         let lid = Jid::lid("100000000000001");
@@ -1165,7 +1235,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_fetch_leaves_cached_pair_intact() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1202,7 +1272,7 @@ mod tests {
 
     #[tokio::test]
     async fn huge_list_is_returned_but_not_cached() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let many: Vec<Jid> = (0..60_000)
             .map(|i| Jid::pn(format!("155555{i:06}")))
             .collect();
@@ -1247,7 +1317,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_report_counts_cached_pair_without_building_it() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let fresh = client.memory_report().await;
         assert_eq!(
             (fresh.blocklist_cache.entries, fresh.blocklist_cache.bytes),
@@ -1295,7 +1365,7 @@ mod tests {
 
     #[tokio::test]
     async fn incomplete_list_errors_instead_of_answering_not_blocked() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let pn = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1323,7 +1393,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_cold_fetches_older_mismatch_last_does_not_overwrite_newer_pair() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let older = Jid::pn("15555550100");
         let newer = Jid::pn("15555550101");
 
@@ -1373,7 +1443,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_warmed_fetches_older_mismatch_last_does_not_overwrite_newer_pair() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let seeded = Jid::pn("15555550109");
         let older = Jid::pn("15555550100");
         let newer = Jid::pn("15555550101");
@@ -1428,7 +1498,7 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_warm_matches_both_succeed_on_the_same_hash() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1462,7 +1532,7 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_hash_with_empty_list_is_returned_but_not_cached() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let huge_hash = "x".repeat((1 << 20) + 16);
         let task = {
             let client = client.clone();
@@ -1534,7 +1604,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_report_group_only_client_charges_wrapper_once_in_blocklist_line() {
-        let (client, _transport) = create_iq_test_client().await;
+        let (client, _transport) = authed_iq_client().await;
         let _ = client.get_group_cache();
         let report = client.memory_report().await;
         assert_eq!(report.blocklist_cache.entries, 0);
@@ -1551,7 +1621,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_report_after_invalidation_still_charges_live_cell() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
         let task = {
@@ -1587,7 +1657,7 @@ mod tests {
 
     #[tokio::test]
     async fn memory_report_both_caches_charge_wrapper_and_cell_exactly_once() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1625,7 +1695,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_unblock_after_submission_invalidates_parked_fetch() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let lid = Jid::lid("100000000000001");
         let task = {
@@ -1685,7 +1755,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_block_preflight_leaves_cache_intact() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authed_iq_client().await;
         let blocked = Jid::pn("15555550100");
         let task = {
             let client = client.clone();
@@ -1720,8 +1790,304 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cold_bare_result_is_not_an_empty_blocklist() {
+    async fn sibling_match_after_error_clear_serves_its_captured_list() {
+        let (client, transport) = authed_iq_client().await;
+        let blocked = Jid::pn("15555550100");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&blocked))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        // Two warmed reads go out on the same hash. One will fail and
+        // clear the slot. The other then receives its bare match.
+        let failing = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let (request_a, id_a) = pending_iq(&transport, 1).await;
+        assert_eq!(sent_dhash(&request_a).as_deref(), Some("2:hash1"));
+        let matching = {
+            let client = client.clone();
+            let blocked = blocked.clone();
+            tokio::spawn(async move { client.blocking().is_blocked(&blocked).await })
+        };
+        let (request_b, id_b) = pending_iq(&transport, 2).await;
+        assert_eq!(sent_dhash(&request_b).as_deref(), Some("2:hash1"));
+
+        answer_iq(&client, &id_a, &error_response(&id_a)).await;
+        let error = failing.await.unwrap().unwrap_err();
+        assert!(
+            matches!(
+                error,
+                BlockingError::Iq(IqError::ServerError { code: 500, .. })
+            ),
+            "the failing read errors: {error:?}"
+        );
+
+        answer_iq(&client, &id_b, &bare_result(&id_b)).await;
+        assert!(
+            matching.await.unwrap().unwrap(),
+            "the matched read serves the list for the hash it sent"
+        );
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "no retry after the sibling match"
+        );
+
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = answer_next(&client, &transport, 3, |id| {
+            list_response(id, "2:hash2", std::slice::from_ref(&blocked))
+        })
+        .await;
+        assert_eq!(
+            sent_dhash(&request),
+            None,
+            "the clearer emptied the slot, so the next read is unconditional"
+        );
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn match_for_old_hash_after_newer_mismatch_serves_captured_list_only() {
+        let (client, transport) = authed_iq_client().await;
+        let seeded = Jid::pn("15555550109");
+        let newer = Jid::pn("15555550101");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&seeded))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        let first = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let (request_a, id_a) = pending_iq(&transport, 1).await;
+        assert_eq!(sent_dhash(&request_a).as_deref(), Some("2:hash1"));
+        let second = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let (request_b, id_b) = pending_iq(&transport, 2).await;
+        assert_eq!(sent_dhash(&request_b).as_deref(), Some("2:hash1"));
+
+        // A concurrent mismatch stores the newer pair first.
+        answer_iq(
+            &client,
+            &id_a,
+            &list_response(&id_a, "2:hash2", std::slice::from_ref(&newer)),
+        )
+        .await;
+        assert_eq!(first.await.unwrap().unwrap()[0].jid.to_non_ad(), newer);
+        // The older fetch then receives its bare match for the old hash.
+        // It returns the old list to this reader only. The cache keeps
+        // the newer pair for the next call.
+        answer_iq(&client, &id_b, &bare_result(&id_b)).await;
+        assert_eq!(second.await.unwrap().unwrap()[0].jid.to_non_ad(), seeded);
+        assert_eq!(transport.sent().len(), 3);
+
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let request = answer_next(&client, &transport, 3, bare_result).await;
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash2"));
+        assert_eq!(task.await.unwrap().unwrap()[0].jid.to_non_ad(), newer);
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn admission_rejects_oversize_after_epoch_move_and_allocates_nothing() {
+        let (client, transport) = authed_iq_client().await;
+        let blocked = Jid::pn("15555550100");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&blocked))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        let ctx = client
+            .blocklist_fetch_context()
+            .expect("authenticated capture should succeed");
+        client.invalidate_blocklist_cache();
+        assert_eq!(
+            client.admit_blocklist_mismatch(
+                &ctx,
+                ctx.captured.as_ref().map(|pair| &pair.entries),
+                None,
+            ),
+            BlocklistStoreOutcome::Superseded,
+            "an oversize or hashless mismatch after an update must not be admitted"
+        );
+        let entries = Arc::new(vec![BlocklistEntry {
+            jid: blocked.clone(),
+            timestamp: None,
+        }]);
+        assert_eq!(
+            client.admit_blocklist_mismatch(
+                &ctx,
+                ctx.captured.as_ref().map(|pair| &pair.entries),
+                Some((Box::from("2:hash2"), entries, 1)),
+            ),
+            BlocklistStoreOutcome::Superseded,
+            "the cacheable path reaches the same epoch decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_without_cell_allocates_nothing_when_not_cacheable() {
+        let (client, _transport) = authed_iq_client().await;
+        let ctx = client
+            .blocklist_fetch_context()
+            .expect("authenticated capture should succeed");
+        assert_eq!(
+            client.admit_blocklist_mismatch(
+                &ctx,
+                ctx.captured.as_ref().map(|pair| &pair.entries),
+                None,
+            ),
+            BlocklistStoreOutcome::NotCacheable
+        );
+        assert!(
+            client.blocklist_cache_cell().is_none(),
+            "deciding not to cache must not build the cache"
+        );
+
+        let stale_ctx = client
+            .blocklist_fetch_context()
+            .expect("authenticated capture should succeed");
+        client.connection_generation.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            client.admit_blocklist_mismatch(
+                &stale_ctx,
+                stale_ctx.captured.as_ref().map(|pair| &pair.entries),
+                None,
+            ),
+            BlocklistStoreOutcome::Superseded
+        );
+        assert!(client.blocklist_cache_cell().is_none());
+    }
+
+    #[tokio::test]
+    async fn socket_replacement_after_capture_is_stale_and_sends_nothing() {
+        let (client, transport) = authed_iq_client().await;
+        let blocked = Jid::pn("15555550100");
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        answer_next(&client, &transport, 0, |id| {
+            list_response(id, "2:hash1", std::slice::from_ref(&blocked))
+        })
+        .await;
+        assert!(task.await.unwrap().is_ok());
+
+        let ctx = client
+            .blocklist_fetch_context()
+            .expect("authenticated capture should succeed");
+        assert!(
+            ctx.scope.ensure_current().is_ok(),
+            "the fixture client must capture a bound connection"
+        );
+        assert!(ctx.captured.is_some());
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.blocking().execute_blocklist_fetch(ctx),
+        )
+        .await
+        .expect("admission must settle without sending");
+        assert!(
+            matches!(result, Err(BlockingError::Stale)),
+            "a fetch captured on the replaced socket is superseded: {result:?}"
+        );
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "no conditional frame for the old hash may reach the replacement socket"
+        );
+
+        // The replacement socket restarts its send counter, so the shared
+        // decode helper (counter equals frame index) cannot read its
+        // first frame. Decrypt that one frame with counter zero here.
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.blocking().get_blocklist().await })
+        };
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if let Some(frame) = transport.sent().get(1) {
+                    return frame.clone();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the follow-up frame should reach the transport");
+        let cipher = wacore::handshake::NoiseCipher::new(&[0u8; 32]).expect("cipher should build");
+        let mut buf = frame[3..].to_vec();
+        cipher
+            .decrypt_in_place_with_counter(0, &mut buf)
+            .expect("replacement socket frame should decrypt at counter zero");
+        let node_bytes =
+            wacore_binary::util::unpack(&buf).expect("replacement socket frame should unpack");
+        let request = Arc::new(
+            wacore_binary::OwnedNodeRef::new(node_bytes.into_owned())
+                .expect("replacement socket frame should decode"),
+        );
+        assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
+        let id = request
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        answer_iq(&client, &id, &bare_result(&id)).await;
+        assert!(task.await.unwrap().is_ok());
+        assert_eq!(transport.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_read_fails_not_connected_at_capture_without_sending() {
+        // This fixture does not publish an authenticated generation, so
+        // binding a connection fails before anything is read from the
+        // cache or put on the wire.
         let (client, transport) = create_iq_test_client().await;
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            client.blocking().get_blocklist(),
+        )
+        .await
+        .expect("capture failure must settle without waiting for an IQ");
+        assert!(
+            matches!(result, Err(BlockingError::Iq(IqError::NotConnected))),
+            "capture failure is typed NotConnected: {result:?}"
+        );
+        assert!(transport.sent().is_empty());
+    }
+
+    #[tokio::test]
+    async fn cold_bare_result_is_not_an_empty_blocklist() {
+        let (client, transport) = authed_iq_client().await;
         let task = {
             let client = client.clone();
             tokio::spawn(async move { client.blocking().get_blocklist().await })
