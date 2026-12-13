@@ -574,7 +574,7 @@ impl Client {
     pub(crate) async fn handle_incoming_message(self: Arc<Self>, node: Arc<OwnedNodeRef>) {
         let generation = self.connection_generation.load(Ordering::Acquire);
         let shutdown = self.connection_shutdown_signal();
-        self.handle_incoming_message_scoped(node, generation, &shutdown)
+        self.handle_incoming_message_scoped(node, generation, shutdown)
             .await
     }
 
@@ -590,7 +590,7 @@ impl Client {
         self: Arc<Self>,
         node: Arc<OwnedNodeRef>,
         lane_generation: u64,
-        shutdown: &wacore::runtime::ShutdownSignal,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) {
         // Classification is not side-effect-free (newsletter dispatch,
         // unavailable-only acks, PDO scheduling), so a stale stanza must be
@@ -618,14 +618,14 @@ impl Client {
             .await;
     }
 
-    #[cfg(any(test, feature = "bench-harness"))]
+    #[cfg(test)]
     pub(crate) async fn classify_incoming_message(
         self: &Arc<Self>,
         node: &OwnedNodeRef,
     ) -> Option<ClassifiedMessage> {
         let generation = self.connection_generation.load(Ordering::Acquire);
         let shutdown = self.connection_shutdown_signal();
-        self.classify_incoming_message_scoped(node, generation, &shutdown)
+        self.classify_incoming_message_scoped(node, generation, shutdown)
             .await
     }
 
@@ -641,7 +641,7 @@ impl Client {
         self: &Arc<Self>,
         node: &OwnedNodeRef,
         lane_generation: u64,
-        shutdown: &wacore::runtime::ShutdownSignal,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) -> Option<ClassifiedMessage> {
         let nr = node.get();
         let classification_generation = lane_generation;
@@ -789,7 +789,7 @@ impl Client {
                 let offline = self
                     .offline_batch
                     .track_extra_ack(classification_generation, nr);
-                self.maybe_deferred_ack_borrowed(node, shutdown, offline)
+                self.maybe_deferred_ack_borrowed(node, &shutdown, offline)
                     .await;
             }
             return None;

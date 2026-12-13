@@ -313,7 +313,7 @@ async fn process_queued(
         // once-per-chat worker task instead of a fresh ~9 KB heap box
         // per message, which dominated per-message allocation churn.
         Arc::clone(client)
-            .handle_incoming_message_scoped(msg_node, spawn_generation, &shutdown)
+            .handle_incoming_message_scoped(msg_node, spawn_generation, shutdown)
             .await;
     }
     let elapsed = client
@@ -768,7 +768,7 @@ mod tests {
         let handle_scoped_fut = Arc::clone(&client).handle_incoming_message_scoped(
             Arc::clone(&dummy_node),
             0,
-            &scoped_shutdown,
+            scoped_shutdown,
         );
         let handle_scoped_size = size_of_val(&handle_scoped_fut);
         drop(handle_scoped_fut);
@@ -1294,7 +1294,7 @@ mod tests {
             .handle_incoming_message_scoped(
                 newsletter_message_node("NL-RETIRED-1", Some(valid_newsletter_plaintext())),
                 generation,
-                &retired,
+                retired,
             )
             .await;
         assert_outbound_drained(&client).await;
@@ -1309,7 +1309,7 @@ mod tests {
             .handle_incoming_message_scoped(
                 newsletter_message_node("NL-CONTROL-1", Some(valid_newsletter_plaintext())),
                 generation,
-                &current,
+                current,
             )
             .await;
         assert_outbound_drained(&client).await;
