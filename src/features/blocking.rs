@@ -2744,6 +2744,49 @@ mod tests {
         socket
     }
 
+    /// Close the gate, stall the writer on one leading filler, then
+    /// admission-enqueue `filler_count` more jobs behind it, dropping
+    /// each response receiver. Returns the transport-entry count sampled
+    /// before the leading filler, so callers can witness later advances
+    /// against it. Enqueue admission is the sender taking the job, not
+    /// the write completing, so sequential awaits suffice.
+    async fn stall_writer_and_fill_queue(
+        socket: &Arc<crate::socket::NoiseSocket>,
+        gated: &GatedTransport,
+        filler_count: usize,
+    ) -> usize {
+        gated.close();
+        let entered_before = gated.entered.load(Ordering::SeqCst);
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                socket.enqueue_send_observed(bytes::Bytes::new(), None),
+            )
+            .await
+            .expect("leading filler enqueue should be admitted in time")
+            .expect("leading filler enqueue should succeed"),
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while gated.entered.load(Ordering::SeqCst) <= entered_before {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sender should stall at the gate");
+        for _ in 0..filler_count {
+            drop(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    socket.enqueue_send_observed(bytes::Bytes::new(), None),
+                )
+                .await
+                .expect("filler enqueue should be admitted in time")
+                .expect("filler enqueue should succeed"),
+            );
+        }
+        entered_before
+    }
+
     async fn decode_frame_with_counter(
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
         index: usize,
@@ -2799,45 +2842,7 @@ mod tests {
 
         // Stall the writer at the transport gate, then fill its
         // eight-slot sender queue behind the stalled batch.
-        gated.close();
-        let entered_before = gated.entered.load(Ordering::SeqCst);
-        let first_filler = {
-            let socket = Arc::clone(&socket);
-            tokio::spawn(async move {
-                socket
-                    .enqueue_send_observed(bytes::Bytes::new(), None)
-                    .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while gated.entered.load(Ordering::SeqCst) <= entered_before {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("sender should stall at the gate");
-        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut fillers = Vec::new();
-        for _ in 0..8 {
-            let socket = Arc::clone(&socket);
-            let accepted = Arc::clone(&accepted);
-            fillers.push(tokio::spawn(async move {
-                if socket
-                    .enqueue_send_observed(bytes::Bytes::new(), None)
-                    .await
-                    .is_ok()
-                {
-                    accepted.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while accepted.load(Ordering::SeqCst) < 8 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("queue should fill behind the stalled batch");
+        stall_writer_and_fill_queue(&socket, &gated, 8).await;
 
         // The update now waits for queue capacity. It has not been
         // accepted by the sender, so cancelling it must not invalidate.
@@ -2867,10 +2872,6 @@ mod tests {
         // Release the writer, drain the fillers, and the parked read
         // still matches its captured pair.
         gated.open();
-        drop(first_filler.await.unwrap().expect("first filler enqueue"));
-        for filler in fillers {
-            filler.await.unwrap();
-        }
         answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
         assert_eq!(parked.await.unwrap().unwrap()[0].jid.to_non_ad(), pn);
 
@@ -2923,42 +2924,79 @@ mod tests {
         assert_eq!(sent_dhash(&request).as_deref(), Some("2:hash1"));
 
         // Close the gate only after the parked read reached the
-        // transport, then baseline the entered count so the witness
-        // below is an advance over it, not an absolute count.
-        gated.close();
-        let entered_before = gated.entered.load(Ordering::SeqCst);
-        let update = {
-            let client = client.clone();
-            let lid = lid.clone();
-            tokio::spawn(async move { client.blocking().unblock(&lid).await })
-        };
+        // transport. One filler stalls the writer inside the transport
+        // send, and seven more jobs fill the sender queue behind it,
+        // leaving exactly one slot.
+        let socket = client.get_noise_socket().unwrap();
+        let entered_before = stall_writer_and_fill_queue(&socket, &gated, 7).await;
+
+        // The update takes the last free slot. Poll it by hand: once
+        // its waiter registers, one more poll drives the sender closure
+        // into the enqueue, which completes at once with a slot free.
+        // The writer is still blocked on the first filler, so the
+        // update is queued, not dequeued, and the transport entry count
+        // does not advance.
+        let waiter_count = client.response_waiters_guard().len();
+        let blocking = client.blocking();
+        let mut update = Box::pin(blocking.unblock(&lid));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while gated.entered.load(Ordering::SeqCst) <= entered_before {
-                tokio::task::yield_now().await;
+            loop {
+                match futures::poll!(update.as_mut()) {
+                    std::task::Poll::Ready(result) => {
+                        panic!("update finished before queueing: {result:?}")
+                    }
+                    std::task::Poll::Pending => {
+                        if client.response_waiters_guard().len() > waiter_count {
+                            break;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                }
             }
         })
         .await
-        .expect("accepted update should stall at the gate");
-        update.abort();
-        assert!(update.await.is_err(), "the accepted update was cancelled");
+        .expect("update should register its waiter");
+        assert!(
+            matches!(futures::poll!(update.as_mut()), std::task::Poll::Pending),
+            "the next poll drives the enqueue to completion"
+        );
+        assert_eq!(
+            gated.entered.load(Ordering::SeqCst),
+            entered_before + 1,
+            "the update is queued behind the stalled filler, not dequeued"
+        );
+        drop(update);
 
-        // Acceptance was real, so the parked read is stale and the next
-        // read goes out unconditional on the same socket.
+        // Acceptance was already real at enqueue, so the parked read
+        // is stale on the same socket and scope.
         answer_iq(&client, &parked_id, &bare_result(&parked_id)).await;
         await_stale(parked).await;
-        gated.open();
 
+        // Release the writer. The cancelled update was genuinely
+        // enqueued before the abort, so its frame reaches the wire
+        // after the filler frames, ahead of the follow-up read.
+        gated.open();
         let task = {
             let client = client.clone();
             tokio::spawn(async move { client.blocking().get_blocklist().await })
         };
-        let request = answer_next(&client, &transport, 3, |id| {
+        let update_frame = decode_sent_iq(&transport, 10).await;
+        let action = update_frame
+            .get()
+            .get_optional_child("item")
+            .and_then(|item| {
+                item.attrs()
+                    .optional_string("action")
+                    .map(|v| v.into_owned())
+            });
+        assert_eq!(action.as_deref(), Some("unblock"));
+        let request = answer_next(&client, &transport, 11, |id| {
             list_response(id, "2:hash2", std::slice::from_ref(&pn))
         })
         .await;
         assert_eq!(sent_dhash(&request), None);
         assert!(task.await.unwrap().is_ok());
-        assert_eq!(transport.sent().len(), 4);
+        assert_eq!(transport.sent().len(), 12);
     }
 
     #[tokio::test]
@@ -3098,47 +3136,9 @@ mod tests {
         let (client, transport) = authed_iq_client().await;
         let gated = Arc::new(GatedTransport::new(transport.clone()));
         let socket = install_gated_socket(&client, Arc::clone(&gated));
-        gated.close();
-
         // Stall the writer inside the transport gate, then fill the
         // eight-slot sender queue behind that batch.
-        let first_filler = {
-            let socket = Arc::clone(&socket);
-            tokio::spawn(async move {
-                socket
-                    .enqueue_send_observed(bytes::Bytes::new(), None)
-                    .await
-            })
-        };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while gated.entered.load(Ordering::SeqCst) < 1 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("sender should stall at the gate");
-        let accepted_fillers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let mut fillers = Vec::new();
-        for _ in 0..8 {
-            let socket = Arc::clone(&socket);
-            let accepted_fillers = Arc::clone(&accepted_fillers);
-            fillers.push(tokio::spawn(async move {
-                if socket
-                    .enqueue_send_observed(bytes::Bytes::new(), None)
-                    .await
-                    .is_ok()
-                {
-                    accepted_fillers.fetch_add(1, Ordering::SeqCst);
-                }
-            }));
-        }
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while accepted_fillers.load(Ordering::SeqCst) < 8 {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("queue should fill behind the stalled batch");
+        stall_writer_and_fill_queue(&socket, &gated, 8).await;
 
         // The encoded execute now waits for capacity. Poll it directly:
         // it borrows the captured scope, so it cannot move to a spawned
@@ -3148,25 +3148,22 @@ mod tests {
         let waiter_count = client.response_waiters_guard().len();
         let mut execute =
             Box::pin(client.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
-        use std::future::Future as _;
-        let waker = futures::task::noop_waker();
-        let mut cx = std::task::Context::from_waker(&waker);
-        for _ in 0..10_000 {
-            assert!(
-                matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
-                "the blocked execute must stay pending at capacity"
-            );
-            if client.response_waiters_guard().len() > waiter_count {
-                break;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                assert!(
+                    matches!(futures::poll!(execute.as_mut()), std::task::Poll::Pending),
+                    "the blocked execute must stay pending at capacity"
+                );
+                if client.response_waiters_guard().len() > waiter_count {
+                    break;
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
-        }
+        })
+        .await
+        .expect("encoded execute should register its waiter");
         assert!(
-            client.response_waiters_guard().len() > waiter_count,
-            "encoded execute should register its waiter"
-        );
-        assert!(
-            matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            matches!(futures::poll!(execute.as_mut()), std::task::Poll::Pending),
             "one more poll drives it into the capacity wait"
         );
         assert!(
@@ -3179,33 +3176,28 @@ mod tests {
             "cancellation before acceptance leaves the flag false"
         );
 
-        // Drain the negative phase completely before the positive
-        // control, which runs on an independent gated client.
         gated.open();
-        drop(first_filler.await.unwrap().expect("first filler enqueue"));
-        for filler in fillers {
-            filler.await.unwrap();
-        }
 
-        // Positive control: observe acceptance while the transport
-        // write is still blocked at the gate, before any completion.
+        // Positive control: a filler stalls the writer at the gate, the
+        // encoded execute takes a queue slot behind it, and acceptance
+        // is observed while the write is still blocked there.
         let (client2, transport2) = authed_iq_client().await;
         let gated2 = Arc::new(GatedTransport::new(transport2.clone()));
-        install_gated_socket(&client2, Arc::clone(&gated2));
-        gated2.close();
+        let socket2 = install_gated_socket(&client2, Arc::clone(&gated2));
+        stall_writer_and_fill_queue(&socket2, &gated2, 0).await;
+
         let scope = client2.capture_connection_scope().expect("scope capture");
         let accepted = std::sync::atomic::AtomicBool::new(false);
         let mut execute =
             Box::pin(client2.execute_in_scope_accepted(DirectProbeSpec, &scope, Some(&accepted)));
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
-                match execute.as_mut().poll(&mut cx) {
+                match futures::poll!(execute.as_mut()) {
                     std::task::Poll::Ready(result) => {
-                        result.expect("encoded execute should not finish before release");
-                        break;
+                        panic!("encoded execute finished before release: {result:?}")
                     }
                     std::task::Poll::Pending => {
-                        if gated2.entered.load(Ordering::SeqCst) >= 1 {
+                        if accepted.load(Ordering::SeqCst) {
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -3214,14 +3206,19 @@ mod tests {
             }
         })
         .await
-        .expect("bounded wait for the gated transport entry");
+        .expect("acceptance should be observed while queued behind the filler");
         assert!(
-            matches!(execute.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            matches!(futures::poll!(execute.as_mut()), std::task::Poll::Pending),
             "the write is still blocked at the gate"
         );
         assert!(
             accepted.load(Ordering::SeqCst),
-            "acceptance is set while the write is still blocked"
+            "acceptance is set while the job is still queued"
+        );
+        assert_eq!(
+            gated2.entered.load(Ordering::SeqCst),
+            1,
+            "only the filler entered the transport, the target is not dequeued"
         );
         assert!(
             transport2.sent().is_empty(),
@@ -3229,7 +3226,7 @@ mod tests {
         );
 
         gated2.open();
-        let request = decode_sent_iq(&transport2, 0).await;
+        let request = decode_sent_iq(&transport2, 1).await;
         let id = request
             .get()
             .attrs()
@@ -3237,19 +3234,10 @@ mod tests {
             .unwrap()
             .into_owned();
         answer_iq(&client2, &id, &bare_result(&id)).await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                match execute.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(result) => {
-                        result.expect("encoded execute should succeed");
-                        break;
-                    }
-                    std::task::Poll::Pending => tokio::task::yield_now().await,
-                }
-            }
-        })
-        .await
-        .expect("encoded execute should finish after release");
+        tokio::time::timeout(std::time::Duration::from_secs(5), execute)
+            .await
+            .expect("encoded execute should finish after release")
+            .expect("encoded execute should succeed");
         assert!(accepted.load(Ordering::SeqCst));
     }
 
