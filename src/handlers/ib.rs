@@ -42,14 +42,16 @@ impl StanzaHandler for IbHandler {
     tracing::instrument(name = "wa.recv.ib", level = "debug", skip_all)
 )]
 async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) {
-    // Captured at handler entry, before any consumer callback runs. The
-    // preview claim below binds to this generation, which is the one the
-    // read loop tracker noted pacing for. A callback that retires or
-    // replaces the connection therefore cannot turn this preview into a
-    // claim on the new connection.
-    let generation = client
-        .connection_generation
-        .load(std::sync::atomic::Ordering::Acquire);
+    // Opened on entry, before any await in this handler (offline completion
+    // and client expiration both await), so dirty work raised by this
+    // bulletin stays attributed to the connection that sent it even if a
+    // reconnect lands while a later child is handled. Both barrier classes
+    // share it. Spawned rather than awaited: the clean IQs are answered by
+    // the read loop this handler runs on, so awaiting one inline would
+    // deadlock waiting for a response nobody can deliver.
+    let scope = client.sync_scope(None);
+    let mut waiting_bits: Vec<DirtyBit> = Vec::new();
+    let mut immediate_bits: Vec<DirtyBit> = Vec::new();
     for child in node.children().unwrap_or_default() {
         match InfoBulletinType::try_from(child.tag.as_ref()).unwrap_or(InfoBulletinType::Unknown) {
             InfoBulletinType::Dirty => {
@@ -71,12 +73,6 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                     }
                 };
 
-                let needs_offline_wait = matches!(
-                    bit.dirty_type,
-                    DirtyType::Groups | DirtyType::NewsletterMetadata
-                );
-                let needs_resync = bit.dirty_type == DirtyType::SyncdAppState;
-
                 if client.core.event_bus.has_handler_for(EventKind::DirtyState) {
                     client.core.event_bus.dispatch(Event::DirtyState(
                         DirtyState::builder()
@@ -90,100 +86,14 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                     "Received dirty state notification for type: '{dirty_type_str}'. Sending clean IQ."
                 );
 
-                let client_clone = client.clone();
-                // Opened before the wait below, so everything this task does is
-                // attributed to the connection that asked for the re-sync rather
-                // than to whichever one is live when it finishes.
-                let scope = client.sync_scope(None);
-
-                // Groups/newsletter_metadata: wait for offline sync per WAWebHandleDirtyBits.
-                client
-                    .runtime
-                    .spawn(Box::pin(async move {
-                        if needs_offline_wait {
-                            client_clone.wait_for_offline_delivery_end().await;
-                        }
-                        if client_clone.is_shutting_down() {
-                            return;
-                        }
-                        // The wait above can outlast the connection that asked for
-                        // this, and the report is keyed to the scope opened
-                        // before it — so a task that ran on the replacement
-                        // socket would do the work only to have it thrown away,
-                        // taking the retry with it. Stop before doing any.
-                        if let Err(lost) = client_clone.admits(scope) {
-                            debug!(target: "Client/AppState", "Dirty-bit task cancelled after the offline wait: {lost:?}");
-                            return;
-                        }
-                        if let Err(e) = client_clone.clean_dirty_bits(bit).await
-                            && !client_clone.is_shutting_down()
-                        {
-                            warn!("Failed to send clean dirty bits IQ: {e:?}");
-                        }
-
-                        // Rebound, not dropped. The server has already accepted
-                        // the dirty bit as clean, so it will not raise it again,
-                        // and an ordinary reconnect with a known push name runs
-                        // no app-state bootstrap — returning here would leave
-                        // these collections stale until something unrelated
-                        // asked. The work carries over to the live connection;
-                        // only the retired generation's outcome would not.
-                        let mut scope = scope;
-                        if scope.rebind(
-                            client_clone
-                                .connection_generation
-                                .load(std::sync::atomic::Ordering::SeqCst),
-                        ) {
-                            debug!(
-                                target: "Client/AppState",
-                                "Dirty-bit resync rebinding after the clean IQ"
-                            );
-                        }
-
-                        if needs_resync && !client_clone.is_shutting_down() {
-                            info!("syncd_app_state dirty -- re-syncing all app state collections");
-                            let requested = vec![
-                                WAPatchName::CriticalBlock,
-                                WAPatchName::CriticalUnblockLow,
-                                WAPatchName::RegularLow,
-                                WAPatchName::RegularHigh,
-                                WAPatchName::Regular,
-                            ];
-                            let result = client_clone
-                                .sync_collections_batched(requested.clone(), scope)
-                                .await;
-                            // Rebound again after the batch. The scope was
-                            // pinned before it, so a reconnect during the sync
-                            // would have `report_background_sync` discard the
-                            // outcome — and with it the retry — for collections
-                            // whose dirty bit the server already considers
-                            // clean. Reporting against the live connection keeps
-                            // the retry, and the outcome describes the
-                            // collections either way.
-                            let mut scope = scope;
-                            scope.rebind(
-                                client_clone
-                                    .connection_generation
-                                    .load(std::sync::atomic::Ordering::SeqCst),
-                            );
-                            // Reported unless the client is going away for
-                            // good. A planned reconnect used to drop this, which
-                            // took the retry with it — and the server already
-                            // considers the dirty bit clean, so nothing would
-                            // ask again. The scheduler rebinds once the
-                            // replacement is live.
-                            if !client_clone.is_terminal() {
-                                client_clone.report_background_sync(
-                                    "app state re-sync after dirty notification",
-                                    scope,
-                                    crate::client::SyncSettles::JustTheCollections,
-                                    &requested,
-                                    result,
-                                );
-                            }
-                        }
-                    }))
-                    .detach();
+                if matches!(
+                    bit.dirty_type,
+                    DirtyType::Groups | DirtyType::NewsletterMetadata
+                ) {
+                    waiting_bits.push(bit);
+                } else {
+                    immediate_bits.push(bit);
+                }
             }
             InfoBulletinType::EdgeRouting => {
                 // Edge routing info is used for optimized reconnection to WhatsApp servers.
@@ -248,7 +158,7 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                 if total > 0 {
                     crate::client::offline_resume::spawn_first_batch(
                         Arc::clone(&client),
-                        generation,
+                        scope.generation(),
                         total as usize,
                     );
                 }
@@ -314,6 +224,134 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
             InfoBulletinType::Unknown => {
                 warn!("Unhandled ib child: <{}>", child.tag);
             }
+        }
+    }
+
+    if !immediate_bits.is_empty() {
+        spawn_dirty_batch_task(client.clone(), immediate_bits, false, scope);
+    }
+    if !waiting_bits.is_empty() {
+        spawn_dirty_batch_task(client, waiting_bits, true, scope);
+    }
+}
+
+/// Groups markers by the offline barrier and spawns one grouped clean per
+/// class. Waiting bits (groups, newsletter) clean after offline delivery
+/// end, as WA Web's handler waits there. Immediate bits must not wait: a
+/// syncd marker drives the app-state resync in the worker, and parking it
+/// behind the drain would delay unrelated app-state progress. WA Web
+/// clears in one IQ after concurrent handlers settle. Grouping here is by
+/// barrier compatibility instead: at most two clean IQs per bulletin.
+fn spawn_dirty_batch_task(
+    client: Arc<Client>,
+    bits: Vec<DirtyBit>,
+    wait_for_offline: bool,
+    scope: crate::client::SyncScope,
+) {
+    let runtime = client.runtime.clone();
+    runtime
+        .spawn(Box::pin(run_dirty_batch(
+            client,
+            bits,
+            wait_for_offline,
+            scope,
+        )))
+        .detach();
+}
+
+/// One barrier class to completion: optional offline wait, admission on
+/// `scope`, one grouped clean, then the syncd resync a marker in the class
+/// triggers. Split from the spawn so tests can await it with a retired
+/// scope and observe that nothing is sent.
+async fn run_dirty_batch(
+    client_clone: Arc<Client>,
+    bits: Vec<DirtyBit>,
+    wait_for_offline: bool,
+    scope: crate::client::SyncScope,
+) {
+    let needs_resync = bits
+        .iter()
+        .any(|bit| bit.dirty_type == DirtyType::SyncdAppState);
+
+    // Groups/newsletter_metadata: wait for offline sync per WAWebHandleDirtyBits.
+    if wait_for_offline {
+        client_clone.wait_for_offline_delivery_end().await;
+    }
+    if client_clone.is_shutting_down() {
+        return;
+    }
+    // The wait above can outlast the connection that asked for this,
+    // and the report is keyed to the scope opened before it — so a
+    // task that ran on the replacement socket would do the work only
+    // to have it thrown away, taking the retry with it. Stop before
+    // doing any.
+    if let Err(lost) = client_clone.admits(scope) {
+        debug!(target: "Client/AppState", "Dirty-bit task cancelled after the offline wait: {lost:?}");
+        return;
+    }
+
+    if let Err(e) = client_clone.clean_dirty_bits_batch(bits).await
+        && !client_clone.is_shutting_down()
+    {
+        warn!("Failed to send clean dirty bits IQ: {e:?}");
+    }
+
+    // Rebound, not dropped. The server has already accepted the dirty
+    // bit as clean, so it will not raise it again, and an ordinary
+    // reconnect with a known push name runs no app-state bootstrap —
+    // returning here would leave these collections stale until
+    // something unrelated asked. The work carries over to the live
+    // connection; only the retired generation's outcome would not.
+    let mut scope = scope;
+    if scope.rebind(
+        client_clone
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst),
+    ) {
+        debug!(
+            target: "Client/AppState",
+            "Dirty-bit resync rebinding after the clean IQ"
+        );
+    }
+
+    if needs_resync && !client_clone.is_shutting_down() {
+        info!("syncd_app_state dirty -- re-syncing all app state collections");
+        let requested = vec![
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            WAPatchName::RegularLow,
+            WAPatchName::RegularHigh,
+            WAPatchName::Regular,
+        ];
+        let result = client_clone
+            .sync_collections_batched(requested.clone(), scope)
+            .await;
+        // Rebound again after the batch. The scope was pinned before
+        // it, so a reconnect during the sync would have
+        // `report_background_sync` discard the outcome — and with it
+        // the retry — for collections whose dirty bit the server
+        // already considers clean. Reporting against the live
+        // connection keeps the retry, and the outcome describes the
+        // collections either way.
+        let mut scope = scope;
+        scope.rebind(
+            client_clone
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        // Reported unless the client is going away for good. A planned
+        // reconnect used to drop this, which took the retry with it —
+        // and the server already considers the dirty bit clean, so
+        // nothing would ask again. The scheduler rebinds once the
+        // replacement is live.
+        if !client_clone.is_terminal() {
+            client_clone.report_background_sync(
+                "app state re-sync after dirty notification",
+                scope,
+                crate::client::SyncSettles::JustTheCollections,
+                &requested,
+                result,
+            );
         }
     }
 }
@@ -681,6 +719,276 @@ mod tests {
                 .any(|e| matches!(&**e, Event::ClientExpirationChanged(_))),
             "an unusable t announces nothing"
         );
+    }
+
+    fn dirty_ib(markers: &[(&str, &str)]) -> wacore_binary::Node {
+        NodeBuilder::new("ib")
+            .children(
+                markers
+                    .iter()
+                    .map(|(ty, ts)| {
+                        NodeBuilder::new("dirty")
+                            .attr("type", *ty)
+                            .attr("timestamp", *ts)
+                            .build()
+                    })
+                    .collect::<Vec<_>>(),
+            )
+            .build()
+    }
+
+    fn sent_iq_id(node: &wacore_binary::OwnedNodeRef) -> String {
+        node.get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned()
+    }
+
+    /// Decodes the dirty clean IQ at `index`, answers it with a result, and
+    /// returns its `(type, timestamp)` children in wire order.
+    async fn answer_clean_iq(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> Vec<(String, Option<String>)> {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let node = frame.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        let mut attrs = node.attrs();
+        assert_eq!(
+            attrs.optional_string("xmlns").as_deref(),
+            Some("urn:xmpp:whatsapp:dirty")
+        );
+        assert_eq!(attrs.optional_string("type").as_deref(), Some("set"));
+        let id = sent_iq_id(&frame);
+        let children = node.children().expect("clean IQ children");
+        let mut cleaned = Vec::with_capacity(children.len());
+        for clean in children.iter() {
+            assert_eq!(clean.tag.as_ref(), "clean");
+            let mut clean_attrs = clean.attrs();
+            cleaned.push((
+                clean_attrs
+                    .optional_string("type")
+                    .expect("clean type")
+                    .into_owned(),
+                clean_attrs
+                    .optional_string("timestamp")
+                    .map(|s| s.into_owned()),
+            ));
+        }
+        let result = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(client, &id, &result).await;
+        cleaned
+    }
+
+    /// One bulletin with markers from both barrier classes costs one grouped
+    /// clean per class, not one per marker. The immediate class cleans and
+    /// starts its app-state resync without waiting for offline delivery end,
+    /// so a delayed groups or newsletter bit cannot park unrelated app-state
+    /// progress behind the drain. The waiting class cleans grouped only
+    /// after offline end. Each marker still dispatches its own event.
+    #[tokio::test]
+    async fn mixed_bulletin_cleans_by_barrier_class_without_delaying_app_state() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_drain_mode_for_tests();
+        let collector = Arc::new(TestEventCollector::default());
+        let _subscription = client.subscribe_handler(collector.clone());
+
+        let node = dirty_ib(&[
+            ("groups", "1725000201"),
+            ("syncd_app_state", "1725000202"),
+            ("account_sync", "1725000203"),
+            ("newsletter_metadata", "1725000204"),
+        ]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        let events: Vec<(String, Option<u64>)> = collector
+            .events()
+            .iter()
+            .filter_map(|event| match event.as_ref() {
+                Event::DirtyState(state) => {
+                    Some((state.dirty_type.as_str().to_string(), state.timestamp))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            events,
+            vec![
+                ("groups".to_string(), Some(1725000201)),
+                ("syncd_app_state".to_string(), Some(1725000202)),
+                ("account_sync".to_string(), Some(1725000203)),
+                ("newsletter_metadata".to_string(), Some(1725000204)),
+            ],
+            "one DirtyState event per marker, in bulletin order"
+        );
+
+        // Frame 0 is the immediate class clean, sent without any offline wait.
+        crate::test_utils::poll_until("immediate clean frame", || transport.sent_count() >= 1)
+            .await;
+        let cleaned = answer_clean_iq(&client, &transport, 0).await;
+        assert_eq!(
+            cleaned,
+            vec![
+                (
+                    "syncd_app_state".to_string(),
+                    Some("1725000202".to_string())
+                ),
+                ("account_sync".to_string(), Some("1725000203".to_string())),
+            ]
+        );
+
+        // The syncd resync starts next, still before offline delivery end.
+        crate::test_utils::poll_until("app-state resync frame", || transport.sent_count() >= 2)
+            .await;
+        let resync_frame = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        assert_eq!(
+            resync_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("w:sync:app:state"),
+            "the frame after the immediate clean is the app-state batch sync"
+        );
+
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("waiting clean frame", || transport.sent_count() >= 3).await;
+        let cleaned = answer_clean_iq(&client, &transport, 2).await;
+        assert_eq!(
+            cleaned,
+            vec![
+                ("groups".to_string(), Some("1725000201".to_string())),
+                (
+                    "newsletter_metadata".to_string(),
+                    Some("1725000204".to_string())
+                ),
+            ],
+            "the waiting class cleans as one grouped IQ after offline end"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            3,
+            "two cleans and one resync frame in total"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A failed grouped clean does not strand the syncd resync: the batch
+    /// still runs and reports through the background scheduler, as the
+    /// per-bit path did after a failed single-bit clean.
+    #[tokio::test]
+    async fn failed_grouped_clean_still_resyncs_syncd_app_state() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+
+        let node = dirty_ib(&[
+            ("syncd_app_state", "1725000211"),
+            ("account_sync", "1725000212"),
+        ]);
+        handle_ib_impl(client.clone(), &node.as_node_ref()).await;
+
+        crate::test_utils::poll_until("clean frame", || transport.sent_count() >= 1).await;
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let error_response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", sent_iq_id(&frame))
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic failure")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&frame), &error_response).await;
+
+        crate::test_utils::poll_until("resync frame after failed clean", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let resync_frame = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        {
+            let sent = resync_frame.get();
+            let mut attrs = sent.attrs();
+            assert_eq!(
+                attrs.optional_string("xmlns").as_deref(),
+                Some("w:sync:app:state"),
+                "the frame after the failed clean is the app-state batch sync"
+            );
+            assert_eq!(attrs.optional_string("type").as_deref(), Some("set"));
+            let sync = sent.get_optional_child("sync").expect("sync payload");
+            let mut names: Vec<String> = sync
+                .get_children_by_tag("collection")
+                .map(|collection| {
+                    collection
+                        .attrs()
+                        .optional_string("name")
+                        .expect("collection name")
+                        .into_owned()
+                })
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                vec![
+                    "critical_block".to_string(),
+                    "critical_unblock_low".to_string(),
+                    "regular".to_string(),
+                    "regular_high".to_string(),
+                    "regular_low".to_string(),
+                ],
+                "the resync asks for every app-state collection"
+            );
+        }
+        let batch_response = crate::client::batch_result(
+            &sent_iq_id(&resync_frame),
+            &[
+                ("critical_block", None),
+                ("critical_unblock_low", None),
+                ("regular", None),
+                ("regular_high", None),
+                ("regular_low", None),
+            ],
+        );
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&resync_frame), &batch_response).await;
+        client.signal_shutdown_sync();
+    }
+
+    /// A worker carrying a retired scope sends nothing in either class. The
+    /// worker future is awaited directly, so its completion is the signal:
+    /// no polling for frames that must not appear.
+    #[tokio::test]
+    async fn dirty_batch_with_retired_scope_sends_nothing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_drain_mode_for_tests();
+
+        let scope = client.sync_scope(None);
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::SeqCst);
+        client.complete_offline_sync(0).await;
+
+        run_dirty_batch(
+            client.clone(),
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000221)],
+            true,
+            scope,
+        )
+        .await;
+        run_dirty_batch(
+            client.clone(),
+            vec![DirtyBit::with_timestamp(DirtyType::AccountSync, 1725000222)],
+            false,
+            scope,
+        )
+        .await;
+
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a retired scope sends no clean in either class"
+        );
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]

@@ -344,9 +344,10 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.clear_readiness());
     }
 
-    pub(super) fn mark_session_ready(&self) -> bool {
-        self.session_state
-            .transition(Ordering::SeqCst, |state| state.mark_ready())
+    pub(super) fn mark_session_ready(&self, expected_generation: u64) -> bool {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            state.snapshot().generation().get() == expected_generation && state.mark_ready()
+        })
     }
 
     pub(crate) fn claim_session_authentication(
