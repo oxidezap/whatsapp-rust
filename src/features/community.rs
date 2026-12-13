@@ -12,7 +12,6 @@ use crate::features::groups::ParticipantChangeResponse;
 use crate::features::groups::PreviousDescription;
 use crate::features::mex::{MexError, mex_request};
 use crate::request::IqError;
-use log::warn;
 use thiserror::Error;
 use wacore::iq::groups::{
     CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
@@ -468,28 +467,22 @@ impl<'a> Community<'a> {
             CommunityError::InvalidRequest("MEX response missing data field".into())
         })?;
 
-        let group_query = &data["xwa2_group_query_by_id"];
-        let mut subgroups = Vec::new();
+        let group_query = mex_subgroup_group_query(&data)?;
+        let default_sub = group_query
+            .get("default_sub_group")
+            .filter(|value| !value.is_null())
+            .ok_or_else(|| {
+                CommunityError::InvalidRequest("MEX response missing default_sub_group".into())
+            })?;
+        let mut subgroups = vec![parse_subgroup_node(default_sub, true).ok_or_else(|| {
+            CommunityError::InvalidRequest("MEX response malformed default_sub_group".into())
+        })?];
 
-        // Parse default subgroup
-        if let Some(default_sub) = group_query.get("default_sub_group")
-            && !default_sub.is_null()
-            && let Some(sg) = parse_subgroup_node(default_sub, true)
-        {
-            subgroups.push(sg);
-        }
-
-        // Parse regular subgroups
-        if let Some(sub_groups) = group_query.get("sub_groups")
-            && let Some(edges) = sub_groups.get("edges").and_then(|e| e.as_array())
-        {
-            for edge in edges {
-                if let Some(node) = edge.get("node")
-                    && let Some(sg) = parse_subgroup_node(node, false)
-                {
-                    subgroups.push(sg);
-                }
-            }
+        for edge in mex_subgroup_edges(group_query)? {
+            let node = mex_subgroup_edge_node(edge)?;
+            subgroups.push(parse_subgroup_node(node, false).ok_or_else(|| {
+                CommunityError::InvalidRequest("MEX response malformed subgroup node".into())
+            })?);
         }
 
         Ok(subgroups)
@@ -558,31 +551,41 @@ impl<'a> Community<'a> {
             CommunityError::InvalidRequest("MEX response missing data field".into())
         })?;
 
-        let group_query = &data["xwa2_group_query_by_id"];
-        let edges_ref = group_query
-            .get("sub_groups")
-            .and_then(|s| s.get("edges"))
-            .and_then(|e| e.as_array());
-        let mut counts = Vec::with_capacity(edges_ref.map_or(0, |e| e.len()));
+        let group_query = mex_subgroup_group_query(&data)?;
+        let edges = mex_subgroup_edges(group_query)?;
+        let mut counts = Vec::with_capacity(edges.len());
 
-        if let Some(edges) = edges_ref {
-            for edge in edges {
-                if let Some(node) = edge.get("node") {
-                    let id_str = node["id"].as_str().unwrap_or_default();
-                    let count = node
-                        .get("total_participants_count")
-                        .or_else(|| node.get("participants_count"))
-                        .and_then(|c| c.as_u64())
-                        .unwrap_or(0) as u32;
-                    match id_str.parse::<Jid>() {
-                        Ok(jid) => counts.push((jid, count)),
-                        Err(_) => warn!(
-                            "community: skipping subgroup with unparseable id: {:?}",
-                            id_str
-                        ),
-                    }
+        for edge in edges {
+            let node = mex_subgroup_edge_node(edge)?;
+            let id_str = node.get("id").and_then(|id| id.as_str()).ok_or_else(|| {
+                CommunityError::InvalidRequest("MEX response malformed subgroup node".into())
+            })?;
+            let jid: Jid = id_str.parse().map_err(|_| {
+                CommunityError::InvalidRequest("MEX response malformed subgroup node".into())
+            })?;
+            // Web passes the count through as-is. Absent and null keep the
+            // existing zero default. A present value must fit this SDK's
+            // u32 count, so validate it as an SDK type boundary.
+            let count = match node
+                .get("total_participants_count")
+                .or_else(|| node.get("participants_count"))
+            {
+                None => 0,
+                Some(value) if value.is_null() => 0,
+                Some(value) => {
+                    let raw = json_u64(value).ok_or_else(|| {
+                        CommunityError::InvalidRequest(
+                            "MEX response malformed subgroup participant count".into(),
+                        )
+                    })?;
+                    u32::try_from(raw).map_err(|_| {
+                        CommunityError::InvalidRequest(
+                            "MEX response subgroup participant count out of range".into(),
+                        )
+                    })?
                 }
-            }
+            };
+            counts.push((jid, count));
         }
 
         Ok(counts)
@@ -670,6 +673,35 @@ fn json_bool(value: &serde_json::Value) -> Option<bool> {
     })
 }
 
+fn mex_subgroup_group_query(
+    data: &serde_json::Value,
+) -> Result<&serde_json::Value, CommunityError> {
+    data.get("xwa2_group_query_by_id")
+        .filter(|value| value.is_object())
+        .ok_or_else(|| {
+            CommunityError::InvalidRequest("MEX response missing xwa2_group_query_by_id".into())
+        })
+}
+
+fn mex_subgroup_edges(
+    group_query: &serde_json::Value,
+) -> Result<&[serde_json::Value], CommunityError> {
+    group_query
+        .get("sub_groups")
+        .and_then(|sub_groups| sub_groups.get("edges"))
+        .and_then(|edges| edges.as_array())
+        .map(|edges| edges.as_slice())
+        .ok_or_else(|| {
+            CommunityError::InvalidRequest("MEX response missing sub_groups.edges".into())
+        })
+}
+
+fn mex_subgroup_edge_node(edge: &serde_json::Value) -> Result<&serde_json::Value, CommunityError> {
+    edge.get("node")
+        .filter(|node| !node.is_null())
+        .ok_or_else(|| CommunityError::InvalidRequest("MEX response missing subgroup node".into()))
+}
+
 fn parse_subgroup_node(node: &serde_json::Value, is_default: bool) -> Option<CommunitySubgroup> {
     let id_str = node.get("id")?.as_str()?;
     let jid: Jid = id_str.parse().ok()?;
@@ -736,6 +768,7 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     #[tokio::test]
     async fn community_create_sends_only_parent_settings() {
@@ -1268,5 +1301,236 @@ mod tests {
 
         let subgroup = parse_subgroup_node(&node, false).expect("valid subgroup");
         assert!(subgroup.is_hidden_group);
+    }
+
+    async fn answer_mex(
+        client: &std::sync::Arc<Client>,
+        transport: &std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+        sent_index: usize,
+        data: Value,
+    ) {
+        use wacore_binary::builder::NodeBuilder;
+        let sent = crate::test_utils::decode_sent_iq(transport, sent_index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let payload = json!({ "data": data }).to_string();
+        crate::test_utils::answer_iq(
+            client,
+            &id,
+            &NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("result")
+                    .bytes(payload.into_bytes())
+                    .build()])
+                .build(),
+        )
+        .await;
+    }
+
+    async fn fetch_subgroups(
+        client: &std::sync::Arc<Client>,
+        transport: &std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+        sent_index: usize,
+        data: Value,
+    ) -> Result<Vec<CommunitySubgroup>, CommunityError> {
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move { client.community().get_subgroups(&community_jid()).await })
+        };
+        answer_mex(client, transport, sent_index, data).await;
+        task.await.unwrap()
+    }
+
+    async fn fetch_counts(
+        client: &std::sync::Arc<Client>,
+        transport: &std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+        sent_index: usize,
+        data: Value,
+    ) -> Result<Vec<(Jid, u32)>, CommunityError> {
+        let task = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .community()
+                    .get_subgroup_participant_counts(&community_jid())
+                    .await
+            })
+        };
+        answer_mex(client, transport, sent_index, data).await;
+        task.await.unwrap()
+    }
+
+    fn subgroup_node_json(id: &str) -> Value {
+        json!({
+            "id": id,
+            "subject": { "value": "Fictitious subgroup", "creation_time": 1_700_000_000 },
+            "total_participants_count": 7
+        })
+    }
+
+    fn subgroups_data(default_sub: Value, edges: Value) -> Value {
+        json!({
+            "xwa2_group_query_by_id": {
+                "default_sub_group": default_sub,
+                "sub_groups": { "edges": edges }
+            }
+        })
+    }
+
+    fn counts_data(edges: Value) -> Value {
+        json!({
+            "xwa2_group_query_by_id": { "sub_groups": { "edges": edges } }
+        })
+    }
+
+    fn edge(node: Value) -> Value {
+        json!({ "node": node })
+    }
+
+    fn count_node(id: &str, count: Value) -> Value {
+        json!({ "id": id, "total_participants_count": count })
+    }
+
+    #[tokio::test]
+    async fn subgroups_validate_mex_response_shape() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let default_sub = subgroup_node_json("120363000000000002@g.us");
+        let regular = subgroup_node_json("120363000000000003@g.us");
+        let rejected = [
+            json!({}),
+            json!({ "xwa2_group_query_by_id": null }),
+            json!({ "xwa2_group_query_by_id": {} }),
+            json!({
+                "xwa2_group_query_by_id": { "default_sub_group": default_sub.clone() }
+            }),
+            subgroups_data(json!(null), json!([])),
+            subgroups_data(default_sub.clone(), json!(null)),
+            subgroups_data(default_sub.clone(), json!({})),
+            subgroups_data(json!({ "id": "not-a-jid" }), json!([])),
+            subgroups_data(default_sub.clone(), json!([null])),
+            subgroups_data(default_sub.clone(), json!([edge(json!(null))])),
+            subgroups_data(
+                default_sub.clone(),
+                json!([edge(regular.clone()), edge(json!(null))]),
+            ),
+            subgroups_data(
+                default_sub.clone(),
+                json!([edge(json!({ "id": "not-a-jid" }))]),
+            ),
+        ];
+        let sent = rejected.len();
+        for (index, data) in rejected.into_iter().enumerate() {
+            let result = fetch_subgroups(&client, &transport, index, data).await;
+            assert!(
+                matches!(&result, Err(CommunityError::InvalidRequest(_))),
+                "expected InvalidRequest, got {result:?}"
+            );
+        }
+
+        let only_default = fetch_subgroups(
+            &client,
+            &transport,
+            sent,
+            subgroups_data(default_sub.clone(), json!([])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(only_default.len(), 1);
+        assert!(only_default[0].is_default_sub_group);
+        assert_eq!(
+            only_default[0].id,
+            "120363000000000002@g.us".parse::<Jid>().unwrap()
+        );
+        assert_eq!(only_default[0].subject, "Fictitious subgroup");
+        assert_eq!(only_default[0].participant_count, Some(7));
+
+        let parsed = fetch_subgroups(
+            &client,
+            &transport,
+            sent + 1,
+            subgroups_data(default_sub, json!([edge(regular)])),
+        )
+        .await
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert!(parsed[0].is_default_sub_group);
+        assert!(!parsed[1].is_default_sub_group);
+        assert_eq!(
+            parsed[1].id,
+            "120363000000000003@g.us".parse::<Jid>().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn participant_counts_validate_mex_response_shape() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let id = "120363000000000003@g.us";
+        let valid = count_node(id, json!(7));
+        let rejected = [
+            json!({}),
+            json!({ "xwa2_group_query_by_id": null }),
+            json!({ "xwa2_group_query_by_id": {} }),
+            json!({ "xwa2_group_query_by_id": { "sub_groups": null } }),
+            json!({ "xwa2_group_query_by_id": { "sub_groups": {} } }),
+            counts_data(json!(null)),
+            counts_data(json!({})),
+            counts_data(json!([null])),
+            counts_data(json!([edge(json!(null))])),
+            counts_data(json!([edge(valid.clone()), edge(json!(null))])),
+            counts_data(json!([edge(json!({
+                "id": "not-a-jid",
+                "total_participants_count": 1
+            }))])),
+            counts_data(json!([edge(json!({ "total_participants_count": 1 }))])),
+            counts_data(json!([edge(count_node(id, json!(4_294_967_296_i64)))])),
+            counts_data(json!([edge(count_node(id, json!(-1)))])),
+            counts_data(json!([edge(count_node(id, json!("not-a-count")))])),
+            counts_data(json!([edge(count_node(
+                id,
+                json!("99999999999999999999999")
+            ))])),
+        ];
+        let sent = rejected.len();
+        for (index, data) in rejected.into_iter().enumerate() {
+            let result = fetch_counts(&client, &transport, index, data).await;
+            assert!(
+                matches!(&result, Err(CommunityError::InvalidRequest(_))),
+                "expected InvalidRequest, got {result:?}"
+            );
+        }
+
+        let empty = fetch_counts(&client, &transport, sent, counts_data(json!([])))
+            .await
+            .unwrap();
+        assert_eq!(empty, Vec::<(Jid, u32)>::new());
+
+        let edges = json!([
+            edge(count_node("120363000000000003@g.us", json!(42))),
+            edge(count_node("120363000000000004@g.us", json!("9"))),
+            edge(json!({
+                "id": "120363000000000005@g.us",
+                "participants_count": 9
+            })),
+            edge(json!({ "id": "120363000000000006@g.us" })),
+            edge(count_node("120363000000000007@g.us", json!(null))),
+        ]);
+        let counts = fetch_counts(&client, &transport, sent + 1, counts_data(edges))
+            .await
+            .unwrap();
+        assert_eq!(
+            counts,
+            vec![
+                ("120363000000000003@g.us".parse::<Jid>().unwrap(), 42),
+                ("120363000000000004@g.us".parse::<Jid>().unwrap(), 9),
+                ("120363000000000005@g.us".parse::<Jid>().unwrap(), 9),
+                ("120363000000000006@g.us".parse::<Jid>().unwrap(), 0),
+                ("120363000000000007@g.us".parse::<Jid>().unwrap(), 0),
+            ]
+        );
     }
 }

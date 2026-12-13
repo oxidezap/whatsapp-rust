@@ -3588,6 +3588,16 @@ impl Client {
                     .into(),
             ));
         }
+        // Broadcast list JIDs have no sender in this client. Without this
+        // guard a list JID falls into the DM branch and spends
+        // device-resolution IQs on a destination nothing can encrypt for.
+        // status@broadcast is a different JID class and stays on its own
+        // paths below.
+        if to.is_broadcast_list() {
+            return Err(SendError::InvalidRequest(
+                "broadcast list JIDs are unsupported on the ordinary send path".into(),
+            ));
+        }
 
         // status@broadcast reactions fan out pairwise to the author's devices;
         // status posts keep going through send_status_message (owns recipients).
@@ -5734,6 +5744,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broadcast_list_jid_rejected_on_send_path_without_frames() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let broadcast: Jid = "1234567890@broadcast".parse().unwrap();
+        assert!(broadcast.is_broadcast_list());
+        assert!(!broadcast.is_status_broadcast());
+        for _ in 0..2 {
+            let err = client
+                .send_text(broadcast.clone(), "hi")
+                .await
+                .expect_err("broadcast list send must be rejected");
+            assert!(
+                matches!(err, SendError::InvalidRequest(_)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("broadcast list"),
+                "error should name the broadcast list destination, got: {err}"
+            );
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a rejected broadcast list send must not emit device-resolution IQs"
+        );
+    }
+
+    #[tokio::test]
     async fn status_send_waits_for_distribution_guard() {
         let client = crate::test_utils::create_test_client().await;
         let own_pn: Jid = "15551234001@s.whatsapp.net".parse().unwrap();
@@ -5785,10 +5822,24 @@ mod tests {
 
     /// A status client whose one recipient can receive an SKDM without a
     /// single IQ: LID mapping, device list and pairwise session all seeded.
-    async fn status_skdm_client() -> (Arc<Client>, Jid) {
+    async fn status_skdm_client() -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        status_skdm_client_with_recipient_devices(&[0]).await
+    }
+
+    async fn status_skdm_client_with_recipient_devices(
+        recipient_devices: &[u16],
+    ) -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let own_lid: Jid = "100000000000001@lid".parse().unwrap();
         let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
@@ -5814,13 +5865,19 @@ mod tests {
                 )
                 .await
                 .expect("seed lid-pn mapping");
+        }
+        let own_devices: &[u16] = &[0];
+        for (pn, devices) in [(&own_pn, own_devices), (&recipient_pn, recipient_devices)] {
             client
                 .device_registry_cache
                 .raw_insert_for_tests(
                     Arc::from(pn.user.as_str()),
                     Arc::new(DeviceListRecord {
                         user: pn.user.as_str().into(),
-                        devices: [DeviceInfo::new(0, None)].into(),
+                        devices: devices
+                            .iter()
+                            .map(|device| DeviceInfo::new(*device, None))
+                            .collect(),
                         timestamp: wacore::time::now_secs(),
                         phash: None,
                         raw_id: None,
@@ -5829,17 +5886,95 @@ mod tests {
                 .await;
         }
         crate::test_utils::seed_peer_session(&client, &recipient).await;
-        (client, recipient)
+        (client, recipient, transport)
     }
 
-    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+    async fn status_device_has_key(client: &Arc<Client>, user: &str, device: u16) -> Option<bool> {
         let rows = client
             .persistence_manager
             .get_sender_key_devices(&Jid::status_broadcast().to_string())
             .await
             .unwrap();
         crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
-            .device_has_key(&recipient.user, 0)
+            .device_has_key(user, device)
+    }
+
+    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+        status_device_has_key(client, &recipient.user, 0).await
+    }
+
+    /// Send a status whose only missing session is `companion`. The fixture
+    /// seeds everything else, so the next frame is the companion's prekey
+    /// fetch. Assert that exact request, answer it with a 503, and return
+    /// the send result.
+    async fn send_status_failing_companion_fetch(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        recipient: &Jid,
+        companion: &Jid,
+        text: &str,
+    ) -> SendResult {
+        let frame_index = transport.sent_count();
+        let send = client.send_status_message(
+            wa::Message::text(text),
+            std::slice::from_ref(recipient),
+            crate::features::status::StatusSendOptions::default(),
+        );
+        let answer = async {
+            let frame = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+            let node = frame.get();
+            assert_eq!(
+                node.tag.as_ref(),
+                "iq",
+                "frame {frame_index} is the prekey fetch, {} xmlns {:?}",
+                node.tag.as_ref(),
+                node.attrs().optional_string("xmlns")
+            );
+            assert_eq!(
+                node.attrs().optional_string("xmlns").as_deref(),
+                Some("encrypt")
+            );
+            let id = node
+                .attrs()
+                .optional_string("id")
+                .expect("the prekey fetch carries an id")
+                .into_owned();
+            assert_eq!(
+                node.children().unwrap_or_default().len(),
+                1,
+                "the iq carries only the key node, not an identity query"
+            );
+            let key = node
+                .get_optional_child("key")
+                .expect("the prekey fetch carries a key node");
+            let users = key.children().unwrap_or_default();
+            assert_eq!(users.len(), 1, "the fetch asks only for the companion");
+            assert_eq!(users[0].tag.as_ref(), "user");
+            assert_eq!(
+                users[0].attrs().optional_jid("jid"),
+                Some(companion.clone())
+            );
+            let response = NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", wacore_binary::NodeValue::Jid(companion.clone()))
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "503")
+                            .attr("text", "service-unavailable")
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(client, &id, &response).await;
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(send, answer)
+        })
+        .await
+        .expect("the status send and its prekey answer complete");
+        sent.expect("the status send reaches the wire")
     }
 
     fn deliver_status_ack(client: &Arc<Client>, message_id: &str, error: Option<&str>) -> bool {
@@ -5859,7 +5994,7 @@ mod tests {
     /// warms them. A second, warm status then retains no waiter at all.
     #[tokio::test]
     async fn status_skdm_recipients_are_marked_only_on_ack() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5902,12 +6037,68 @@ mod tests {
         );
     }
 
+    /// WA Web status marks only the devices that encrypted successfully
+    /// (`keyedDevices` in `WAWebEncryptAndSendStatusMsg`), unlike a group,
+    /// which marks the full distribution list. A companion whose prekey
+    /// fetch fails therefore stays cold after a clean ack that keyed its
+    /// primary, and the next status still distributes to it.
+    #[tokio::test]
+    async fn a_status_companion_that_got_no_skdm_stays_cold_after_a_clean_ack() {
+        let (client, recipient, transport) =
+            status_skdm_client_with_recipient_devices(&[0, 5]).await;
+        let companion = recipient.with_device(5);
+
+        let first = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status one",
+        )
+        .await;
+        assert!(deliver_status_ack(&client, first.message_id.as_str(), None));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a clean ack must mark the delivered primary warm"
+            );
+            tokio::task::yield_now().await;
+        }
+        // The ack settles under this lock. Acquiring it waits for that task
+        // to finish marking, so the companion check below is not a race.
+        {
+            let _settle_barrier = client
+                .group_distribution_lock(&Jid::status_broadcast())
+                .await;
+        }
+        assert_ne!(
+            status_device_has_key(&client, &recipient.user, 5).await,
+            Some(true),
+            "a companion that produced no enc node must not be marked warm by the ack"
+        );
+
+        let _second = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status two",
+        )
+        .await;
+        assert!(
+            client.response_waiters_guard().is_empty(),
+            "the second status distributed to no device, so it retains no SKDM waiter"
+        );
+    }
+
     /// A nacked status stanza delivered no SKDM, so its recipients stay cold
     /// and the next status redistributes to them instead of skipping them as
     /// warm forever.
     #[tokio::test]
     async fn a_nacked_status_leaves_recipients_cold_for_the_next_send() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5955,7 +6146,7 @@ mod tests {
     /// replacement key, or no later status would redistribute to them.
     #[tokio::test]
     async fn a_status_ack_after_rotation_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -6003,7 +6194,7 @@ mod tests {
     /// first send's ack waiter: one ack cannot settle both markings.
     #[tokio::test]
     async fn a_duplicate_pending_status_id_is_refused_before_the_write() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let options = || {
             crate::features::status::StatusSendOptions::default()
                 .with_message_id(crate::MessageId::try_from("DUP-STATUS-ID".to_string()).unwrap())
@@ -6031,7 +6222,7 @@ mod tests {
     /// the delayed ack of that same stanza must not overwrite the forget.
     #[tokio::test]
     async fn a_status_ack_after_retry_forget_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -7107,6 +7298,699 @@ mod tests {
         )
         .await;
         assert_eq!(resent.attrs().optional_string("edit").as_deref(), Some("7"));
+    }
+
+    #[derive(Clone, Copy)]
+    enum UnscheduleAck {
+        Accepted,
+        Rejected420,
+        Indeterminate,
+    }
+
+    async fn unschedule_once(
+        client: &Arc<Client>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+        ack: UnscheduleAck,
+    ) -> (crate::UnscheduledSendResult, String) {
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = client.scheduled();
+        let (outcome, stanza) = tokio::join!(scheduled.unschedule(target, reveal_key_id), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap().into_owned();
+            deliver_unschedule_ack(client, &id, ack);
+            stanza
+        });
+        (
+            outcome.unwrap(),
+            stanza.attrs().optional_string("id").unwrap().into_owned(),
+        )
+    }
+
+    async fn unschedule_cancel_frame_ids(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        for index in 0..transport.sent_count() {
+            let node = crate::test_utils::decode_sent_iq(transport, index).await;
+            if node.get().tag.as_ref() == "message"
+                && node.get().attrs().optional_string("edit").as_deref() == Some("7")
+            {
+                ids.push(
+                    node.get()
+                        .attrs()
+                        .optional_string("id")
+                        .unwrap()
+                        .into_owned(),
+                );
+            }
+        }
+        ids
+    }
+
+    async fn unschedule_cancel_frames(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> usize {
+        unschedule_cancel_frame_ids(transport).await.len()
+    }
+
+    fn unschedule_target(peer: &Jid) -> crate::MessageRef<'_> {
+        crate::MessageRef::new(
+            peer,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn deliver_unschedule_ack(client: &Arc<Client>, stanza_id: &str, ack: UnscheduleAck) {
+        let ack_node = match ack {
+            UnscheduleAck::Accepted => NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", stanza_id)
+                .build(),
+            UnscheduleAck::Rejected420 => NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", stanza_id)
+                .attr("error", "420")
+                .build(),
+            UnscheduleAck::Indeterminate => NodeBuilder::new("ack")
+                .attr("class", "iq")
+                .attr("id", stanza_id)
+                .build(),
+        };
+        assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack_node)));
+    }
+
+    async fn repeat_unschedule(
+        client: &Arc<Client>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> crate::UnscheduledSendResult {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.scheduled().unschedule(target, reveal_key_id),
+        )
+        .await
+        .expect("a repeat unschedule must not wait on a new stanza")
+        .unwrap()
+    }
+
+    /// Drive one unschedule call until its fresh device-resolution IQ
+    /// reaches the transport, then drop it pending. A cache replay would
+    /// settle with no new frame and fails the drive. The frame at the
+    /// index the transport held before this call must be that IQ, naming
+    /// `expected_user` as the device query subject. Any early settlement
+    /// fails.
+    async fn unschedule_attempts_fresh_send(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+        expected_user: &Jid,
+    ) {
+        let frames_before = transport.sent_count();
+        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let scheduled = client.scheduled();
+        let mut future: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(target, reveal_key_id));
+        enum FreshSend {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => FreshSend::Frame(node),
+                _result = future.as_mut() => FreshSend::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("fresh send under a different account never reached the transport"),
+            Ok(FreshSend::Settled) => {
+                panic!("unschedule settled before its device-resolution IQ")
+            }
+            Ok(FreshSend::Frame(Err(_))) => {
+                panic!("sent-node waiter closed before the device-resolution IQ")
+            }
+            Ok(FreshSend::Frame(Ok(node))) => node,
+        };
+        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let node = at_index.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("usync")
+        );
+        assert_eq!(node.attrs().optional_string("type").as_deref(), Some("get"));
+        assert_eq!(
+            node.attrs().optional_string("id"),
+            captured.attrs().optional_string("id")
+        );
+        let user = node
+            .get_optional_child("usync")
+            .and_then(|usync| usync.get_optional_child("list"))
+            .and_then(|list| list.get_optional_child("user"));
+        assert_eq!(
+            user.and_then(|user| user.attrs().optional_jid("jid"))
+                .as_ref(),
+            Some(expected_user)
+        );
+    }
+
+    /// Drive an unschedule call carrying an explicit different author
+    /// until its fresh group-info IQ reaches the transport, then drop it
+    /// pending. The send cannot complete in this harness because the IQ
+    /// answer never arrives. The positive barrier is the point: a replay
+    /// of the recorded result would settle with no new frame.
+    async fn unschedule_attempts_other_author_send(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) {
+        let frames_before = transport.sent_count();
+        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let scheduled = client.scheduled();
+        let mut future: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(target, reveal_key_id));
+        enum FreshSend {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => FreshSend::Frame(node),
+                _result = future.as_mut() => FreshSend::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("other-author send never reached the transport"),
+            Ok(FreshSend::Settled) => {
+                panic!("other-author unschedule settled before its group-info IQ")
+            }
+            Ok(FreshSend::Frame(Err(_))) => {
+                panic!("sent-node waiter closed before the group-info IQ")
+            }
+            Ok(FreshSend::Frame(Ok(node))) => node,
+        };
+        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let node = at_index.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        assert_eq!(
+            node.attrs().optional_string("id"),
+            captured.attrs().optional_string("id")
+        );
+        assert_eq!(node.attrs().optional_jid("to").as_ref(), Some(group));
+    }
+
+    type UnscheduleFuture<'a> = std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<crate::UnscheduledSendResult, crate::ScheduledError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    /// Drive one unschedule call until its cancel stanza reaches the
+    /// transport, then return that stanza id. The new cancel must be the
+    /// next indexed cancel frame after the ones already on the wire. Any
+    /// early settlement fails.
+    async fn drive_until_cancel_frame(
+        future: &mut UnscheduleFuture<'_>,
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> String {
+        let frames_before = unschedule_cancel_frame_ids(transport).await.len();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        enum Drove {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => Drove::Frame(node),
+                _result = future.as_mut() => Drove::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("cancel frame was never written"),
+            Ok(Drove::Settled) => panic!("unschedule settled before its cancel frame"),
+            Ok(Drove::Frame(Err(_))) => panic!("sent-node waiter closed before the cancel frame"),
+            Ok(Drove::Frame(Ok(node))) => node,
+        };
+        let stanza_id = captured.attrs().optional_string("id").unwrap().into_owned();
+        let ids = unschedule_cancel_frame_ids(transport).await;
+        assert_eq!(ids.len(), frames_before + 1);
+        assert_eq!(ids[frames_before], stanza_id);
+        stanza_id
+    }
+
+    #[tokio::test]
+    async fn repeat_unschedule_after_accepted_returns_first_result_without_sending() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, first_id) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        let second = repeat_unschedule(&client, &target, "test-key").await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_eq!(second.send.message_id, first.send.message_id);
+        assert_eq!(second.send.message_id.as_str(), first_id.as_str());
+        assert_eq!(second.send.to, first.send.to);
+        assert!(Arc::ptr_eq(&second.send.message, &first.send.message));
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+
+        let report = client.memory_report().await;
+        assert_eq!(report.scheduled_cancel_records, 1);
+        assert!(
+            report
+                .unbounded_counts()
+                .iter()
+                .all(|(name, _)| *name != "scheduled_cancel_records")
+        );
+    }
+
+    #[tokio::test]
+    async fn unschedule_retry_after_rejected_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Rejected420).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Rejected {
+                code: "420".to_string()
+            }
+        );
+
+        let (second, second_id) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(second.send.message_id.as_str(), second_id.as_str());
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    #[tokio::test]
+    async fn unschedule_retry_after_indeterminate_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Indeterminate).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Indeterminate
+        );
+
+        let (second, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    #[tokio::test]
+    async fn unschedule_with_a_different_reveal_key_id_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        let (second, _) =
+            unschedule_once(&client, &target, "other-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    async fn set_client_account(client: &Arc<Client>, pn: Option<Jid>) {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(pn))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unschedule_repeat_after_accept_stays_bound_to_its_account() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let account_a = client.require_pn().unwrap();
+        let account_b = Jid::pn(format!("{}9", account_a.user));
+        assert!(!account_b.is_same_user_as(&account_a));
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+
+        set_client_account(&client, None).await;
+        let outcome = client.scheduled().unschedule(&target, "test-key").await;
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::ScheduledError::Send(SendError::NotLoggedIn))
+            ),
+            "a repeat with no signed-in account must keep the not-logged-in error, got {outcome:?}"
+        );
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+
+        // A full send under account_b cannot complete in this harness,
+        // because the seeded own identity belongs to account_a and device
+        // resolution waits on the mock transport after its first request
+        // frame. The barrier observes that fresh frame, which a cache
+        // replay under account_a could never produce.
+        set_client_account(&client, Some(account_b.clone())).await;
+        unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
+
+        set_client_account(&client, Some(account_a)).await;
+        let frames_before = unschedule_cancel_frames(&transport).await;
+        assert_eq!(
+            repeat_unschedule(&client, &target, "test-key")
+                .await
+                .send
+                .message_id,
+            first.send.message_id
+        );
+        assert_eq!(unschedule_cancel_frames(&transport).await, frames_before);
+    }
+
+    #[tokio::test]
+    async fn unschedule_accepted_mid_flight_account_change_is_not_recorded() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let account_a = client.require_pn().unwrap();
+        let account_b = Jid::pn(format!("{}9", account_a.user));
+
+        let scheduled = client.scheduled();
+        let mut in_flight: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let stanza_id = drive_until_cancel_frame(&mut in_flight, &client, &transport).await;
+        set_client_account(&client, Some(account_b.clone())).await;
+        deliver_unschedule_ack(&client, &stanza_id, UnscheduleAck::Accepted);
+        let settled = in_flight.await.unwrap();
+        assert_eq!(
+            settled.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        // Still under account_b. The barrier observes the fresh request
+        // frame described in the bound test above. The mid-flight result
+        // must not come back as a recorded replay under account_b either.
+        unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
+
+        set_client_account(&client, Some(account_a)).await;
+        let frames_before = unschedule_cancel_frames(&transport).await;
+        let (under_a, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_ne!(under_a.send.message_id, settled.send.message_id);
+        assert_eq!(
+            unschedule_cancel_frames(&transport).await,
+            frames_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_unschedules_remember_the_first_completed_result() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let scheduled = client.scheduled();
+
+        let mut first_started: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let first_id = drive_until_cancel_frame(&mut first_started, &client, &transport).await;
+        let mut second_started: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let second_id = drive_until_cancel_frame(&mut second_started, &client, &transport).await;
+        assert_ne!(first_id, second_id);
+
+        deliver_unschedule_ack(&client, &second_id, UnscheduleAck::Accepted);
+        let second = second_started.await.unwrap();
+        deliver_unschedule_ack(&client, &first_id, UnscheduleAck::Accepted);
+        let first = first_started.await.unwrap();
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        let repeat = repeat_unschedule(&client, &target, "test-key").await;
+        assert_eq!(repeat.send.message_id, second.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    async fn publish_group_schedule(
+        fixture: &GroupSendFixture,
+    ) -> (
+        crate::PreparedScheduledMessage<'_>,
+        crate::ScheduledSendResult,
+    ) {
+        use wacore::iq::abprops::web;
+
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS.code,
+                        "5".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS.code,
+                        "20".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let scheduled_at = client.runtime.wall_time_secs_u64() + 10;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                scheduled_at,
+            )
+            .unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, _) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = result.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        (prepared, result)
+    }
+
+    async fn group_unschedule_once(
+        fixture: &GroupSendFixture,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> crate::UnscheduledSendResult {
+        let capture = fixture
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = fixture.client.scheduled();
+        let (outcome, _) = tokio::join!(scheduled.unschedule(target, reveal_key_id), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = outcome.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_prepared_ref_to_result_ref_in_lid_group() {
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let first = group_unschedule_once(&fixture, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let repeat = repeat_unschedule(&fixture.client, &result_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_result_ref_to_prepared_ref_in_pn_group() {
+        let fixture = GroupSendFixture::new().await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let first = group_unschedule_once(&fixture, &result_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let repeat = repeat_unschedule(&fixture.client, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        let other_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&fixture.member),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &other_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        // Crossed digits are a different author, not own spellings. A LID
+        // carrying the account PN digits and a PN carrying the own LID
+        // digits must each miss the record and reach the transport.
+        let crossed_lid = Jid::from_str(&format!(
+            "{}@lid",
+            fixture.client.require_pn().unwrap().user
+        ))
+        .unwrap();
+        let crossed_lid_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_lid),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_lid_ref,
+            &reveal_key_id,
+        )
+        .await;
+
+        let crossed_pn = Jid::from_str(&format!(
+            "{}@s.whatsapp.net",
+            fixture.client.lid().unwrap().user
+        ))
+        .unwrap();
+        let crossed_pn_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_pn),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_pn_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn dm_unschedule_replays_across_sender_spellings() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+
+        let peer_sender_target = crate::MessageRef::new(
+            &peer,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            Some(&peer),
+            true,
+        )
+        .unwrap();
+        let repeat = repeat_unschedule(&client, &peer_sender_target, "test-key").await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
     }
 
     #[tokio::test]
