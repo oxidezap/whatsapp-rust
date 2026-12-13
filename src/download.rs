@@ -1252,8 +1252,7 @@ impl MediaDownloader {
             .await
             .into());
         }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        let download = &CancelDownloadOnDrop(budget);
+        let download = &CancelDownloadOnDrop(Some(DownloadBudget::cancellable(limits)));
 
         download_to_writer_with_retry(
             NO_MEDIA_CONN_REFRESH,
@@ -1466,9 +1465,12 @@ impl Client {
             .await
             .into());
         }
-        let budget = limits.is_bounded().then(|| DownloadBudget::new(limits));
-        self.download_to_writer_with_budget::<W, WriteBufferedBody>(downloadable, writer, budget)
-            .await
+        self.download_to_writer_with_budget::<W, WriteBufferedBody>(
+            downloadable,
+            writer,
+            DownloadBudget::cancellable(limits),
+        )
+        .await
     }
 
     pub(crate) fn prepare_memory_download(
@@ -1493,7 +1495,7 @@ impl Client {
         self.download_to_writer_with_budget::<_, AdoptBufferedBody>(
             downloadable,
             writer,
-            Some(DownloadBudget::cancellable(DownloadLimits::default())),
+            DownloadBudget::cancellable(DownloadLimits::default()),
         )
         .await
         // Publish the shared owner on the caller, after the blocking download
@@ -1505,7 +1507,7 @@ impl Client {
         &self,
         downloadable: &dyn Downloadable,
         writer: W,
-        budget: Option<DownloadBudget>,
+        budget: DownloadBudget,
     ) -> Result<W, ClientDownloadError>
     where
         W: DownloadWriter + MaybeSend + 'static,
@@ -1524,7 +1526,7 @@ impl Client {
             }
         };
         let media_http = &media_http;
-        let download = &CancelDownloadOnDrop(budget);
+        let download = &CancelDownloadOnDrop(Some(budget));
 
         download_to_writer_with_retry(
             client_refresh_budget(downloadable),
@@ -4740,94 +4742,227 @@ mod tests {
         assert!(http.urls().is_empty());
     }
 
-    #[tokio::test]
-    async fn dropping_bounded_future_stops_writes_after_blocked_read_returns() {
-        use std::io::Read;
-        use std::sync::mpsc;
-        use std::time::Duration;
+    struct GatedBody {
+        bytes: Cursor<Vec<u8>>,
+        reads: usize,
+        reads_total: Arc<std::sync::atomic::AtomicUsize>,
+        consumed: Arc<std::sync::atomic::AtomicUsize>,
+        started: std::sync::mpsc::Sender<()>,
+        resume: std::sync::mpsc::Receiver<()>,
+        finished: std::sync::mpsc::Sender<()>,
+    }
 
-        struct GatedBody {
-            bytes: Cursor<Vec<u8>>,
-            reads: usize,
-            started: mpsc::Sender<()>,
-            resume: mpsc::Receiver<()>,
-            finished: mpsc::Sender<()>,
+    impl std::io::Read for GatedBody {
+        fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            self.reads_total
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.reads == 2 {
+                let _ = self.started.send(());
+                self.resume
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("test must release the gated read");
+            }
+            let n = self.bytes.read(out)?;
+            self.consumed
+                .fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+            Ok(n)
         }
-        impl Read for GatedBody {
-            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
-                self.reads += 1;
-                if self.reads == 2 {
-                    self.started.send(()).unwrap();
-                    self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
-                }
-                self.bytes.read(out)
+    }
+
+    impl Drop for GatedBody {
+        fn drop(&mut self) {
+            let _ = self.finished.send(());
+        }
+    }
+
+    struct GatedHttp {
+        body: std::sync::Mutex<Option<GatedBody>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl HttpClient for GatedHttp {
+        async fn execute(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
+            unreachable!("gated downloads must stream")
+        }
+
+        fn supports_streaming(&self) -> bool {
+            true
+        }
+
+        fn execute_streaming(
+            &self,
+            _: crate::http::HttpRequest,
+        ) -> Result<wacore::net::StreamingHttpResponse, crate::http::HttpError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match self.body.lock().unwrap().take() {
+                Some(body) => Ok(wacore::net::StreamingHttpResponse::new(200, Box::new(body))),
+                None => Ok(wacore::net::StreamingHttpResponse::new(
+                    500,
+                    Box::new(Cursor::new(Vec::new())),
+                )),
             }
         }
-        impl Drop for GatedBody {
-            fn drop(&mut self) {
-                let _ = self.finished.send(());
-            }
-        }
-        struct GatedHttp(std::sync::Mutex<Option<GatedBody>>);
-        #[async_trait::async_trait]
-        impl HttpClient for GatedHttp {
-            async fn execute(
-                &self,
-                _: crate::http::HttpRequest,
-            ) -> Result<crate::http::HttpResponse, crate::http::HttpError> {
-                unreachable!("bounded downloads must stream")
-            }
-            fn supports_streaming(&self) -> bool {
-                true
-            }
-            fn execute_streaming(
-                &self,
-                _: crate::http::HttpRequest,
-            ) -> Result<wacore::net::StreamingHttpResponse, crate::http::HttpError> {
-                Ok(wacore::net::StreamingHttpResponse::new(
-                    200,
-                    Box::new(self.0.lock().unwrap().take().unwrap()),
-                ))
-            }
-        }
-        let (params, encrypted) = encrypted_params(&vec![7; 32 * 1024]);
+    }
+
+    async fn run_gated_writer_download(
+        use_client: bool,
+        limits: DownloadLimits,
+        drop_future: bool,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+
+        let plaintext = vec![7u8; 32 * 1024];
+        let (params, encrypted) = encrypted_params(&plaintext);
+        let wire_len = encrypted.len();
         let (started_tx, started_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let (finished_tx, finished_rx) = mpsc::channel();
-        let http = Arc::new(GatedHttp(std::sync::Mutex::new(Some(GatedBody {
-            bytes: Cursor::new(encrypted),
-            reads: 0,
-            started: started_tx,
-            resume: resume_rx,
-            finished: finished_tx,
-        }))));
-        let dl = MediaDownloader::with_default_hosts(http, Arc::new(crate::TokioRuntime));
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let reads_total = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let http = Arc::new(GatedHttp {
+            body: std::sync::Mutex::new(Some(GatedBody {
+                bytes: Cursor::new(encrypted),
+                reads: 0,
+                reads_total: reads_total.clone(),
+                consumed: consumed.clone(),
+                started: started_tx,
+                resume: resume_rx,
+                finished: finished_tx,
+            })),
+            calls: calls.clone(),
+        });
         let sink = SharedWriter::new();
         let writer = sink.clone();
-        let task = tokio::spawn(async move {
-            dl.download_to_writer(&params, writer, DownloadLimits::new(65536, 65536))
-                .await
-        });
+        let hosts = ["first.example.com", "second.example.com"];
+        let task = if use_client {
+            let client = crate::test_utils::create_test_client_with_http(
+                "gated-writer-download",
+                http.clone(),
+            )
+            .await;
+            *client.media_conn.write().await = Some(media_conn("auth", &hosts));
+            tokio::spawn(async move {
+                client
+                    .download_to_writer(&params, writer, limits)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+        } else {
+            let dl = MediaDownloader::new(
+                http,
+                Arc::new(crate::TokioRuntime),
+                MediaRoute::new(hosts.iter().copied().map(MediaHost::new).collect()),
+            );
+            tokio::spawn(async move {
+                dl.download_to_writer(&params, writer, limits)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
+            })
+        };
         tokio::task::spawn_blocking(move || {
-            started_rx.recv_timeout(Duration::from_secs(5)).unwrap()
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
         })
         .await
         .unwrap();
-        let before = sink.contents().len();
-        assert!(before > 0, "first chunk reaches the unverified sink");
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        resume_tx.send(()).unwrap();
-        tokio::task::spawn_blocking(move || {
-            finished_rx.recv_timeout(Duration::from_secs(5)).unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            sink.contents().len(),
-            before,
-            "cancelled blocking work must stop publishing chunks"
+        let before = sink.contents();
+        assert!(
+            !before.is_empty() && before.len() < plaintext.len(),
+            "first chunk reaches the unverified sink before the gate"
         );
+        let completed = if drop_future {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+            resume_tx.send(()).unwrap();
+            None
+        } else {
+            resume_tx.send(()).unwrap();
+            Some(task.await.unwrap().unwrap())
+        };
+        tokio::task::spawn_blocking(move || {
+            finished_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "exactly one attempt");
+        if drop_future {
+            assert_eq!(
+                reads_total.load(Ordering::SeqCst),
+                2,
+                "the blocked read returns and no third read executes"
+            );
+            assert_eq!(
+                sink.contents(),
+                before,
+                "no chunk is published after the future is dropped"
+            );
+            assert!(
+                consumed.load(Ordering::SeqCst) < wire_len,
+                "the full body is not read after the future is dropped"
+            );
+        } else {
+            let writer = completed.unwrap();
+            assert_eq!(writer.contents(), plaintext);
+            assert_eq!(consumed.load(Ordering::SeqCst), wire_len);
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_writer_future_stops_writes_after_blocked_read_returns() {
+        for (use_client, bounded) in [(false, true), (false, false), (true, true), (true, false)] {
+            let limits = if bounded {
+                DownloadLimits::new(65536, 65536)
+            } else {
+                DownloadLimits::default()
+            };
+            run_gated_writer_download(use_client, limits, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_downloads_complete_after_gated_read_releases() {
+        for (use_client, bounded) in [(false, true), (false, false), (true, true), (true, false)] {
+            let limits = if bounded {
+                DownloadLimits::new(65536, 65536)
+            } else {
+                DownloadLimits::default()
+            };
+            run_gated_writer_download(use_client, limits, false).await;
+        }
+
+        let plaintext = b"buffered unlimited payload";
+        for use_client in [false, true] {
+            let (params, encrypted) = encrypted_params(plaintext);
+            let http = RoutedHttpClient::new(Vec::new(), (200, encrypted));
+            let writer = if use_client {
+                let client = crate::test_utils::create_test_client_with_http(
+                    "buffered-writer",
+                    http.clone(),
+                )
+                .await;
+                *client.media_conn.write().await = Some(media_conn("auth", &["cdn.example.com"]));
+                client
+                    .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
+                    .await
+                    .unwrap()
+            } else {
+                downloader(http, &["cdn.example.com"])
+                    .download_to_writer(&params, Cursor::new(Vec::new()), Default::default())
+                    .await
+                    .unwrap()
+            };
+            assert_eq!(writer.into_inner(), plaintext);
+        }
     }
 
     async fn reject_declared_hash_mismatch(streaming: bool, to_writer: bool) {
