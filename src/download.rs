@@ -3918,6 +3918,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn unbounded_download_releases_speculative_capacity_beyond_the_body() {
+        use sha2::{Digest, Sha256};
+        let data = b"small media";
+        let params = DownloadParams::plaintext(
+            "/small",
+            &Sha256::digest(data),
+            4 * 1024 * 1024,
+            MediaType::Image,
+        )
+        .unwrap();
+        let http = RoutedHttpClient::streaming(Vec::new(), (200, data.to_vec()));
+        let dl = downloader(http, &["cdn.example"]);
+        let output = dl
+            .download(&params, DownloadLimits::default())
+            .await
+            .unwrap();
+        assert_eq!(output, data);
+        assert!(
+            output.capacity() < 64 * 1024,
+            "a bogus declared size must not stay reserved in the returned buffer, capacity={}",
+            output.capacity()
+        );
+    }
+
+    #[tokio::test]
     async fn prepared_buffered_download_reuses_admissible_body_capacity() {
         struct OwnedBody(Mutex<Option<Vec<u8>>>);
 
