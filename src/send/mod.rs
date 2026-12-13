@@ -7273,6 +7273,59 @@ mod tests {
         );
     }
 
+    /// Drive an unschedule call carrying an explicit different author
+    /// until its fresh group-info IQ reaches the transport, then drop it
+    /// pending. The send cannot complete in this harness because the IQ
+    /// answer never arrives. The positive barrier is the point: a replay
+    /// of the recorded result would settle with no new frame.
+    async fn unschedule_attempts_other_author_send(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) {
+        let frames_before = transport.sent_count();
+        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let scheduled = client.scheduled();
+        let mut future: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(target, reveal_key_id));
+        enum FreshSend {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => FreshSend::Frame(node),
+                _result = future.as_mut() => FreshSend::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("other-author send never reached the transport"),
+            Ok(FreshSend::Settled) => {
+                panic!("other-author unschedule settled before its group-info IQ")
+            }
+            Ok(FreshSend::Frame(Err(_))) => {
+                panic!("sent-node waiter closed before the group-info IQ")
+            }
+            Ok(FreshSend::Frame(Ok(node))) => node,
+        };
+        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let node = at_index.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        assert_eq!(
+            node.attrs().optional_string("id"),
+            captured.attrs().optional_string("id")
+        );
+        assert_eq!(node.attrs().optional_jid("to").as_ref(), Some(group));
+    }
+
     type UnscheduleFuture<'a> = std::pin::Pin<
         Box<
             dyn Future<Output = Result<crate::UnscheduledSendResult, crate::ScheduledError>>
@@ -7341,6 +7394,15 @@ mod tests {
         assert_eq!(second.send.to, first.send.to);
         assert!(Arc::ptr_eq(&second.send.message, &first.send.message));
         assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+
+        let report = client.memory_report().await;
+        assert_eq!(report.scheduled_cancel_records, 1);
+        assert!(
+            report
+                .unbounded_counts()
+                .iter()
+                .all(|(name, _)| *name != "scheduled_cancel_records")
+        );
     }
 
     #[tokio::test]
@@ -7527,6 +7589,217 @@ mod tests {
         let repeat = repeat_unschedule(&client, &target, "test-key").await;
         assert_eq!(repeat.send.message_id, second.send.message_id);
         assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    async fn publish_group_schedule(
+        fixture: &GroupSendFixture,
+    ) -> (
+        crate::PreparedScheduledMessage<'_>,
+        crate::ScheduledSendResult,
+    ) {
+        use wacore::iq::abprops::web;
+
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS.code,
+                        "5".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS.code,
+                        "20".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let scheduled_at = client.runtime.wall_time_secs_u64() + 10;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                scheduled_at,
+            )
+            .unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, _) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = result.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        (prepared, result)
+    }
+
+    async fn group_unschedule_once(
+        fixture: &GroupSendFixture,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> crate::UnscheduledSendResult {
+        let capture = fixture
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = fixture.client.scheduled();
+        let (outcome, _) = tokio::join!(scheduled.unschedule(target, reveal_key_id), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = outcome.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_prepared_ref_to_result_ref_in_lid_group() {
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let first = group_unschedule_once(&fixture, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let repeat = repeat_unschedule(&fixture.client, &result_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_result_ref_to_prepared_ref_in_pn_group() {
+        let fixture = GroupSendFixture::new().await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let first = group_unschedule_once(&fixture, &result_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let repeat = repeat_unschedule(&fixture.client, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        let other_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&fixture.member),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &other_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        // Crossed digits are a different author, not own spellings. A LID
+        // carrying the account PN digits and a PN carrying the own LID
+        // digits must each miss the record and reach the transport.
+        let crossed_lid = Jid::from_str(&format!(
+            "{}@lid",
+            fixture.client.require_pn().unwrap().user
+        ))
+        .unwrap();
+        let crossed_lid_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_lid),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_lid_ref,
+            &reveal_key_id,
+        )
+        .await;
+
+        let crossed_pn = Jid::from_str(&format!(
+            "{}@s.whatsapp.net",
+            fixture.client.lid().unwrap().user
+        ))
+        .unwrap();
+        let crossed_pn_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_pn),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_pn_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn dm_unschedule_replays_across_sender_spellings() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+
+        let peer_sender_target = crate::MessageRef::new(
+            &peer,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            Some(&peer),
+            true,
+        )
+        .unwrap();
+        let repeat = repeat_unschedule(&client, &peer_sender_target, "test-key").await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
     }
 
     #[tokio::test]

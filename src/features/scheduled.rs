@@ -104,6 +104,33 @@ pub(crate) struct ScheduledCancelKey {
     reveal_key_id: String,
 }
 
+/// Sender spelling for the cancel record key. Self is `None` in every
+/// spelling, since the verified account already sits in the outer key.
+/// DM references carry no sender on the wire, so all DM spellings are
+/// self here. Group own references arrive with no sender (a prepared
+/// schedule) or with the captured own author under either addressing
+/// mode (a send result). Both PN and LID snapshot identities count as
+/// self, compared as exact chats so crossed PN and LID digits stay
+/// distinct. An explicit sender for a different author stays distinct.
+fn canonical_cancel_sender(
+    target: &MessageRef<'_>,
+    snapshot: &crate::store::Device,
+) -> Option<Jid> {
+    if !target.chat().is_group() {
+        return None;
+    }
+    let sender = target.sender()?;
+    let is_own = snapshot
+        .pn
+        .as_ref()
+        .is_some_and(|me| sender.is_same_chat_as(me))
+        || snapshot
+            .lid
+            .as_ref()
+            .is_some_and(|me| sender.is_same_chat_as(me));
+    if is_own { None } else { Some(sender.clone()) }
+}
+
 /// Bounded record of Accepted unschedule results, keyed by
 /// [`ScheduledCancelKey`]. Each entry retains the full original result,
 /// including its shared message. Only the most recent
@@ -362,15 +389,15 @@ impl<'a> Scheduled<'a> {
         if reveal_key_id.is_empty() {
             return Err(ScheduledError::EmptyRevealKeyId);
         }
-        let owner = self
-            .client
-            .require_pn()
-            .map_err(|error| ScheduledError::Send(SendError::from(error)))?;
+        let snapshot = self.client.persistence_manager.get_device_snapshot();
+        let owner = snapshot.pn.clone().ok_or_else(|| {
+            ScheduledError::Send(SendError::from(crate::ClientError::NotLoggedIn))
+        })?;
         let cancel_key = ScheduledCancelKey {
             owner: owner.clone(),
             chat: target.chat().clone(),
             target: target.id().clone(),
-            sender: target.sender().cloned(),
+            sender: canonical_cancel_sender(target, &snapshot),
             reveal_key_id: reveal_key_id.to_string(),
         };
         if let Some(cached) = self

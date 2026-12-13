@@ -5603,6 +5603,29 @@ async fn memory_report_display_sections_stay_aligned() {
     assert!(rendered[bounded_start..unbounded_start].contains("chat_lane_backlog:"));
     assert!(!rendered[unbounded_start..signal_start].contains("chat_lane_backlog:"));
 
+    // scheduled_cancel_records is bounded at 64 entries, so it renders
+    // under Capacity-only caches and stays out of unbounded_counts, whose
+    // soak growth check would otherwise flag healthy growth toward the cap.
+    let capacity_start = rendered
+        .find("--- Capacity-only caches ---")
+        .expect("capacity-only section");
+    assert_eq!(rendered.matches("scheduled_cancels:").count(), 1);
+    assert!(
+        rendered[capacity_start..bounded_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must render under the capacity-only heading, got:\n{rendered}"
+    );
+    assert!(
+        !rendered[unbounded_start..signal_start].contains("scheduled_cancels:"),
+        "scheduled_cancels must not render under the unbounded heading, got:\n{rendered}"
+    );
+    assert!(
+        report
+            .unbounded_counts()
+            .iter()
+            .all(|(name, _)| *name != "scheduled_cancel_records"),
+        "a capacity-bounded count must not enter the unbounded growth check"
+    );
+
     // The last two `collections()` entries are transient retention, one section
     // each. Their order is what the two boundary constants encode, so a cache
     // appended to `collections()` without moving them lands here.
