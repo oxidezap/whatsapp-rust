@@ -806,27 +806,81 @@ impl Client {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
 
-                if count == 0 {
-                    self.offline_sync_metrics
-                        .active
-                        .store(false, Ordering::Release);
-                    debug!(target: "Client/OfflineSync", "Sync COMPLETED: 0 items.");
-                } else {
-                    // Use stronger memory ordering for state transitions
-                    self.offline_sync_metrics
-                        .total_messages
-                        .store(count, Ordering::Release);
-                    self.offline_sync_metrics
-                        .processed_messages
-                        .store(0, Ordering::Release);
-                    self.offline_sync_metrics
-                        .active
-                        .store(true, Ordering::Release);
-                    match self.offline_sync_metrics.start_time.lock() {
-                        Ok(mut guard) => *guard = Some(self.runtime.monotonic_time()),
-                        Err(poison) => *poison.into_inner() = Some(self.runtime.monotonic_time()),
+                if !offline_resume::completion_started(self, generation) {
+                    if count == 0 {
+                        // An empty backlog completes a sync that never started.
+                        // Against a drain already in place a zero preview adds
+                        // nothing and only shifts its inactivity window.
+                        if !self.offline_batch.note_preview_activity(generation) {
+                            self.offline_sync_metrics
+                                .active
+                                .store(false, Ordering::Release);
+                            debug!(target: "Client/OfflineSync", "Sync COMPLETED: 0 items.");
+                        }
+                    } else {
+                        // The coordinator owns the announcement. The first preview
+                        // of a generation starts the counts, an early repeat adds
+                        // to the total without touching processed work, and a
+                        // late repeat is dropped. Use stronger memory ordering
+                        // for these state transitions.
+                        match self.offline_batch.note_preview(
+                            generation,
+                            count,
+                            self.runtime.monotonic_time(),
+                        ) {
+                            offline_resume::PreviewNote::Started { announced } => {
+                                self.offline_sync_metrics
+                                    .total_messages
+                                    .store(announced, Ordering::Release);
+                                self.offline_sync_metrics
+                                    .processed_messages
+                                    .store(0, Ordering::Release);
+                                self.offline_sync_metrics
+                                    .active
+                                    .store(true, Ordering::Release);
+                                match self.offline_sync_metrics.start_time.lock() {
+                                    Ok(mut guard) => *guard = Some(self.runtime.monotonic_time()),
+                                    Err(poison) => {
+                                        *poison.into_inner() = Some(self.runtime.monotonic_time())
+                                    }
+                                }
+                                debug!(target: "Client/OfflineSync", "Sync STARTED: Expecting {} items.", announced);
+                            }
+                            offline_resume::PreviewNote::Accumulated {
+                                announced,
+                                schedule_continuation,
+                            } => {
+                                self.offline_sync_metrics
+                                    .total_messages
+                                    .store(announced, Ordering::Release);
+                                if schedule_continuation {
+                                    // The coordinator marked one continuation
+                                    // pending in the same transition that added
+                                    // the backlog. Spawn its debounced task. No
+                                    // first batch is claimed here.
+                                    offline_resume::spawn_scheduled_continuation(
+                                        Arc::clone(self),
+                                        generation,
+                                    );
+                                }
+                                // A drain that reached its first total stops
+                                // counting, but its start stamp stands until the
+                                // end marker claims the drain. Added items are
+                                // counted again; after that claim they are not.
+                                let claimed = match self.offline_sync_metrics.start_time.lock() {
+                                    Ok(guard) => guard.is_none(),
+                                    Err(poison) => poison.into_inner().is_none(),
+                                };
+                                if !claimed {
+                                    self.offline_sync_metrics
+                                        .active
+                                        .store(true, Ordering::Release);
+                                }
+                            }
+                            offline_resume::PreviewNote::RejectedLate
+                            | offline_resume::PreviewNote::Stale => {}
+                        }
                     }
-                    debug!(target: "Client/OfflineSync", "Sync STARTED: Expecting {} items.", count);
                 }
             } else if self.offline_sync_metrics.active.load(Ordering::Acquire)
                 && nr.get_optional_child("offline").is_some()

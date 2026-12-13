@@ -42,6 +42,14 @@ impl StanzaHandler for IbHandler {
     tracing::instrument(name = "wa.recv.ib", level = "debug", skip_all)
 )]
 async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) {
+    // Captured at handler entry, before any consumer callback runs. The
+    // preview claim below binds to this generation, which is the one the
+    // read loop tracker noted pacing for. A callback that retires or
+    // replaces the connection therefore cannot turn this preview into a
+    // claim on the new connection.
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::Acquire);
     for child in node.children().unwrap_or_default() {
         match InfoBulletinType::try_from(child.tag.as_ref()).unwrap_or(InfoBulletinType::Unknown) {
             InfoBulletinType::Dirty => {
@@ -234,20 +242,15 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
 
                 // Drive pull-based delivery: without this the server stops
                 // after the ~5-stanza primer and the rest of the backlog is
-                // never delivered (`WAWebOfflineHandler`).
+                // never delivered (`WAWebOfflineHandler`). The claim binds
+                // to the entry generation and noted pacing. Only the send
+                // is spawned.
                 if total > 0 {
-                    let client_clone = Arc::clone(&client);
-                    let total_usize = total as usize;
-                    client
-                        .runtime
-                        .spawn(Box::pin(async move {
-                            crate::client::offline_resume::send_first_batch(
-                                client_clone,
-                                total_usize,
-                            )
-                            .await;
-                        }))
-                        .detach();
+                    crate::client::offline_resume::spawn_first_batch(
+                        Arc::clone(&client),
+                        generation,
+                        total as usize,
+                    );
                 }
             }
             InfoBulletinType::Offline => {
