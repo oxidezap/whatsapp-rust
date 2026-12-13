@@ -3588,6 +3588,16 @@ impl Client {
                     .into(),
             ));
         }
+        // Broadcast list JIDs have no sender in this client. Without this
+        // guard a list JID falls into the DM branch and spends
+        // device-resolution IQs on a destination nothing can encrypt for.
+        // status@broadcast is a different JID class and stays on its own
+        // paths below.
+        if to.is_broadcast_list() {
+            return Err(SendError::InvalidRequest(
+                "broadcast list JIDs are unsupported on the ordinary send path".into(),
+            ));
+        }
 
         // status@broadcast reactions fan out pairwise to the author's devices;
         // status posts keep going through send_status_message (owns recipients).
@@ -5730,6 +5740,33 @@ mod tests {
         assert!(
             msg.contains("reaction_message") || msg.contains("status"),
             "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn broadcast_list_jid_rejected_on_send_path_without_frames() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let broadcast: Jid = "1234567890@broadcast".parse().unwrap();
+        assert!(broadcast.is_broadcast_list());
+        assert!(!broadcast.is_status_broadcast());
+        for _ in 0..2 {
+            let err = client
+                .send_text(broadcast.clone(), "hi")
+                .await
+                .expect_err("broadcast list send must be rejected");
+            assert!(
+                matches!(err, SendError::InvalidRequest(_)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("broadcast list"),
+                "error should name the broadcast list destination, got: {err}"
+            );
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a rejected broadcast list send must not emit device-resolution IQs"
         );
     }
 
