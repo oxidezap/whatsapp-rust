@@ -1162,19 +1162,73 @@ mod group_direct_tests {
 #[derive(Default)]
 pub(crate) struct SendAckContext {
     pub(crate) expected_phash: Option<wacore_binary::CompactString>,
-    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWire>,
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledWireGuard>,
     /// Reveal key id of a scheduled-message cancel, set only by the
     /// unschedule path. A DM cancel has no publish wire to rebuild the
     /// scheduled meta from, so the repair stanza's rkid travels here.
     pub(crate) scheduled_cancel_rkid: Option<String>,
     pub(crate) repair: Option<ScheduledAckRepair>,
+    /// Removes the caller's ack waiter when dropped. It rides along at the
+    /// detach, so it stays with the caller before the worker claims the
+    /// job (a dropped caller future removes the waiter synchronously) and
+    /// with the settler after it.
+    pub(crate) ack_waiter_guard: Option<crate::request::ResponseWaiterGuard>,
+    /// One-winner ownership against the socket worker for scheduled sends.
+    /// See `ScheduledAckHandoff`. Absent on the group history path, whose
+    /// caller holds its waiter guard locally instead.
+    pub(crate) handoff: Option<std::sync::Arc<crate::features::scheduled::ScheduledAckHandoff>>,
     /// Handed the filled context right after the transport write succeeds,
     /// before any post-write await (secret persistence, SKDM marking), so a
     /// caller-owned settler task owns the ack state from the write boundary
     /// on. The caller invokes it instead when a started write fails, so an
-    /// already-queued reply still settles; dropped uncalled only when the
-    /// write never starts.
+    /// already-queued reply still settles. When the worker claimed the job
+    /// but this future drops before the pipeline gets to detach, the
+    /// context drop below transfers ownership the same way.
     pub(crate) detach: Option<Box<dyn FnOnce(SendAckContext) + Send>>,
+}
+
+impl SendAckContext {
+    pub(crate) fn has_scheduled_wire(&self) -> bool {
+        self.scheduled
+            .as_ref()
+            .is_some_and(|guard| guard.has_scheduled())
+    }
+
+    pub(crate) fn scheduled_wire(&self) -> Option<&crate::features::scheduled::ScheduledWire> {
+        self.scheduled
+            .as_ref()
+            .and_then(|guard| guard.as_scheduled())
+    }
+
+    pub(crate) fn take_scheduled_wire(
+        &mut self,
+    ) -> Option<crate::features::scheduled::ScheduledWire> {
+        self.scheduled
+            .as_mut()
+            .and_then(|guard| guard.take_scheduled())
+    }
+}
+
+impl Drop for SendAckContext {
+    fn drop(&mut self) {
+        let Some(handoff) = self.handoff.clone() else {
+            return;
+        };
+        if handoff.claim_discard() {
+            // The caller won against the worker, or the attempt was
+            // already discarded. Dropping the detach closure closes the
+            // settler's wait, and the field drops below restore the wire
+            // and free the waiter.
+            return;
+        }
+        // The worker won. Invoke the pending detach so the whole filled
+        // context reaches the settler, exactly as the pipeline detach
+        // would have handed it over after a successful write.
+        if let Some(detach) = self.detach.take() {
+            let parts = std::mem::take(&mut *self);
+            detach(parts);
+        }
+    }
 }
 
 pub(crate) struct ScheduledAckRepair {
@@ -3317,6 +3371,8 @@ impl Client {
             scheduled: None,
             scheduled_cancel_rkid: None,
             repair: None,
+            ack_waiter_guard: None,
+            handoff: None,
             detach: None,
         };
         let (send_observer, _, retry_publication) = self
@@ -3548,7 +3604,7 @@ impl Client {
             .load(std::sync::atomic::Ordering::Acquire);
         let is_scheduled = caller_ack
             .as_ref()
-            .is_some_and(|context| context.scheduled.is_some());
+            .is_some_and(|context| context.has_scheduled_wire());
         // A DM cancel carries no publish wire, but its phash repair still
         // gates the resend on identity continuity, so it needs the same
         // captured snapshot a publish gets; the default's absent tokens
@@ -3785,7 +3841,7 @@ impl Client {
         let caller_handles_ack = caller_ack.is_some();
         if let Some(context) = caller_ack.as_deref_mut() {
             context.expected_phash = ack_phash.clone();
-            if let Some(scheduled) = &context.scheduled {
+            if let Some(scheduled) = context.scheduled_wire() {
                 let device = self.persistence_manager.get_device_snapshot();
                 outbound_msg_secret = scheduled.apply(
                     &mut stanza_to_send,
@@ -3799,7 +3855,7 @@ impl Client {
             // and a DM cancel still needs its repair context for a mismatch.
             // The caller decides whether a phash mismatch also repairs:
             // group sends resend on mismatch, unschedule included.
-            if (context.scheduled.is_some()
+            if (context.has_scheduled_wire()
                 || to.is_group()
                 || context.scheduled_cancel_rkid.is_some())
                 && let Some(expected) = &ack_phash
@@ -3808,7 +3864,7 @@ impl Client {
                 // payload for the repair: with a DB-only retry cache a failed
                 // store still lets the stanza out, and the repair would
                 // otherwise find no row to resend from.
-                let resend_payload = (context.scheduled.is_none() && to.is_group())
+                let resend_payload = (!context.has_scheduled_wire() && to.is_group())
                     .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
                 let group = group_devices
                     .clone()
@@ -7050,6 +7106,511 @@ mod tests {
             result.unwrap().acknowledgement,
             ScheduledAcknowledgement::Accepted
         );
+    }
+
+    /// True when no ack waiter holds `id`. A successful probe registration
+    /// is removed again before returning.
+    fn ack_waiter_is_free(client: &Arc<Client>, id: &str) -> bool {
+        let Some((rx, generation)) = client.try_register_ack_waiter(id) else {
+            return false;
+        };
+        drop(rx);
+        drop(crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            id.to_owned(),
+            generation,
+        ));
+        true
+    }
+
+    async fn scheduled_message_frame_count(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        id: &str,
+    ) -> usize {
+        let mut frames = 0;
+        for index in 0..transport.sent_count() {
+            let node = crate::test_utils::decode_sent_iq(transport, index).await;
+            let node = node.get();
+            if node.tag.as_ref() == "message"
+                && node.attrs().optional_string("id").as_deref() == Some(id)
+            {
+                frames += 1;
+            }
+        }
+        frames
+    }
+
+    /// A publish dropped after taking its wire but before any write must
+    /// leave the same preparation publishable, with its ack waiter already
+    /// removed, so an immediate retry writes exactly one stanza.
+    #[tokio::test]
+    async fn a_publish_dropped_before_the_write_can_retry_immediately() {
+        use crate::ScheduledAcknowledgement;
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, peer_lid) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer,
+                wa::Message::text("dropped before write"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        assert!(prepared.has_retry_wire_for_tests());
+
+        let lock = client
+            .session_lock_for(peer_lid.to_protocol_address().as_str())
+            .await;
+        let _held = lock.lock_arc().await;
+        let baseline = Arc::strong_count(&lock);
+        let mut publish = Box::pin(prepared.publish());
+        // The publish future holds a clone of the session lock only once it
+        // has taken the wire and parked on the lock inside the DM branch.
+        for _ in 0..1000 {
+            if Arc::strong_count(&lock) > baseline {
+                break;
+            }
+            assert!(
+                futures::poll!(&mut publish).is_pending(),
+                "publish must park before the write while the session lock is held"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            Arc::strong_count(&lock) > baseline,
+            "publish must reach the session lock before the drop"
+        );
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            0
+        );
+
+        drop(publish);
+        // No await between the drop and these checks. Restoration and
+        // waiter removal must already have happened inside the drop.
+        assert!(
+            prepared.has_retry_wire_for_tests(),
+            "a publish dropped before any write must keep its retry wire"
+        );
+        assert!(
+            ack_waiter_is_free(&client, id.as_str()),
+            "a publish dropped before any write must remove its ack waiter"
+        );
+        drop(_held);
+
+        let capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                stanza.attrs().optional_string("id").as_deref(),
+                Some(id.as_str())
+            );
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id.as_str())
+                .build();
+            assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
+        });
+        let result = result.unwrap();
+        assert_eq!(result.send.message_id, id);
+        assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            1
+        );
+        assert!(!prepared.has_retry_wire_for_tests());
+
+        // The first attempt's settler gets its chance to run here. It must
+        // not restore the wire the accepted retry consumed.
+        tokio::task::yield_now().await;
+        assert!(!prepared.has_retry_wire_for_tests());
+        assert!(matches!(
+            prepared.publish().await,
+            Err(crate::ScheduledError::AlreadyAttempted)
+        ));
+    }
+
+    /// The socket worker owns jobs it has taken from the queue. A publish
+    /// dropped while its job waits behind a gated previous write must win
+    /// the discard at the worker boundary, so the job never sends and an
+    /// immediate retry writes the schedule exactly once.
+    #[tokio::test]
+    async fn a_publish_dropped_while_queued_discards_its_job() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer.clone(),
+                wa::Message::text("dropped while queued"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+
+        let gate = transport.hold_sends().await;
+        let previous = tokio::spawn({
+            let client = client.clone();
+            let peer = peer.clone();
+            async move { client.send_message(peer, wa::Message::text("first")).await }
+        });
+        crate::test_utils::poll_until("previous write to reach the gated transport", || {
+            transport.sends_started() == 1
+        })
+        .await;
+
+        // The sent-node capture resolves during marshalling, at the start of
+        // the same poll that enqueues the job and parks on its response.
+        // With the worker gated in the transport, that park proves the job
+        // sits queued and the worker has not claimed it yet.
+        let mut capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        let mut publish = Box::pin(prepared.publish());
+        let mut enqueued = false;
+        for _ in 0..1000 {
+            if matches!(capture.try_recv(), Ok(Some(_))) {
+                enqueued = true;
+                break;
+            }
+            assert!(
+                futures::poll!(&mut publish).is_pending(),
+                "publish must park on its queued job response"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(enqueued, "publish must enqueue its job before the drop");
+        assert!(futures::poll!(&mut publish).is_pending());
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            0
+        );
+
+        drop(publish);
+        assert!(
+            prepared.has_retry_wire_for_tests(),
+            "a queued publish dropped before the worker claims it must keep its wire"
+        );
+        assert!(
+            ack_waiter_is_free(&client, id.as_str()),
+            "a queued publish dropped before the worker claims it must free its waiter"
+        );
+
+        let mut capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        let mut retry = Box::pin(prepared.publish());
+        let mut enqueued = false;
+        for _ in 0..1000 {
+            if matches!(capture.try_recv(), Ok(Some(_))) {
+                enqueued = true;
+                break;
+            }
+            assert!(
+                futures::poll!(&mut retry).is_pending(),
+                "retry must park on its queued job response"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(enqueued, "retry must enqueue its job");
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            0
+        );
+
+        drop(gate);
+        crate::test_utils::poll_until("frames to reach the transport", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", id.as_str())
+            .build();
+        assert!(
+            client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)),
+            "the retry waiter must claim the ack"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut retry)
+            .await
+            .expect("retry must settle")
+            .unwrap();
+        drop(retry);
+        assert_eq!(result.send.message_id, id);
+        assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
+        let previous_result = tokio::time::timeout(Duration::from_secs(5), previous)
+            .await
+            .expect("previous send must finish")
+            .expect("previous task must not panic");
+        assert!(previous_result.is_ok());
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            1,
+            "the discarded queued job must never send"
+        );
+        assert!(!prepared.has_retry_wire_for_tests());
+        assert!(matches!(
+            prepared.publish().await,
+            Err(crate::ScheduledError::AlreadyAttempted)
+        ));
+    }
+
+    enum GatedRunningOutcome {
+        Reject,
+        Mismatch,
+        FailWrite,
+    }
+
+    struct GatedRunningSummary {
+        scheduled_frames: usize,
+        has_wire: bool,
+        already_attempted_after: bool,
+        usync_seen: bool,
+    }
+
+    /// Gate the scheduled stanza inside the transport write, drop the
+    /// publish there, then settle by outcome. The checks right after the
+    /// drop run before any await.
+    async fn gated_running_drop(outcome: GatedRunningOutcome) -> GatedRunningSummary {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                peer,
+                wa::Message::text("dropped while writing"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+
+        let gate = transport.hold_sends().await;
+        let mut publish = Box::pin(prepared.publish());
+        // sends_started increments inside transport.send, which the worker
+        // only reaches after claiming the job, encrypting it, and calling
+        // the observer sending hook.
+        for _ in 0..1000 {
+            if transport.sends_started() == 1 {
+                break;
+            }
+            assert!(
+                futures::poll!(&mut publish).is_pending(),
+                "publish must park while its write is gated"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            transport.sends_started(),
+            1,
+            "worker must reach the gated write"
+        );
+        assert_eq!(
+            scheduled_message_frame_count(&transport, id.as_str()).await,
+            0
+        );
+
+        drop(publish);
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "a publish dropped after its write began must not restore its wire"
+        );
+        assert!(
+            !ack_waiter_is_free(&client, id.as_str()),
+            "the settler must keep the ack waiter after a mid-write drop"
+        );
+
+        match outcome {
+            GatedRunningOutcome::FailWrite => {
+                transport.fail_next_sends(1);
+                drop(gate);
+                crate::test_utils::poll_until("gated write to fail", || {
+                    transport.failed_sends() == 1
+                })
+                .await;
+                assert_eq!(
+                    scheduled_message_frame_count(&transport, id.as_str()).await,
+                    0
+                );
+                assert!(!prepared.has_retry_wire_for_tests());
+                assert!(
+                    !ack_waiter_is_free(&client, id.as_str()),
+                    "an uncertain write keeps the waiter for the ack window"
+                );
+                GatedRunningSummary {
+                    scheduled_frames: 0,
+                    has_wire: false,
+                    already_attempted_after: matches!(
+                        prepared.publish().await,
+                        Err(crate::ScheduledError::AlreadyAttempted)
+                    ),
+                    usync_seen: false,
+                }
+            }
+            GatedRunningOutcome::Reject => {
+                drop(gate);
+                crate::test_utils::poll_until("scheduled frame to reach the transport", || {
+                    transport.sent_count() >= 1
+                })
+                .await;
+                assert_eq!(
+                    scheduled_message_frame_count(&transport, id.as_str()).await,
+                    1
+                );
+                assert!(matches!(
+                    prepared.publish().await,
+                    Err(crate::ScheduledError::AlreadyAttempted)
+                ));
+
+                let nack = NodeBuilder::new("ack")
+                    .attr("class", "message")
+                    .attr("id", id.as_str())
+                    .attr("error", "420")
+                    .build();
+                assert!(
+                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&nack)),
+                    "the settler must claim the rejection after the drop"
+                );
+                crate::test_utils::poll_until("rejection to restore the wire", || {
+                    prepared.has_retry_wire_for_tests()
+                })
+                .await;
+                assert!(
+                    ack_waiter_is_free(&client, id.as_str()),
+                    "the settler must free the waiter after restoring the wire"
+                );
+
+                let capture = client.wait_for_sent_node(
+                    crate::client::NodeFilter::tag("message").attr("id", id.as_str()),
+                );
+                let (result, ()) = tokio::join!(prepared.publish(), async {
+                    let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                        .await
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        stanza.attrs().optional_string("id").as_deref(),
+                        Some(id.as_str())
+                    );
+                    let ack = NodeBuilder::new("ack")
+                        .attr("class", "message")
+                        .attr("id", id.as_str())
+                        .build();
+                    assert!(
+                        client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
+                    );
+                });
+                assert_eq!(
+                    result.unwrap().acknowledgement,
+                    ScheduledAcknowledgement::Accepted
+                );
+                GatedRunningSummary {
+                    scheduled_frames: scheduled_message_frame_count(&transport, id.as_str()).await,
+                    has_wire: prepared.has_retry_wire_for_tests(),
+                    already_attempted_after: matches!(
+                        prepared.publish().await,
+                        Err(crate::ScheduledError::AlreadyAttempted)
+                    ),
+                    usync_seen: false,
+                }
+            }
+            GatedRunningOutcome::Mismatch => {
+                drop(gate);
+                crate::test_utils::poll_until("scheduled frame to reach the transport", || {
+                    transport.sent_count() >= 1
+                })
+                .await;
+                assert_eq!(
+                    scheduled_message_frame_count(&transport, id.as_str()).await,
+                    1
+                );
+
+                let ack = NodeBuilder::new("ack")
+                    .attr("class", "message")
+                    .attr("id", id.as_str())
+                    .attr("phash", "2:delta")
+                    .build();
+                assert!(
+                    client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)),
+                    "the settler must claim the ack after the drop"
+                );
+                // The refresh request is the bounded barrier that the
+                // settler ran mismatch handling to completion.
+                crate::test_utils::poll_until("mismatch refresh to reach the transport", || {
+                    transport.sent_count() >= 2
+                })
+                .await;
+                let usync_seen = wait_for_usync_request(&transport, transport.sent_count()).await;
+                assert!(usync_seen, "settler must refresh devices on the mismatch");
+                GatedRunningSummary {
+                    scheduled_frames: scheduled_message_frame_count(&transport, id.as_str()).await,
+                    has_wire: prepared.has_retry_wire_for_tests(),
+                    already_attempted_after: matches!(
+                        prepared.publish().await,
+                        Err(crate::ScheduledError::AlreadyAttempted)
+                    ),
+                    usync_seen,
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_publish_dropped_while_its_write_runs_settles_the_rejection() {
+        let summary = gated_running_drop(GatedRunningOutcome::Reject).await;
+        assert_eq!(summary.scheduled_frames, 2);
+        assert!(!summary.has_wire);
+        assert!(summary.already_attempted_after);
+    }
+
+    #[tokio::test]
+    async fn a_publish_dropped_while_its_write_runs_settles_a_phash_mismatch() {
+        let summary = gated_running_drop(GatedRunningOutcome::Mismatch).await;
+        assert_eq!(summary.scheduled_frames, 1);
+        assert!(!summary.has_wire);
+        assert!(summary.usync_seen);
+        assert!(summary.already_attempted_after);
+    }
+
+    #[tokio::test]
+    async fn a_publish_dropped_while_its_write_runs_keeps_the_waiter_on_write_failure() {
+        let summary = gated_running_drop(GatedRunningOutcome::FailWrite).await;
+        assert_eq!(summary.scheduled_frames, 0);
+        assert!(!summary.has_wire);
+        assert!(summary.already_attempted_after);
     }
 
     #[tokio::test]

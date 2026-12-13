@@ -141,6 +141,8 @@ pub mod mock {
         sent: std::sync::Mutex<Vec<bytes::Bytes>>,
         remaining_failures: std::sync::atomic::AtomicUsize,
         failed_sends: std::sync::atomic::AtomicUsize,
+        send_gate: Arc<async_lock::Mutex<()>>,
+        sends_started: std::sync::atomic::AtomicUsize,
     }
 
     impl CapturingMockTransport {
@@ -149,7 +151,21 @@ pub mod mock {
                 sent: std::sync::Mutex::new(Vec::new()),
                 remaining_failures: std::sync::atomic::AtomicUsize::new(0),
                 failed_sends: std::sync::atomic::AtomicUsize::new(0),
+                send_gate: Arc::new(async_lock::Mutex::new(())),
+                sends_started: std::sync::atomic::AtomicUsize::new(0),
             }
+        }
+
+        /// Hold every subsequent `send()` inside the transport until the
+        /// returned guard drops. `sends_started` tells the test the worker
+        /// has reached the gated write.
+        pub async fn hold_sends(&self) -> async_lock::MutexGuardArc<()> {
+            self.send_gate.clone().lock_arc().await
+        }
+
+        pub fn sends_started(&self) -> usize {
+            self.sends_started
+                .load(std::sync::atomic::Ordering::Acquire)
         }
 
         /// Every frame written, one entry each, in write-counter order.
@@ -198,6 +214,9 @@ pub mod mock {
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl Transport for CapturingMockTransport {
         async fn send(&self, data: bytes::Bytes) -> Result<(), TransportError> {
+            self.sends_started
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _send_gate = self.send_gate.lock_arc().await;
             if self
                 .remaining_failures
                 .try_update(

@@ -3,7 +3,7 @@ use crate::{Client, Jid, MessageId, MessageRef, MessageRefError, Server};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
     time::Duration,
 };
@@ -468,59 +468,59 @@ impl<'a> Scheduled<'a> {
             message_id.as_str().to_owned(),
             generation,
         );
-        let write_started = Arc::new(AtomicBool::new(false));
-        let (wire, restore_cell, key, stanza_type, edit, cancel, cancel_rkid) =
-            match publication.action {
-                ScheduleAction::Publish { wire, key } => {
-                    let (retry, stanza_type) = {
-                        let held = wire.lock().unwrap_or_else(|p| p.into_inner());
-                        let content = held.as_ref().ok_or(ScheduledError::AlreadyAttempted)?;
-                        (content.retry, content.stanza_type())
-                    };
-                    client
-                        .store_scheduled_retry(&to, message_id.as_str(), &message, retry)
-                        .await
-                        .map_err(|error| {
-                            SendError::Store(wacore::error::BoxedErrorSource::new(error))
-                        })?;
-                    let taken = wire.lock().unwrap_or_else(|p| p.into_inner()).take();
-                    (taken, Some(wire), Some(key), stanza_type, None, None, None)
-                }
-                ScheduleAction::Cancel {
-                    target,
-                    reveal_key_id,
-                } => (
-                    None,
-                    None,
-                    None,
-                    StanzaType::Text,
-                    Some(EditAttribute::SenderRevoke),
-                    Some(CancelRepair {
-                        client: client.self_weak.get().cloned().unwrap_or_default(),
-                        chat: to.clone(),
-                        target: target.clone(),
-                    }),
-                    Some(reveal_key_id.to_string()),
-                ),
-            };
-        let mut author = None;
-        let capture_author = to.is_group() && wire.is_some();
-        let publishes = wire.is_some();
-        // The settler waits for the filled context at the write boundary: if
-        // this future is dropped before the write, the context (and with it
-        // the parts sender) drops too and the settler exits, removing the
-        // waiter through its guard.
         let (parts_tx, parts_rx) = futures::channel::oneshot::channel::<SendAckContext>();
+        let handoff = Arc::new(ScheduledAckHandoff::new());
+        let (scheduled, key, stanza_type, edit, cancel, cancel_rkid) = match publication.action {
+            ScheduleAction::Publish { wire, key } => {
+                let (retry, stanza_type) = {
+                    let held = wire.lock().unwrap_or_else(|p| p.into_inner());
+                    let content = held.as_ref().ok_or(ScheduledError::AlreadyAttempted)?;
+                    (content.retry, content.stanza_type())
+                };
+                client
+                    .store_scheduled_retry(&to, message_id.as_str(), &message, retry)
+                    .await
+                    .map_err(|error| {
+                        SendError::Store(wacore::error::BoxedErrorSource::new(error))
+                    })?;
+                let taken = wire.lock().unwrap_or_else(|p| p.into_inner()).take();
+                let scheduled = taken.map(|taken| {
+                    ScheduledWireGuard::new(Arc::clone(&wire), taken, Arc::clone(&handoff))
+                });
+                (scheduled, Some(key), stanza_type, None, None, None)
+            }
+            ScheduleAction::Cancel {
+                target,
+                reveal_key_id,
+            } => (
+                None,
+                None,
+                StanzaType::Text,
+                Some(EditAttribute::SenderRevoke),
+                Some(CancelRepair {
+                    client: client.self_weak.get().cloned().unwrap_or_default(),
+                    chat: to.clone(),
+                    target: target.clone(),
+                }),
+                Some(reveal_key_id.to_string()),
+            ),
+        };
+        let mut author = None;
+        let capture_author = to.is_group() && scheduled.is_some();
+        let publishes = scheduled.is_some();
+        // The settler waits for the filled context at the write boundary.
+        // If this future drops first, the handoff decides ownership. A
+        // caller win discards the queued job at the worker boundary and
+        // restores locally. A worker win transfers the whole context to
+        // the settler from the context drop.
         let (result_tx, result_rx) =
             futures::channel::oneshot::channel::<ScheduledAcknowledgement>();
         spawn_scheduled_ack_settler(DetachedAckSettler {
             client: client.self_weak.get().and_then(|weak| weak.upgrade()),
             runtime: Arc::clone(&client.runtime),
             ack,
-            guard,
             parts_rx,
             result_tx,
-            restore_cell: restore_cell.clone(),
             to: to.clone(),
             message: Arc::clone(&message),
             key: key.cloned(),
@@ -529,9 +529,11 @@ impl<'a> Scheduled<'a> {
         });
         let mut ack_context = SendAckContext {
             expected_phash: None,
-            scheduled: wire,
+            scheduled,
             scheduled_cancel_rkid: cancel_rkid,
             repair: None,
+            ack_waiter_guard: Some(guard),
+            handoff: Some(Arc::clone(&handoff)),
             detach: Some(Box::new(move |parts| {
                 let _ = parts_tx.send(parts);
             })),
@@ -548,7 +550,7 @@ impl<'a> Scheduled<'a> {
                     stanza_type: Some(stanza_type),
                     caller_ack: Some(&mut ack_context),
                     send_observer: Some(Box::new(ScheduledWriteObserver {
-                        started: Arc::clone(&write_started),
+                        handoff: Arc::clone(&handoff),
                         cancel,
                     })),
                     creation_sender: capture_author.then_some(&mut author),
@@ -564,7 +566,7 @@ impl<'a> Scheduled<'a> {
                     .ok()
                     .unwrap_or(ScheduledAcknowledgement::Indeterminate),
             ),
-            Err(error) if write_started.load(Ordering::Acquire) => {
+            Err(error) if handoff.is_sending() => {
                 log::debug!("Scheduled transport write failed after it began: {error}");
                 // The write began, so a reply may already be queued in the
                 // receiver: hand the context to the settler instead of
@@ -577,12 +579,17 @@ impl<'a> Scheduled<'a> {
                 (None, ScheduledAcknowledgement::Indeterminate)
             }
             Err(error) => {
-                if let Some(cell) = &restore_cell {
-                    *cell.lock().unwrap_or_else(|p| p.into_inner()) = ack_context.scheduled.take();
+                // Clean pre-write error. The job either never enqueued, or
+                // the worker claimed it and returned this terminal error
+                // without reaching sending, so it provably cannot send.
+                // Record the discard for a claimed job, then drop the
+                // context so the caller win restores the wire and frees
+                // the waiter synchronously. Wait for the settler to exit
+                // through the dropped parts sender before returning, so no
+                // detached task outlives an immediate retry.
+                if handoff.phase() == HANDOFF_COMMITTED {
+                    handoff.force_discard();
                 }
-                // Dropping the context drops the parts sender; wait for the
-                // settler to exit through it so its guard has removed the
-                // waiter before an immediate retry re-registers this id.
                 drop(ack_context);
                 let _ = result_rx.await;
                 return Err(error.into());
@@ -664,7 +671,7 @@ fn settle_scheduled_ack(
                     meta,
                 };
                 match (
-                    context.scheduled.take(),
+                    context.take_scheduled_wire(),
                     *key,
                     context.scheduled_cancel_rkid.take(),
                 ) {
@@ -694,16 +701,16 @@ fn settle_scheduled_ack(
 
 /// Owned counterpart of [`ScheduledAckSettle`] plus the ack machinery, for
 /// the detached settler task. The filled [`SendAckContext`] arrives over
-/// `parts_rx` at the pipeline's write boundary; if the sender drops first,
-/// the write never happened and the settler just exits through its guard.
+/// `parts_rx` at the pipeline's write boundary, carrying the waiter guard
+/// and the wire guard with it. If the sender drops first, the write never
+/// happened and the caller-side guards have already restored the wire and
+/// removed the waiter, so the settler just exits.
 struct DetachedAckSettler {
     client: Option<Arc<Client>>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
     ack: futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>>,
-    guard: crate::request::ResponseWaiterGuard,
     parts_rx: futures::channel::oneshot::Receiver<SendAckContext>,
     result_tx: futures::channel::oneshot::Sender<ScheduledAcknowledgement>,
-    restore_cell: Option<Arc<std::sync::Mutex<Option<ScheduledWire>>>>,
     to: Jid,
     message: Arc<wa::Message>,
     key: Option<ScheduledRevealKey>,
@@ -711,20 +718,17 @@ struct DetachedAckSettler {
     message_id: String,
 }
 
-/// Spawn the settler on a detached task: it owns the ack receiver, its
-/// waiter guard and, from the write boundary on, the repair context, with
-/// the same 30 s ack window the caller used to await inline. A rejection
-/// also settles the publish wire back into the restore cell here, so a
-/// dropped caller cannot lose the retry.
+/// Spawn the settler on a detached task: it owns the ack receiver and, from
+/// the write boundary on, the filled context, with the same 30 s ack window
+/// the caller used to await inline. A rejection also settles the publish
+/// wire back here, so a dropped caller cannot lose the retry.
 fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
     let DetachedAckSettler {
         client,
         runtime,
         ack,
-        guard,
         parts_rx,
         result_tx,
-        restore_cell,
         to,
         message,
         key,
@@ -734,11 +738,28 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
     let spawn_runtime = Arc::clone(&runtime);
     spawn_runtime.spawn_detached(Box::pin(async move {
         let Ok(mut context) = parts_rx.await else {
-            drop(guard);
             drop(ack);
             let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
             return;
         };
+        // A context that arrives merely claimed has no ack deadline yet.
+        // Wait for the claim to resolve. Sending starts the window below.
+        // A proven discard means the job never wrote, so restore the wire
+        // and free the waiter instead of waiting out an ack that cannot
+        // arrive.
+        let discarded = match &context.handoff {
+            Some(handoff) => handoff.wait_until_sending_or_discarded().await,
+            None => false,
+        };
+        if discarded {
+            if let Some(guard) = context.scheduled.as_mut() {
+                guard.restore();
+            }
+            drop(context.ack_waiter_guard.take());
+            drop(context);
+            let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+            return;
+        }
         let ack = wacore::runtime::timeout(&*runtime, Duration::from_secs(30), ack)
             .await
             .ok()
@@ -753,11 +774,16 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
         };
         let acknowledgement = settle_scheduled_ack(ack.as_ref(), &mut context, &settle);
         if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
-            && let Some(cell) = &restore_cell
+            && let Some(guard) = context.scheduled.as_mut()
         {
-            *cell.lock().unwrap_or_else(|p| p.into_inner()) = context.scheduled.take();
+            guard.restore();
         }
-        drop(guard);
+        // Removing the ack waiter runs before the result goes out so a
+        // caller that retries on it can immediately re-register this id.
+        // The detached wire guard in the context drops right after without
+        // restoring, so only the rejection above puts the wire back.
+        drop(context.ack_waiter_guard.take());
+        drop(context);
         let _ = result_tx.send(acknowledgement);
     }));
 }
@@ -769,17 +795,21 @@ struct CancelRepair {
 }
 
 struct ScheduledWriteObserver {
-    started: Arc<AtomicBool>,
+    handoff: Arc<ScheduledAckHandoff>,
     cancel: Option<CancelRepair>,
 }
 
 impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
+    fn should_discard(&self) -> bool {
+        self.handoff.worker_should_discard()
+    }
+
     fn flush_after(&self) -> bool {
         self.cancel.is_some()
     }
 
     fn sending(&self) {
-        self.started.store(true, Ordering::Release);
+        self.handoff.mark_sending();
         if let Some(cancel) = &self.cancel
             && let Some(client) = cancel.client.upgrade()
         {
@@ -788,6 +818,15 @@ impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
     }
 
     fn sent(&self) {}
+}
+
+impl Drop for ScheduledWriteObserver {
+    fn drop(&mut self) {
+        // Dropping before sending proves this job will never write. That
+        // covers encryption failure and socket teardown after the worker
+        // claimed the job, where no error reaches a dropped caller.
+        self.handoff.discard_if_unresolved();
+    }
 }
 
 enum ScheduleAction<'a> {
@@ -805,6 +844,193 @@ struct PublishedSchedule<'a> {
     sent_at: SendInstant,
     node: Node,
     action: ScheduleAction<'a>,
+}
+
+const HANDOFF_CALLER: u8 = 0;
+const HANDOFF_DISCARDED: u8 = 1;
+const HANDOFF_COMMITTED: u8 = 2;
+const HANDOFF_SENDING: u8 = 3;
+
+/// Single-winner ownership of one scheduled attempt between the caller
+/// future, the socket worker holding the observer, and the detached
+/// settler. The attempt starts in `CALLER`. Dropping the caller context
+/// claims `DISCARDED` with one strong compare exchange. The worker claims
+/// `COMMITTED` the same way at the `should_discard` boundary, before it
+/// encrypts anything. Exactly one side wins that exchange. A caller win
+/// makes the worker reject the queued job before it consumes a nonce, so
+/// restoring the wire and freeing the waiter at the drop is safe. A worker
+/// win means the job may send, so the caller context transfers to the
+/// settler instead. `SENDING` records that the observer's sending hook
+/// ran. `DISCARDED` after a claim, recorded when the observer drops
+/// without sending, proves the claimed job never wrote. The settler waits
+/// on `resolved` for either terminal state before it starts any ack
+/// deadline.
+pub(crate) struct ScheduledAckHandoff {
+    phase: AtomicU8,
+    resolved: event_listener::Event,
+}
+
+impl ScheduledAckHandoff {
+    pub(crate) fn new() -> Self {
+        Self {
+            phase: AtomicU8::new(HANDOFF_CALLER),
+            resolved: event_listener::Event::new(),
+        }
+    }
+
+    fn phase(&self) -> u8 {
+        self.phase.load(Ordering::Acquire)
+    }
+
+    fn is_sending(&self) -> bool {
+        self.phase() == HANDOFF_SENDING
+    }
+
+    fn is_discarded(&self) -> bool {
+        self.phase() == HANDOFF_DISCARDED
+    }
+
+    fn wake(&self) {
+        self.resolved.notify(usize::MAX);
+    }
+
+    /// Worker side of the exchange. True means the caller won and the
+    /// queued job must be discarded.
+    fn worker_should_discard(&self) -> bool {
+        match self.phase.compare_exchange(
+            HANDOFF_CALLER,
+            HANDOFF_COMMITTED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => false,
+            Err(actual) => actual == HANDOFF_DISCARDED,
+        }
+    }
+
+    fn mark_sending(&self) {
+        self.phase.store(HANDOFF_SENDING, Ordering::Release);
+        self.wake();
+    }
+
+    /// Caller side of the exchange, from the ack context drop. True means
+    /// the caller won, or the attempt was already discarded, so context
+    /// drop restores locally instead of transferring to the settler.
+    pub(crate) fn claim_discard(&self) -> bool {
+        match self.phase.compare_exchange(
+            HANDOFF_CALLER,
+            HANDOFF_DISCARDED,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => {
+                self.wake();
+                true
+            }
+            Err(actual) => actual == HANDOFF_DISCARDED,
+        }
+    }
+
+    /// Observer drop before sending. One exchange from the phase this
+    /// job actually held, so a sending job is left alone.
+    fn discard_if_unresolved(&self) {
+        let current = self.phase();
+        if matches!(current, HANDOFF_CALLER | HANDOFF_COMMITTED)
+            && self
+                .phase
+                .compare_exchange(
+                    current,
+                    HANDOFF_DISCARDED,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+        {
+            self.wake();
+        }
+    }
+
+    /// Only for a caller that already received the terminal error for a
+    /// claimed job that never reached sending. The worker has finished
+    /// with the job at that point, so recording the discard lets the
+    /// normal context drop restore locally.
+    fn force_discard(&self) {
+        self.phase.store(HANDOFF_DISCARDED, Ordering::Release);
+        self.wake();
+    }
+
+    /// True when the claim resolved as a proven discard instead of a send.
+    async fn wait_until_sending_or_discarded(&self) -> bool {
+        loop {
+            let listener = self.resolved.listen();
+            match self.phase() {
+                HANDOFF_SENDING => return false,
+                HANDOFF_DISCARDED => return true,
+                _ => listener.await,
+            }
+        }
+    }
+}
+
+/// Owns the publish wire taken from its cell for one attempt. Dropping the
+/// guard puts the wire back in the cell only when the handoff phase says
+/// the caller discarded the attempt, which proves the worker cannot send
+/// it. In every other phase the guard drops without restoring, so a retry
+/// can never blindly duplicate a stanza that may have begun writing. The
+/// settler restores explicitly only on a rejected ack. Accepted,
+/// indeterminate and timed-out settlements therefore consume the wire.
+pub(crate) struct ScheduledWireGuard {
+    cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
+    wire: Option<ScheduledWire>,
+    handoff: Arc<ScheduledAckHandoff>,
+}
+
+impl ScheduledWireGuard {
+    pub(crate) fn new(
+        cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
+        wire: ScheduledWire,
+        handoff: Arc<ScheduledAckHandoff>,
+    ) -> Self {
+        Self {
+            cell,
+            wire: Some(wire),
+            handoff,
+        }
+    }
+
+    pub(crate) fn as_scheduled(&self) -> Option<&ScheduledWire> {
+        self.wire.as_ref()
+    }
+
+    pub(crate) fn has_scheduled(&self) -> bool {
+        self.wire.is_some()
+    }
+
+    pub(crate) fn take_scheduled(&mut self) -> Option<ScheduledWire> {
+        self.wire.take()
+    }
+
+    pub(crate) fn restore(&mut self) {
+        self.put_back();
+    }
+
+    fn put_back(&mut self) {
+        let Some(wire) = self.wire.take() else {
+            return;
+        };
+        let mut cell = self.cell.lock().unwrap_or_else(|p| p.into_inner());
+        if cell.is_none() {
+            *cell = Some(wire);
+        }
+    }
+}
+
+impl Drop for ScheduledWireGuard {
+    fn drop(&mut self) {
+        if self.handoff.is_discarded() {
+            self.put_back();
+        }
+    }
 }
 
 pub(crate) struct ScheduledWire {
@@ -1113,6 +1339,233 @@ mod tests {
             classify(&wrapper),
             Err(ScheduledError::UnsupportedMessage)
         ));
+    }
+
+    struct SettlerAttempt {
+        client: Arc<Client>,
+        handoff: Arc<ScheduledAckHandoff>,
+        observer: ScheduledWriteObserver,
+        result_rx: futures::channel::oneshot::Receiver<ScheduledAcknowledgement>,
+        cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
+    }
+
+    fn settler_waiter_is_free(client: &Arc<Client>) -> bool {
+        let Some((rx, generation)) = client.try_register_ack_waiter("CLAIMED-ID") else {
+            return false;
+        };
+        drop(rx);
+        drop(crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            "CLAIMED-ID".to_owned(),
+            generation,
+        ));
+        true
+    }
+
+    /// Worker claims the job, the caller context drops into the real
+    /// settler, and the settler parks waiting for the claim to resolve.
+    async fn settler_claimed_attempt() -> SettlerAttempt {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+        let waiter_guard = crate::request::ResponseWaiterGuard::new(
+            client.response_waiters.clone(),
+            "CLAIMED-ID".to_owned(),
+            generation,
+        );
+
+        let handoff = Arc::new(ScheduledAckHandoff::new());
+        let cell = Arc::new(std::sync::Mutex::new(Some(ScheduledWire::new(
+            ScheduledRetry {
+                kind: ScheduledKind::Text,
+                scheduled_at: 1,
+            },
+            None,
+            [7u8; 32],
+        ))));
+        let wire = cell
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+            .unwrap();
+
+        let observer = ScheduledWriteObserver {
+            handoff: Arc::clone(&handoff),
+            cancel: None,
+        };
+        assert!(!observer.should_discard(), "worker wins the claim");
+
+        let (parts_tx, parts_rx) = futures::channel::oneshot::channel::<SendAckContext>();
+        let (result_tx, result_rx) =
+            futures::channel::oneshot::channel::<ScheduledAcknowledgement>();
+        spawn_scheduled_ack_settler(DetachedAckSettler {
+            client: Some(Arc::clone(&client)),
+            runtime: Arc::clone(&client.runtime),
+            ack: ack_rx,
+            parts_rx,
+            result_tx,
+            to: "100000000000777@s.whatsapp.net".parse().unwrap(),
+            message: Arc::new(wa::Message::text("claimed")),
+            key: None,
+            publishes: true,
+            message_id: "CLAIMED-ID".to_owned(),
+        });
+
+        let context = SendAckContext {
+            expected_phash: None,
+            scheduled: Some(ScheduledWireGuard::new(
+                cell.clone(),
+                wire,
+                Arc::clone(&handoff),
+            )),
+            scheduled_cancel_rkid: None,
+            repair: None,
+            ack_waiter_guard: Some(waiter_guard),
+            handoff: Some(Arc::clone(&handoff)),
+            detach: Some(Box::new(move |parts| {
+                let _ = parts_tx.send(parts);
+            })),
+        };
+        drop(context);
+
+        SettlerAttempt {
+            client,
+            handoff,
+            observer,
+            result_rx,
+            cell,
+        }
+    }
+
+    async fn wait_for_settler_claim(attempt: &SettlerAttempt) {
+        crate::test_utils::wait_for_notifier_listeners(&attempt.handoff.resolved, 1).await;
+    }
+
+    /// Worker claims, caller drops, then the observer drops without
+    /// sending. The production settler must restore the wire and free
+    /// the waiter. Advancing the paused clock past the ack window while
+    /// merely claimed proves no deadline started.
+    #[tokio::test]
+    async fn claimed_job_dropped_before_sending_restores_wire_and_frees_waiter() {
+        let mut attempt = settler_claimed_attempt().await;
+        wait_for_settler_claim(&attempt).await;
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            futures::poll!(&mut attempt.result_rx).is_pending(),
+            "no ack deadline may run while merely claimed"
+        );
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "nothing restores while the claim is unresolved"
+        );
+        assert!(
+            !settler_waiter_is_free(&attempt.client),
+            "the waiter stays held while the claim is unresolved"
+        );
+
+        drop(attempt.observer);
+        let result = tokio::time::timeout(Duration::from_secs(120), &mut attempt.result_rx)
+            .await
+            .expect("discard resolution must reach the settler")
+            .expect("settler must report a result");
+        assert_eq!(result, ScheduledAcknowledgement::Indeterminate);
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some(),
+            "the settler must restore the wire for a proven discard"
+        );
+        assert!(
+            settler_waiter_is_free(&attempt.client),
+            "the settler must free the waiter for a proven discard"
+        );
+    }
+
+    /// Worker claims, caller drops, then sending runs and an accepted
+    /// ack lands. The production settler must settle Accepted, keep the
+    /// wire consumed, and release the waiter.
+    #[tokio::test]
+    async fn claimed_job_then_sending_settles_accepted() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt().await;
+        wait_for_settler_claim(&attempt).await;
+        attempt.observer.sending();
+
+        let ack = wacore_binary::builder::NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", "CLAIMED-ID")
+            .build();
+        assert!(
+            attempt
+                .client
+                .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)),
+            "the settler waiter must claim the ack"
+        );
+        let result = tokio::time::timeout(Duration::from_secs(5), &mut attempt.result_rx)
+            .await
+            .expect("accepted ack must settle")
+            .expect("settler must report a result");
+        assert_eq!(result, ScheduledAcknowledgement::Accepted);
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "an accepted ack keeps the wire consumed"
+        );
+        assert!(
+            settler_waiter_is_free(&attempt.client),
+            "the settler releases the waiter after the ack"
+        );
+    }
+
+    /// Worker claims, caller drops, sending runs, and no ack ever
+    /// lands. Under a paused clock the ack deadline starts at sending
+    /// and expires into Indeterminate with the wire consumed.
+    #[tokio::test]
+    async fn claimed_job_then_sending_times_out_under_paused_time() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt().await;
+        wait_for_settler_claim(&attempt).await;
+
+        tokio::time::pause();
+        attempt.observer.sending();
+        crate::test_utils::poll_until("settler to leave the claim wait", || {
+            attempt.handoff.resolved.total_listeners() == 0
+        })
+        .await;
+        tokio::time::advance(Duration::from_secs(31)).await;
+
+        let result = tokio::time::timeout(Duration::from_secs(120), &mut attempt.result_rx)
+            .await
+            .expect("ack deadline must expire under paused time")
+            .expect("settler must report a result");
+        assert_eq!(result, ScheduledAcknowledgement::Indeterminate);
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "a timed-out ack keeps the wire consumed"
+        );
+        assert!(
+            settler_waiter_is_free(&attempt.client),
+            "the settler releases the waiter after the timeout"
+        );
     }
 
     #[test]
