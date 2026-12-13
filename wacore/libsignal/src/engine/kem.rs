@@ -57,6 +57,12 @@ pub fn public_key(seed: &[u8; SEED_SIZE]) -> Box<[u8; PUBLIC_KEY_SIZE]> {
 
 /// Encapsulate to a peer's raw encapsulation key. Returns the ciphertext and
 /// the shared secret. The key is checked with the FIPS 203 modulus test first.
+///
+/// On ESP-IDF `initialize_initiator` calls this only when a Kyber prekey is
+/// present, but inlining would still grow that frame with the ML-KEM locals
+/// on the classic path. Keeping the call outlined there confines those
+/// locals to a frame that is allocated only when encapsulating.
+#[cfg_attr(target_os = "espidf", inline(never))]
 pub fn encapsulate(
     public: &[u8],
     random: &mut dyn RandomSource,

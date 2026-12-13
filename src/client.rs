@@ -2666,8 +2666,10 @@ pub struct Client {
     >,
 
     /// Notification recovery shares the inbound journal, independently of capture.
-    pub(crate) history_sync_durability_hook:
-        std::sync::OnceLock<Arc<dyn crate::HistorySyncDurabilityHook>>,
+    /// The boxed registration exists only when a hook is installed.
+    pub(crate) history_sync_durability_registration: std::sync::OnceLock<
+        Box<crate::types::history_sync_durability::HistoryDurabilityRegistration>,
+    >,
 
     /// History capture is independent of message durability and immutable after build.
     pub(crate) history_sync_capture_hook:

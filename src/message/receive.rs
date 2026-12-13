@@ -588,7 +588,9 @@ impl Client {
     #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_incoming_message(self: Arc<Self>, node: Arc<OwnedNodeRef>) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        self.handle_incoming_message_scoped(node, generation).await
+        let shutdown = self.connection_shutdown_signal();
+        self.handle_incoming_message_scoped(node, generation, shutdown)
+            .await
     }
 
     /// `lane_generation` is the generation the CALLER validated (the chat-lane
@@ -603,6 +605,7 @@ impl Client {
         self: Arc<Self>,
         node: Arc<OwnedNodeRef>,
         lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) {
         // Classification is not side-effect-free (newsletter dispatch,
         // unavailable-only acks, PDO scheduling), so a stale stanza must be
@@ -617,7 +620,10 @@ impl Client {
         // Phase 1: classify borrows the node tree, extracts owned payloads, returns quickly.
         // Phase 2: process_classified_message holds no node borrows across heavy .await points,
         // keeping the async state machine small.
-        let classified = match self.classify_incoming_message(&node).await {
+        let classified = match self
+            .classify_incoming_message_scoped(&node, lane_generation, shutdown)
+            .await
+        {
             Some(c) => c,
             None => return,
         };
@@ -627,16 +633,33 @@ impl Client {
             .await;
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
-    )]
+    #[cfg(test)]
     pub(crate) async fn classify_incoming_message(
         self: &Arc<Self>,
         node: &OwnedNodeRef,
     ) -> Option<ClassifiedMessage> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let shutdown = self.connection_shutdown_signal();
+        self.classify_incoming_message_scoped(node, generation, shutdown)
+            .await
+    }
+
+    /// Classification scoped to the lane that queued the stanza. The
+    /// generation and shutdown signal are the lane worker's own, captured
+    /// when it dequeued the message, so a reset between classification and
+    /// any response cannot swap in a replacement connection's scope.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
+    )]
+    pub(crate) async fn classify_incoming_message_scoped(
+        self: &Arc<Self>,
+        node: &OwnedNodeRef,
+        lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+    ) -> Option<ClassifiedMessage> {
         let nr = node.get();
-        let classification_generation = self.connection_generation.load(Ordering::Acquire);
+        let classification_generation = lane_generation;
 
         // The `<enc>` nodes are enumerated before the parse so the media type
         // they declare lands on `MessageInfo` while it is still owned. Every
@@ -761,8 +784,29 @@ impl Client {
         }
 
         // Newsletters use <plaintext> instead of <enc> because they are not E2E encrypted.
+        // This branch owns their transport ack: dispatch cancelled the generic
+        // enqueue ack, so the ack goes out only after handling reaches a
+        // terminal outcome, and never for a retired generation. A withheld
+        // ack leaves the stanza for server redelivery. Eligibility stays
+        // pinned to the dispatch predicate, so a stanza whose parsed chat is
+        // a newsletter only through our own from plus a recipient attr gets
+        // no ack, exactly as it got no generic ack before.
         if info.source.chat.is_newsletter() {
-            self.handle_newsletter_message(nr, &info).await;
+            let acknowledge = self.handle_newsletter_message(nr, &info).await;
+            let eligible = Self::should_ack_stanza(
+                wacore::stanza::wire_tags::StanzaTag::try_from(nr.tag.as_ref()).ok(),
+                nr,
+            );
+            if acknowledge
+                && eligible
+                && self.connection_generation.load(Ordering::Acquire) == classification_generation
+            {
+                let offline = self
+                    .offline_batch
+                    .track_extra_ack(classification_generation, nr);
+                self.maybe_deferred_ack_borrowed(node, &shutdown, offline)
+                    .await;
+            }
             return None;
         }
 
@@ -3675,7 +3719,7 @@ impl Client {
         if let Some(history_sync) = history_sync_taken {
             if info.source.is_from_me
                 && info.source.sender.device == 0
-                && self.history_sync_durability_hook.get().is_none()
+                && self.history_sync_durability_hook().is_none()
             {
                 self.handle_history_sync(info.id.to_string(), history_sync)
                     .await;

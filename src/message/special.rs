@@ -14,19 +14,26 @@ impl Client {
     /// Newsletters are not E2E encrypted and use the <plaintext> tag directly.
     /// They never carry a `secret_encrypted_message`, so no messageSecret is
     /// stored or retained for newsletter chats (no newsletter retention class).
+    ///
+    /// Returns whether the stanza reached a terminal outcome the caller
+    /// should transport-ack. Decoded messages ack only once dispatch reports
+    /// durable acceptance; a buffered, deferred or failed dispatch withholds
+    /// the ack so the stanza stays recoverable. Missing or undecodable
+    /// plaintext is terminal for this stanza and acks, as the enqueue ack
+    /// did before this owner moved into the lane.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.newsletter", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), msg_id = %info.id)))]
     pub(crate) async fn handle_newsletter_message(
         self: &Arc<Self>,
         node: &NodeRef<'_>,
         info: &Arc<MessageInfo>,
-    ) {
+    ) -> bool {
         let Some(plaintext_node) = node.get_optional_child_by_tag(&["plaintext"]) else {
             log::warn!(
                 "[msg:{}] Received newsletter message without <plaintext> child: {}",
                 info.id,
                 node.tag
             );
-            return;
+            return true;
         };
 
         if let Some(bytes) = plaintext_node.content_bytes() {
@@ -37,13 +44,17 @@ impl Client {
                         info.id,
                         info.source.chat.observe()
                     );
-                    self.dispatch_parsed_message(msg, info, false).await;
+                    matches!(
+                        self.dispatch_parsed_message(msg, info, false).await,
+                        InboundCommitState::Durable
+                    )
                 }
                 Err(e) => {
                     log::warn!(
                         "[msg:{}] Failed to decode newsletter plaintext: {e}",
                         info.id
                     );
+                    true
                 }
             }
         } else {
@@ -52,6 +63,7 @@ impl Client {
                 info.id,
                 info.source.chat.observe()
             );
+            true
         }
     }
 

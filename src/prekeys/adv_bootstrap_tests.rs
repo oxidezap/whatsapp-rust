@@ -491,6 +491,8 @@ async fn group_identity_misses_bound_retained_memory() {
         generation: 0,
         primary_epoch: 0,
         mapping_epoch: 0,
+        topology_generation: 0,
+        answered_absent: true,
     };
     for index in 0..2 * GROUP_IDENTITY_MISS_CAPACITY {
         client.remember_group_identity_miss(&Jid::lid(format!("10000000000{index:04}")), miss);
@@ -544,7 +546,11 @@ async fn group_identity_miss_yields_to_parked_and_stored_keys() {
     let primary = Jid::lid("100000000000411");
     refuse_group_lookup(&client, &transport, &primary, None).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
-    assert!(client.group_identity_missing(&primary, generation).await);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
     let key = *crate::test_utils::adv_test_account()
         .public_key
         .public_key_bytes();
@@ -613,10 +619,14 @@ async fn group_identity_miss_tracks_only_the_same_account_and_connection() {
     refuse_group_lookup(&client, &transport, &primary, None).await;
     let continuity = &client.signal_cache.identity_continuity;
     drop(continuity.changing_primary(["100000000000415"]));
-    assert!(client.group_identity_missing(&primary, generation).await);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
     assert!(
         !client
-            .group_identity_missing(&primary, generation + 1)
+            .group_identity_missing(&primary, generation + 1, false)
             .await
     );
     drop(continuity.changing_primary([primary.user.as_str()]));
@@ -666,6 +676,8 @@ async fn group_identity_miss_evicts_expired_entries_before_a_fresh_one() {
         generation: 0,
         primary_epoch: 0,
         mapping_epoch: 0,
+        topology_generation: 0,
+        answered_absent: true,
     };
     let old = Jid::lid("100000000000430");
     let fresh = Jid::lid("100000000000431");
@@ -704,7 +716,11 @@ async fn group_identity_miss_expires_on_the_client_clock_without_sliding() {
         .advance(GROUP_IDENTITY_MISS_TTL - Duration::from_secs(1))
         .unwrap();
     let generation = client.connection_generation.load(Ordering::Acquire);
-    assert!(client.group_identity_missing(&primary, generation).await);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await
+    );
     clock.advance(Duration::from_secs(1)).unwrap();
     refuse_group_lookup(&client, &transport, &primary, None).await;
     assert_eq!(transport.sent_count(), 4);
