@@ -1062,6 +1062,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_newsletter_pacing_holds_until_its_ack_write_completes() {
+        let (client, started, release) = gated_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "15550000001@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let _requests = client.offline_batch.arm(generation, 1);
+        let metrics = &client.offline_sync_metrics;
+        metrics.total_messages.store(1, Ordering::Release);
+        metrics.active.store(true, Ordering::Release);
+
+        let mut message = waproto::whatsapp::Message::default();
+        message.conversation = Some("offline newsletter".to_string());
+        let node = crate::test_utils::node_to_owned_ref(
+            &NodeBuilder::new("message")
+                .attr("from", "120363000000042@newsletter")
+                .attr("id", "NL-OFFLINE-1")
+                .attr("t", "1700000000")
+                .attr("offline", "1")
+                .children([NodeBuilder::new("plaintext")
+                    .bytes(waproto::codec::message_to_vec(&message))
+                    .build()])
+                .build(),
+        );
+        client.process_node(node).await;
+
+        // The gated write starting proves the lane enqueued its ack. The
+        // booked stanza settles in the lane, but its ack guard stays
+        // outstanding until the write returns.
+        tokio::time::timeout(Duration::from_secs(5), started.recv())
+            .await
+            .expect("newsletter ack write must start")
+            .unwrap();
+        crate::test_utils::poll_until("lane admission settles behind the gated ack", || {
+            client.offline_batch.outstanding() == 1 && client.offline_batch.admitted() == 1
+        })
+        .await;
+        release.send(()).await.unwrap();
+        assert_eq!(
+            client
+                .outbound_flush
+                .flush(&*client.runtime, Duration::from_secs(5))
+                .await,
+            crate::flush_scope::DrainOutcome::Completed
+        );
+        assert_eq!(client.offline_batch.outstanding(), 0);
+        assert_eq!(client.offline_batch.admitted(), 0);
+    }
+
+    #[tokio::test]
     async fn a_continuation_waiting_on_the_socket_keeps_its_watchdog_window() {
         let (client, started, release) = gated_client().await;
         let generation = client.connection_generation.load(Ordering::Acquire);

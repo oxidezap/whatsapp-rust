@@ -1063,7 +1063,8 @@ impl Client {
         // atomic refcount pair, this lets a large uniquely-owned pkmsg donate
         // its receive buffer to authenticated in-place decryption. Newsletter
         // and status messages keep the extra owner for interceptor responses;
-        // built-in status processing owns its response after queue admission.
+        // built-in status and newsletter processing own their responses after
+        // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
 
@@ -1155,12 +1156,13 @@ impl Client {
             }
             Some(StanzaTag::Message) => {
                 // Classic statuses share the result-driven response path with
-                // raw status stanzas. An enqueue ACK could precede cold props,
-                // decryption or a pending durable commit.
-                cancelled |= from_jid_matches(node.get(), |jid| jid.is_status_broadcast());
-                if should_ack && !cancelled {
-                    *offline = self.offline_batch.track_extra_ack(generation, nr);
-                }
+                // raw status stanzas, and newsletters with their lane owner in
+                // classification. An enqueue ACK could precede cold props,
+                // decryption, a pending durable commit, or (for a newsletter)
+                // the plaintext handling that follows queue admission.
+                cancelled |= from_jid_matches(node.get(), |jid| {
+                    jid.is_status_broadcast() || jid.is_newsletter()
+                });
                 crate::handlers::message::MessageHandler::handle_inline_scoped(
                     self.clone(),
                     node,
@@ -1314,7 +1316,13 @@ impl Client {
     /// Status responses remain reserved here for claimed interceptors. The
     /// built-in message handler cancels this generic ACK for both status
     /// formats and selects a response after processing, like WA Web.
-    fn should_ack_stanza(tag: Option<StanzaTag>, node: &wacore_binary::NodeRef<'_>) -> bool {
+    /// Newsletter messages keep the reservation for claimed interceptors;
+    /// unclaimed ones are cancelled in dispatch and acked by the newsletter
+    /// owner in classification once handling reaches a terminal outcome.
+    pub(crate) fn should_ack_stanza(
+        tag: Option<StanzaTag>,
+        node: &wacore_binary::NodeRef<'_>,
+    ) -> bool {
         let needs_ack = match tag {
             Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call) => true,
             Some(StanzaTag::Message) => {
@@ -1338,6 +1346,23 @@ impl Client {
         shutdown: &wacore::runtime::ShutdownSignal,
         offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
+        self.maybe_deferred_ack_borrowed(node, shutdown, offline)
+            .await;
+    }
+
+    /// The same result-driven ack for a caller that holds the stanza by
+    /// reference, such as the newsletter owner inside classification, where
+    /// the lane worker owns the `Arc` across the await. The source is
+    /// dropped right after encoding, so a capacity yield in queue admission
+    /// never retains the payload for an owned caller.
+    pub(crate) async fn maybe_deferred_ack_borrowed<N>(
+        self: &Arc<Self>,
+        node: N,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        offline: Option<offline_resume::OfflinePendingGuard>,
+    ) where
+        N: std::borrow::Borrow<wacore_binary::OwnedNodeRef>,
+    {
         if shutdown.is_fired() || self.outbound_teardown_in_progress() {
             return;
         }
@@ -1345,7 +1370,7 @@ impl Client {
             return;
         };
         if self.synchronous_ack {
-            if let Err(e) = self.send_ack_for(node.get(), Some(shutdown)).await
+            if let Err(e) = self.send_ack_for(node.borrow().get(), Some(shutdown)).await
                 && !e.is_transport_unavailable()
             {
                 warn!("Failed to send ack: {e:?}");
@@ -1353,7 +1378,7 @@ impl Client {
             return;
         }
         let bytes = match self.encode_ack_from_snapshot(
-            node.get(),
+            node.borrow().get(),
             AckParticipantPolicy::OmitReceiptDestinationDuplicate,
         ) {
             Ok(bytes) => bytes,
