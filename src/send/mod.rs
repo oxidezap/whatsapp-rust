@@ -1818,7 +1818,8 @@ impl Drop for LidQueryLease {
 /// own PN/LID changing under the same generation, or the connection
 /// signal firing each stop the original send with the stale-connection
 /// error. Only a genuinely new send captures a fresh scope.
-struct ColdLidScope {
+#[derive(Clone)]
+pub(crate) struct ColdLidScope {
     generation: u64,
     account_pn: Option<Jid>,
     account_lid: Option<Jid>,
@@ -4602,11 +4603,23 @@ impl Client {
         })
     }
 
+    /// Validity predicate for migration mutation points. An absent
+    /// scope (unrelated learning callers) is always valid.
+    pub(crate) fn cold_lid_scope_valid(&self, scope: Option<&ColdLidScope>) -> bool {
+        match scope {
+            None => true,
+            Some(scope) => self.ensure_cold_lid_scope_current(scope).is_ok(),
+        }
+    }
+
     /// The stop every scope check shares: generation or account moved,
     /// or the captured connection signal fired. The original send must
     /// not restart under a successor scope or fall back on a verdict
     /// from the retired connection.
-    fn ensure_cold_lid_scope_current(&self, scope: &ColdLidScope) -> Result<(), SendError> {
+    pub(crate) fn ensure_cold_lid_scope_current(
+        &self,
+        scope: &ColdLidScope,
+    ) -> Result<(), SendError> {
         if self.cold_lid_scope_moved(scope) || scope.shutdown.is_fired() {
             Err(ClientError::StaleConnectionGeneration.into())
         } else {
@@ -4684,19 +4697,28 @@ impl Client {
                     .iter()
                     .any(|mapping| mapping.phone_number == to.user);
                 for mapping in &resp.lid_mappings {
-                    if let Err(e) = self
-                        .add_lid_pn_mapping(
+                    // Scoped admission inside the worker revalidates
+                    // after its lock queue wait, before recording.
+                    match self
+                        .add_lid_pn_mapping_scoped(
                             &mapping.lid,
                             &mapping.phone_number,
                             crate::lid_pn_cache::LearningSource::Usync,
+                            scope.clone(),
                         )
                         .await
                     {
-                        log::warn!(
-                            "Failed to persist LID mapping {} -> {}: {e:?}",
-                            ObservedJid::from(&mapping.phone_number),
-                            mapping.lid
-                        );
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to persist LID mapping {} -> {}: {e:?}",
+                                ObservedJid::from(&mapping.phone_number),
+                                ObservedJid::from(&mapping.lid)
+                            );
+                        }
                     }
                     // Recheck before each next mapping. A scope move
                     // during one mapping write stops the rest instead

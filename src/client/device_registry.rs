@@ -2036,7 +2036,16 @@ impl Client {
             .map(move |device| base.with_device_hosting(device.device_id(), device.is_hosted()))
     }
 
-    /// Migrate device registry entries from PN key to LID key.
+    #[cfg(test)]
+    pub(crate) async fn migrate_device_registry_on_lid_discovery(&self, pn: &str, lid: &str) {
+        self.migrate_device_registry_on_lid_discovery_scoped(pn, lid, None)
+            .await;
+    }
+
+    /// Migrate device registry entries from PN key to LID key. Scoped
+    /// calls recheck `scope` after the guards are held and before each
+    /// backend or cache mutation, since identity commands take device
+    /// ownership, not these guards, and can land during the reads.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -2045,7 +2054,12 @@ impl Client {
             skip_all
         )
     )]
-    pub(crate) async fn migrate_device_registry_on_lid_discovery(&self, pn: &str, lid: &str) {
+    pub(crate) async fn migrate_device_registry_on_lid_discovery_scoped(
+        &self,
+        pn: &str,
+        lid: &str,
+        scope: Option<&crate::send::ColdLidScope>,
+    ) {
         let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
         match self
@@ -2060,6 +2074,9 @@ impl Client {
                 );
                 return;
             }
+        }
+        if !self.cold_lid_scope_valid(scope) {
+            return;
         }
         let backend = self.persistence_manager.backend();
 
@@ -2096,6 +2113,9 @@ impl Client {
                 }
                 record.user = Arc::from(lid);
 
+                if !self.cold_lid_scope_valid(scope) {
+                    return;
+                }
                 if let Err(e) = backend.update_device_list(record.clone()).await {
                     // The backend row may have changed even on error, so the
                     // change is recorded before the early return; the success
@@ -2105,6 +2125,15 @@ impl Client {
                     return;
                 }
 
+                if !self.cold_lid_scope_valid(scope) {
+                    // The backend row already changed, so record that
+                    // topology change even though the cache insert is
+                    // suppressed. Skipping the bump would let memos
+                    // keyed to the old generation keep serving the
+                    // pre-migration registry state.
+                    self.device_topology.record_registry(&guard, [pn, lid]);
+                    return;
+                }
                 self.device_registry_cache
                     .insert(
                         &guard,
@@ -2120,6 +2149,9 @@ impl Client {
                 // Always run the second invalidate; even if delete fails, the
                 // cache may carry resurrected data that shouldn't stick.
                 self.device_registry_cache.invalidate(&guard, pn).await;
+                if !self.cold_lid_scope_valid(scope) {
+                    return;
+                }
                 if let Err(e) = backend.delete_devices(pn).await {
                     warn!("Failed to delete PN-keyed device row during LID migration: {e}");
                 }

@@ -951,3 +951,679 @@ async fn lid_flight_map_returns_to_steady_state_after_two_bursts() {
         "retained registry bytes are steady after two bursts"
     );
 }
+
+/// Same setup as [`pn_recipient_client`] on a caller-owned backend, for
+/// tests that park or inspect persistence.
+async fn pn_recipient_client_on_backend(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+) {
+    pn_recipient_client_with_runtime_backend(backend, Arc::new(crate::TokioRuntime)).await
+}
+
+async fn pn_recipient_client_with_runtime_backend(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+) {
+    let (client, transport) =
+        crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
+    let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
+    let peer_pn: Jid = format!("{PEER_PN}@s.whatsapp.net").parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(own_pn.clone())))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetLid(Some(own_lid)))
+        .await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(peer_test_account_proto())))
+        .await;
+    for user in [Arc::from(PEER_PN), Arc::from(OWN_PN)] {
+        client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user,
+                devices: [wacore::store::traits::DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+    }
+    client.enter_live_mode_for_tests();
+    crate::test_utils::seed_peer_session(&client, &peer_pn).await;
+    (client, transport, peer_pn)
+}
+
+/// Runtime decorator counting detached spawns, so a test can prove the
+/// learn worker was submitted before moving the account. Mirrors
+/// `ClockedRuntime` forwarding.
+struct SpawnCountingRuntime {
+    inner: Arc<dyn wacore::runtime::Runtime>,
+    detached: Arc<portable_atomic::AtomicU64>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+type GateBlockingJob = Box<dyn FnOnce() + Send + 'static>;
+#[cfg(target_arch = "wasm32")]
+type GateBlockingJob = Box<dyn FnOnce() + 'static>;
+
+impl wacore::runtime::Runtime for SpawnCountingRuntime {
+    fn crypto_provider(
+        &self,
+    ) -> Option<Arc<dyn wacore::libsignal::crypto::SymmetricCryptoProvider>> {
+        self.inner.crypto_provider()
+    }
+
+    #[cfg(feature = "instance-clock")]
+    fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
+        self.inner.clock()
+    }
+
+    fn spawn(
+        &self,
+        future: wacore::runtime::BoxFuture<'static, ()>,
+    ) -> wacore::runtime::AbortHandle {
+        self.inner.spawn(future)
+    }
+
+    fn spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) {
+        self.detached
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.spawn_detached(future);
+    }
+
+    fn sleep(&self, duration: std::time::Duration) -> wacore::runtime::BoxFuture<'static, ()> {
+        self.inner.sleep(duration)
+    }
+
+    fn spawn_blocking(&self, job: GateBlockingJob) -> wacore::runtime::BoxFuture<'static, ()> {
+        self.inner.spawn_blocking(job)
+    }
+
+    fn yield_now(&self) -> Option<wacore::runtime::BoxFuture<'static, ()>> {
+        self.inner.yield_now()
+    }
+
+    fn yield_frequency(&self) -> u32 {
+        self.inner.yield_frequency()
+    }
+}
+
+/// The mapping learn behind a resolving cold lookup runs in a detached
+/// worker that queues on the mapping mutation lock. Holding that lock
+/// across the answer stops the worker at admission. Releasing it after
+/// the account changed, or after the connection retired, must not let
+/// the queued worker learn anything: both attached sends stop stale,
+/// no in-memory or backend mapping appears, no session migration runs,
+/// and no replacement query goes out for the old callers.
+#[tokio::test]
+async fn queued_lid_worker_drops_write_when_scope_moves_before_admission() {
+    for retire_signal in [false, true] {
+        let detached = Arc::new(portable_atomic::AtomicU64::new(0));
+        let runtime = Arc::new(SpawnCountingRuntime {
+            inner: Arc::new(crate::TokioRuntime),
+            detached: detached.clone(),
+        });
+        let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
+            Arc::new(wacore::store::InMemoryBackend::new()),
+            runtime,
+        )
+        .await;
+        let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+        let backend = client.persistence_manager.backend();
+
+        let mutation = client.lid_pn_cache.lock_mutation().await;
+        let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_QUEUE_1");
+        let leader_query = request_id_of(&transport, 0).await;
+        let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_QUEUE_2");
+        wait_for_lid_joiner(&client).await;
+        // Deterministic barrier: the mutation lock has been held since
+        // before either send spawned, the joiner is attached, and no
+        // mapping exists yet. After the reply, wait until the detached
+        // learn worker has actually been submitted (spawn counter past
+        // the pre-reply baseline) before moving anything. Admission
+        // remains impossible until the held lock drops below, so the
+        // worker is provably queued at admission when the scope moves.
+        assert_eq!(
+            client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
+            None,
+            "no mapping may exist before the reply"
+        );
+        let detached_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
+        crate::test_utils::answer_iq(
+            &client,
+            &leader_query,
+            &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+        )
+        .await;
+        crate::test_utils::poll_until("lid learn worker submitted", || {
+            detached.load(std::sync::atomic::Ordering::SeqCst) > detached_baseline
+        })
+        .await;
+
+        if retire_signal {
+            client.notify_connection_shutdown();
+        } else {
+            let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
+            let other_lid: Jid = "100000000000109@lid".parse().unwrap();
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetId(Some(other_pn)))
+                .await;
+            client
+                .persistence_manager
+                .process_command(DeviceCommand::SetLid(Some(other_lid)))
+                .await;
+        }
+        drop(mutation);
+
+        let first = finish_send(send1).await;
+        let second = finish_send(send2).await;
+        assert!(
+            matches!(
+                first,
+                Err(SendError::Client(ClientError::StaleConnectionGeneration))
+            ),
+            "retire_signal={retire_signal}: leader must stop stale, got {first:?}"
+        );
+        assert!(
+            matches!(
+                second,
+                Err(SendError::Client(ClientError::StaleConnectionGeneration))
+            ),
+            "retire_signal={retire_signal}: joiner must stop stale, got {second:?}"
+        );
+        assert_eq!(
+            client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
+            None,
+            "retire_signal={retire_signal}: queued worker must not record in memory"
+        );
+        assert!(
+            backend.get_lid_mapping(PEER_LID).await.unwrap().is_none(),
+            "retire_signal={retire_signal}: queued worker must not persist"
+        );
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&peer_lid.to_protocol_address(), &*snapshot.backend)
+                .await
+                .unwrap(),
+            "retire_signal={retire_signal}: no session migration for the old caller"
+        );
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "retire_signal={retire_signal}: no replacement query or message"
+        );
+    }
+}
+
+/// A learn already admitted and parked inside the backend put holds
+/// device ownership across record+persist, so a paired-identity change
+/// (SetId/SetLid) cannot complete until the put lands. Aborting the
+/// caller while parked does not strand the write: after release the
+/// admitted put completes coherently in cache and backend, and only
+/// then does the queued identity change apply.
+#[tokio::test]
+async fn admitted_lid_put_serializes_identity_change_until_persist_lands() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "put_lid_mapping";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_PARK_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("learn worker must reach the parked put")
+        .unwrap();
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&peer_pn.user)
+            .await
+            .as_deref(),
+        Some(PEER_LID),
+        "admission (record) happened before the parked persist"
+    );
+
+    // Paired-identity commands serialize on device ownership, which
+    // the admitted learn holds across the parked put. The swap task
+    // therefore cannot complete until the gate releases, however often
+    // the scheduler runs it meanwhile.
+    let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
+    let other_lid: Jid = "100000000000109@lid".parse().unwrap();
+    let swap_client = client.clone();
+    let mut swap = Box::pin(async move {
+        swap_client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(other_pn)))
+            .await;
+        swap_client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(other_lid)))
+            .await;
+    });
+    // Manually poll the pinned swap future: each poll advances the
+    // command machinery, and it must stay Pending on device ownership
+    // for as long as the admitted put is parked.
+    for _ in 0..64 {
+        assert!(
+            matches!(futures::poll!(swap.as_mut()), std::task::Poll::Pending),
+            "identity change completed while the admitted put was parked"
+        );
+        tokio::task::yield_now().await;
+    }
+
+    send1.abort();
+    release.send(()).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), swap)
+        .await
+        .expect("identity change must complete after the put lands");
+    match send1.await {
+        Err(err) if err.is_cancelled() => {}
+        other => panic!("leader task should be cancelled, got {other:?}"),
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if raw.get_lid_mapping(PEER_LID).await.unwrap().is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("admitted put must complete coherently after release");
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&peer_pn.user)
+            .await
+            .as_deref(),
+        Some(PEER_LID),
+        "admitted write lands coherently despite caller cancellation"
+    );
+}
+
+/// Delayed migrations wait on registry and session locks after the put.
+/// Holding one of those locks parks the migration behind the admitted
+/// write. Moving the account while it waits must stop the migration at
+/// its next mutation point: no LID registry record, no moved session,
+/// and the original send stops stale. The admitted mapping itself (the
+/// put that already landed) is not part of the migration and stays.
+#[tokio::test]
+async fn delayed_migration_stops_at_mutation_point_after_account_move() {
+    for hold_session_lock in [false, true] {
+        let (client, transport, peer_pn) = pn_recipient_client(true).await;
+        let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+        let backend = client.persistence_manager.backend();
+
+        let registry_guard;
+        let session_guard;
+        if hold_session_lock {
+            let lock = client
+                .session_lock_for(peer_pn.to_protocol_address().as_str())
+                .await;
+            session_guard = Some(lock.lock_arc().await);
+            registry_guard = None;
+        } else {
+            registry_guard = Some(client.device_topology.lock_registry().await);
+            session_guard = None;
+        }
+
+        let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_MIGRATE_1");
+        let leader_query = request_id_of(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &leader_query,
+            &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+        )
+        .await;
+
+        // Parked means: the put landed (backend mapping present), the
+        // send is still inside the learn, and the migration target is
+        // still absent. The held lock makes that state stable until
+        // this test releases it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let put_landed = backend.get_lid_mapping(PEER_LID).await.unwrap().is_some();
+                let migrated = if hold_session_lock {
+                    let snapshot = client.persistence_manager.get_device_snapshot();
+                    client
+                        .signal_cache
+                        .has_session(&peer_lid.to_protocol_address(), &*snapshot.backend)
+                        .await
+                        .unwrap()
+                } else {
+                    backend.get_devices(PEER_LID).await.unwrap().is_some()
+                };
+                if put_landed && !migrated && !send1.is_finished() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("migration must park behind the held lock after the put");
+
+        let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
+        let other_lid: Jid = "100000000000109@lid".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(other_pn)))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(other_lid)))
+            .await;
+        drop(registry_guard);
+        drop(session_guard);
+
+        let first = finish_send(send1).await;
+        assert!(
+            matches!(
+                first,
+                Err(SendError::Client(ClientError::StaleConnectionGeneration))
+            ),
+            "hold_session_lock={hold_session_lock}: send must stop stale, got {first:?}"
+        );
+        if hold_session_lock {
+            let snapshot = client.persistence_manager.get_device_snapshot();
+            assert!(
+                !client
+                    .signal_cache
+                    .has_session(&peer_lid.to_protocol_address(), &*snapshot.backend)
+                    .await
+                    .unwrap(),
+                "session migration must not move the PN session after the move"
+            );
+        } else {
+            assert!(
+                backend.get_devices(PEER_LID).await.unwrap().is_none(),
+                "registry migration must not publish a LID record after the move"
+            );
+        }
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "hold_session_lock={hold_session_lock}: no replacement query or message"
+        );
+    }
+}
+
+/// Registry migration parked after its backend update lands, then the
+/// connection retires: the admitted backend write stands, so the
+/// topology change must still be recorded even though the scope check
+/// stops the cache insert. Without the bump, memos keyed to the old
+/// generation keep serving the pre-migration registry state.
+#[tokio::test]
+async fn registry_migration_records_topology_when_retired_after_backend_update() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "after:update_device_list";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    // Arm the gate only after setup seeding, which writes device lists
+    // through the same backend method.
+    let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.gate_enabled = Some(arm_gate.clone());
+    let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+    arm_gate.store(true, std::sync::atomic::Ordering::Release);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_TOPO_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("registry migration must reach the parked update")
+        .unwrap();
+    // Captured at the park: the learn's own topology record is already
+    // in, so any later bump can only come from the migration write
+    // path under test.
+    let topology_before = client.device_topology.current();
+
+    client.notify_connection_shutdown();
+    release.send(()).await.unwrap();
+
+    let first = finish_send(send1).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "send must stop stale after retirement, got {first:?}"
+    );
+    assert!(
+        raw.get_devices(PEER_LID).await.unwrap().is_some(),
+        "the admitted backend update stands"
+    );
+    assert_ne!(
+        client.device_topology.current(),
+        topology_before,
+        "the admitted backend write must still record its topology change"
+    );
+}
+
+/// Tc-token migration parked inside its LID store: a replacement PN
+/// token arriving during the park must survive. The migration may
+/// only delete the exact PN token it read.
+#[tokio::test]
+async fn tc_token_migration_preserves_replacement_pn_token() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "after:store_received_tc_token";
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let (client, _transport, _peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+
+    // Persist the pair first so the re-learn below takes the token
+    // repair path, then file the token migration will move.
+    client
+        .add_lid_pn_mapping(
+            PEER_LID,
+            PEER_PN,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    raw.store_received_tc_token(PEER_PN, b"old-token", 1000)
+        .await
+        .unwrap();
+
+    let relearn = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .add_lid_pn_mappings(
+                    vec![(PEER_LID.to_string(), PEER_PN.to_string())],
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("token migration must reach the parked LID store")
+        .unwrap();
+    raw.store_received_tc_token(PEER_PN, b"new-token", 2000)
+        .await
+        .unwrap();
+    release.send(()).await.unwrap();
+
+    let relearn = tokio::time::timeout(std::time::Duration::from_secs(5), relearn)
+        .await
+        .expect("relearn must finish")
+        .expect("learn task");
+    assert!(relearn.is_ok(), "relearn must succeed: {relearn:?}");
+
+    let pn_token = raw.get_tc_token(PEER_PN).await.unwrap().expect("PN token");
+    assert_eq!(
+        pn_token.token.as_slice(),
+        b"new-token",
+        "replacement PN token must survive the migration cleanup"
+    );
+    let lid_token = raw
+        .get_tc_token(PEER_LID)
+        .await
+        .unwrap()
+        .expect("LID token");
+    assert_eq!(lid_token.token.as_slice(), b"old-token");
+
+    // Second park: only the sender timestamp changes on the PN row
+    // while the LID store is parked. That alone must also stop the
+    // delete, since touch writes can replace just that field.
+    let relearn2 = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .add_lid_pn_mappings(
+                    vec![(PEER_LID.to_string(), PEER_PN.to_string())],
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+        })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("second token migration must reach the parked LID store")
+        .unwrap();
+    raw.touch_tc_token_sender_timestamp(PEER_PN, 2222)
+        .await
+        .unwrap();
+    release.send(()).await.unwrap();
+
+    let relearn2 = tokio::time::timeout(std::time::Duration::from_secs(5), relearn2)
+        .await
+        .expect("second relearn must finish")
+        .expect("learn task");
+    assert!(
+        relearn2.is_ok(),
+        "second relearn must succeed: {relearn2:?}"
+    );
+    let pn_token = raw.get_tc_token(PEER_PN).await.unwrap().expect("PN token");
+    assert_eq!(pn_token.token.as_slice(), b"new-token");
+    assert_eq!(
+        pn_token.sender_timestamp,
+        Some(2222),
+        "sender-timestamp-only replacement must survive the migration cleanup"
+    );
+}
+
+/// Session identity migration parked on the LID destination read: the
+/// PN identity read hits the seeded cache, so the gated backend read
+/// is the destination one. Retiring the connection during that read
+/// must stop the identity move at the destination arm, leaving the PN
+/// identity in place and writing no LID identity. (The session record
+/// move earlier in the same iteration is admitted work and not
+/// asserted here.)
+#[tokio::test]
+async fn session_identity_migration_stops_when_retired_during_lid_read() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (release, gate) = async_channel::unbounded();
+    let (entered, arrived) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_once = true;
+    probe.gate = Some(gate);
+    probe.entered = Some(entered);
+    let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.gate_enabled = Some(arm_gate.clone());
+    let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    let pn_addr = peer_pn.to_protocol_address();
+    let lid_addr = peer_lid.to_protocol_address();
+    assert!(
+        client
+            .signal_cache
+            .get_identity(&pn_addr, raw.as_ref())
+            .await
+            .unwrap()
+            .is_some(),
+        "seeded PN identity must be readable before arming the gate"
+    );
+    arm_gate.store(true, std::sync::atomic::Ordering::Release);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_IDENT_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+        .await
+        .expect("identity migration must reach the parked destination read")
+        .unwrap();
+
+    client.notify_connection_shutdown();
+    release.send(()).await.unwrap();
+
+    let first = finish_send(send1).await;
+    assert!(
+        matches!(
+            first,
+            Err(SendError::Client(ClientError::StaleConnectionGeneration))
+        ),
+        "send must stop stale after retirement, got {first:?}"
+    );
+    assert!(
+        client
+            .signal_cache
+            .get_identity(&pn_addr, raw.as_ref())
+            .await
+            .unwrap()
+            .is_some(),
+        "PN identity must remain after retirement during the LID read"
+    );
+    assert!(
+        raw.load_identity(lid_addr.as_str())
+            .await
+            .unwrap()
+            .is_none(),
+        "no LID identity may be written after retirement"
+    );
+}
