@@ -780,6 +780,22 @@ impl Client {
         let storage = self
             .persist_lid_pn_batch_guarded(entries, mode.single, &guard)
             .await?;
+        if let Some(scope) = &scope {
+            // Complete admitted pairs' token repair inside the ownership
+            // reservation: paired identity cannot change under it, so a
+            // retirement during persistence cannot strand the token on
+            // the PN key for the next connection to miss. Storage rows
+            // cover newly written pairs and token_repairs the already
+            // persisted ones, disjoint by construction.
+            for entry in &storage {
+                self.migrate_tc_token_guarded(&entry.phone_number, &entry.lid, Some(scope), &guard)
+                    .await;
+            }
+            for (phone, lid) in &token_repairs {
+                self.migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
+                    .await;
+            }
+        }
         // Release ownership and mapping before acquiring registry or
         // session migration locks, so neither is held across those waits.
         drop(ownership);
@@ -793,9 +809,12 @@ impl Client {
             if self.cold_lid_scope_valid(scope.as_ref()) {
                 self.migrate_lid_pn_batch(storage, migration_flags, scope.as_ref())
                     .await;
+            }
+            // Scoped pairs were already repaired inline, exactly once.
+            // Only unscoped late repairs remain for this loop.
+            if scope.is_none() {
                 for (phone, lid) in token_repairs {
-                    self.migrate_tc_token_on_lid_discovery(&phone, &lid, scope.as_ref())
-                        .await;
+                    self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
                 }
             }
             return Ok(PersistedMappingBatch {
@@ -887,8 +906,13 @@ impl Client {
                     scope,
                 )
                 .await;
-                self.migrate_tc_token_on_lid_discovery(&entry.phone_number, &entry.lid, scope)
-                    .await;
+                // Scoped learns already repaired this pair inline under
+                // ownership; only unscoped batch migrations run the
+                // late token move here.
+                if scope.is_none() {
+                    self.migrate_tc_token_on_lid_discovery(&entry.phone_number, &entry.lid)
+                        .await;
+                }
             }
         }
     }
@@ -904,23 +928,28 @@ impl Client {
     ///
     /// Carry the original sender timestamp too, preserving the issuance bucket.
     /// A sender-only placeholder must never overwrite received token bytes.
-    async fn migrate_tc_token_on_lid_discovery(
+    async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) {
+        let guard = self.lid_pn_cache.lock_mutation().await;
+        self.migrate_tc_token_guarded(pn, lid, None, &guard).await;
+    }
+
+    /// Token move under an already-held mapping guard. The cold route
+    /// calls this inline under device ownership, where admission plus
+    /// ownership serialization is the protection and a retirement
+    /// during persistence must not strand the admitted pair's token.
+    /// Scope is still checked before the touch and delete writes.
+    async fn migrate_tc_token_guarded(
         &self,
         pn: &str,
         lid: &str,
         scope: Option<&crate::send::ColdLidScope>,
+        _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) {
         use log::warn;
 
-        // The worker may have waited behind another mapping after its ACK.
-        // Keep current ownership stable through the token move's own ACK.
-        let _mapping = self.lid_pn_cache.lock_mutation().await;
         if self.lid_pn_cache.get_current_lid(pn).await.as_deref() != Some(lid)
             || self.lid_pn_cache.get_phone_number(lid).await.as_deref() != Some(pn)
         {
-            return;
-        }
-        if !self.cold_lid_scope_valid(scope) {
             return;
         }
         let backend = self.persistence_manager.backend();
@@ -933,9 +962,6 @@ impl Client {
             }
         };
 
-        if !self.cold_lid_scope_valid(scope) {
-            return;
-        }
         // Newer-wins in the store, so a token already filed under the LID by a
         // later arrival is not regressed by the older PN-keyed one.
         if !entry.token.is_empty()
@@ -2231,9 +2257,7 @@ mod tests {
                     client
                         .learn_lid_pn_mapping_fast(lid, "12025550173", LearningSource::Usync, true)
                         .await;
-                    client
-                        .migrate_tc_token_on_lid_discovery(phone, lid, None)
-                        .await;
+                    client.migrate_tc_token_on_lid_discovery(phone, lid).await;
                     assert!(backend.get_tc_token(lid).await.unwrap().is_none());
                     assert!(backend.get_tc_token(phone).await.unwrap().is_some());
                 } else {
@@ -4776,9 +4800,7 @@ mod tests {
             .await
             .unwrap();
 
-        client
-            .migrate_tc_token_on_lid_discovery(pn, lid, None)
-            .await;
+        client.migrate_tc_token_on_lid_discovery(pn, lid).await;
 
         let moved = backend.get_tc_token(lid).await.unwrap().expect("LID row");
         assert_eq!(moved.token, token);
@@ -4810,9 +4832,7 @@ mod tests {
             .await
             .unwrap();
 
-        client
-            .migrate_tc_token_on_lid_discovery(pn, lid, None)
-            .await;
+        client.migrate_tc_token_on_lid_discovery(pn, lid).await;
 
         let kept = backend.get_tc_token(lid).await.unwrap().expect("LID row");
         assert_eq!(kept.token, b"newer".to_vec());
@@ -4829,9 +4849,7 @@ mod tests {
             .learn_lid_pn_mapping_fast(lid, pn, LearningSource::Other, true)
             .await;
 
-        client
-            .migrate_tc_token_on_lid_discovery(pn, lid, None)
-            .await;
+        client.migrate_tc_token_on_lid_discovery(pn, lid).await;
 
         let backend = client.persistence_manager.backend();
         assert!(backend.get_tc_token(lid).await.unwrap().is_none());
