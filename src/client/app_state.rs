@@ -2223,13 +2223,20 @@ impl Client {
         }
         match result {
             Ok(outcome) => {
-                let already_stranded = !outcome.fatal.is_empty() || !outcome.skipped.is_empty();
-                self.schedule_app_state_retry(
-                    outcome.retryable.clone(),
-                    scope,
-                    settles,
-                    already_stranded,
-                );
+                // Skipped names are still owed here. The equivalent sync
+                // that covered them belonged to the retired scope, so
+                // unlike a live report they cannot be left to it. Hand
+                // them over beside the retryable names, deduped. Only a
+                // refusal stays behind as stranded evidence, since
+                // everything skipped now has a scheduler round of its own.
+                let mut owed = outcome.retryable.clone();
+                for &name in &outcome.skipped {
+                    if !owed.contains(&name) {
+                        owed.push(name);
+                    }
+                }
+                let already_stranded = !outcome.fatal.is_empty();
+                self.schedule_app_state_retry(owed, scope, settles, already_stranded);
             }
             Err(_) => {
                 self.schedule_app_state_retry(requested.to_vec(), scope, settles, false);
@@ -2739,7 +2746,8 @@ impl Client {
     /// `already_stranded` carries forward what the originating outcome left
     /// behind but did not hand over: a refusal, or a collection another writer
     /// held. Those are not in `collections`, so without it a later clean round
-    /// would look like everything recovered.
+    /// would look like everything recovered. Only a bootstrap-settling
+    /// report records that evidence, on new owners and merged ones alike.
     pub(crate) fn schedule_app_state_retry(
         self: &Arc<Self>,
         collections: Vec<WAPatchName>,
@@ -2774,7 +2782,14 @@ impl Client {
         }
         let settles_upgrade =
             (settles == SyncSettles::InitialSync).then_some((settles, scope.generation));
-        let stranded_fact = already_stranded.then_some(scope.generation);
+        // Stranded evidence belongs to the bootstrap obligation that
+        // produced it. A plain report merging into a settling owner, or
+        // seeding a plain owner a later InitialSync report upgrades,
+        // contributes work and floors but no stranded fact, so a skipped
+        // or refused sibling in its outcome cannot arm a gate it does
+        // not settle. The same scoping seeds a new owner at creation.
+        let bootstrap_stranded = already_stranded && settles == SyncSettles::InitialSync;
+        let stranded_fact = bootstrap_stranded.then_some(scope.generation);
         let not_before = retry_not_before(&self.runtime, delay_floor);
         let (new_shared, owned, stranded) = {
             let mut claims = self
@@ -2838,7 +2853,7 @@ impl Client {
                     }
                 }
                 if new_names.is_empty() {
-                    (None, Vec::new(), already_stranded)
+                    (None, Vec::new(), bootstrap_stranded)
                 } else {
                     let shared = RetrySchedulerShared::new();
                     shared.merge(&[], stranded_fact, settles_upgrade, not_before);
@@ -2855,7 +2870,7 @@ impl Client {
                             .entries
                             .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
                     }
-                    (Some(shared), new_names, already_stranded)
+                    (Some(shared), new_names, bootstrap_stranded)
                 }
             } else if distinct_owners == 0 {
                 let shared = RetrySchedulerShared::new();
@@ -2866,7 +2881,7 @@ impl Client {
                         .entries
                         .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
                 }
-                (Some(shared), collections.clone(), already_stranded)
+                (Some(shared), collections.clone(), bootstrap_stranded)
             } else {
                 // The report spans several live owners. An InitialSync
                 // report creates one shared settlement obligation: every
@@ -2918,7 +2933,7 @@ impl Client {
                         shared.lock_state().settlement = Some(Arc::clone(&obligation));
                     }
                 }
-                (new_shared, unclaimed, already_stranded)
+                (new_shared, unclaimed, bootstrap_stranded)
             }
         };
         let Some(shared) = new_shared else {
@@ -3150,13 +3165,12 @@ impl Client {
                     }
                 }
             }
-            // Fold anything merged in after the last drain into the exhausted
-            // report below, closing atomically against concurrent merges.
-            for name in registry.close_retry_and_take_extra(&shared) {
-                if !pending.contains(&name) {
-                    pending.push(name);
-                }
-            }
+            // Names merged in after the last admission were never fetched
+            // by this owner. They are new requests, not part of this
+            // exhausted report, so they keep their own successor below
+            // instead of being folded into it and lost. Closing takes
+            // them atomically against concurrent merges.
+            let late = registry.close_retry_and_take_extra(&shared);
             let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
@@ -3177,20 +3191,44 @@ impl Client {
             let Some(client) = weak_client.upgrade() else {
                 return;
             };
+            // The successor runs before the exhausted dispatch, so a
+            // duplicate reported synchronously by a failure handler
+            // folds into it. It settles nothing: the late requests carry
+            // no bootstrap authority of their own, and this owner's
+            // obligation below still resolves over its own work. A quiet
+            // exhaustion has no late names and respawns nothing, and a
+            // terminal client rearms nothing either.
+            if !late.is_empty() && !client.is_terminal() {
+                debug!(target: "Client/AppState", "App state retry exhausted with a late duplicate pending; scheduling its successor for {late:?}");
+                client.schedule_app_state_retry_with_delay_floor(
+                    late.clone(),
+                    scope,
+                    SyncSettles::JustTheCollections,
+                    false,
+                    retry_floor_remaining(&runtime, &shared),
+                );
+            }
             if client.admits(scope).is_ok() {
                 if let Some(arc) = obligation.take()
                     && let Some(outstanding) = arc.report(true, scope.generation)
                 {
                     client.settle_bootstrap(scope, outstanding);
                 }
-                let exhausted = BatchedSyncOutcome {
-                    retryable: pending,
-                    ..Default::default()
-                };
-                client.dispatch_app_state_sync_failed(
-                    &exhausted,
-                    client.session_ready_reached(Ordering::Relaxed),
-                );
+                let exhausted_names: Vec<WAPatchName> = pending
+                    .iter()
+                    .filter(|name| !late.contains(name))
+                    .copied()
+                    .collect();
+                if !exhausted_names.is_empty() {
+                    let exhausted = BatchedSyncOutcome {
+                        retryable: exhausted_names,
+                        ..Default::default()
+                    };
+                    client.dispatch_app_state_sync_failed(
+                        &exhausted,
+                        client.session_ready_reached(Ordering::Relaxed),
+                    );
+                }
             }
         }));
     }
@@ -10239,6 +10277,110 @@ mod retry_scheduler_coalescing_tests {
         crate::test_utils::answer_iq(client, &id, &response).await;
     }
 
+    /// Drives a Regular retry owner through seven refused rounds and
+    /// leaves the eighth frame unanswered, so each exhaustion scenario
+    /// chooses what lands during the final fetch.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    async fn drive_regular_owner_to_eighth_frame(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        clock: &Arc<SignalingClock>,
+    ) {
+        report_retryable(
+            client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..8 {
+            await_sleep_registered(clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("an owner frame", || transport.sent().len() > frame)
+                .await;
+            assert_eq!(asked_collections(transport, frame).await, ["regular"]);
+            if frame < 7 {
+                answer_frame_at(client, transport, frame, &[("regular", Some("500"))]).await;
+            }
+        }
+    }
+
+    /// Counts failure events and, when armed, reports one duplicate for
+    /// Regular from inside the failure handler itself. The subscription
+    /// guard lives in the test.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    struct LateDuplicateHandler {
+        client: std::sync::Weak<Client>,
+        armed: AtomicBool,
+        failures: Arc<AtomicU64>,
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    impl crate::types::events::EventHandler for LateDuplicateHandler {
+        fn handle_event(&self, event: Arc<Event>) {
+            if !matches!(&*event, Event::AppStateSyncFailed(_)) {
+                return;
+            }
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(client) = self.client.upgrade()
+            {
+                let outcome = BatchedSyncOutcome {
+                    retryable: vec![WAPatchName::Regular],
+                    ..Default::default()
+                };
+                client.report_background_sync(
+                    "late duplicate handler test",
+                    client.sync_scope(None),
+                    SyncSettles::JustTheCollections,
+                    &[WAPatchName::Regular],
+                    Ok(outcome),
+                );
+            }
+        }
+
+        fn interest(&self) -> crate::types::events::EventInterest {
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ])
+        }
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn subscribe_late_duplicate_handler(
+        client: &Arc<Client>,
+    ) -> (
+        Arc<LateDuplicateHandler>,
+        crate::types::events::Subscription,
+    ) {
+        let handler = Arc::new(LateDuplicateHandler {
+            client: Arc::downgrade(client),
+            armed: AtomicBool::new(false),
+            failures: Arc::new(AtomicU64::new(0)),
+        });
+        let guard = client.subscribe(
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ]),
+            Arc::clone(&handler) as Arc<dyn crate::types::events::EventHandler>,
+        );
+        (handler, guard)
+    }
+
     #[cfg(all(
         feature = "instance-clock",
         feature = "tokio-runtime",
@@ -10919,33 +11061,66 @@ mod retry_scheduler_coalescing_tests {
             !Arc::ptr_eq(&regular, &regular_low),
             "a name first covered during the last IQ must not ride the exhausted budget"
         );
+        // Witness the new owner sleep registration while the eighth IQ
+        // is still in flight. It is the only sleep that can register in
+        // this window, and the virtual clock has not moved, so its
+        // deadline is exactly one second out.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the new owner sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
 
         answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        // The same-name duplicate captured at close gets a successor
+        // instead of riding the exhausted report, and the new name keeps
+        // its own sequence beside it. Witness the successor claim and
+        // then its sleep registration before advancing, so both owners
+        // are provably parked on the same virtual deadline. Their frames
+        // are matched by collection, not by order.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor claim to replace the exhausted owner", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| !Arc::ptr_eq(&shared, &regular))
+        })
+        .await;
+        crate::test_utils::poll_until("the successor sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("both successor frames", || transport.sent().len() >= 10)
+            .await;
+        let mut successor_frames = [
+            asked_collections(&transport, 8).await,
+            asked_collections(&transport, 9).await,
+        ];
+        successor_frames.sort();
+        assert_eq!(
+            successor_frames,
+            [["regular"], ["regular_low"]],
+            "one successor fetch for the duplicate and one first fetch for the new name"
+        );
+        answer_frame_for_from(&client, &transport, 8, "regular", None).await;
         crate::test_utils::poll_until("the regular claim to be released", || {
             retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).is_none()
         })
         .await;
-
-        clock.inner.advance(Duration::from_secs(1)).unwrap();
-        crate::test_utils::poll_until("the regular_low first frame", || {
-            transport.sent().len() >= 9
-        })
-        .await;
-        assert_eq!(asked_collections(&transport, 8).await, ["regular_low"]);
-        answer_frame_at(&client, &transport, 8, &[("regular_low", Some("500"))]).await;
+        answer_frame_for_from(&client, &transport, 8, "regular_low", Some("500")).await;
         await_sleep_registered(&clock).await;
         clock.inner.advance(Duration::from_secs(2)).unwrap();
         crate::test_utils::poll_until("the regular_low second frame", || {
-            transport.sent().len() >= 10
+            transport.sent().len() >= 11
         })
         .await;
-        assert_eq!(asked_collections(&transport, 9).await, ["regular_low"]);
-        answer_frame_at(&client, &transport, 9, &[("regular_low", None)]).await;
+        assert_eq!(asked_collections(&transport, 10).await, ["regular_low"]);
+        answer_frame_at(&client, &transport, 10, &[("regular_low", None)]).await;
         crate::test_utils::poll_until("the regular_low claim to be released", || {
             retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
         })
         .await;
-        assert_eq!(transport.sent().len(), 10);
+        assert_eq!(transport.sent().len(), 11);
     }
 
     /// A split report must not open the gate over an owner already carrying
@@ -11030,6 +11205,229 @@ mod retry_scheduler_coalescing_tests {
             client.needs_initial_full_sync.is_armed(),
             "a collection stranded before the split keeps the gate armed"
         );
+    }
+
+    /// A plain JustTheCollections report whose sibling was merely skipped
+    /// behind a holder must not strand a settling InitialSync owner. The
+    /// skipped sibling was never the bootstrap's evidence, so a clean
+    /// round disarms the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_skipped_sibling_does_not_contaminate_a_settling_bootstrap_owner() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+        await_sleep_registered(&clock).await;
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let plain_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_sync(
+            "plain sibling test",
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            Ok(plain_outcome),
+        );
+        drop(held_low);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the bootstrap fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "a plain skipped sibling must not keep the bootstrap gate armed"
+        );
+    }
+
+    /// The plain-owner twin. A plain owner created by a report with a
+    /// skipped sibling carries no stranded evidence of its own, so when a
+    /// later clean InitialSync report upgrades it, a clean round still
+    /// disarms the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_owners_skipped_sibling_does_not_arm_an_upgraded_bootstrap() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let plain_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_sync(
+            "plain owner test",
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            Ok(plain_outcome),
+        );
+        drop(held_low);
+        await_sleep_registered(&clock).await;
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the upgraded fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the plain origin skipped sibling must not arm the upgraded gate"
+        );
+    }
+
+    /// Contrast for the two plain cases. When the bootstrap report itself
+    /// carries the skipped sibling, that is genuine stranded evidence for
+    /// its own obligation and the gate stays armed after a clean round.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_bootstrap_reports_own_skipped_sibling_keeps_the_gate_armed() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let bootstrap_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_sync(
+            "bootstrap sibling test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            Ok(bootstrap_outcome),
+        );
+        drop(held_low);
+        await_sleep_registered(&clock).await;
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the bootstrap fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the bootstrap report skipped sibling keeps the gate armed"
+        );
+    }
+
+    /// The quiet retain path requeues names still owed as skipped behind
+    /// the retired scope equivalent sync, alone or beside a retryable
+    /// sibling. A skipped-only outcome registers a scheduler instead of
+    /// scheduling nothing.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_quiet_retain_requeues_skipped_names_still_owed() {
+        for (retryable, expected) in [
+            (
+                vec![WAPatchName::RegularLow],
+                vec!["regular", "regular_low"],
+            ),
+            (Vec::new(), vec!["regular"]),
+        ] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            rotate_generation(&client, scope);
+            let live_scope = client.sync_scope(None);
+            let outcome = BatchedSyncOutcome {
+                retryable,
+                skipped: vec![WAPatchName::Regular],
+                ..Default::default()
+            };
+            assert!(
+                client.retain_background_retry_quiet(
+                    live_scope,
+                    SyncSettles::JustTheCollections,
+                    &[],
+                    &Ok(outcome),
+                ),
+                "the quiet retain registers under the live scope"
+            );
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the retained fetch frame", || {
+                !transport.sent().is_empty()
+            })
+            .await;
+            assert_eq!(asked_collections(&transport, 0).await, expected);
+            let answers: Vec<(&str, Option<&str>)> =
+                expected.iter().map(|name| (*name, None)).collect();
+            answer_frame_at(&client, &transport, 0, &answers).await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert_eq!(
+                transport.sent().len(),
+                1,
+                "no duplicate fetch for retained work"
+            );
+        }
     }
 
     /// A participating slice that exhausts its budget keeps the gate armed
@@ -11900,6 +12298,210 @@ mod retry_scheduler_coalescing_tests {
         );
     }
 
+    /// A duplicate arriving during an eighth fetch that fails globally is
+    /// new work the exhausted owner never fetched. It gets a successor
+    /// with its own budget, and the exhausted report does not re-report
+    /// the name the successor now owns.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_after_the_final_failed_fetch_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_late_duplicate_handler(&client);
+
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 7).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(
+            handler.failures.load(Ordering::Relaxed),
+            9,
+            "the initial report, seven refused rounds and the late duplicate report, \
+             with no exhausted re-report of the successor name"
+        );
+    }
+
+    /// The clean eighth fetch twin. The round itself completes, but a
+    /// duplicate landed during it, so the owner cannot finish and the
+    /// duplicate still gets its successor instead of an exhausted report.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_after_a_clean_final_fetch_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A consumer handler that reports a duplicate sync from inside the
+    /// final round failure dispatch merges synchronously, before the
+    /// round is even processed. That duplicate gets a successor too.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_duplicate_merged_by_a_failure_handler_in_the_final_round_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_late_duplicate_handler(&client);
+
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock).await;
+        handler.armed.store(true, Ordering::SeqCst);
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A late duplicate carrying a directed floor keeps that floor in its
+    /// successor. The successor budget sleep elapses first, then the
+    /// floor wait holds it to the deadline the duplicate asked for.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_with_a_floor_carries_the_floor_into_its_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock).await;
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor floor sleep", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 8, "the floor holds the successor");
+        clock.inner.advance(Duration::from_secs(8)).unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            8,
+            "just before the directed deadline"
+        );
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// Control for the successor cases. Exhaustion with no late duplicate
+    /// restarts nothing and sends nothing more.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_quiet_batched_exhaustion_does_not_restart_itself() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock).await;
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        assert_eq!(transport.sent().len(), 8);
+    }
+
     /// A duplicate arriving during the eighth fetch is new work the
     /// exhausted owner never fetched. It gets a successor with its own
     /// budget whether the eighth answer is an error or a success, and a
@@ -12209,6 +12811,17 @@ mod retry_scheduler_coalescing_tests {
             Arc::ptr_eq(&regular, &regular_low),
             "a name joining during the holder wait shares the owner"
         );
+        // Witness the second holder wait before raising the floor. The
+        // owner is parked in the Regular wait, so a new sleep registration
+        // after releasing Regular can only be the RegularLow wait that
+        // the joined admission opened.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        drop(held_regular);
+        crate::test_utils::poll_until("the second holder wait to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
         client.schedule_app_state_retry_with_delay_floor(
             vec![WAPatchName::Regular],
             client.sync_scope(None),
@@ -12217,12 +12830,13 @@ mod retry_scheduler_coalescing_tests {
             Duration::from_secs(10),
         );
 
-        drop(held_regular);
-        clock.inner.advance(Duration::from_secs(1)).unwrap();
-        crate::test_utils::wait_for_notifier_listeners(&client.app_state_syncing.released, 1).await;
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
         drop(held_low);
-        clock.inner.advance(Duration::from_secs(8)).unwrap();
-        spin_yields(1000).await;
+        crate::test_utils::poll_until("the floor sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(9)).unwrap();
         assert!(
             transport.sent().is_empty(),
             "no frame may leave ahead of the raised floor"

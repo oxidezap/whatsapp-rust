@@ -450,12 +450,24 @@ async fn run_server_sync_collections(
             );
         }
         Some(ReportRoute::Quiet(report_scope)) => {
-            client.retain_background_retry_quiet(
+            // The skipped names behind the retired scope are still owed,
+            // and the quiet retain hands them to the scheduler beside the
+            // retryable ones. Discharge their marks only once that
+            // handoff registered, so the runner cannot fetch the same
+            // work a second time and a failed registration keeps the
+            // marks for the next announcement.
+            if client.retain_background_retry_quiet(
                 report_scope,
                 crate::client::SyncSettles::JustTheCollections,
                 &report_requested,
                 &result,
-            );
+            ) {
+                for (name, _) in std::mem::take(&mut guard.owned) {
+                    client
+                        .app_state_syncing
+                        .finish_server_sync_recheck(name, generation, u64::MAX);
+                }
+            }
         }
         None => {}
     }
@@ -596,21 +608,27 @@ async fn run_server_sync_collections(
                 .collect(),
             Err(_) => Vec::new(),
         };
-        let registered = match server_sync_report_route(&client, scope, sync_scope) {
-            Some(ReportRoute::Current(report_scope)) => client.report_background_sync(
-                "app state sync from server_sync",
-                report_scope,
-                crate::client::SyncSettles::JustTheCollections,
-                if failed { owed_saved } else { &[] },
-                result,
+        let (registered, quiet) = match server_sync_report_route(&client, scope, sync_scope) {
+            Some(ReportRoute::Current(report_scope)) => (
+                client.report_background_sync(
+                    "app state sync from server_sync",
+                    report_scope,
+                    crate::client::SyncSettles::JustTheCollections,
+                    if failed { owed_saved } else { &[] },
+                    result,
+                ),
+                false,
             ),
-            Some(ReportRoute::Quiet(report_scope)) => client.retain_background_retry_quiet(
-                report_scope,
-                crate::client::SyncSettles::JustTheCollections,
-                owed_saved,
-                &result,
+            Some(ReportRoute::Quiet(report_scope)) => (
+                client.retain_background_retry_quiet(
+                    report_scope,
+                    crate::client::SyncSettles::JustTheCollections,
+                    owed_saved,
+                    &result,
+                ),
+                true,
             ),
-            None => false,
+            None => (false, false),
         };
 
         if failed {
@@ -629,7 +647,24 @@ async fn run_server_sync_collections(
         } else {
             for (name, decision) in decisions {
                 match decision {
-                    RecheckDecision::Skipped => {}
+                    RecheckDecision::Skipped => {
+                        // Live, the equivalent sync still covers the name
+                        // and the runner rechecks after it releases.
+                        // Quiet, the retain already handed the skipped
+                        // name to the scheduler, so discharge the mark
+                        // after that handoff instead of fetching it twice.
+                        if quiet {
+                            if !registered {
+                                return;
+                            }
+                            client.app_state_syncing.finish_server_sync_recheck(
+                                name,
+                                generation,
+                                u64::MAX,
+                            );
+                            remove_owned(&mut guard.owned, name);
+                        }
+                    }
                     RecheckDecision::Retryable => {
                         if !registered {
                             return;
@@ -1812,6 +1847,17 @@ mod tests {
             .count()
     }
 
+    /// Every failure event, whatever bucket it carries. The quiet-route
+    /// assertions count these so a stray dispatch in any bucket fails
+    /// them, not only one with the expected skipped shape.
+    fn failed_event_count(collector: &crate::test_utils::TestEventCollector) -> usize {
+        collector
+            .events()
+            .iter()
+            .filter(|event| matches!(event.as_ref(), Event::AppStateSyncFailed(_)))
+            .count()
+    }
+
     async fn wait_for_skipped_barrier(
         collector: &crate::test_utils::TestEventCollector,
         expected: &[&str],
@@ -1906,6 +1952,18 @@ mod tests {
             .expect("every IQ carries an id")
             .into_owned();
         (sent, id)
+    }
+
+    fn asked_collection_names(sent: &Node) -> Vec<String> {
+        sent.get_optional_child("sync")
+            .expect("the frame is a sync IQ")
+            .children()
+            .expect("the sync carries collections")
+            .iter()
+            .filter(|child| child.tag == "collection")
+            .filter_map(|child| child.attrs().optional_string("name"))
+            .map(|name| name.into_owned())
+            .collect()
     }
 
     /// One held sync, two holder answers. An answer that leaves local behind
@@ -2459,6 +2517,11 @@ mod tests {
             })
             .await;
             assert_eq!(
+                failed_event_count(&collector),
+                1,
+                "only the initial stand-down published an event, in any bucket"
+            );
+            assert_eq!(
                 skipped_event_count(&collector, &["regular"]),
                 1,
                 "only the initial stand-down published an event"
@@ -2482,6 +2545,174 @@ mod tests {
             .await;
             assert_eq!(transport.sent().len(), 3);
         }
+    }
+
+    /// The initial sync stands down behind the holder for Regular and
+    /// fetches RegularLow, which fails retryable. The runner's own
+    /// notification signal fires before the answer lands, so the whole
+    /// outcome registers quietly: the skipped name is still owed and
+    /// requeues beside its retryable sibling, the mark discharges only
+    /// after that handoff, and no failure event publishes for the
+    /// retired scope. The notifier is distinct from the connection
+    /// signal, so the exchange stays alive and the scripted answer is
+    /// the one that lands, with no cancellation race.
+    #[tokio::test]
+    async fn a_retired_initial_sync_with_a_skipped_sibling_requeues_both_names_quietly() {
+        use crate::client::batch_result;
+
+        let held = start_held_sync().await;
+        let notifier = wacore::runtime::ShutdownNotifier::new();
+        let runner = tokio::spawn(run_server_sync_collections(
+            held.client.clone(),
+            vec![(WAPatchName::Regular, 2), (WAPatchName::RegularLow, 2)],
+            held.client.sync_scope(None),
+            notifier.subscribe(),
+        ));
+        crate::test_utils::poll_until("the initial sibling fetch to reach the wire", || {
+            held.transport.sent().len() >= 2
+        })
+        .await;
+        let (sent, initial_id) = sent_iq_id(&held.transport, 1).await;
+        assert_eq!(
+            asked_collection_names(&sent),
+            ["regular_low"],
+            "regular stands down behind the holder while regular_low fetches"
+        );
+
+        let client = held.client.clone();
+        let transport = held.transport.clone();
+        let collector = held.collector.clone();
+        let holder_response = batch_result(&held.holder_id, &[("regular", None)]);
+        crate::test_utils::answer_iq(&held.client, &held.holder_id, &holder_response).await;
+        let _ = held.holder.await;
+        notifier.notify();
+        crate::test_utils::answer_iq(
+            &client,
+            &initial_id,
+            &batch_result(&initial_id, &[("regular_low", Some("500"))]),
+        )
+        .await;
+        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = runner.await;
+        crate::test_utils::poll_until("the scheduler to park on reachability", || {
+            client.session_state_notifier.total_listeners() >= 1
+        })
+        .await;
+        assert_eq!(
+            failed_event_count(&collector),
+            0,
+            "the quiet handoff publishes no failure event"
+        );
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the retired scope admits no send"
+        );
+
+        rotate_generation(&client);
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.notify_session_state();
+        crate::test_utils::poll_until("the scheduler IQ to reach the wire", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        let (sent, retry_id) = sent_iq_id(&transport, 2).await;
+        assert_eq!(
+            asked_collection_names(&sent),
+            ["regular", "regular_low"],
+            "the skipped name requeues beside its retryable sibling"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None), ("regular_low", None)]),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "no duplicate fetch for the same work"
+        );
+        assert_eq!(failed_event_count(&collector), 0);
+    }
+
+    /// Skipped-only twin. The fetched sibling syncs clean and the held
+    /// name is the only thing owed. Quiet registration still hands it to
+    /// the scheduler instead of scheduling nothing. The runner signal
+    /// is again separate from the connection signal, so the clean answer
+    /// deterministically lands instead of racing exchange cancellation.
+    #[tokio::test]
+    async fn a_retired_initial_sync_with_only_a_skipped_name_requeues_it_quietly() {
+        use crate::client::batch_result;
+
+        let held = start_held_sync().await;
+        let notifier = wacore::runtime::ShutdownNotifier::new();
+        let runner = tokio::spawn(run_server_sync_collections(
+            held.client.clone(),
+            vec![(WAPatchName::Regular, 2), (WAPatchName::RegularLow, 2)],
+            held.client.sync_scope(None),
+            notifier.subscribe(),
+        ));
+        crate::test_utils::poll_until("the initial sibling fetch to reach the wire", || {
+            held.transport.sent().len() >= 2
+        })
+        .await;
+        let (sent, initial_id) = sent_iq_id(&held.transport, 1).await;
+        assert_eq!(asked_collection_names(&sent), ["regular_low"]);
+
+        let client = held.client.clone();
+        let transport = held.transport.clone();
+        let collector = held.collector.clone();
+        let holder_response = batch_result(&held.holder_id, &[("regular", None)]);
+        crate::test_utils::answer_iq(&held.client, &held.holder_id, &holder_response).await;
+        let _ = held.holder.await;
+        notifier.notify();
+        crate::test_utils::answer_iq(
+            &client,
+            &initial_id,
+            &batch_result(&initial_id, &[("regular_low", None)]),
+        )
+        .await;
+        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = runner.await;
+        crate::test_utils::poll_until("the scheduler to park on reachability", || {
+            client.session_state_notifier.total_listeners() >= 1
+        })
+        .await;
+        assert_eq!(failed_event_count(&collector), 0);
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the retired scope admits no send"
+        );
+
+        rotate_generation(&client);
+        crate::test_utils::authenticate_iq_test_client(&client);
+        client.notify_session_state();
+        crate::test_utils::poll_until("the scheduler IQ to reach the wire", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        let (sent, retry_id) = sent_iq_id(&transport, 2).await;
+        assert_eq!(
+            asked_collection_names(&sent),
+            ["regular"],
+            "the only owed name is the skipped one"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &retry_id,
+            &batch_result(&retry_id, &[("regular", None)]),
+        )
+        .await;
+        wait_for_no_server_sync_mark(&client).await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "no duplicate fetch for the same work"
+        );
+        assert_eq!(failed_event_count(&collector), 0);
     }
 
     /// Dropping the runner guard releases ownership without discharging, so
