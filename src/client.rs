@@ -904,6 +904,11 @@ pub struct MemoryReport {
     /// wait alone; the reply in flight is not counted. Reads 0 until the first
     /// recovery reply builds the state that holds them.
     pub app_state_unrequested_recoveries_queued_bytes: u64,
+    /// On-demand history asks sent and still awaiting the primary's answer.
+    ///
+    /// Bounded at 64 entries. Reads 0 until the first on-demand fetch
+    /// builds the state that holds them.
+    pub pdo_on_demand_history_pending: usize,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1158,6 +1163,11 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  dispatched_messages:    {}", self.dispatched_messages)?;
         writeln!(f, "  pdo_pending_requests:   {}", self.pdo_pending_requests)?;
         writeln!(f, "  pdo_requested:          {}", self.pdo_requested)?;
+        writeln!(
+            f,
+            "  pdo_on_demand_history:  {}",
+            self.pdo_on_demand_history_pending
+        )?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -2490,8 +2500,9 @@ pub struct Client {
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     /// The state behind snapshot recoveries from the primary, built when the
-    /// first recovery reply arrives. Most clients never receive one, so they
-    /// pay for this cell and nothing else; what it holds, and why, is on
+    /// first recovery reply arrives, and behind pending on-demand history
+    /// asks, built when the first one is sent. Most clients use neither, so
+    /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
     pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
