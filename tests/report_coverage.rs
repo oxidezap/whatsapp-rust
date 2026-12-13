@@ -660,8 +660,8 @@ fn a_newtype_or_alias_does_not_hide_its_collection() {
     );
     assert_eq!(
         path("PendingDeviceSync").as_deref(),
-        Some("PendingDeviceSync::HashSet"),
-        "the offline unknown-device queue is a HashSet behind a newtype"
+        Some("PendingDeviceSync::PendingQueueState::HashSet"),
+        "the offline unknown-device queue stays visible behind its lazy state"
     );
     assert_eq!(
         path("InboundCommitBatcher").as_deref(),

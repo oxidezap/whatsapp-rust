@@ -20,6 +20,11 @@ struct ObservedRefresh {
     future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     _completed: Completed,
     gate: Option<oneshot::Receiver<()>>,
+    // Fires once, on the first Pending returned by the inner future after
+    // the gate opens. Lets a test retire the connection at the exact
+    // await the inner future is parked on, instead of guessing with
+    // yields.
+    pending: Option<oneshot::Sender<()>>,
 }
 
 impl Future for ObservedRefresh {
@@ -35,13 +40,20 @@ impl Future for ObservedRefresh {
                 Poll::Ready(Ok(())) => this.gate = None,
             }
         }
-        this.future.as_mut().poll(cx)
+        let result = this.future.as_mut().poll(cx);
+        if matches!(result, Poll::Pending)
+            && let Some(pending) = this.pending.take()
+        {
+            let _ = pending.send(());
+        }
+        result
     }
 }
 
 struct NextRefresh {
     completed: oneshot::Sender<()>,
     gate: Option<oneshot::Receiver<()>>,
+    pending: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Default)]
@@ -50,15 +62,38 @@ pub(super) struct RefreshRuntime {
 }
 
 impl RefreshRuntime {
-    pub(super) fn observe_next(
+    fn observe_inner(
         &self,
         gate: Option<oneshot::Receiver<()>>,
+        pending: Option<oneshot::Sender<()>>,
     ) -> oneshot::Receiver<()> {
         let (completed, completion) = oneshot::channel();
         let mut next = self.next.lock().unwrap();
         assert!(next.is_none(), "only one refresh is observed");
-        *next = Some(NextRefresh { completed, gate });
+        *next = Some(NextRefresh {
+            completed,
+            gate,
+            pending,
+        });
         completion
+    }
+
+    pub(super) fn observe_next(
+        &self,
+        gate: Option<oneshot::Receiver<()>>,
+    ) -> oneshot::Receiver<()> {
+        self.observe_inner(gate, None)
+    }
+
+    /// Observe the next spawn and also resolve once its inner future
+    /// first returns Pending after the gate opens.
+    pub(super) fn observe_next_with_pending(
+        &self,
+        gate: Option<oneshot::Receiver<()>>,
+    ) -> (oneshot::Receiver<()>, oneshot::Receiver<()>) {
+        let (pending_tx, pending_rx) = oneshot::channel();
+        let completion = self.observe_inner(gate, Some(pending_tx));
+        (completion, pending_rx)
     }
 }
 
@@ -69,12 +104,16 @@ impl Runtime for RefreshRuntime {
         future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
     ) -> wacore::runtime::AbortHandle {
         let future = match self.next.lock().unwrap().take() {
-            Some(NextRefresh { completed, gate }) => Box::pin(ObservedRefresh {
+            Some(NextRefresh {
+                completed,
+                gate,
+                pending,
+            }) => Box::pin(ObservedRefresh {
                 future,
                 _completed: Completed(Some(completed)),
                 gate,
-            })
-                as Pin<Box<dyn Future<Output = ()> + Send>>,
+                pending,
+            }) as Pin<Box<dyn Future<Output = ()> + Send>>,
             None => future,
         };
         crate::runtime_impl::TokioRuntime.spawn(future)
@@ -136,7 +175,16 @@ async fn yield_limit_does_not_prove_release() {
     // Disconfirmation: a leaked guard would still fail this exact assertion
     // after the REAL refresh future and its captured guard have been dropped.
     assert_eq!(client.pending_device_sync.len(), 0);
-    assert!(client.pending_device_sync.add(&jid));
+    assert!(
+        client
+            .pending_device_sync
+            .add_online(
+                &jid,
+                client.connection_generation.load(Ordering::SeqCst),
+                None
+            )
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -171,4 +219,261 @@ async fn offline_reservation_does_not_fake_online_completion() {
         "unused observer must not announce completion"
     );
     assert_eq!(client.pending_device_sync.len(), 1);
+}
+
+/// A refresh from a dead connection must release only its own claim. Cleanup
+/// retires the old claim, the next connection takes a fresh one for the same
+/// user, and the old task finishing afterwards must not delete the new claim.
+#[tokio::test]
+async fn stale_online_guard_does_not_release_next_connection_claim() {
+    let (client, runtime) = fixture("online_device_sync_stale_guard").await;
+    let jid: Jid = "15550000004@s.whatsapp.net".parse().unwrap();
+
+    let (release_old, gate_old) = oneshot::channel();
+    let completion_old = runtime.observe_next(Some(gate_old));
+    client
+        .schedule_unknown_device_sync(jid.clone(), false)
+        .await;
+    assert_eq!(client.pending_device_sync.len(), 1);
+
+    client.cleanup_connection_state().await;
+    assert_eq!(
+        client.pending_device_sync.len(),
+        0,
+        "cleanup releases the dead connection's online claim"
+    );
+
+    let (release_new, gate_new) = oneshot::channel();
+    let completion_new = runtime.observe_next(Some(gate_new));
+    client
+        .schedule_unknown_device_sync(jid.clone(), false)
+        .await;
+    assert_eq!(client.pending_device_sync.len(), 1);
+
+    release_old.send(()).unwrap();
+    wait(completion_old).await;
+    assert_eq!(
+        client.pending_device_sync.len(),
+        1,
+        "the stale guard must not release the new connection's claim"
+    );
+
+    release_new.send(()).unwrap();
+    wait(completion_new).await;
+    assert_eq!(client.pending_device_sync.len(), 0);
+}
+
+/// A refresh claimed under one account must not invalidate or query after
+/// the account changed underneath it. The claim guard protects only the
+/// removal, so the task itself rechecks the binding before acting.
+#[tokio::test]
+async fn online_refresh_skips_work_after_account_change() {
+    use crate::store::commands::DeviceCommand;
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+    let (client, runtime) = fixture("online_device_sync_account_change").await;
+    let target: Jid = "15550000031@s.whatsapp.net".parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000032"))))
+        .await;
+    client
+        .update_device_list(DeviceListRecord {
+            user: target.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let (release, gate) = oneshot::channel();
+    let completion = runtime.observe_next(Some(gate));
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000033"))))
+        .await;
+    release.send(()).unwrap();
+    wait(completion).await;
+
+    let record = client.load_device_record_for_jid(&target).await;
+    let devices: Vec<u16> = record
+        .map(|r| r.devices.iter().map(|d| d.device_id()).collect())
+        .unwrap_or_default();
+    assert_eq!(
+        devices,
+        vec![0],
+        "the stale refresh must not invalidate the cached record"
+    );
+    assert_eq!(client.pending_device_sync.len(), 0);
+}
+
+async fn seed_device_record(client: &Client, user: &Jid) {
+    use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+    client
+        .update_device_list(DeviceListRecord {
+            user: user.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+}
+
+async fn record_devices(client: &Client, user: &Jid) -> Vec<u16> {
+    client
+        .load_device_record_for_jid(user)
+        .await
+        .map(|r| r.devices.iter().map(|d| d.device_id()).collect())
+        .unwrap_or_default()
+}
+
+/// A refresh claimed on a connection that ends before the task runs must
+/// not invalidate or query on the next connection, even for the same
+/// account. Cleanup retires the claim and bumps the generation, the next
+/// connection reseeds the record, and only then does the old task run.
+#[tokio::test]
+async fn delayed_online_refresh_on_dead_connection_skips_work() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, runtime) = fixture("online_device_sync_dead_connection").await;
+    let target: Jid = "15550000041@s.whatsapp.net".parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000042"))))
+        .await;
+    seed_device_record(&client, &target).await;
+
+    let (release, gate) = oneshot::channel();
+    let completion = runtime.observe_next(Some(gate));
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    assert_eq!(client.pending_device_sync.len(), 1);
+
+    client.cleanup_connection_state().await;
+    client.reset_connection_shutdown();
+    seed_device_record(&client, &target).await;
+
+    release.send(()).unwrap();
+    wait(completion).await;
+    assert_eq!(
+        record_devices(&client, &target).await,
+        vec![0],
+        "the dead connection's refresh must not invalidate the fresh record"
+    );
+    assert_eq!(client.pending_device_sync.len(), 0);
+}
+
+/// An account replacement on the same connection takes its own claim. The
+/// stale guard from the first account releases only its own tuple, and
+/// the second account's refresh still runs.
+#[tokio::test]
+async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, runtime) = fixture("online_device_sync_account_replacement").await;
+    let target: Jid = "15550000051@s.whatsapp.net".parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000052"))))
+        .await;
+    seed_device_record(&client, &target).await;
+
+    let (release_old, gate_old) = oneshot::channel();
+    let completion_old = runtime.observe_next(Some(gate_old));
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    assert_eq!(client.pending_device_sync.len(), 1);
+
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000053"))))
+        .await;
+    let (release_new, gate_new) = oneshot::channel();
+    let completion_new = runtime.observe_next(Some(gate_new));
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    assert_eq!(
+        client.pending_device_sync.len(),
+        2,
+        "the replacement account claims its own refresh"
+    );
+
+    release_old.send(()).unwrap();
+    wait(completion_old).await;
+    assert_eq!(
+        record_devices(&client, &target).await,
+        vec![0],
+        "the replaced account's refresh must not invalidate"
+    );
+    assert_eq!(
+        client.pending_device_sync.len(),
+        1,
+        "the stale guard releases only its own claim"
+    );
+
+    release_new.send(()).unwrap();
+    wait(completion_new).await;
+    assert_eq!(
+        record_devices(&client, &target).await,
+        Vec::<u16>::new(),
+        "the current account's refresh invalidates as before"
+    );
+    assert_eq!(client.pending_device_sync.len(), 0);
+}
+
+/// The await gap between the live check and the registry lock: the task
+/// passes its checks, blocks acquiring the lock, and its connection
+/// retires meanwhile. Releasing the lock must not let it invalidate the
+/// replacement connection's fresh row. This scenario retires by shutdown
+/// signal alone, with no generation bump. The generation-change control
+/// is `delayed_online_refresh_on_dead_connection_skips_work`, which runs
+/// a real cleanup.
+#[tokio::test]
+async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, runtime) = fixture("online_device_sync_registry_gap").await;
+    let target: Jid = "15550000061@s.whatsapp.net".parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000062"))))
+        .await;
+    seed_device_record(&client, &target).await;
+
+    let registry_guard = client.device_topology.lock_registry().await;
+    let (release, gate) = oneshot::channel();
+    let (completion, pending) = runtime.observe_next_with_pending(Some(gate));
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    release.send(()).unwrap();
+    // The inner future's first Pending after the gate opens is the
+    // registry lock acquisition: every step before it in this path is
+    // synchronous, and this test holds the lock.
+    tokio::time::timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("refresh parks on the registry lock")
+        .expect("pending observer stays alive");
+
+    client.notify_connection_shutdown();
+    drop(registry_guard);
+
+    wait(completion).await;
+    assert_eq!(
+        record_devices(&client, &target).await,
+        vec![0],
+        "the retired refresh must not invalidate after acquiring the lock"
+    );
+    assert_eq!(client.pending_device_sync.len(), 0);
 }

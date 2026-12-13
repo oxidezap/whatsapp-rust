@@ -5702,8 +5702,9 @@ mod tests {
 
         client.refresh_group_for_repair(&group, 0).await;
 
-        assert!(
-            client.pending_device_sync.take_all().is_empty(),
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
             "the contact queue must stay empty when a group is resynced"
         );
     }

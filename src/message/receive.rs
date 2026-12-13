@@ -3414,56 +3414,100 @@ impl Client {
     }
 
     /// Refresh a user's device list after encountering one of their devices that
-    /// is missing from our registry. Dedups per user (skips a sync already
-    /// pending/in-flight), then offline → batch for `doPendingDeviceSync`, online
-    /// → invalidate + usync immediately. WA Web: online `syncDeviceListJob`,
-    /// offline `OfflinePendingDeviceCache`.
+    /// is missing from our registry. Offline arrivals queue for the deferred
+    /// `doPendingDeviceSync` batch; online arrivals invalidate + usync
+    /// immediately. WA Web: online `syncDeviceListJob`, offline
+    /// `OfflinePendingDeviceCache`.
     ///
-    /// The online path releases its dedup entry when the refresh finishes.
-    /// Left in place, the entry outlived the refresh by the whole connection:
-    /// a user who added a second new device weeks later never got another
-    /// refresh, and every such user was retained until teardown. WA Web's
+    /// The paths dedup separately. Queued offline work stays queued until a
+    /// flush succeeds, so it must never block an online refresh for the same
+    /// user, and an online refresh in flight dedups only other online
+    /// arrivals for that user on the same connection. The online claim
+    /// leaves when the refresh finishes: left in place, it would outlive
+    /// the refresh by the whole connection, and a user who added a second
+    /// new device weeks later would never get another refresh. WA Web's
     /// `syncDeviceListJob` is likewise keyed only while the job runs.
     pub(crate) async fn schedule_unknown_device_sync(
         self: &Arc<Self>,
         user_jid: Jid,
         is_offline: bool,
     ) {
-        // Dedup: skip if we already have a sync pending/in-flight for this user
-        if !self.pending_device_sync.add(&user_jid) {
+        let account = self.device_sync_account();
+        if is_offline {
+            if self
+                .pending_device_sync
+                .add_offline(&user_jid, account.as_ref())
+            {
+                log::debug!(
+                    "Queueing {} for pending device sync (offline)",
+                    user_jid.observe()
+                );
+            }
             return;
         }
 
-        if is_offline {
-            log::debug!(
-                "Queueing {} for pending device sync (offline)",
-                user_jid.observe()
-            );
-        } else {
-            log::debug!(
-                "Triggering immediate device sync for {}",
-                user_jid.observe()
-            );
-            let client = Arc::clone(self);
-            // A guard, not a trailing call, and built before the spawn rather
-            // than inside the task: the refresh can fail, be cancelled with the
-            // runtime, or be dropped before its first poll, and in every case
-            // the dedup must not outlive the work it was deduplicating.
-            let released = Arc::clone(self);
-            let release_jid = user_jid.clone();
-            let release = scopeguard::guard((), move |()| {
-                released.pending_device_sync.remove(&release_jid);
-            });
-            self.runtime
-                .spawn(Box::pin(async move {
-                    let _release = release;
-                    client.invalidate_device_cache(&user_jid.user).await;
-                    if let Err(e) = client.get_user_devices(&[user_jid]).await {
-                        log::warn!("Immediate device sync failed: {e:?}");
+        let generation = self.connection_generation.load(Ordering::SeqCst);
+        let Some(epoch) =
+            self.pending_device_sync
+                .add_online(&user_jid, generation, account.as_ref())
+        else {
+            return;
+        };
+
+        log::debug!(
+            "Triggering immediate device sync for {}",
+            user_jid.observe()
+        );
+        // A guard, not a trailing call, and built before the spawn rather
+        // than inside the task: the refresh can fail, be cancelled with the
+        // runtime, or be dropped before its first poll, and in every case
+        // the claim must not outlive the work it was deduplicating. The
+        // guard carries the client, so the task needs no second clone.
+        // The task rechecks its originating generation, shutdown signal,
+        // and binding before invalidating and before querying: the claim
+        // guard only protects the removal, and a delayed task must not act
+        // on a replacement connection or account.
+        let shutdown = self.connection_shutdown_signal();
+        let release_jid = user_jid.clone();
+        let release = scopeguard::guard(Arc::clone(self), move |client| {
+            client
+                .pending_device_sync
+                .remove_online(&release_jid, generation, epoch);
+        });
+        self.runtime
+            .spawn(Box::pin(async move {
+                let _release = release;
+                let live = |client: &Client| {
+                    client.connection_generation.load(Ordering::SeqCst) == generation
+                        && !shutdown.is_fired()
+                        && client.device_sync_binding_current(&account, epoch)
+                };
+                if live(&_release) {
+                    match _release
+                        .try_invalidate_device_cache_if_live(
+                            &user_jid.user,
+                            &account,
+                            epoch,
+                            generation,
+                            &shutdown,
+                        )
+                        .await
+                    {
+                        Ok(true) => {
+                            if live(&_release)
+                                && let Err(e) = _release.get_user_devices(&[user_jid]).await
+                            {
+                                log::warn!("Immediate device sync failed: {e:?}");
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            log::warn!("Immediate device sync invalidation failed: {e:?}");
+                        }
                     }
-                }))
-                .detach();
-        }
+                }
+            }))
+            .detach();
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.handle_plaintext", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str()), enc_type = %enc_type), err(Debug)))]
@@ -4220,7 +4264,7 @@ mod tests {
             .schedule_unknown_device_sync(user.clone(), true)
             .await;
 
-        let pending = client.pending_device_sync.take_all();
+        let (pending, _epoch) = client.pending_device_sync.take_offline(None);
         assert_eq!(pending, vec![user]);
     }
 }

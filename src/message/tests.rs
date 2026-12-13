@@ -2019,7 +2019,7 @@ async fn status_group_signal_failures_request_recovery_once_per_arrival() {
                     )
                     .await;
                     crate::test_utils::wait_for_outbound_tasks(&client).await;
-                    assert!(client.pending_device_sync.take_all().is_empty());
+                    assert_eq!(client.pending_device_sync.len(), 0);
                     let frames = transport.sent();
                     assert_eq!(
                         frames.len(),
@@ -2081,7 +2081,10 @@ async fn status_unknown_companion_refresh_survives_later_signal_failure() {
             process_group_classified_with_sessions(&client, info, &peer.jid, Vec::new(), payloads)
                 .await;
             assert_eq!(
-                client.pending_device_sync.take_all(),
+                client
+                    .pending_device_sync
+                    .take_offline(client.device_sync_account().as_ref())
+                    .0,
                 vec![peer.jid.to_non_ad()],
                 "raw={raw_status}, reverse={reverse}"
             );

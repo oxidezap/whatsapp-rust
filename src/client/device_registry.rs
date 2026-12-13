@@ -4513,7 +4513,7 @@ mod tests {
 
         let hashed: Jid = format!("{contact_lid}@lid").parse().expect("jid");
         assert!(
-            client.pending_device_sync.take_all().contains(&hashed),
+            client.pending_device_sync.contains_for_test(&hashed),
             "the hashed contact must be queued for a device-list refresh"
         );
     }
@@ -4537,8 +4537,9 @@ mod tests {
         crate::handlers::notification::handle_devices_notification(&client, &node.as_node_ref())
             .await;
 
-        assert!(
-            client.pending_device_sync.take_all().is_empty(),
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
             "an unresolvable hash must not refresh an unrelated contact"
         );
     }

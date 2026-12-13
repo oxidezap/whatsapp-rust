@@ -831,9 +831,10 @@ pub struct MemoryReport {
     /// second refresh for the same user while one is outstanding.
     ///
     /// Offline entries are drained by `doPendingDeviceSync` at the end of the
-    /// backlog; an entry the *online* path adds leaves when its refresh
-    /// finishes. A value that stays high outside a drain means refreshes are
-    /// not completing, not that many users were seen.
+    /// backlog and survive an ordinary disconnect until that flush succeeds
+    /// or the account changes; an entry the *online* path adds leaves when
+    /// its refresh finishes. A value that stays high outside a drain means
+    /// refreshes are not completing, not that many users were seen.
     pub pending_device_sync: usize,
     /// Group refreshes in flight or within their connection-scoped cooldown.
     pub pending_group_device_resync: usize,
