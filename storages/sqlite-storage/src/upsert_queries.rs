@@ -533,8 +533,11 @@ impl QueryId for UpsertDeviceRegistryQuery {
 
 /// Typed UPSERT statement for the `device_registry` table.
 ///
-/// Invariant parameter count and types ensure that optional fields (`phash`, `raw_id`)
-/// generate the exact same SQL placeholder sequence whether `Some` or `None`.
+/// Invariant parameter count and types ensure that optional fields
+/// (`phash`, `raw_id`, `adv_account_type`) generate the exact same SQL
+/// placeholder sequence whether `Some` or `None`. A `None`
+/// `adv_account_type` preserves the stored value on conflict through
+/// COALESCE and stores NULL for a new row.
 #[derive(Debug)]
 pub struct UpsertDeviceRegistry<'a> {
     pub user_id: &'a str,
@@ -544,6 +547,7 @@ pub struct UpsertDeviceRegistry<'a> {
     pub device_id: i32,
     pub updated_at: i32,
     pub raw_id: Option<i32>,
+    pub adv_account_type: Option<i32>,
 }
 
 impl<'a> QueryId for UpsertDeviceRegistry<'a> {
@@ -557,7 +561,7 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistry<'a> {
     fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
         out.push_sql(
             "INSERT INTO \"device_registry\" (\
-             \"user_id\", \"devices_json\", \"timestamp\", \"phash\", \"device_id\", \"updated_at\", \"raw_id\"\
+             \"user_id\", \"devices_json\", \"timestamp\", \"phash\", \"device_id\", \"updated_at\", \"raw_id\", \"adv_account_type\"\
              ) VALUES (",
         );
         out.push_bind_param::<Text, _>(&self.user_id)?;
@@ -573,13 +577,16 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistry<'a> {
         out.push_bind_param::<Integer, _>(&self.updated_at)?;
         out.push_sql(", ");
         out.push_bind_param::<Nullable<Integer>, _>(&self.raw_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&self.adv_account_type)?;
         out.push_sql(
             ") ON CONFLICT (\"user_id\", \"device_id\") DO UPDATE SET \
              \"devices_json\" = excluded.\"devices_json\", \
              \"timestamp\" = excluded.\"timestamp\", \
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
-             \"raw_id\" = excluded.\"raw_id\"",
+             \"raw_id\" = excluded.\"raw_id\", \
+             \"adv_account_type\" = COALESCE(excluded.\"adv_account_type\", \"device_registry\".\"adv_account_type\")",
         );
         Ok(())
     }
@@ -984,6 +991,7 @@ mod tests {
             device_id: 0,
             updated_at: 200,
             raw_id: Some(42),
+            adv_account_type: Some(1),
         };
         let q_none = UpsertDeviceRegistry {
             user_id: "user2",
@@ -993,6 +1001,7 @@ mod tests {
             device_id: 1,
             updated_at: 201,
             raw_id: None,
+            adv_account_type: None,
         };
 
         let s_some = diesel::debug_query::<Sqlite, _>(&q_some).to_string();
@@ -1003,14 +1012,15 @@ mod tests {
         assert_eq!(
             sql_template_some,
             "INSERT INTO \"device_registry\" (\
-             \"user_id\", \"devices_json\", \"timestamp\", \"phash\", \"device_id\", \"updated_at\", \"raw_id\"\
-             ) VALUES (?, ?, ?, ?, ?, ?, ?) \
+             \"user_id\", \"devices_json\", \"timestamp\", \"phash\", \"device_id\", \"updated_at\", \"raw_id\", \"adv_account_type\"\
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?) \
              ON CONFLICT (\"user_id\", \"device_id\") DO UPDATE SET \
              \"devices_json\" = excluded.\"devices_json\", \
              \"timestamp\" = excluded.\"timestamp\", \
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
-             \"raw_id\" = excluded.\"raw_id\""
+             \"raw_id\" = excluded.\"raw_id\", \
+             \"adv_account_type\" = COALESCE(excluded.\"adv_account_type\", \"device_registry\".\"adv_account_type\")"
         );
     }
 
@@ -1102,12 +1112,13 @@ mod tests {
                 device_id INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL,
                 raw_id INTEGER,
+                adv_account_type INTEGER,
                 PRIMARY KEY (user_id, device_id)
             );",
         )
         .expect("create table");
 
-        // 1. Insert with Some(phash) and Some(raw_id)
+        // 1. Insert with Some(phash), Some(raw_id) and adv_account_type E2EE (0)
         UpsertDeviceRegistry {
             user_id: "user1",
             devices_json: "[1,2]",
@@ -1116,6 +1127,7 @@ mod tests {
             device_id: 0,
             updated_at: 1000,
             raw_id: Some(777),
+            adv_account_type: Some(0),
         }
         .execute(&mut conn)
         .expect("insert");
@@ -1128,17 +1140,21 @@ mod tests {
             phash: Option<String>,
             #[diesel(sql_type = Nullable<Integer>)]
             raw_id: Option<i32>,
+            #[diesel(sql_type = Nullable<Integer>)]
+            adv_account_type: Option<i32>,
         }
 
         let row: RegistryRow = diesel::sql_query(
-            "SELECT devices_json, phash, raw_id FROM device_registry WHERE user_id = 'user1'",
+            "SELECT devices_json, phash, raw_id, adv_account_type FROM device_registry WHERE user_id = 'user1'",
         )
         .get_result(&mut conn)
         .expect("read 1");
         assert_eq!(row.phash.as_deref(), Some("phash_v1"));
         assert_eq!(row.raw_id, Some(777));
+        assert_eq!(row.adv_account_type, Some(0));
 
-        // 2. Update with None for both phash and raw_id - verify excluded.* writes NULL
+        // 2. Update with None for phash and raw_id. Those write NULL,
+        // while a None adv_account_type preserves the stored value.
         UpsertDeviceRegistry {
             user_id: "user1",
             devices_json: "[1,2,3]",
@@ -1147,20 +1163,22 @@ mod tests {
             device_id: 0,
             updated_at: 2000,
             raw_id: None,
+            adv_account_type: None,
         }
         .execute(&mut conn)
         .expect("update to None");
 
         let row2: RegistryRow = diesel::sql_query(
-            "SELECT devices_json, phash, raw_id FROM device_registry WHERE user_id = 'user1'",
+            "SELECT devices_json, phash, raw_id, adv_account_type FROM device_registry WHERE user_id = 'user1'",
         )
         .get_result(&mut conn)
         .expect("read 2");
         assert_eq!(row2.devices_json, "[1,2,3]");
         assert_eq!(row2.phash, None);
         assert_eq!(row2.raw_id, None);
+        assert_eq!(row2.adv_account_type, Some(0));
 
-        // 3. Update back to Some(phash) and None raw_id
+        // 3. A Some adv_account_type overwrites the preserved value.
         UpsertDeviceRegistry {
             user_id: "user1",
             devices_json: "[1]",
@@ -1169,17 +1187,19 @@ mod tests {
             device_id: 0,
             updated_at: 3000,
             raw_id: None,
+            adv_account_type: Some(2),
         }
         .execute(&mut conn)
         .expect("update to Some/None");
 
         let row3: RegistryRow = diesel::sql_query(
-            "SELECT devices_json, phash, raw_id FROM device_registry WHERE user_id = 'user1'",
+            "SELECT devices_json, phash, raw_id, adv_account_type FROM device_registry WHERE user_id = 'user1'",
         )
         .get_result(&mut conn)
         .expect("read 3");
         assert_eq!(row3.phash.as_deref(), Some("phash_v2"));
         assert_eq!(row3.raw_id, None);
+        assert_eq!(row3.adv_account_type, Some(2));
     }
 
     #[test]
@@ -1257,7 +1277,7 @@ mod tests {
                  CREATE TABLE identities (address TEXT, key BLOB, device_id INTEGER, PRIMARY KEY(address, device_id));
                  CREATE TABLE sender_keys (address TEXT, record BLOB, device_id INTEGER, PRIMARY KEY(address, device_id));
                  CREATE TABLE sender_key_devices (group_jid TEXT, device_jid TEXT, has_key INTEGER, device_id INTEGER, updated_at INTEGER, PRIMARY KEY(group_jid, device_jid, device_id));
-                 CREATE TABLE device_registry (user_id TEXT, devices_json TEXT, timestamp INTEGER, phash TEXT, device_id INTEGER, updated_at INTEGER, raw_id INTEGER, PRIMARY KEY(user_id, device_id));"
+                 CREATE TABLE device_registry (user_id TEXT, devices_json TEXT, timestamp INTEGER, phash TEXT, device_id INTEGER, updated_at INTEGER, raw_id INTEGER, adv_account_type INTEGER, PRIMARY KEY(user_id, device_id));"
             ).unwrap();
             let cached = Arc::new(Mutex::new(Vec::<String>::new()));
             let events = Arc::clone(&cached);
@@ -1307,6 +1327,7 @@ mod tests {
                         device_id,
                         updated_at: i32::from(turn),
                         raw_id: (turn % 2 != 0).then_some(7),
+                        adv_account_type: (turn % 2 == 0).then_some(1),
                     }
                     .execute(&mut conn)
                     .unwrap();

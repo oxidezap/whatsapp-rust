@@ -25,6 +25,8 @@ struct Probe {
     resume_rx: async_channel::Receiver<()>,
     fail_write: AtomicUsize,
     writes: AtomicUsize,
+    device_single_calls: AtomicUsize,
+    device_batch_calls: AtomicUsize,
 }
 impl Probe {
     fn new() -> Self {
@@ -44,6 +46,8 @@ impl Probe {
             resume_rx,
             fail_write: AtomicUsize::new(0),
             writes: AtomicUsize::new(0),
+            device_single_calls: AtomicUsize::new(0),
+            device_batch_calls: AtomicUsize::new(0),
         }
     }
     async fn park_atomic(&self) {
@@ -52,6 +56,15 @@ impl Probe {
         }
     }
     fn before_call(&self, method: &str) -> Result<()> {
+        match method {
+            "update_device_list" => {
+                self.device_single_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            "update_device_lists" => {
+                self.device_batch_calls.fetch_add(1, Ordering::SeqCst);
+            }
+            _ => {}
+        }
         if matches!(
             method,
             "set_version" | "delete_mutation_macs" | "put_mutation_macs"
@@ -805,4 +818,51 @@ async fn atomic_post_commit_error_still_requires_delivery_recovery() {
         !state.mac_mismatch_fatal,
         "the complete MAC set survived the error"
     );
+}
+
+#[tokio::test]
+async fn legacy_backend_typed_batch_forwards_one_plain_batch_and_reports_unsupported() {
+    let probe = Probe::new();
+    assert!(
+        !probe.supports_device_account_types(),
+        "the legacy probe inherits the unsupported default"
+    );
+    let record = |user: &str| DeviceListRecord {
+        user: user.into(),
+        devices: [DeviceInfo::new(0, None)].into(),
+        timestamp: 1,
+        phash: None,
+        raw_id: Some(1),
+    };
+    probe
+        .update_device_lists_with_account_types(
+            vec![record("15550000001"), record("15550000002")],
+            vec![
+                DeviceAccountTypeUpdate::Store(waproto::whatsapp::ADVEncryptionType::HOSTED),
+                DeviceAccountTypeUpdate::Store(waproto::whatsapp::ADVEncryptionType::E2EE),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        probe.device_batch_calls.load(Ordering::SeqCst),
+        1,
+        "the default typed batch must forward one plain batch call"
+    );
+    assert_eq!(probe.device_single_calls.load(Ordering::SeqCst), 0);
+    assert!(probe.get_devices("15550000001").await.unwrap().is_some());
+    assert_eq!(
+        probe.get_device_account_type("15550000001").await.unwrap(),
+        None,
+        "unsupported stays distinguishable from a supported untyped row"
+    );
+
+    assert!(
+        probe
+            .update_device_lists_with_account_types(vec![record("15550000001")], vec![])
+            .await
+            .is_err(),
+        "a count mismatch must fail before writing"
+    );
+    assert_eq!(probe.device_batch_calls.load(Ordering::SeqCst), 1);
 }

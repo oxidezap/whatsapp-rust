@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use wacore_appstate::processor::AppStateMutationMAC;
 use wacore_binary::Jid;
+use waproto::whatsapp::ADVEncryptionType;
 
 /// Inline protocol-sized message secret. The array makes invalid lengths
 /// unrepresentable without a heap allocation or pointer indirection per row.
@@ -741,6 +742,20 @@ impl DeviceListRecord {
     }
 }
 
+/// How a typed device-list write treats the stored account type.
+///
+/// `Store` carries the effective type from a verified ADV update, with
+/// a wire-absent field already mapped to E2EE by the caller. `Clear`
+/// stores unknown, for a replacement row whose source epoch carried
+/// no verified type. `Preserve` leaves any stored type untouched and
+/// stores unknown for a new row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceAccountTypeUpdate {
+    Preserve,
+    Store(ADVEncryptionType),
+    Clear,
+}
+
 impl crate::stats::HeapSize for DeviceListRecord {
     /// The `user` string is shared with the registry cache's key, so the
     /// report must not also count it there.
@@ -1382,7 +1397,93 @@ pub trait ProtocolStore: Send + Sync {
         Ok(records)
     }
 
+    /// Whether this backend persists verified account types beside
+    /// device registry rows. Callers must check this before trusting
+    /// an unknown read. Without the gate, a non-persisting backend
+    /// would report unknown forever and a missing-to-HOSTED check
+    /// could fire on every sync for the same user.
+    fn supports_device_account_types(&self) -> bool {
+        false
+    }
+
+    /// Account encryption type last observed from a verified ADV update
+    /// for `user`, stored beside the device registry row.
+    ///
+    /// This is account-level metadata. It is distinct from per-device
+    /// hosted flags on [`DeviceInfo`] and from the row's `raw_id`.
+    /// `None` means unknown. On a supporting backend that covers a
+    /// legacy row with no stored type and an absent row. Callers that
+    /// must tell those apart also check record presence. On a backend
+    /// without support, from [`Self::supports_device_account_types`],
+    /// every read is unknown. Unknown must never be read as observed
+    /// E2EE.
+    ///
+    /// Backends that override the typed updates below must preserve
+    /// the stored value when plain [`Self::update_device_list`]
+    /// rewrites the row, and must clear it in [`Self::delete_devices`].
+    async fn get_device_account_type(&self, _user: &str) -> Result<Option<ADVEncryptionType>> {
+        Ok(None)
+    }
+
+    /// Batched variant of [`Self::get_device_account_type`]. The result
+    /// is aligned with `users`, in the order asked, with `None`
+    /// wherever the type is unknown or the row is absent. The default
+    /// loops over the single read.
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let mut types = Vec::with_capacity(users.len());
+        for user in users {
+            types.push(self.get_device_account_type(user).await?);
+        }
+        Ok(types)
+    }
+
+    /// Write a device record together with its verified account type
+    /// update. See [`DeviceAccountTypeUpdate`] for the three modes.
+    /// Callers pass `Preserve` for writes that observed no verified
+    /// type, such as remove and update notifications and own-account
+    /// sync. Backends that support the metadata must apply the record
+    /// and the type treatment in one operation, so a failure cannot
+    /// publish one without the other.
+    ///
+    /// The default forwards to [`Self::update_device_list`] and drops
+    /// the type treatment. Legacy backends then keep reporting
+    /// unknown forever, distinguishable through
+    /// [`Self::supports_device_account_types`].
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        _update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        self.update_device_list(record).await
+    }
+
+    /// Batched variant of [`Self::update_device_list_with_account_type`].
+    /// `updates` aligns with `records` by position. A length mismatch
+    /// is a validation error before any write. Backends that support
+    /// the metadata should override with a single transaction. The
+    /// default forwards the whole batch to
+    /// [`Self::update_device_lists`] in one call, so a legacy
+    /// optimized batch override keeps its single transaction instead
+    /// of degrading into per-record writes. Types are dropped on that
+    /// path, exactly as the single default drops them.
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(crate::store::error::StoreError::Validation(
+                "device list and account type counts differ".to_string(),
+            ));
+        }
+        self.update_device_lists(records).await
+    }
+
     /// Delete a device list record, forcing a network re-fetch on next query.
+    /// Implementations that store account types clear the type with the row.
     async fn delete_devices(&self, user: &str) -> Result<()>;
 
     // --- Group Metadata Cache (WA Web participant-phash re-query skip) ---

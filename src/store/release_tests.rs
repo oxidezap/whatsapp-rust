@@ -37,6 +37,7 @@ pub(crate) struct ProbeBackend {
     gate_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
+    pub(crate) force_no_device_account_types: bool,
 }
 
 impl ProbeBackend {
@@ -62,6 +63,7 @@ impl ProbeBackend {
                 gate_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
+                force_no_device_account_types: false,
             },
             dropped,
         )

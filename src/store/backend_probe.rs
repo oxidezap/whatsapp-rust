@@ -156,6 +156,10 @@ macro_rules! forward_domains {
             fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
                 self.backend.clock()
             }
+            fn supports_device_account_types(&self) -> bool {
+                self.backend.supports_device_account_types()
+                    && !self.force_no_device_account_types
+            }
             forward_methods! {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;
                 fn set_sender_key_status<'s, 'a, 'b, 'c>(this: &'s Self, group_jid: &'a str, entries: &'b [(&'c str, bool)]) -> Result<()>;
@@ -175,6 +179,10 @@ macro_rules! forward_domains {
                 fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
+                fn get_device_account_type<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<waproto::whatsapp::ADVEncryptionType>>;
+                fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
+                fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
+                fn update_device_lists_with_account_types<'s>(this: &'s Self, records: Vec<DeviceListRecord>, updates: Vec<DeviceAccountTypeUpdate>) -> Result<()>;
                 fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;

@@ -1426,8 +1426,10 @@ async fn adv_review_round7_hosted_publication_cannot_deadlock_an_async_device_mo
         let backend: Arc<dyn crate::store::traits::Backend> = if fail_registry {
             let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
             probe.backend = backend;
-            probe.fail_before_method =
-                Some(("update_device_lists", Arc::new(AtomicBool::new(true))));
+            probe.fail_before_method = Some((
+                "update_device_lists_with_account_types",
+                Arc::new(AtomicBool::new(true)),
+            ));
             Arc::new(probe)
         } else {
             backend
@@ -4467,7 +4469,7 @@ async fn companion_bootstrap_waits_for_publication_and_checks_the_known_alias() 
         let (mut probe, _) = ProbeBackend::new();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "update_device_lists";
+        probe.gate_method = "update_device_lists_with_account_types";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -4590,7 +4592,7 @@ async fn migrated_primary_registry_failure_preserves_anchor_and_allows_retry() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let failing = Arc::new(AtomicBool::new(false));
     let (mut probe, _) = ProbeBackend::new();
-    probe.fail_before_method = Some(("update_device_lists", failing.clone()));
+    probe.fail_before_method = Some(("update_device_lists_with_account_types", failing.clone()));
     let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
     let pn = Jid::pn("12025550123");
     let lid = Jid::lid("100000000000123");
