@@ -129,6 +129,14 @@ pub struct EncryptResult {
 pub(crate) struct EncryptAttempt {
     pub result: EncryptResult,
     pub first_error: Option<Box<DeviceEncryptionError>>,
+    /// Whether `first_error` was recorded against a primary device, or
+    /// against a batch or chunk holding one.
+    pub first_error_is_primary: bool,
+    /// The first failure recorded against a primary, when `first_error`
+    /// belongs to no primary. The group primary gate attaches this error
+    /// to a primary shortfall, because the first failure in fan-out order
+    /// can belong to a companion that was simply encrypted first.
+    pub primary_first_error: Option<Box<DeviceEncryptionError>>,
     /// Devices the encrypt fan-out itself dropped, excluding the ones already
     /// accounted for during session setup. See [`unkeyed_at_encrypt`].
     pub unkeyed_at_encrypt: u64,
@@ -168,6 +176,35 @@ pub struct EncryptForDevicesRaw {
 struct RawEncryptAttempt {
     result: EncryptForDevicesRaw,
     first_error: Option<Box<DeviceEncryptionError>>,
+    /// See [`EncryptAttempt::first_error_is_primary`].
+    first_error_is_primary: bool,
+    /// See [`EncryptAttempt::primary_first_error`].
+    primary_first_error: Option<Box<DeviceEncryptionError>>,
+}
+
+/// The failures a fan-out recorded, in encounter order, split by audience.
+/// `first` is the first failure overall and keeps feeding the paths that
+/// asked for it before the primary split existed. `primary` holds the
+/// first failure recorded against a primary when `first` belongs to no
+/// primary. When `first` is a primary failure it already is the first
+/// primary failure, so `primary` stays empty. Holding both costs at most
+/// one extra boxed error, and only on a send that already failed a device.
+#[derive(Default)]
+struct RecordedErrors {
+    first: Option<Box<DeviceEncryptionError>>,
+    first_is_primary: bool,
+    primary: Option<Box<DeviceEncryptionError>>,
+}
+
+impl RecordedErrors {
+    fn record(&mut self, error: Box<DeviceEncryptionError>, is_primary: bool) {
+        if self.first.is_none() {
+            self.first_is_primary = is_primary;
+            self.first = Some(error);
+        } else if is_primary && !self.first_is_primary && self.primary.is_none() {
+            self.primary = Some(error);
+        }
+    }
 }
 
 #[derive(thiserror::Error)]
@@ -457,7 +494,7 @@ fn push_raw_result(
     res: Result<Option<EncryptOneResult>, Box<DeviceEncryptionError>>,
     devices: &mut Vec<EncryptedDevice>,
     includes_prekey_message: &mut bool,
-    first_error: &mut Option<Box<DeviceEncryptionError>>,
+    recorded: &mut RecordedErrors,
     already_counted: &[Jid],
     unkeyed_at_encrypt: &mut u64,
 ) {
@@ -481,9 +518,7 @@ fn push_raw_result(
             if !already_counted.contains(device_jid) {
                 *unkeyed_at_encrypt += 1;
             }
-            if first_error.is_none() {
-                *first_error = Some(error);
-            }
+            recorded.record(error, device_jid.device == 0);
         }
     }
 }
@@ -656,6 +691,7 @@ pub async fn encrypt_for_devices_into(
     let RawEncryptAttempt {
         result: raw,
         first_error,
+        ..
     } = encrypt_for_devices_with_sessions_raw_detailed(
         runtime,
         stores,
@@ -738,7 +774,9 @@ pub struct SessionPlan {
     /// device that merely lacked a bundle or failed session setup, refreshing
     /// unrelated users for no reason.
     pub rejected_devices: Vec<Jid>,
-    first_error: Option<Box<DeviceEncryptionError>>,
+    /// Failures recorded during session setup, split by audience. See
+    /// [`RecordedErrors`].
+    recorded: RecordedErrors,
     /// Devices this plan already gave up on, and already counted. The encrypt
     /// fan-out skips them when tallying its own drops, so one dropped device is
     /// never reported as both a session-setup drop and an encrypt drop.
@@ -765,7 +803,7 @@ impl SessionPlan {
             device_fingerprint: 0,
             had_unregistered_device: false,
             rejected_devices: Vec::new(),
-            first_error: None,
+            recorded: RecordedErrors::default(),
             unkeyed_devices: Vec::new(),
         }
     }
@@ -950,7 +988,7 @@ async fn ensure_sessions_for_devices_scoped(
     let mut rejected_devices: Vec<Jid> = Vec::new();
     // Stays unallocated unless a device is actually dropped.
     let mut unkeyed_devices: Vec<Jid> = Vec::new();
-    let mut first_error = None;
+    let mut recorded = RecordedErrors::default();
 
     // Resolve every device's LID upgrade up front: the prefetch below and the
     // probe loop both index by device, and resolving twice would pay the
@@ -1156,7 +1194,10 @@ async fn ensure_sessions_for_devices_scoped(
                 // Best-effort callers still skip these devices, while a required
                 // distribution can surface the typed server failure without
                 // reconstructing it or reducing the source chain to a string.
-                first_error = Some(Box::new(DeviceEncryptionError::Resolver(e)));
+                recorded.record(
+                    Box::new(DeviceEncryptionError::Resolver(e)),
+                    jids_for_fetch.iter().any(|jid| jid.device == 0),
+                );
                 std::collections::HashMap::new()
             }
             Err(e) => {
@@ -1219,7 +1260,6 @@ async fn ensure_sessions_for_devices_scoped(
                     (lookup_jid, encryption_jid, counted_at_fetch)
                 })
                 .collect();
-            let chunk_len = jobs.len();
             let bundles = prekey_bundles.clone();
             let mut session_store = stores.session_store.clone_box();
             let mut identity_store = stores.identity_store.clone_box();
@@ -1295,9 +1335,9 @@ async fn ensure_sessions_for_devices_scoped(
                 }
                 out
             });
-            in_flight.push(async move { (chunk_len, task.await) });
+            in_flight.push(async move { (chunk_start, chunk_end, task.await) });
         }
-        while let Some((chunk_len, spawn_result)) = in_flight.next().await {
+        while let Some((chunk_start, chunk_end, spawn_result)) = in_flight.next().await {
             let outcomes = match spawn_result {
                 Ok(outcomes) => outcomes,
                 Err(_) => {
@@ -1305,12 +1345,17 @@ async fn ensure_sessions_for_devices_scoped(
                     // drops cannot join `unkeyed_devices` — and must not be
                     // counted here either, or the encrypt fan-out (which will
                     // fail for the same devices) would count them a second time.
+                    let chunk_len = chunk_end - chunk_start;
                     log::warn!(
                         "Session-establishment task did not deliver a result; skipping {chunk_len} device(s)."
                     );
-                    if first_error.is_none() {
-                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
-                    }
+                    let chunk_has_primary = indices_needing_prekeys[chunk_start..chunk_end]
+                        .iter()
+                        .any(|&idx| devices[idx].device == 0);
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::TaskCanceled),
+                        chunk_has_primary,
+                    );
                     continue;
                 }
             };
@@ -1330,14 +1375,13 @@ async fn ensure_sessions_for_devices_scoped(
                         if let Some(reason) = reason {
                             resolver.on_unkeyable_devices(reason, 1);
                         }
+                        let dropped_is_primary = jid.device == 0;
                         unkeyed_devices.push(jid);
                         if let Some(error) = error {
                             log::warn!(
                                 "Group session setup failed for a device, skipping it: {error}"
                             );
-                            if first_error.is_none() {
-                                first_error = Some(error);
-                            }
+                            recorded.record(error, dropped_is_primary);
                         }
                     }
                 }
@@ -1353,7 +1397,7 @@ async fn ensure_sessions_for_devices_scoped(
         device_fingerprint: device_list_fingerprint(devices),
         had_unregistered_device: had_406,
         rejected_devices,
-        first_error,
+        recorded,
         unkeyed_devices,
     })
 }
@@ -1404,6 +1448,8 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
     let RawEncryptAttempt {
         result: raw,
         first_error,
+        first_error_is_primary,
+        primary_first_error,
     } = encrypt_for_devices_with_sessions_raw_detailed(
         runtime,
         stores,
@@ -1443,6 +1489,8 @@ pub(crate) async fn encrypt_for_devices_with_sessions_detailed(
             rejected_devices: raw.rejected_devices,
         },
         first_error,
+        first_error_is_primary,
+        primary_first_error,
         unkeyed_at_encrypt,
     }
 }
@@ -1505,7 +1553,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
         device_fingerprint: _,
         had_unregistered_device,
         rejected_devices,
-        mut first_error,
+        mut recorded,
         unkeyed_devices,
     } = plan;
 
@@ -1533,7 +1581,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                 res,
                 &mut encrypted,
                 &mut includes_prekey_message,
-                &mut first_error,
+                &mut recorded,
                 &unkeyed_devices,
                 &mut unkeyed_at_encrypt,
             );
@@ -1607,7 +1655,7 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                             res,
                             &mut encrypted,
                             &mut includes_prekey_message,
-                            &mut first_error,
+                            &mut recorded,
                             &unkeyed_devices,
                             &mut unkeyed_at_encrypt,
                         );
@@ -1622,9 +1670,10 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
                         "Encrypt chunk did not deliver a result; {chunk_countable} further device(s) skipped this send."
                     );
                     unkeyed_at_encrypt += chunk_countable;
-                    if first_error.is_none() {
-                        first_error = Some(Box::new(DeviceEncryptionError::TaskCanceled));
-                    }
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::TaskCanceled),
+                        chunk_devices.iter().any(|device| device.device == 0),
+                    );
                 }
             }
         }
@@ -1638,7 +1687,9 @@ async fn encrypt_for_devices_with_sessions_raw_detailed(
             rejected_devices,
             unkeyed_at_encrypt,
         },
-        first_error,
+        first_error: recorded.first,
+        first_error_is_primary: recorded.first_is_primary,
+        primary_first_error: recorded.primary,
     }
 }
 

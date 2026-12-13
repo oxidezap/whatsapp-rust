@@ -15329,6 +15329,7 @@ async fn rejected_legacy_revoke_retires_its_retained_raw_slot() {
                     annotations: Default::default(),
                     producer,
                     receipt: None,
+                    history_replay: false,
                 },
                 &info,
             )
@@ -15477,6 +15478,7 @@ async fn rejected_legacy_revoke_requests_ack_through_receipt_scope() {
                     annotations: Default::default(),
                     producer: raw_pending::StanzaOrigin::new(),
                     receipt,
+                    history_replay: false,
                 },
                 &info,
             )
@@ -15547,6 +15549,7 @@ async fn rejected_revoke_ack_waits_for_deferred_sibling_commit() {
         annotations: Default::default(),
         producer: raw_pending::StanzaOrigin::new(),
         receipt: None,
+        history_replay: false,
     };
     let forged = legacy_protocol_msg(
         wa::message::protocol_message::Type::REVOKE,
@@ -16459,6 +16462,7 @@ async fn raw_pending_live_equal_parts_survive_prefix_cleanup_and_later_hook_fail
                                 annotations: Default::default(),
                                 producer,
                                 receipt: None,
+                                history_replay: false,
                             },
                             &info,
                         )
@@ -25144,6 +25148,7 @@ async fn raw_pending_sibling_bypass_keeps_default_duplicate_suppression() {
                     annotations: Default::default(),
                     producer,
                     receipt: None,
+                    history_replay: false,
                 },
                 &info,
             )

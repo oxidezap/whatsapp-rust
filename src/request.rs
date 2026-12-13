@@ -442,7 +442,8 @@ impl Client {
         &self,
         query: InfoQuery<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
-        self.send_iq_inner(query, IqResponsePolicy::Raw, &[]).await
+        self.send_iq_inner(query, IqResponsePolicy::Raw, &[], None)
+            .await
     }
 
     pub(crate) async fn send_iq_in_scope(
@@ -523,6 +524,7 @@ impl Client {
         query: InfoQuery<'_>,
         policy: IqResponsePolicy,
         attributes: IqAttributes,
+        on_sent: Option<IqOnSent<'_>>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.iq", module_path!());
@@ -533,7 +535,7 @@ impl Client {
             req_id,
             iq_timeout,
             Box::pin(async { self.send_node(node).await }),
-            None,
+            on_sent,
             policy,
         )
         .await
@@ -632,6 +634,30 @@ impl Client {
     where
         S: wacore::iq::spec::IqSpec,
     {
+        self.execute_inner(spec, None).await
+    }
+
+    /// [`Self::execute`] with a hook that runs once the request is on the
+    /// wire and before the response is awaited.
+    pub(crate) async fn execute_then<S>(
+        &self,
+        spec: S,
+        on_sent: IqOnSent<'static>,
+    ) -> Result<S::Response, IqError>
+    where
+        S: wacore::iq::spec::IqSpec,
+    {
+        self.execute_inner(spec, Some(on_sent)).await
+    }
+
+    async fn execute_inner<S>(
+        &self,
+        spec: S,
+        on_sent: Option<IqOnSent<'_>>,
+    ) -> Result<S::Response, IqError>
+    where
+        S: wacore::iq::spec::IqSpec,
+    {
         // Only the three spec calls live in this generic body; the send/wait
         // machinery sits behind the non-generic `execute_prepared` so it isn't
         // re-stamped for every IqSpec instantiation (~55 of them).
@@ -677,7 +703,7 @@ impl Client {
             IqResponsePolicy::LegacySpec
         };
         let result = self
-            .execute_prepared(req_id, prepared, policy, attributes)
+            .execute_prepared(req_id, prepared, policy, attributes, on_sent)
             .await
             .and_then(|response| {
                 let parsed = match &request {
@@ -808,6 +834,7 @@ impl Client {
         prepared: PreparedIq,
         policy: IqResponsePolicy,
         attributes: IqAttributes,
+        on_sent: Option<IqOnSent<'_>>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
@@ -818,7 +845,7 @@ impl Client {
                     req_id,
                     DEFAULT_IQ_TIMEOUT,
                     Box::pin(async { self.send_raw_bytes(buf).await }),
-                    None,
+                    on_sent,
                     policy,
                 )
                 .await
@@ -830,7 +857,7 @@ impl Client {
                 if iq.id.is_none() {
                     iq.id = Some(req_id);
                 }
-                self.send_iq_inner(iq, policy, attributes).await
+                self.send_iq_inner(iq, policy, attributes, on_sent).await
             }
         }
     }
