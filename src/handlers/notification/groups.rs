@@ -6,7 +6,9 @@ use std::sync::Arc;
 use wacore::appstate::patch_decode::WAPatchName;
 use wacore::client::context::GroupRoutingInfo;
 use wacore::runtime::BoxFuture;
-use wacore::stanza::groups::{GroupNotificationAction, GroupParticipantInfo};
+use wacore::stanza::groups::{
+    GroupNotificationAction, GroupNotificationActionTag, GroupParticipantInfo,
+};
 use wacore::types::events::{
     GroupUpdate, MexNotification, ReachoutTimelock, ReachoutTimelockUpdate,
 };
@@ -36,7 +38,9 @@ fn is_bare_phone_jid(jid: &wacore_binary::Jid) -> bool {
 fn raw_modify_participant_count(node: &NodeRef<'_>) -> Option<usize> {
     let mut found = None;
     for child in node.children()?.iter() {
-        if child.tag.as_ref() != "modify" {
+        if GroupNotificationActionTag::from(child.tag.as_ref())
+            != GroupNotificationActionTag::Modify
+        {
             continue;
         }
         if found.is_some() {
@@ -542,13 +546,14 @@ pub(crate) async fn handle_group_notification(
                                         (Arc::new(info), true)
                                     }
                                 };
+                                if !scope.is_current(client) {
+                                    return false;
+                                }
                                 patched = true;
                                 let result = if evict {
-                                    metadata
-                                        .evict_and_publish_scoped(patched_info, Some(scope))
-                                        .await
+                                    metadata.evict_and_publish(patched_info).await
                                 } else {
-                                    metadata.publish_scoped(patched_info, Some(scope)).await
+                                    metadata.publish_scoped(patched_info, None).await
                                 };
                                 if let Err(err) = result {
                                     publish_err = Some(err);

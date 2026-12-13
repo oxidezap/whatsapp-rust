@@ -1645,13 +1645,16 @@ impl GroupMetadataGuard<'_> {
         self.client.get_group_cache().invalidate(self.jid).await;
     }
 
-    pub(crate) async fn evict_and_publish_scoped(
+    /// Evict, then publish with no further scope admission check. Callers
+    /// recheck scope immediately before calling, while holding the lane, so
+    /// an admitted write finishes eviction, durable publish, and cache
+    /// installation even if the scope retires while they are in flight.
+    pub(crate) async fn evict_and_publish(
         &self,
         info: Arc<GroupRoutingInfo>,
-        scope: Option<crate::client::NotificationScope<'_>>,
     ) -> Result<(), GroupMetadataStoreError> {
         self.evict_current().await;
-        self.publish_scoped(info, scope).await
+        self.publish_scoped(info, None).await
     }
 }
 
