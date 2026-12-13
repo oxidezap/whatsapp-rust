@@ -132,8 +132,8 @@ pub(crate) struct EncryptAttempt {
     /// Whether `first_error` was recorded against a primary device, or
     /// against a batch or chunk holding one.
     pub first_error_is_primary: bool,
-    /// The first failure recorded against a primary, when `first_error`
-    /// belongs to no primary. The group primary gate attaches this error
+    /// The first failure recorded against a primary, when it is not
+    /// `first_error` itself. The group primary gate attaches this error
     /// to a primary shortfall, because the first failure in fan-out order
     /// can belong to a companion that was simply encrypted first.
     pub primary_first_error: Option<Box<DeviceEncryptionError>>,
@@ -185,9 +185,10 @@ struct RawEncryptAttempt {
 /// The failures a fan-out recorded, in encounter order, split by audience.
 /// `first` is the first failure overall and keeps feeding the paths that
 /// asked for it before the primary split existed. `primary` holds the
-/// first failure recorded against a primary when `first` belongs to no
-/// primary. When `first` is a primary failure it already is the first
-/// primary failure, so `primary` stays empty. Holding both costs at most
+/// first failure recorded against a primary when that failure is not
+/// `first` itself. A named primary rejection can fill `primary` before
+/// `first` exists, and then it stays the primary failure even if `first`
+/// later turns out to belong to a primary. Holding both costs at most
 /// one extra boxed error, and only on a send that already failed a device.
 #[derive(Default)]
 struct RecordedErrors {
@@ -202,6 +203,15 @@ impl RecordedErrors {
             self.first_is_primary = is_primary;
             self.first = Some(error);
         } else if is_primary && !self.first_is_primary && self.primary.is_none() {
+            self.primary = Some(error);
+        }
+    }
+
+    /// Fill the primary slot without touching the shared first error. Used
+    /// for a named primary rejection recorded before any secondary error
+    /// exists. Later primary recording keeps the value already here.
+    fn record_primary(&mut self, error: Box<DeviceEncryptionError>) {
+        if self.primary.is_none() {
             self.primary = Some(error);
         }
     }
@@ -1145,74 +1155,108 @@ async fn ensure_sessions_for_devices_scoped(
         // A per-device rejection is the better-informed case: the server names
         // the device in its own `<user>`, so it sets the same flag without
         // condemning the rest of the batch.
-        let mut prekey_bundles = match resolver
-            .fetch_prekeys_for_identity_check(&jids_for_fetch)
-            .await
-        {
-            Ok(outcome) => {
-                for device in &outcome.rejected {
-                    resolver.on_unkeyable_devices(UnkeyableDevice::Rejected(device.code), 1);
+        let mut prekey_bundles =
+            match resolver
+                .fetch_prekeys_for_identity_check(&jids_for_fetch)
+                .await
+            {
+                Ok(outcome) => {
+                    for device in &outcome.rejected {
+                        resolver.on_unkeyable_devices(UnkeyableDevice::Rejected(device.code), 1);
+                    }
+                    // A named 406 for a requested primary with no bundle is
+                    // that primary's concrete failure, ahead of the secondary
+                    // session-not-found its encrypt produces. It fills only
+                    // the primary slot, so the shared first error keeps its
+                    // published meaning for DM and the other policies.
+                    if outcome.rejected.iter().any(|device| {
+                        device.code == UNREGISTERED_DEVICE_CODE && device.jid.device == 0
+                    }) {
+                        let rejected: HashSet<&Jid> = outcome
+                            .rejected
+                            .iter()
+                            .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
+                            .map(|device| &device.jid)
+                            .collect();
+                        for jid in &jids_for_fetch {
+                            if jid.device == 0
+                                && rejected.contains(jid)
+                                && !outcome.bundles.contains_key(jid)
+                            {
+                                recorded.record_primary(Box::new(DeviceEncryptionError::Resolver(
+                                    crate::client::context::SendContextError::Server(
+                                        crate::request::ServerErrorCode {
+                                            code: UNREGISTERED_DEVICE_CODE,
+                                            text: String::new(),
+                                            error_type: None,
+                                            backoff: None,
+                                        },
+                                    ),
+                                )));
+                                break;
+                            }
+                        }
+                    }
+                    rejected_devices.extend(
+                        outcome
+                            .rejected
+                            .iter()
+                            .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
+                            .map(|device| device.jid.clone()),
+                    );
+                    if !rejected_devices.is_empty() {
+                        log::debug!(
+                            "prekey fetch rejected {} of {} device(s) by name",
+                            rejected_devices.len(),
+                            jids_for_fetch.len()
+                        );
+                        had_406 = true;
+                    }
+                    server_named = outcome.rejected;
+                    outcome.bundles
                 }
-                rejected_devices.extend(
-                    outcome
-                        .rejected
-                        .iter()
-                        .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
-                        .map(|device| device.jid.clone()),
-                );
-                if !rejected_devices.is_empty() {
+                Err(e)
+                    if e.server_error()
+                        .is_some_and(|server| server.code == UNREGISTERED_DEVICE_CODE) =>
+                {
+                    // No server prekeys for these devices this round; the next send
+                    // re-fetches. Debug, not warn — a batch 406 would otherwise flood the log.
                     log::debug!(
-                        "prekey fetch rejected {} of {} device(s) by name",
-                        rejected_devices.len(),
+                        "Prekey fetch returned 406 for {} device(s); skipping them this round",
                         jids_for_fetch.len()
                     );
                     had_406 = true;
+                    // The refusal answers for the whole batch, so every device in it
+                    // is unkeyable for that reason rather than for an absent bundle.
+                    // Its own reason, not `Rejected`: the batch names nobody, so
+                    // this is an attribution and must not read as a per-device fact.
+                    batch_refused = true;
+                    resolver.on_unkeyable_devices(
+                        UnkeyableDevice::BatchRefused,
+                        jids_for_fetch.len() as u64,
+                    );
+                    // Best-effort callers still skip these devices, while a required
+                    // distribution can surface the typed server failure without
+                    // reconstructing it or reducing the source chain to a string.
+                    recorded.record(
+                        Box::new(DeviceEncryptionError::Resolver(e)),
+                        jids_for_fetch.iter().any(|jid| jid.device == 0),
+                    );
+                    std::collections::HashMap::new()
                 }
-                server_named = outcome.rejected;
-                outcome.bundles
-            }
-            Err(e)
-                if e.server_error()
-                    .is_some_and(|server| server.code == UNREGISTERED_DEVICE_CODE) =>
-            {
-                // No server prekeys for these devices this round; the next send
-                // re-fetches. Debug, not warn — a batch 406 would otherwise flood the log.
-                log::debug!(
-                    "Prekey fetch returned 406 for {} device(s); skipping them this round",
-                    jids_for_fetch.len()
-                );
-                had_406 = true;
-                // The refusal answers for the whole batch, so every device in it
-                // is unkeyable for that reason rather than for an absent bundle.
-                // Its own reason, not `Rejected`: the batch names nobody, so
-                // this is an attribution and must not read as a per-device fact.
-                batch_refused = true;
-                resolver.on_unkeyable_devices(
-                    UnkeyableDevice::BatchRefused,
-                    jids_for_fetch.len() as u64,
-                );
-                // Best-effort callers still skip these devices, while a required
-                // distribution can surface the typed server failure without
-                // reconstructing it or reducing the source chain to a string.
-                recorded.record(
-                    Box::new(DeviceEncryptionError::Resolver(e)),
-                    jids_for_fetch.iter().any(|jid| jid.device == 0),
-                );
-                std::collections::HashMap::new()
-            }
-            Err(e) => {
-                // A timeout, a transport failure or a 429/5xx leaves the same
-                // devices unkeyed as a refusal does, and a best-effort group
-                // send swallows this error and distributes to nobody. Counting
-                // only the refusal would make the signal go quiet during the
-                // outage that needs it loudest.
-                resolver.on_unkeyable_devices(
-                    UnkeyableDevice::FetchFailed,
-                    jids_for_fetch.len() as u64,
-                );
-                return Err(e.into());
-            }
-        };
+                Err(e) => {
+                    // A timeout, a transport failure or a 429/5xx leaves the same
+                    // devices unkeyed as a refusal does, and a best-effort group
+                    // send swallows this error and distributes to nobody. Counting
+                    // only the refusal would make the signal go quiet during the
+                    // outage that needs it loudest.
+                    resolver.on_unkeyable_devices(
+                        UnkeyableDevice::FetchFailed,
+                        jids_for_fetch.len() as u64,
+                    );
+                    return Err(e.into());
+                }
+            };
 
         // Account locks owned by the host cover this recheck and every spawned
         // installation. A bundle authenticated before a rotation is discarded.

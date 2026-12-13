@@ -8322,111 +8322,132 @@ mod tests {
         use crate::error::ErrorChainExt;
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let fixture = GroupSendFixture::new().await;
-        let extra: Jid = "5511000099998@s.whatsapp.net".parse().unwrap();
-        let record = DeviceListRecord {
-            user: Arc::from(extra.user.as_str()),
-            devices: [DeviceInfo::new(0, None)].into(),
-            timestamp: wacore::time::now_secs(),
-            phash: None,
-            raw_id: None,
-        };
-        fixture
-            .client
-            .device_registry_cache
-            .raw_insert_for_tests(Arc::from(extra.user.as_str()), Arc::new(record))
-            .await;
-        assert!(
+        // Both refusal shapes reach the same typed error. A batch answer
+        // refuses the whole fetch. A named answer refuses only the extra
+        // primary inside an otherwise successful response.
+        for named in [false, true] {
+            let fixture = GroupSendFixture::new().await;
+            let extra: Jid = "5511000099998@s.whatsapp.net".parse().unwrap();
+            let record = DeviceListRecord {
+                user: Arc::from(extra.user.as_str()),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            };
             fixture
                 .client
                 .device_registry_cache
-                .get(extra.user.as_str())
-                .await
-                .is_some(),
-            "the fixture seeds the extra primary's device list"
-        );
-        let mut routing = (*fixture
-            .client
-            .get_group_cache()
-            .get(&fixture.group)
-            .await
-            .unwrap())
-        .clone();
-        routing.participants.push(extra.clone());
-        fixture
-            .client
-            .get_group_cache()
-            .insert(fixture.group.clone(), Arc::new(routing))
-            .await;
-
-        let client = Arc::clone(&fixture.client);
-        let group = fixture.group.clone();
-        let send =
-            tokio::spawn(async move { client.send_message(group, wa::Message::text("hi")).await });
-        let iq_id = fixture
-            .next_iq_id_with_xmlns(0, "encrypt")
-            .await
-            .expect("the send fetches a prekey bundle for the unkeyed primary");
-        let refusal = NodeBuilder::new("iq")
-            .attr("type", "error")
-            .attr("id", &iq_id)
-            .attr("from", "s.whatsapp.net")
-            .children([NodeBuilder::new("error")
-                .attr("code", "406")
-                .attr("text", "not-acceptable")
-                .build()])
-            .build();
-        crate::test_utils::answer_iq(&fixture.client, &iq_id, &refusal).await;
-        let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
-            .await
-            .expect("the refused send settles")
-            .unwrap();
-        let Err(error) = result else {
-            panic!("an unkeyed primary refuses the send");
-        };
-        let SendError::RequiredSenderKeyDistribution(failure) = &error else {
-            panic!("the refusal reaches callers as its own variant, got {error:?}");
-        };
-        assert!(
-            matches!(
-                failure.cause(),
-                wacore::send::RequiredDistributionCause::PrimaryIncomplete {
-                    encrypted: 2,
-                    required: 3
-                }
-            ),
-            "the cause names the primary shortfall: {}",
-            failure.cause()
-        );
-        assert!(
-            failure
-                .stale_device_users()
-                .iter()
-                .any(|user| user == extra.user.as_str()),
-            "the stale list names the refused primary: {:?}",
-            failure.stale_device_users()
-        );
-        assert_eq!(
-            error.server_rejection().map(|rejection| rejection.code),
-            Some(406),
-            "the 406 stays classified through the send error"
-        );
-        assert!(
-            fixture
-                .client
-                .device_registry_cache
-                .get(extra.user.as_str())
-                .await
-                .is_none(),
-            "the stale registry entry is invalidated before the error returns"
-        );
-        for index in 0..fixture.transport.sent_count() {
-            let frame = crate::test_utils::decode_sent_iq(&fixture.transport, index).await;
-            assert_ne!(
-                frame.get().tag,
-                "message",
-                "no message stanza reaches the wire"
+                .raw_insert_for_tests(Arc::from(extra.user.as_str()), Arc::new(record))
+                .await;
+            assert!(
+                fixture
+                    .client
+                    .device_registry_cache
+                    .get(extra.user.as_str())
+                    .await
+                    .is_some(),
+                "the fixture seeds the extra primary's device list"
             );
+            let mut routing = (*fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .unwrap())
+            .clone();
+            routing.participants.push(extra.clone());
+            fixture
+                .client
+                .get_group_cache()
+                .insert(fixture.group.clone(), Arc::new(routing))
+                .await;
+
+            let client = Arc::clone(&fixture.client);
+            let group = fixture.group.clone();
+            let send =
+                tokio::spawn(
+                    async move { client.send_message(group, wa::Message::text("hi")).await },
+                );
+            let iq_id = fixture
+                .next_iq_id_with_xmlns(0, "encrypt")
+                .await
+                .expect("the send fetches a prekey bundle for the unkeyed primary");
+            let refusal = if named {
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", &iq_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", wacore_binary::NodeValue::Jid(extra.clone()))
+                            .children([NodeBuilder::new("error").attr("code", "406").build()])
+                            .build()])
+                        .build()])
+                    .build()
+            } else {
+                NodeBuilder::new("iq")
+                    .attr("type", "error")
+                    .attr("id", &iq_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "406")
+                        .attr("text", "not-acceptable")
+                        .build()])
+                    .build()
+            };
+            crate::test_utils::answer_iq(&fixture.client, &iq_id, &refusal).await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+                .await
+                .expect("the refused send settles")
+                .unwrap();
+            let Err(error) = result else {
+                panic!("an unkeyed primary refuses the send");
+            };
+            let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+                panic!("the refusal reaches callers as its own variant, got {error:?}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    wacore::send::RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 2,
+                        required: 3
+                    }
+                ),
+                "the cause names the primary shortfall: {}",
+                failure.cause()
+            );
+            assert!(
+                failure
+                    .stale_device_users()
+                    .iter()
+                    .any(|user| user == extra.user.as_str()),
+                "the stale list names the refused primary: {:?}",
+                failure.stale_device_users()
+            );
+            assert_eq!(
+                error.server_rejection().map(|rejection| rejection.code),
+                Some(406),
+                "the 406 stays classified through the send error"
+            );
+            assert!(
+                fixture
+                    .client
+                    .device_registry_cache
+                    .get(extra.user.as_str())
+                    .await
+                    .is_none(),
+                "the stale registry entry is invalidated before the error returns"
+            );
+            for index in 0..fixture.transport.sent_count() {
+                let frame = crate::test_utils::decode_sent_iq(&fixture.transport, index).await;
+                assert_ne!(
+                    frame.get().tag,
+                    "message",
+                    "no message stanza reaches the wire"
+                );
+            }
         }
     }
 
