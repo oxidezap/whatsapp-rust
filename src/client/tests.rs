@@ -5733,14 +5733,20 @@ async fn memory_report_counts_the_offline_device_sync_queue() {
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 
     let jid: Jid = "559980000002@s.whatsapp.net".parse().expect("a test jid");
-    assert!(client.pending_device_sync.add_offline(&jid, None));
+    assert!(client.pending_device_sync.add_offline(&jid, None, || None));
     assert!(
-        !client.pending_device_sync.add_offline(&jid, None),
+        !client.pending_device_sync.add_offline(&jid, None, || None),
         "the queue dedups per user, so a retry storm from one sender adds one entry"
     );
     assert_eq!(client.memory_report().await.pending_device_sync, 1);
 
-    client.pending_device_sync.take_offline(None);
+    let (queued, epoch) = client
+        .pending_device_sync
+        .queued_binding()
+        .expect("one queued");
+    client
+        .pending_device_sync
+        .take_offline_scoped(queued.as_ref(), epoch, || None);
     assert_eq!(client.memory_report().await.pending_device_sync, 0);
 }
 
@@ -5850,7 +5856,8 @@ async fn online_device_sync_releases_its_dedup_entry() {
             .add_online(
                 &jid,
                 client.connection_generation.load(Ordering::SeqCst),
-                None
+                None,
+                || None,
             )
             .is_some(),
         "a later unknown device from the same user triggers a refresh again"
@@ -5893,7 +5900,8 @@ async fn online_device_sync_releases_its_dedup_entry_when_never_polled() {
             .add_online(
                 &jid,
                 client.connection_generation.load(Ordering::SeqCst),
-                None
+                None,
+                || None,
             )
             .is_some()
     );

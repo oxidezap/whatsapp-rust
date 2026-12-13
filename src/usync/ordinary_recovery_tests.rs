@@ -1239,7 +1239,7 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
         let users = vec![ordinary.clone(), hosted.clone()];
         tokio::spawn(async move {
             client
-                .fetch_user_devices_once(users, Freshness::CachePreferred)
+                .fetch_user_devices_once(users, Freshness::CachePreferred, None)
                 .await
         })
     };
@@ -1257,7 +1257,11 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
     assert_eq!(client.device_topology.current(), generation);
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+        tokio::spawn(async move {
+            client
+                .recover_ordinary_adv_identity(failure.into(), None)
+                .await
+        })
     };
     let iq = decode_sent_iq(&transport, 1).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -2179,7 +2183,7 @@ async fn offline_recovery_admits_processing_before_primary_locks() {
     owns_permit.recv().await.unwrap();
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(error).await })
+        tokio::spawn(async move { client.recover_ordinary_adv_identity(error, None).await })
     };
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -2274,7 +2278,7 @@ async fn ordinary_recovery_rejects_an_alias_restored_after_its_lock_snapshot() {
     let primary_lock = client
         .session_lock_for(phone.to_protocol_address().as_str())
         .await;
-    let mut recovery = client.recover_ordinary_adv_identity(error.into());
+    let mut recovery = client.recover_ordinary_adv_identity(error.into(), None);
     assert!(futures::poll!(recovery.as_mut()).is_pending());
     assert!(wacore::types::jid::cmp_for_lock_order(&phone, &lid).is_lt());
     assert!(
@@ -2770,7 +2774,7 @@ async fn ordinary_recovery_holds_both_primary_locks_through_identity_publication
         .unwrap_err();
     let mut caller = Some({
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(error).await })
+        tokio::spawn(async move { client.recover_ordinary_adv_identity(error, None).await })
     });
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -3073,7 +3077,7 @@ async fn ordinary_list_ignores_envelope_key_without_rotating_trust() {
             let user = user.clone();
             tokio::spawn(async move {
                 client
-                    .fetch_user_devices_with_freshness(vec![user], freshness)
+                    .fetch_user_devices_with_freshness(vec![user], freshness, None)
                     .await
             })
         };
@@ -3205,7 +3209,7 @@ async fn ordinary_rotation_recovers_only_with_a_fresh_authenticated_primary() {
                         let user = user.clone();
                         tokio::spawn(async move {
                             client
-                                .fetch_user_devices_with_freshness(vec![user], freshness)
+                                .fetch_user_devices_with_freshness(vec![user], freshness, None)
                                 .await
                         })
                     };
@@ -5444,7 +5448,7 @@ async fn ordinary_rotation_recovers_with_its_first_response_mapping() {
             let phone = phone.clone();
             tokio::spawn(async move {
                 client
-                    .fetch_user_devices_with_freshness(vec![phone], Freshness::Refresh)
+                    .fetch_user_devices_with_freshness(vec![phone], Freshness::Refresh, None)
                     .await
             })
         };
@@ -5596,7 +5600,11 @@ async fn adv_review_round4_mapping_free_recovery_rechecks_durable_ownership() {
         failure.response.lid_mappings.clear();
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(failure.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         if foreign_owner {
@@ -5696,7 +5704,11 @@ async fn adv_review_round4_recovery_rejects_primary_aba_during_authentication() 
         let failure = first_mapping_failure(&client, &phone, &lid, &replacement);
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(failure.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         if retired {
@@ -6033,7 +6045,11 @@ async fn first_mapping_recovery_rejects_changes_during_authentication() {
         let error = first_mapping_failure(&client, &phone, &lid, &replacement);
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(error.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(error.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         assert!(client.device_list_identity_alias(&phone).await.is_none());
@@ -6243,7 +6259,7 @@ async fn first_mapping_recovery_rejects_ineligible_candidates_before_iq() {
         let owner_guard = owner_lock.lock_arc().await;
         tokio::time::timeout(
             Duration::from_secs(5),
-            client.recover_ordinary_adv_identity(failure.into()),
+            client.recover_ordinary_adv_identity(failure.into(), None),
         )
         .await
         .expect("reject before waiting for an IQ")
@@ -6468,7 +6484,11 @@ async fn adv_review_paired_ownership_waits_through_recovery_persistence() {
     let failure = first_mapping_failure(&client, &phone, &lid, &signer);
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+        tokio::spawn(async move {
+            client
+                .recover_ordinary_adv_identity(failure.into(), None)
+                .await
+        })
     };
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -8173,7 +8193,9 @@ async fn adv_review_equal_timestamp_history_preserves_authenticated_rotation() {
                 let recovery = {
                     let client = client.clone();
                     tokio::spawn(async move {
-                        client.recover_ordinary_adv_identity(failure.into()).await
+                        client
+                            .recover_ordinary_adv_identity(failure.into(), None)
+                            .await
                     })
                 };
                 let iq = decode_sent_iq(&transport, 0).await;

@@ -145,6 +145,25 @@ pub(super) async fn fixture(name: &str) -> (Arc<Client>, Arc<RefreshRuntime>) {
     (client, runtime)
 }
 
+/// Authenticated IQ fixture for tests whose refresh must reach the
+/// scoped query path. The plain fixture above stays socket-less for the
+/// dedup-guard tests.
+pub(super) async fn socket_fixture() -> (
+    Arc<Client>,
+    Arc<RefreshRuntime>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    let runtime = Arc::new(RefreshRuntime::default());
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        runtime.clone(),
+        CacheConfig::default(),
+    )
+    .await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    (client, runtime, transport)
+}
+
 pub(super) async fn wait(completion: oneshot::Receiver<()>) {
     // Same five-second real deadline as this SQLite fixture's poll_until;
     // completion is an event, not a yield count or a sleep-based assumption.
@@ -181,7 +200,8 @@ async fn yield_limit_does_not_prove_release() {
             .add_online(
                 &jid,
                 client.connection_generation.load(Ordering::SeqCst),
-                None
+                None,
+                || None,
             )
             .is_some()
     );
@@ -271,7 +291,7 @@ async fn online_refresh_skips_work_after_account_change() {
     use crate::store::commands::DeviceCommand;
     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-    let (client, runtime) = fixture("online_device_sync_account_change").await;
+    let (client, runtime, _transport) = socket_fixture().await;
     let target: Jid = "15550000031@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
@@ -343,7 +363,7 @@ async fn record_devices(client: &Client, user: &Jid) -> Vec<u16> {
 async fn delayed_online_refresh_on_dead_connection_skips_work() {
     use crate::store::commands::DeviceCommand;
 
-    let (client, runtime) = fixture("online_device_sync_dead_connection").await;
+    let (client, runtime, _transport) = socket_fixture().await;
     let target: Jid = "15550000041@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
@@ -360,6 +380,13 @@ async fn delayed_online_refresh_on_dead_connection_skips_work() {
 
     client.cleanup_connection_state().await;
     client.reset_connection_shutdown();
+    let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, replacement.clone());
+    crate::test_utils::authenticate_iq_test_client(&client);
+    assert!(
+        client.capture_connection_scope().is_ok(),
+        "the replacement connection is fully usable"
+    );
     seed_device_record(&client, &target).await;
 
     release.send(()).unwrap();
@@ -368,6 +395,11 @@ async fn delayed_online_refresh_on_dead_connection_skips_work() {
         record_devices(&client, &target).await,
         vec![0],
         "the dead connection's refresh must not invalidate the fresh record"
+    );
+    assert_eq!(
+        replacement.sent_count(),
+        0,
+        "the dead connection's refresh must not query on the replacement socket"
     );
     assert_eq!(client.pending_device_sync.len(), 0);
 }
@@ -379,7 +411,7 @@ async fn delayed_online_refresh_on_dead_connection_skips_work() {
 async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
     use crate::store::commands::DeviceCommand;
 
-    let (client, runtime) = fixture("online_device_sync_account_replacement").await;
+    let (client, runtime, transport) = socket_fixture().await;
     let target: Jid = "15550000051@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
@@ -423,6 +455,33 @@ async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
     );
 
     release_new.send(()).unwrap();
+    // The current account's refresh queries on the live socket. Answer
+    // its frame with an error so the task terminates.
+    let frame_at = {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if transport.sent_count() > 0 {
+                break transport.sent_count() - 1;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "refresh query frame arrives"
+            );
+            tokio::task::yield_now().await;
+        }
+    };
+    let frame = crate::test_utils::decode_sent_iq(&transport, frame_at).await;
+    let id = frame
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let error = NodeBuilder::new("iq")
+        .attr("type", "error")
+        .children([NodeBuilder::new("error").attr("code", "500").build()])
+        .build();
+    crate::test_utils::answer_iq(&client, &id, &error).await;
     wait(completion_new).await;
     assert_eq!(
         record_devices(&client, &target).await,
@@ -443,7 +502,7 @@ async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
 async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
     use crate::store::commands::DeviceCommand;
 
-    let (client, runtime) = fixture("online_device_sync_registry_gap").await;
+    let (client, runtime, _transport) = socket_fixture().await;
     let target: Jid = "15550000061@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
@@ -467,6 +526,14 @@ async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
         .expect("pending observer stays alive");
 
     client.notify_connection_shutdown();
+    let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, replacement.clone());
+    client.reset_connection_shutdown();
+    crate::test_utils::authenticate_iq_test_client(&client);
+    assert!(
+        client.capture_connection_scope().is_ok(),
+        "the replacement connection is fully usable"
+    );
     drop(registry_guard);
 
     wait(completion).await;
@@ -475,5 +542,75 @@ async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
         vec![0],
         "the retired refresh must not invalidate after acquiring the lock"
     );
+    assert_eq!(
+        replacement.sent_count(),
+        0,
+        "the retired refresh must not query on the replacement socket"
+    );
     assert_eq!(client.pending_device_sync.len(), 0);
+}
+
+/// The same gap one step later: the refresh invalidates, reads the
+/// registry in one batch, and parks after that read while its connection
+/// retires by signal alone. Releasing the park must not let it issue the
+/// query on the replacement socket.
+#[tokio::test]
+async fn delayed_online_refresh_parked_after_registry_read_sends_nothing_after_retire() {
+    use crate::store::commands::DeviceCommand;
+
+    let runtime = Arc::new(RefreshRuntime::default());
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (entered_tx, entered) = async_channel::unbounded();
+    let (gate_tx, gate) = async_channel::unbounded();
+    probe.gate_method = "after:get_devices_batch";
+    probe.gate = Some(gate);
+    probe.entered = Some(entered_tx);
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate_once = true;
+    let (client, _initial) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        Arc::new(probe),
+        runtime.clone(),
+        CacheConfig::default(),
+    )
+    .await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+
+    let target: Jid = "15550000071@s.whatsapp.net".parse().unwrap();
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000072"))))
+        .await;
+    seed_device_record(&client, &target).await;
+    crate::test_utils::seed_adv_primary(&client, &target).await;
+
+    enabled.store(true, Ordering::SeqCst);
+    let completion = runtime.observe_next(None);
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    tokio::time::timeout(Duration::from_secs(5), entered.recv())
+        .await
+        .expect("refresh parks after the registry read")
+        .expect("entered channel stays open");
+
+    client.notify_connection_shutdown();
+    let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    crate::test_utils::install_iq_test_socket(&client, replacement.clone());
+    client.reset_connection_shutdown();
+    crate::test_utils::authenticate_iq_test_client(&client);
+    gate_tx.send(()).await.expect("gate receiver lives");
+
+    wait(completion).await;
+    assert_eq!(
+        replacement.sent_count(),
+        0,
+        "retired refresh must not issue its query on the replacement socket"
+    );
+    assert_eq!(
+        client.pending_device_sync.len(),
+        0,
+        "the online claim is released"
+    );
 }

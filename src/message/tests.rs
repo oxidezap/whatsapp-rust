@@ -2083,8 +2083,15 @@ async fn status_unknown_companion_refresh_survives_later_signal_failure() {
             assert_eq!(
                 client
                     .pending_device_sync
-                    .take_offline(client.device_sync_account().as_ref())
-                    .0,
+                    .queued_binding()
+                    .and_then(|(queued, epoch)| {
+                        client.pending_device_sync.take_offline_scoped(
+                            queued.as_ref(),
+                            epoch,
+                            || client.device_sync_account(),
+                        )
+                    })
+                    .expect("queued entry taken"),
                 vec![peer.jid.to_non_ad()],
                 "raw={raw_status}, reverse={reverse}"
             );

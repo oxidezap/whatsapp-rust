@@ -1054,6 +1054,22 @@ impl Client {
             .await
     }
 
+    /// [`Self::fetch_adv_account_identity`] bound to a captured
+    /// connection, for refresh work that waited on recovery locks.
+    pub(crate) async fn fetch_adv_account_identity_in_scope(
+        &self,
+        jid: &Jid,
+        scope: &crate::client::BoundConnection<'_>,
+    ) -> Result<[u8; 32], AdvIdentityQueryError> {
+        let primary = wacore::types::jid::adv_account_jid(jid);
+        self.query_adv_account_identity_scoped(
+            &primary,
+            Some(PreKeyFetchReason::Identity),
+            Some(scope),
+        )
+        .await
+    }
+
     /// Cold bootstrap prefers the signed primary bundle: its identity is
     /// authenticated by the signed pre-key, so it is the anchor a companion
     /// certificate and a signed device list actually verify against. The
@@ -1505,12 +1521,25 @@ impl Client {
         primary: &'a Jid,
         reason: Option<PreKeyFetchReason>,
     ) -> wacore::runtime::BoxFuture<'a, Result<[u8; 32], AdvIdentityQueryError>> {
+        self.query_adv_account_identity_scoped(primary, reason, None)
+    }
+
+    #[inline(never)]
+    fn query_adv_account_identity_scoped<'a, 'b>(
+        &'a self,
+        primary: &'a Jid,
+        reason: Option<PreKeyFetchReason>,
+        scope: Option<&'a crate::client::BoundConnection<'b>>,
+    ) -> wacore::runtime::BoxFuture<'a, Result<[u8; 32], AdvIdentityQueryError>> {
         Box::pin(async move {
             let spec = match reason {
                 Some(reason) => PreKeyFetchSpec::with_reason(vec![primary.clone()], reason),
                 None => PreKeyFetchSpec::new(vec![primary.clone()]),
             };
-            let response = self.execute(spec).await?;
+            let response = match scope {
+                Some(scope) => self.execute_in_scope(spec, scope).await?,
+                None => self.execute(spec).await?,
+            };
             let Some(bundle) = response.bundles.get(primary) else {
                 // A per-user rejection carries its code: a refusal is a
                 // verdict on this contact, throttling or a fault is not.

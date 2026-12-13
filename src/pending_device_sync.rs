@@ -82,10 +82,24 @@ impl PendingDeviceSync {
     /// Queue a user for the next `doPendingDeviceSync`. Returns `true` if
     /// newly queued. Takes `&Jid` and clones only on a real insert, so the
     /// dedup path does no allocation.
-    pub(crate) fn add_offline(&self, jid: &Jid, account: Option<&Jid>) -> bool {
+    pub(crate) fn add_offline(
+        &self,
+        jid: &Jid,
+        expected_account: Option<&Jid>,
+        current_identity: impl FnOnce() -> Option<Jid>,
+    ) -> bool {
         let mut guard = self.lock();
+        // Validate the originating account against the identity read
+        // under the lock, before allocating, binding, or inserting. A
+        // producer whose account moved while it waited for the lock is
+        // rejected outright: its user is never assigned to the new
+        // account, and work queued under the new account is untouched.
+        let current = current_identity();
+        if current.as_ref() != expected_account {
+            return false;
+        }
         let state = guard.get_or_insert_with(Box::default);
-        Self::bind(state, account);
+        Self::bind(state, current.as_ref());
         if state.offline.contains(jid) {
             false
         } else {
@@ -104,15 +118,22 @@ impl PendingDeviceSync {
         &self,
         jid: &Jid,
         generation: u64,
-        account: Option<&Jid>,
-    ) -> Option<u64> {
+        expected_account: Option<&Jid>,
+        current_identity: impl FnOnce() -> Option<Jid>,
+    ) -> Option<(u64, Option<Jid>)> {
         let mut guard = self.lock();
+        // Same originating-account validation as add_offline, before
+        // allocating, binding, or inserting the claim.
+        let current = current_identity();
+        if current.as_ref() != expected_account {
+            return None;
+        }
         let state = guard.get_or_insert_with(Box::default);
-        let epoch = Self::bind(state, account);
+        let epoch = Self::bind(state, current.as_ref());
         state
             .online
             .insert((generation, epoch, jid.clone()))
-            .then_some(epoch)
+            .then_some((epoch, current))
     }
 
     /// Release one online claim. A guard removes only its own
@@ -139,30 +160,56 @@ impl PendingDeviceSync {
         }
     }
 
-    /// Take every queued offline user for one flush, with the binding
-    /// epoch the entries belong to. Takes the set's allocation with it:
-    /// the queue fills during an offline drain and is empty the rest of
-    /// the process lifetime, so `drain` would pin the high-water table
-    /// for nothing. Entries queued during the flush stay queued; the
-    /// caller puts the taken ones back on failure, under the epoch check
-    /// in [`Self::requeue_offline`].
-    ///
-    /// An untouched queue takes nothing and allocates nothing. The epoch
-    /// in that case is a sentinel the caller ignores, because an empty
-    /// take never reaches a requeue.
-    pub(crate) fn take_offline(&self, account: Option<&Jid>) -> (Vec<Jid>, u64) {
+    /// The queued account and epoch, without allocating state. `None`
+    /// when no state exists or the queue is empty. Lets a flush bind
+    /// its scope before taking, against the binding the entries were
+    /// actually queued under.
+    pub(crate) fn queued_binding(&self) -> Option<(Option<Jid>, u64)> {
+        let guard = self.lock();
+        match guard.as_deref() {
+            Some(state) if !state.offline.is_empty() => Some((state.account.clone(), state.epoch)),
+            _ => None,
+        }
+    }
+
+    /// Take queued entries only if the queue is still bound to
+    /// `expected_account` at `expected_epoch` and that account is still
+    /// the device identity. On any expected mismatch nothing is
+    /// touched: a newer binding owns the queue. After a matching peek,
+    /// the identity is read under the lock through `current_identity`;
+    /// if the device truly changed since queueing, the queued work is
+    /// discarded through the one [`Self::bind`] path and nothing is
+    /// taken.
+    pub(crate) fn take_offline_scoped(
+        &self,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        current_identity: impl FnOnce() -> Option<Jid>,
+    ) -> Option<Vec<Jid>> {
         let mut guard = self.lock();
-        let Some(state) = guard.as_mut() else {
-            return (Vec::new(), 0);
-        };
-        let epoch = Self::bind(state, account);
-        let taken = std::mem::take(&mut state.offline).into_iter().collect();
-        (taken, epoch)
+        let state = guard.as_mut()?;
+        if state.account.as_ref() != expected_account || state.epoch != expected_epoch {
+            return None;
+        }
+        let current = current_identity();
+        if expected_account != current.as_ref() {
+            Self::bind(state, current.as_ref());
+            return None;
+        }
+        Some(std::mem::take(&mut state.offline).into_iter().collect())
     }
 
     #[cfg(test)]
     pub(crate) fn has_allocated_state(&self) -> bool {
         self.lock().is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn current_epoch_for_test(&self) -> u64 {
+        match self.lock().as_deref() {
+            Some(state) => state.epoch,
+            None => 0,
+        }
     }
 
     /// Test-only membership across both entry kinds. Production paths
@@ -232,5 +279,127 @@ impl PendingDeviceSync {
             Some(state) => state.offline.len() + state.online.len(),
             None => 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stale_scoped_take_preserves_newer_binding_entries() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550801");
+        let account_b = Jid::pn("12025550802");
+        let user_a = Jid::pn("12025550811");
+        let user_b = Jid::pn("12025550812");
+        assert!(pending.add_offline(&user_a, Some(&account_a), || Some(account_a.clone())));
+        let (queued_account, epoch_a) = pending.queued_binding().expect("queued under A");
+        assert_eq!(queued_account.as_ref(), Some(&account_a));
+
+        // B replaces the binding and queues its own work.
+        assert!(pending.add_offline(&user_b, Some(&account_b), || Some(account_b.clone())));
+
+        // The stale A take must not bind back or destroy B's entries. The
+        // identity closure reads the authoritative device identity (B
+        // now) under the lock, exactly what a production flush passes
+        // after B replaced the binding.
+        assert!(
+            pending
+                .take_offline_scoped(queued_account.as_ref(), epoch_a, || Some(account_b.clone()))
+                .is_none()
+        );
+        let (kept_account, _epoch_b) = pending.queued_binding().expect("B still queued");
+        assert_eq!(kept_account.as_ref(), Some(&account_b));
+        assert!(pending.contains_for_test(&user_b));
+        assert!(!pending.contains_for_test(&user_a));
+    }
+
+    #[test]
+    fn scoped_take_discards_when_device_truly_changed() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550801");
+        let account_b = Jid::pn("12025550802");
+        let user = Jid::pn("12025550811");
+        assert!(pending.add_offline(&user, Some(&account_a), || Some(account_a.clone())));
+        let (queued_account, epoch_a) = pending.queued_binding().expect("queued under A");
+
+        assert!(
+            pending
+                .take_offline_scoped(queued_account.as_ref(), epoch_a, || Some(account_b.clone()))
+                .is_none()
+        );
+        assert!(
+            pending.queued_binding().is_none(),
+            "work queued under the old device is discarded"
+        );
+
+        assert!(pending.add_offline(&user, Some(&account_b), || Some(account_b.clone())));
+        let (new_account, epoch_b) = pending.queued_binding().expect("queued under B");
+        let taken = pending
+            .take_offline_scoped(new_account.as_ref(), epoch_b, || Some(account_b.clone()))
+            .expect("current binding takes its entries");
+        assert_eq!(taken, vec![user]);
+    }
+
+    #[test]
+    fn queued_binding_on_empty_allocates_no_state() {
+        let pending = PendingDeviceSync::new();
+        assert!(pending.queued_binding().is_none());
+        assert!(!pending.has_allocated_state());
+        assert!(pending.take_offline_scoped(None, 0, || None).is_none());
+        assert!(!pending.has_allocated_state());
+    }
+    #[test]
+    fn stale_add_offline_rejected_before_bind_or_insert() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550801");
+        let account_b = Jid::pn("12025550802");
+        let user_a = Jid::pn("12025550811");
+        let user_b = Jid::pn("12025550812");
+        assert!(pending.add_offline(&user_b, Some(&account_b), || { Some(account_b.clone()) }));
+
+        // Producer originated under A; the locked read says B now.
+        assert!(!pending.add_offline(&user_a, Some(&account_a), || { Some(account_b.clone()) }));
+        let (kept, _epoch) = pending.queued_binding().expect("B still queued");
+        assert_eq!(kept, Some(account_b.clone()));
+        assert!(pending.contains_for_test(&user_b));
+        assert!(!pending.contains_for_test(&user_a));
+
+        let fresh = PendingDeviceSync::new();
+        assert!(!fresh.add_offline(&user_a, Some(&account_a), || Some(account_b.clone())));
+        assert!(
+            !fresh.has_allocated_state(),
+            "rejected producer allocates no state"
+        );
+    }
+
+    #[test]
+    fn stale_add_online_rejected_before_bind_or_insert() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550801");
+        let account_b = Jid::pn("12025550802");
+        let user_a = Jid::pn("12025550811");
+        let user_b = Jid::pn("12025550812");
+        assert!(pending.add_offline(&user_b, Some(&account_b), || { Some(account_b.clone()) }));
+
+        assert!(
+            pending
+                .add_online(&user_a, 7, Some(&account_a), || Some(account_b.clone()))
+                .is_none()
+        );
+        assert!(!pending.contains_for_test(&user_a));
+        assert!(pending.contains_for_test(&user_b));
+
+        let fresh = PendingDeviceSync::new();
+        assert!(
+            fresh
+                .add_online(&user_a, 7, Some(&account_a), || Some(account_b.clone()))
+                .is_none()
+        );
+        assert!(
+            !fresh.has_allocated_state(),
+            "rejected claim allocates no state"
+        );
     }
 }

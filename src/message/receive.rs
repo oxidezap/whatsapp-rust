@@ -3436,7 +3436,7 @@ impl Client {
         if is_offline {
             if self
                 .pending_device_sync
-                .add_offline(&user_jid, account.as_ref())
+                .add_offline(&user_jid, account.as_ref(), || self.device_sync_account())
             {
                 log::debug!(
                     "Queueing {} for pending device sync (offline)",
@@ -3447,12 +3447,19 @@ impl Client {
         }
 
         let generation = self.connection_generation.load(Ordering::SeqCst);
-        let Some(epoch) =
+        let Some((epoch, bound_account)) =
             self.pending_device_sync
-                .add_online(&user_jid, generation, account.as_ref())
+                .add_online(&user_jid, generation, account.as_ref(), || {
+                    self.device_sync_account()
+                })
         else {
             return;
         };
+        // Bind the refresh scope here, at schedule time and in the same
+        // synchronous section as the claim. Capturing it on the task's
+        // first poll would bind a delayed task to whatever connection
+        // replaced this one meanwhile.
+        let scope = self.capture_device_refresh_scope(&bound_account, epoch, generation);
 
         log::debug!(
             "Triggering immediate device sync for {}",
@@ -3463,11 +3470,11 @@ impl Client {
         // runtime, or be dropped before its first poll, and in every case
         // the claim must not outlive the work it was deduplicating. The
         // guard carries the client, so the task needs no second clone.
-        // The task rechecks its originating generation, shutdown signal,
-        // and binding before invalidating and before querying: the claim
+        // The task rechecks the schedule-time scope (originating
+        // generation, shutdown signal, socket, and binding) before
+        // invalidating, at send time, and before querying: the claim
         // guard only protects the removal, and a delayed task must not act
         // on a replacement connection or account.
-        let shutdown = self.connection_shutdown_signal();
         let release_jid = user_jid.clone();
         let release = scopeguard::guard(Arc::clone(self), move |client| {
             client
@@ -3477,25 +3484,17 @@ impl Client {
         self.runtime
             .spawn(Box::pin(async move {
                 let _release = release;
-                let live = |client: &Client| {
-                    client.connection_generation.load(Ordering::SeqCst) == generation
-                        && !shutdown.is_fired()
-                        && client.device_sync_binding_current(&account, epoch)
-                };
-                if live(&_release) {
+                if let Some(scope) = &scope
+                    && scope.is_live(&_release)
+                {
                     match _release
-                        .try_invalidate_device_cache_if_live(
-                            &user_jid.user,
-                            &account,
-                            epoch,
-                            generation,
-                            &shutdown,
-                        )
+                        .try_invalidate_device_cache_if_live(&user_jid.user, scope)
                         .await
                     {
                         Ok(true) => {
-                            if live(&_release)
-                                && let Err(e) = _release.get_user_devices(&[user_jid]).await
+                            if scope.is_live(&_release)
+                                && let Err(e) =
+                                    _release.get_user_devices_scoped(&[user_jid], scope).await
                             {
                                 log::warn!("Immediate device sync failed: {e:?}");
                             }
@@ -4264,7 +4263,14 @@ mod tests {
             .schedule_unknown_device_sync(user.clone(), true)
             .await;
 
-        let (pending, _epoch) = client.pending_device_sync.take_offline(None);
+        let (queued, epoch) = client
+            .pending_device_sync
+            .queued_binding()
+            .expect("user queued");
+        let pending = client
+            .pending_device_sync
+            .take_offline_scoped(queued.as_ref(), epoch, || None)
+            .expect("current binding takes");
         assert_eq!(pending, vec![user]);
     }
 }
