@@ -78,14 +78,16 @@ struct DeviceListFlight {
     joins: std::sync::atomic::AtomicUsize,
 }
 
-/// The parts of a server IQ refusal joiners need to return the same typed
-/// error the leader got, without holding the leader's error value.
+/// A leader's server refusal, minus its error value. `users` is the
+/// subset that actually went to the wire, which may be smaller than the
+/// flight's registered users after trimming.
 struct ServerRefusal {
     code: u16,
     text: String,
     error_type: Option<String>,
     backoff: Option<u32>,
     response: crate::request::RejectionStanza,
+    users: Vec<Jid>,
 }
 
 struct DeviceListFlightLease {
@@ -146,6 +148,9 @@ struct DeviceListClaim {
     covered: Vec<Jid>,
     /// Distinct flights covering `covered`, to wait on.
     wait: Vec<std::sync::Arc<DeviceListFlight>>,
+    /// Topology moved during the probe gap. The uncovered partition may
+    /// already be published, so recheck it under the lease before sending.
+    stale_gap: bool,
 }
 
 impl DeviceListFlights {
@@ -165,12 +170,20 @@ impl crate::prekeys::AdvBootstrapRegistry {
         self: &std::sync::Arc<Self>,
         generation: u64,
         users: Vec<Jid>,
+        probe_topology: u64,
+        topology: &crate::client::device_topology::DeviceTopology,
     ) -> DeviceListClaim {
         let mut flights = self
             .device_list_flights
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Read under the flights lock: a publisher that finished before
+        // this claim has already bumped the topology generation inside
+        // its registry write, and a publisher still in flight keeps its
+        // users registered here, so the caller joins instead of leading.
+        // Either way the partition below is consistent with the reading.
+        let stale_gap = topology.current() != probe_topology;
         let by_generation = flights.entry(generation).or_default();
         let mut uncovered = Vec::new();
         let mut covered = Vec::new();
@@ -222,6 +235,7 @@ impl crate::prekeys::AdvBootstrapRegistry {
             uncovered,
             covered,
             wait,
+            stale_gap,
         }
     }
 }
@@ -389,8 +403,13 @@ fn not_connected_error() -> DeviceSyncError {
     DeviceSyncErrorKind::Iq(IqError::NotConnected).into()
 }
 
-/// Capture a leader fetch's server refusal, if that is how it ended.
-fn server_refusal(error: &DeviceSyncError) -> Option<std::sync::Arc<ServerRefusal>> {
+/// Capture a leader fetch's server refusal, if that is how it ended,
+/// scoped to `asked_users`, the users that fetch actually sent. The user
+/// list is cloned only on this refusal path.
+fn server_refusal(
+    error: &DeviceSyncError,
+    asked_users: &[Jid],
+) -> Option<std::sync::Arc<ServerRefusal>> {
     let DeviceSyncErrorKind::Iq(IqError::ServerError {
         code,
         text,
@@ -407,19 +426,29 @@ fn server_refusal(error: &DeviceSyncError) -> Option<std::sync::Arc<ServerRefusa
         error_type: error_type.clone(),
         backoff: *backoff,
         response: response.clone(),
+        users: asked_users.to_vec(),
     }))
 }
 
-/// The first recorded refusal among `flights`, if a leader left one.
-fn shared_flight_refusal(
+/// First refusal among `flights` intersecting `still_missing`. The
+/// borrowed set is built once, lazily, on the first actual refusal.
+fn shared_refusal_for(
     flights: &[std::sync::Arc<DeviceListFlight>],
+    still_missing: &[Jid],
 ) -> Option<std::sync::Arc<ServerRefusal>> {
+    let mut still_set: Option<std::collections::HashSet<&Jid>> = None;
     flights.iter().find_map(|flight| {
-        flight
+        let refusal = flight
             .refusal
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
+            .clone()?;
+        let still = still_set.get_or_insert_with(|| still_missing.iter().collect());
+        refusal
+            .users
+            .iter()
+            .any(|user| still.contains(user))
+            .then_some(refusal)
     })
 }
 
@@ -1324,6 +1353,10 @@ impl Client {
         let generation_at_entry = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        // Topology generation sampled before the probe. Cache
+        // promotion during the probe does not bump it, so it moves only
+        // when a real publication lands in the gap.
+        let mut probe_seq = self.device_topology.current();
         let jids: Vec<Jid> = jids.into_iter().map(Jid::into_non_ad).collect();
         let (mut all_devices, mut outstanding) = self.get_devices_from_registry_batch(jids).await;
         if outstanding.is_empty() {
@@ -1411,13 +1444,14 @@ impl Client {
             if let Some(fresh) = self.recapture_cold_scope(&scope, claimed_any, scope_refreshes)? {
                 scope_refreshes += 1;
                 scope = fresh;
-                self.reread_cold_input(
-                    &mut all_devices,
-                    &mut pending,
-                    &mut unresolved,
-                    &mut confirmed_absent,
-                )
-                .await;
+                probe_seq = self
+                    .reread_cold_input(
+                        &mut all_devices,
+                        &mut pending,
+                        &mut unresolved,
+                        &mut confirmed_absent,
+                    )
+                    .await;
                 if !scope.is_current(self) {
                     return Err(not_connected_error());
                 }
@@ -1432,46 +1466,73 @@ impl Client {
                 uncovered,
                 covered,
                 wait,
+                stale_gap,
             } = self
                 .inbound_queues()
                 .adv_bootstrap()
-                .claim_device_list_flights(scope.generation, std::mem::take(&mut pending));
+                .claim_device_list_flights(
+                    scope.generation,
+                    std::mem::take(&mut pending),
+                    probe_seq,
+                    &self.device_topology,
+                );
             claimed_any = true;
             if uncovered.is_empty() {
-                if !wait_device_list_flights(&wait, &scope.shutdown).await
-                    || !scope.is_current(self)
-                {
-                    return Err(not_connected_error());
-                }
-                if let Some(refusal) = shared_flight_refusal(&wait) {
-                    return Err(refusal_error(&refusal));
-                }
-                pending = self.absorb_covered_devices(&mut all_devices, covered).await;
+                let (still_missing, seq) = self
+                    .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, &wait)
+                    .await?;
+                pending = still_missing;
+                probe_seq = seq;
+                continue;
+            }
+            // Recheck uncovered users only when topology moved during
+            // the probe gap. Unrelated updates move it too, so this is
+            // one bounded recheck, never a loop.
+            let mut trimmed: Vec<Jid> = Vec::new();
+            if stale_gap {
+                let (devices, still_missing) = self
+                    .get_devices_from_registry_batch(uncovered.to_vec())
+                    .await;
                 if !scope.is_current(self) {
                     return Err(not_connected_error());
                 }
-                continue;
-            }
-            let fetched = async {
-                if group {
-                    // Keep the group-only sync out of the future carried by DM device lookups.
-                    Box::pin(self.fetch_group_user_devices(
-                        &uncovered,
-                        crate::cache::Freshness::CachePreferred,
-                    ))
-                    .await
-                } else {
-                    self.fetch_user_devices(uncovered.to_vec()).await
+                self.remove_superseded_cached_devices(&mut all_devices, &devices)
+                    .await;
+                if !scope.is_current(self) {
+                    return Err(not_connected_error());
                 }
+                all_devices.extend(devices);
+                trimmed = still_missing;
             }
-            .await;
+            let led: std::borrow::Cow<[Jid]> = if stale_gap {
+                std::borrow::Cow::Owned(trimmed)
+            } else {
+                std::borrow::Cow::Borrowed(&uncovered)
+            };
+            let fetched = if stale_gap && led.is_empty() {
+                Ok(Vec::new())
+            } else {
+                async {
+                    if group {
+                        // Keep the group-only sync out of the future carried by DM device lookups.
+                        Box::pin(self.fetch_group_user_devices(
+                            &led,
+                            crate::cache::Freshness::CachePreferred,
+                        ))
+                        .await
+                    } else {
+                        self.fetch_user_devices(led.clone().into_owned()).await
+                    }
+                }
+                .await
+            };
             // Record a server refusal for joiners before the lease drops, so
             // they return it instead of each re-sending the refused request.
             // The lease drops as soon as our fetch ends, win or lose: joiners
             // on our uncovered users never wait for flights we merely joined.
             if let Err(error) = &fetched
                 && let Some(lease) = &lease
-                && let Some(refusal) = server_refusal(error)
+                && let Some(refusal) = server_refusal(error, &led)
             {
                 *lease
                     .flight
@@ -1487,28 +1548,41 @@ impl Client {
                 return Err(not_connected_error());
             }
             let fetched = fetched?;
-            if !wait.is_empty() {
-                if !wait_device_list_flights(&wait, &scope.shutdown).await
-                    || !scope.is_current(self)
-                {
-                    return Err(not_connected_error());
-                }
-                if let Some(refusal) = shared_flight_refusal(&wait) {
-                    return Err(refusal_error(&refusal));
-                }
-            }
-            self.merge_fetched_devices(&mut all_devices, &mut unresolved, &uncovered, fetched)
+            self.merge_fetched_devices(&mut all_devices, &mut unresolved, &led, fetched)
                 .await;
             if !scope.is_current(self) {
                 return Err(not_connected_error());
             }
-            if !covered.is_empty() {
-                pending = self.absorb_covered_devices(&mut all_devices, covered).await;
-                if !scope.is_current(self) {
-                    return Err(not_connected_error());
-                }
-            }
+            let (still_missing, seq) = self
+                .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, &wait)
+                .await?;
+            pending = still_missing;
+            probe_seq = seq;
         }
+    }
+
+    /// Wait for joined flights, absorb, then return a refusal only when
+    /// its asked-for users intersect what is still missing.
+    async fn wait_absorb_and_judge_refusal(
+        &self,
+        scope: &ColdFetchScope,
+        all_devices: &mut Vec<Jid>,
+        covered: Vec<Jid>,
+        wait: &[std::sync::Arc<DeviceListFlight>],
+    ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
+        if !wait_device_list_flights(wait, &scope.shutdown).await || !scope.is_current(self) {
+            return Err(not_connected_error());
+        }
+        let (still_missing, seq) = self.absorb_covered_devices(all_devices, covered).await;
+        if !scope.is_current(self) {
+            return Err(not_connected_error());
+        }
+        if !still_missing.is_empty()
+            && let Some(refusal) = shared_refusal_for(wait, &still_missing)
+        {
+            return Err(refusal_error(&refusal));
+        }
+        Ok((still_missing, seq))
     }
 
     /// Capture the cold scope for an operation whose first registry read
@@ -1577,7 +1651,7 @@ impl Client {
         pending: &mut Vec<Jid>,
         unresolved: &mut Vec<Jid>,
         confirmed_absent: &mut Vec<Jid>,
-    ) {
+    ) -> u64 {
         let mut original: Vec<Jid> = Vec::new();
         let mut seen: std::collections::HashSet<Jid> = std::collections::HashSet::new();
         for device in all_devices.iter() {
@@ -1595,12 +1669,14 @@ impl Client {
                 original.push(user.clone());
             }
         }
+        let probe_seq = self.device_topology.current();
         let (devices, mut still_missing) = self.get_devices_from_registry_batch(original).await;
         wacore::types::jid::sort_dedup_by_user(&mut still_missing);
         *all_devices = devices;
         *pending = still_missing;
         unresolved.clear();
         confirmed_absent.clear();
+        probe_seq
     }
 
     /// Merge this caller's own fetch into the running result, carrying the
@@ -1630,17 +1706,19 @@ impl Client {
 
     /// Collect what joined flights published for `covered` users into the
     /// running result and return the users still missing, for this caller
-    /// to fetch itself on the next pass.
+    /// to fetch itself on the next pass, plus the completion sequence
+    /// sampled before this probe for the next claim's stale-gap check.
     async fn absorb_covered_devices(
         &self,
         all_devices: &mut Vec<Jid>,
         covered: Vec<Jid>,
-    ) -> Vec<Jid> {
+    ) -> (Vec<Jid>, u64) {
+        let probe_seq = self.device_topology.current();
         let (devices, still_missing) = self.get_devices_from_registry_batch(covered).await;
         self.remove_superseded_cached_devices(all_devices, &devices)
             .await;
         all_devices.extend(devices);
-        still_missing
+        (still_missing, probe_seq)
     }
 
     pub(crate) async fn refresh_user_devices(
