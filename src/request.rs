@@ -673,12 +673,31 @@ impl Client {
     where
         S: wacore::iq::spec::IqSpec,
     {
+        self.execute_in_scope_tracked(spec, scope, &std::sync::atomic::AtomicBool::new(false))
+            .await
+    }
+
+    /// [`Self::execute_in_scope`] with the send-boundary attempt tracked
+    /// in `attempted`. The flag is set only when the sender closure is
+    /// polled at the enqueue boundary, and cleared again when the scope
+    /// rejects synchronously before any byte can leave. A caller that
+    /// must clean up only once submission became possible reads it on
+    /// every exit, including cancellation while waiting for the answer.
+    pub(crate) async fn execute_in_scope_tracked<S>(
+        &self,
+        spec: S,
+        scope: &crate::client::BoundConnection<'_>,
+        attempted: &std::sync::atomic::AtomicBool,
+    ) -> Result<S::Response, IqError>
+    where
+        S: wacore::iq::spec::IqSpec,
+    {
         if !std::ptr::eq(self, scope.client) {
             return Err(IqError::NotConnected);
         }
         let (req_id, prepared, request, policy, attributes) = self.prepare_execute(&spec)?;
         let result = self
-            .execute_prepared_in_scope(req_id, prepared, policy, attributes, scope)
+            .execute_prepared_in_scope(req_id, prepared, policy, attributes, scope, attempted)
             .await
             .and_then(|response| Self::parse_execute_response(&spec, &response, &request));
         record_iq_outcome(&result);
@@ -906,6 +925,7 @@ impl Client {
         policy: IqResponsePolicy,
         attributes: IqAttributes,
         scope: &crate::client::BoundConnection<'_>,
+        attempted: &std::sync::atomic::AtomicBool,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             PreparedIq::Encoded(buf) => {
@@ -920,8 +940,14 @@ impl Client {
                             .socket
                             .upgrade()
                             .ok_or(ClientError::StaleConnectionGeneration)?;
-                        self.send_raw_bytes_in_scope(buf, scope.generation, socket)
-                            .await
+                        attempted.store(true, Ordering::Release);
+                        let result = self
+                            .send_raw_bytes_in_scope(buf, scope.generation, socket)
+                            .await;
+                        if matches!(result, Err(ClientError::StaleConnectionGeneration)) {
+                            attempted.store(false, Ordering::Release);
+                        }
+                        result
                     }),
                     None,
                     policy,
@@ -938,14 +964,8 @@ impl Client {
                 if iq.id.is_none() {
                     iq.id = Some(req_id);
                 }
-                self.send_iq_in_scope_policy(
-                    iq,
-                    scope,
-                    &std::sync::atomic::AtomicBool::new(false),
-                    attributes,
-                    policy,
-                )
-                .await
+                self.send_iq_in_scope_policy(iq, scope, attempted, attributes, policy)
+                    .await
             }
         }
     }

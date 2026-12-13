@@ -2013,10 +2013,12 @@ impl Client {
                     }
                 };
                 let binding = bg_client.blocking();
-                // Shared form: startup only warms the conditional cache, so
-                // it must not pay for the owned Vec clone get_blocklist owes
-                // its callers.
-                let blocklist_fut = binding.get_blocklist_shared();
+                // Shared form, mapped to unit so the returned list drops
+                // when the blocklist answer lands instead of being held
+                // across the other startup queries in the join below.
+                let blocklist_fut = async move {
+                    binding.get_blocklist_shared().await.map(|_| ())
+                };
                 let privacy_fut = bg_client.fetch_privacy_settings();
                 let digest_fut = bg_client.validate_digest_key();
                 // Off the pre-active critical path: WA Web's passive tasks don't

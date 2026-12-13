@@ -236,7 +236,12 @@ impl IqSpec for GetBlocklistConditionalSpec {
                 // warning per bad item and still return the rest as if it
                 // were the whole list. The typed error below carries the
                 // counts instead.
-                if let Ok(entry) = BlocklistEntry::try_from_node_ref(item) {
+                if let Ok(entry) = BlocklistEntry::try_from_node_ref(item)
+                    // A present but unparsable `t` parses to None like a
+                    // missing one. Short-circuit on a parsed timestamp so
+                    // valid items never pay a second conversion.
+                    && (entry.timestamp.is_some() || item.get_attr("t").is_none())
+                {
                     entries.push(entry);
                 }
             }
@@ -771,6 +776,69 @@ mod tests {
         };
         assert_eq!(mismatch.entries.len(), 1);
         assert_eq!(mismatch.entries[0].jid.user, "100000000000001");
+    }
+
+    #[test]
+    fn test_conditional_present_but_unparsable_t_is_incomplete() {
+        let spec = GetBlocklistConditionalSpec::unconditional();
+        for raw_t in ["bogus", "", "99999999999999999999999"] {
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("item")
+                        .attr("jid", "111@s.whatsapp.net")
+                        .attr("t", raw_t)
+                        .build()])
+                    .build()])
+                .build();
+            assert!(
+                matches!(
+                    spec.parse_response(&response.as_node_ref()),
+                    Err(BlocklistResponseError::IncompleteList {
+                        items: 1,
+                        parsed: 0
+                    })
+                ),
+                "t={raw_t:?} must not silently drop to a missing timestamp"
+            );
+        }
+
+        // The direct legacy shape rejects the same way.
+        let direct = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("item")
+                .attr("jid", "111@s.whatsapp.net")
+                .attr("t", "bogus")
+                .build()])
+            .build();
+        assert!(matches!(
+            spec.parse_response(&direct.as_node_ref()),
+            Err(BlocklistResponseError::IncompleteList {
+                items: 1,
+                parsed: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn test_conditional_missing_zero_and_valid_t_still_parse() {
+        let spec = GetBlocklistConditionalSpec::unconditional();
+        for (raw_t, expected) in [(None, None), (Some("0"), Some(0)), (Some("123"), Some(123))] {
+            let mut item = NodeBuilder::new("item").attr("jid", "111@s.whatsapp.net");
+            if let Some(raw_t) = raw_t {
+                item = item.attr("t", raw_t);
+            }
+            let response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("list").children([item.build()]).build()])
+                .build();
+            let outcome = spec.parse_response(&response.as_node_ref()).unwrap();
+            let GetBlocklistOutcome::Mismatch(mismatch) = outcome else {
+                panic!("expected mismatch, got {outcome:?}");
+            };
+            assert_eq!(mismatch.entries.len(), 1);
+            assert_eq!(mismatch.entries[0].timestamp, expected, "t={raw_t:?}");
+        }
     }
 
     #[test]
