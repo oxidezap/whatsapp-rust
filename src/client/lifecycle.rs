@@ -500,7 +500,9 @@ impl Client {
                     );
                     return;
                 }
-                if !lifecycle.publish_ready(expected_generation, || self.publish_connected()) {
+                if !lifecycle.publish_ready(expected_generation, || {
+                    self.publish_connected(expected_generation)
+                }) {
                     debug!("Skipping Connected dispatch after lifecycle cancellation");
                 }
                 return;
@@ -516,15 +518,15 @@ impl Client {
             debug!("Skipping Connected dispatch after its connection retired");
             return;
         }
-        self.publish_connected();
+        self.publish_connected(expected_generation);
     }
 
     /// Whether `expected_generation` is still a connection worth announcing.
     ///
-    /// Asked under `login_transition` at the point of publication, never before
-    /// it: the lifecycle path awaits an extension host's readiness hook first,
-    /// and a check made on the near side of that await answers for a connection
-    /// the far side may no longer have.
+    /// With `client-lifecycle`, the readiness callback runs before this check
+    /// and `login_transition` serializes publication with cleanup. Without
+    /// that lock, cleanup can advance the generation between this check and
+    /// publication, so `mark_session_ready` rechecks it inside the transition.
     ///
     /// `paused` alongside the retirement checks: a pause spends up to four
     /// seconds flushing before it closes the socket, and a post-login task
@@ -533,14 +535,6 @@ impl Client {
     /// no flag of its own: 429 and 503 mark the session rejected inline and fall
     /// through without retiring the generation, so every other condition here
     /// still reads as a healthy connection.
-    ///
-    /// Not atomic with those stores, and deliberately not: a rejection landing
-    /// between this read and the publication announces a connection that is
-    /// about to drop, which is what a rejection one instruction later does too.
-    /// Nothing durable comes of it, because `is_fully_ready` asks
-    /// `is_logged_in` again next to `is_ready`. Closing the window would mean
-    /// taking a lock on the read loop's stream-error path for a distinction no
-    /// consumer can observe.
     fn still_announceable(&self, expected_generation: u64) -> bool {
         self.connection_generation.load(Ordering::SeqCst) == expected_generation
             && !self.expected_session_disconnect(Ordering::Acquire)
@@ -548,8 +542,8 @@ impl Client {
             && self.is_logged_in()
     }
 
-    fn publish_connected(&self) {
-        if !self.mark_session_ready() {
+    fn publish_connected(&self, expected_generation: u64) {
+        if !self.mark_session_ready(expected_generation) {
             return;
         }
         wacore::telemetry::set_connected(true);
@@ -3946,6 +3940,64 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn stale_generation_publication_cannot_mark_replacement_ready() {
+        let client = crate::test_utils::create_test_client().await;
+        let events = Arc::new(crate::test_utils::TestEventCollector::default());
+        client.subscribe_handler(events.clone()).detach();
+        client.set_connected_for_test(true);
+        let first = client
+            .claim_session_authentication()
+            .expect("first authentication claim");
+        let stale_generation = first.generation().get();
+        assert!(client.admit_session_authentication(first));
+        // The stale finisher passed its announcement check here.
+        assert!(client.still_announceable(stale_generation));
+
+        let mut survivor = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        let mut cancelled = Box::pin(client.wait_for_session_ready(Duration::from_secs(5)));
+        assert!(futures::poll!(survivor.as_mut()).is_pending());
+        assert!(futures::poll!(cancelled.as_mut()).is_pending());
+        drop(cancelled);
+
+        // Cleanup retires the first generation and a replacement admits.
+        client.invalidate_session_authentication();
+        client.advance_session_generation();
+        let replacement = client
+            .claim_session_authentication()
+            .expect("replacement authentication claim");
+        let current_generation = replacement.generation().get();
+        assert!(client.admit_session_authentication(replacement));
+
+        // The descheduled finisher publishes now, for its own generation.
+        client.publish_connected(stale_generation);
+        assert!(!client.is_session_ready());
+        assert!(futures::poll!(survivor.as_mut()).is_pending());
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(&***event, Event::Connected(_)))
+                .count(),
+            0
+        );
+
+        client.publish_connected(current_generation);
+        assert!(client.is_session_ready());
+        assert!(matches!(
+            futures::poll!(survivor.as_mut()),
+            std::task::Poll::Ready(Ok(()))
+        ));
+        assert_eq!(
+            events
+                .events()
+                .iter()
+                .filter(|event| matches!(&***event, Event::Connected(_)))
+                .count(),
+            1
+        );
+    }
+
     fn assert_logout_shutdown(client: &Client, report: &LogoutReport) {
         assert!(!client.session_state.load(Ordering::Relaxed));
         assert!(!client.is_socket_connected());
@@ -5058,7 +5110,7 @@ mod tests {
         tokio::task::yield_now().await;
         crate::test_utils::wait_for_notifier_listeners(&client.connected_notifier, 1).await;
         assert!(!waiter.is_finished());
-        client.publish_connected();
+        client.publish_connected(client.connection_generation.load(Ordering::SeqCst));
         waiter.await.unwrap().unwrap();
         assert!(client.is_session_ready());
         client.wait_for_socket_ready(Duration::ZERO).await.unwrap();
