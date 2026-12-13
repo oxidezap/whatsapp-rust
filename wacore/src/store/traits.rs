@@ -1084,18 +1084,67 @@ pub trait SignalStore: Send + Sync {
     }
 }
 
+/// One app-state cursor commit, carrying the inputs its existing
+/// `commit_*_with_labels` and `set_version_with_labels` methods take. The
+/// snapshot batch variant keeps the optimized MAC transfer: the caller must
+/// discard the vector even on error or cancellation.
+pub enum AppStateCommit<'a> {
+    Patch {
+        removed_index_macs: &'a [Vec<u8>],
+        added: &'a [AppStateMutationMAC],
+    },
+    Snapshot {
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+    },
+    Version,
+}
+
 /// WhatsApp app state synchronization storage.
 ///
 /// Handles sync keys, version tracking, and mutation MACs for the app state protocol.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
-    /// Optional per-device business directory. Older backends retain it for the client lifetime.
+    /// Optional per-device business directory. Older backends return `None`
+    /// and retain assignments only in memory. There is deliberately no
+    /// standalone setter: the directory is written by
+    /// [`Self::commit_app_state_with_directory`], atomically with the cursor
+    /// commit it belongs to, so it can never get ahead of that cursor.
     async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
-    async fn save_business_directory(&self, _data: &[u8]) -> Result<()> {
-        Ok(())
+
+    /// Commit a collection state change, optionally writing the prepared
+    /// `regular` business directory in the same atomic unit. Backends that
+    /// persist a directory must override this so the directory and the
+    /// cursor become visible together; the default delegates to the
+    /// existing `commit_*_with_labels` methods and drops `directory`, which
+    /// keeps pre-directory backends working with in-memory assignments.
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        _directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                self.commit_patch_with_labels(name, state, removed_index_macs, added, label_commit)
+                    .await
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                self.commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                    .await
+            }
+            AppStateCommit::Version => {
+                self.set_version_with_labels(name, state, label_commit)
+                    .await
+            }
+        }
     }
 
     /// Get an app state sync key by ID.

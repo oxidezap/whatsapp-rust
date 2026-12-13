@@ -300,17 +300,17 @@ struct AppStateClientPersistence {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for AppStateClientPersistence {
-    async fn persist_business_assignments(
+    async fn prepare_business_assignments(
         &self,
         mutations: &[crate::appstate_sync::Mutation],
         replace: bool,
-    ) -> wacore::store::error::Result<()> {
+    ) -> wacore::store::error::Result<Option<Vec<u8>>> {
         let client = self.client.upgrade().ok_or_else(|| {
             wacore::store::error::StoreError::Io(std::io::Error::other(
-                "client dropped before assignment persistence",
+                "client dropped before assignment preparation",
             ))
         })?;
-        client.chat_assignments().persist(mutations, replace).await
+        client.chat_assignments().prepare(mutations, replace).await
     }
 
     async fn publish_business_replacement(&self) {

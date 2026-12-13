@@ -247,7 +247,16 @@ impl ChatAssignments<'_> {
     // The store can be several patches ahead of event delivery on a paged sync.
     // Fold the same deltas into the live view only as the committed mutations
     // dispatch, preserving transfers and the order of orphan resolution.
-    pub(crate) async fn persist(&self, mutations: &[Mutation], replace: bool) -> StoreResult<()> {
+    //
+    // This only prepares the directory bytes. The caller commits them
+    // atomically with the cursor inside the backend commit, so nothing
+    // durable is written here and a failed cursor commit leaves the stored
+    // directory at the state the stored cursor still describes.
+    pub(crate) async fn prepare(
+        &self,
+        mutations: &[Mutation],
+        replace: bool,
+    ) -> StoreResult<Option<Vec<u8>>> {
         let mut live = self.directory().lock().await;
         let mut next = if replace {
             Directory::default()
@@ -266,11 +275,7 @@ impl ChatAssignments<'_> {
         }
         let bytes =
             serde_json::to_vec(&next).map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        self.0
-            .persistence_manager
-            .backend()
-            .save_business_directory(&bytes)
-            .await
+        Ok(Some(bytes))
     }
 
     // Until the cursor commits, reads keep the view it still describes.
@@ -475,9 +480,35 @@ mod tests {
     }
 
     async fn sync(client: &Client, mut batch: Vec<Mutation>, replace: bool) {
-        client
+        // Simulate the processor commit that follows the directory save: the
+        // cursor advances to the state the saved directory was prepared for.
+        let backend = client.persistence_manager.backend();
+        let version = backend
+            .get_version("regular")
+            .await
+            .unwrap()
+            .map_or(1, |s| s.version + 1);
+        let mut hash = [0u8; 128];
+        hash[0] = version as u8;
+        let state = wacore::appstate::hash::HashState {
+            version,
+            hash,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let directory = client
             .chat_assignments()
-            .persist(&batch, replace)
+            .prepare(&batch, replace)
+            .await
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                directory,
+            )
             .await
             .unwrap();
         if replace {
@@ -760,8 +791,10 @@ mod tests {
         )
         .await;
         recorder.0.lock().unwrap().clear();
-        // The cursor commit that follows this save fails.
-        api.persist(&[], true).await.unwrap();
+        // Prepare a replacement directory, then fail the cursor commit that
+        // would have carried it: nothing durable was written.
+        let _prepared = api.prepare(&[], true).await.unwrap();
+        assert_eq!(api.load().await.unwrap().agents.len(), 1);
         api.finish_snapshot().await;
         assert!(recorder.0.lock().unwrap().is_empty());
         assert!(
@@ -770,6 +803,121 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[cfg(feature = "sqlite-storage")]
+    #[tokio::test]
+    async fn failed_cursor_commit_keeps_committed_directory_across_restart() {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wa_assignments_restart_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = path.to_string_lossy().into_owned();
+        let peer = "peer@s.whatsapp.net";
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            sync(
+                &client,
+                vec![agent("a", None, false), chat(peer, Some("a"))],
+                false,
+            )
+            .await;
+            // The replacement directory is prepared, then the cursor commit
+            // fails: no publish, no dispatch, process exits.
+            let _prepared = client.chat_assignments().prepare(&[], true).await.unwrap();
+        }
+        let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+        let client = crate::test_utils::create_test_client_with_backend(
+            store as Arc<dyn wacore::store::traits::Backend>,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let api = client.chat_assignments();
+        assert_eq!(
+            api.agents().await.unwrap().len(),
+            1,
+            "committed view must survive a failed cursor commit and restart"
+        );
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The replayed replacement lands and removes the agent exactly once.
+        sync(&client, vec![], true).await;
+        api.finish_snapshot().await;
+        api.finish_snapshot().await;
+        let got = recorder.0.lock().unwrap();
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none()))
+                .count(),
+            1
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                .count(),
+            1
+        );
+        drop(got);
+        drop(client);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn unrelated_regular_commits_keep_the_committed_directory() {
+        let client = crate::test_utils::create_test_client().await;
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        // Regular patches that touch no assignments advance the cursor on
+        // their own. Fresh loads must still resolve the directory committed
+        // with its own cursor step, not a state a later commit moved past.
+        let backend = client.persistence_manager.backend();
+        for version in [2, 3] {
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    wacore::appstate::hash::HashState {
+                        version,
+                        bootstrapped: true,
+                        ..Default::default()
+                    },
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+            let loaded = client.chat_assignments().load().await.unwrap();
+            assert_eq!(loaded.agents.len(), 1);
+            assert_eq!(loaded.chats.get(peer).map(String::as_str), Some("a"));
+        }
     }
 
     #[tokio::test]
@@ -791,6 +939,18 @@ mod tests {
             .event_bus
             .subscribe_handler(recorder.clone())
             .detach();
+        // Back to the never-bootstrapped cursor the empty response answers:
+        // the seeded directory is committed state a genesis baseline replaces.
+        client
+            .persistence_manager
+            .backend()
+            .set_version_with_labels(
+                "regular",
+                wacore::appstate::hash::HashState::default(),
+                None,
+            )
+            .await
+            .unwrap();
         let server = async {
             let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
             let id = request.get().attrs().optional_string("id").unwrap();

@@ -570,6 +570,52 @@ impl InMemoryState {
             .map(|mac| mac.to_vec())
     }
 
+    fn commit_snapshot_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        self.mutation_macs
+            .retain(|k, _| k.collection.as_ref() != name);
+        self.put_macs(name, mutation_macs);
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            self.labels = None;
+        } else {
+            apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        }
+        self.versions.insert(name.to_string(), state);
+    }
+
+    fn commit_patch_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
+        self.delete_macs(name, removed_index_macs);
+        self.put_macs(name, added);
+    }
+
+    fn commit_version_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
+    }
+
     fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
         for index_mac in keys {
             self.mutation_macs.remove(&MutationMacKeyRef {
@@ -1492,11 +1538,6 @@ impl AppSyncStore for InMemoryBackend {
             .as_deref()
             .map(<[u8]>::to_vec))
     }
-    async fn save_business_directory(&self, data: &[u8]) -> Result<()> {
-        self.state.lock().await.business_directory = Some(data.into());
-        Ok(())
-    }
-
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
@@ -1607,10 +1648,14 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
-        s.delete_macs(name, removed_index_macs);
-        s.put_macs(name, added);
+        s.commit_patch_locked(
+            name,
+            state,
+            prev.as_ref(),
+            removed_index_macs,
+            added,
+            label_commit,
+        );
         Ok(())
     }
 
@@ -1623,15 +1668,7 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
-        s.put_macs(name, mutation_macs);
-        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
-        {
-            s.labels = None;
-        } else {
-            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        }
-        s.versions.insert(name.to_string(), state);
+        s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
         Ok(())
     }
 
@@ -1643,8 +1680,44 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
+        s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+        Ok(())
+    }
+
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                s.commit_patch_locked(
+                    name,
+                    state,
+                    prev.as_ref(),
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                );
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
+            }
+            AppStateCommit::Version => {
+                s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+            }
+        }
+        if let Some(data) = directory {
+            s.business_directory = Some(data.into_boxed_slice());
+        }
         Ok(())
     }
 

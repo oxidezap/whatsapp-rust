@@ -2731,16 +2731,16 @@ pub(crate) mod tests {
     #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
     #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
     impl AppStateMutationPersistence for DirectoryCalls {
-        async fn persist_business_assignments(
+        async fn prepare_business_assignments(
             &self,
             _: &[Mutation],
             replace: bool,
-        ) -> wacore::store::error::Result<()> {
+        ) -> wacore::store::error::Result<Option<Vec<u8>>> {
             self.0
                 .lock()
                 .unwrap()
                 .push(if replace { "replace" } else { "extend" });
-            Ok(())
+            Ok(None)
         }
         async fn persist_status_privacy(
             &self,

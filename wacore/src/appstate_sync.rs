@@ -13,7 +13,7 @@ use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::store::traits::{Backend, WasaAppStateRevision};
+use crate::store::traits::{AppStateCommit, Backend, WasaAppStateRevision};
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
@@ -120,17 +120,24 @@ fn committed_mutations_error(
 /// The processor calls this hook before committing the cursor for a patch,
 /// snapshot, or snapshot recovery. A hook error leaves that cursor unchanged
 /// so the mutation can be replayed.
+///
+/// The business directory hook only prepares bytes. The processor passes
+/// them into the same backend commit as the cursor itself (see
+/// `AppSyncStore::commit_app_state_with_directory`), so a failed cursor
+/// commit cannot leave an unreadable-as-committed or ahead-of-cursor
+/// directory behind, and a later unrelated patch cannot strand it.
 pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
-    /// Materialize verified business assignments before the regular cursor advances.
-    async fn persist_business_assignments(
+    /// Materialize verified business assignments for the commit that
+    /// follows. `None` means this batch does not touch the directory.
+    async fn prepare_business_assignments(
         &self,
         _mutations: &[Mutation],
         _replace: bool,
-    ) -> crate::store::error::Result<()> {
-        Ok(())
+    ) -> crate::store::error::Result<Option<Vec<u8>>> {
+        Ok(None)
     }
 
-    /// Publish a replacement saved by [`Self::persist_business_assignments`]
+    /// Publish a replacement prepared by [`Self::prepare_business_assignments`]
     /// once the regular cursor has committed.
     async fn publish_business_replacement(&self) {}
 
@@ -1036,11 +1043,11 @@ impl AppStateProcessor {
         &self,
         replace: bool,
         collection: &str,
-        version: u64,
+        state: &HashState,
         mutations: &[Mutation],
-    ) -> Result<(), crate::store::error::StoreError> {
+    ) -> Result<Option<Vec<u8>>, crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(action) = mutations.iter().rev().find_map(status_privacy_action) {
             persistence.persist_status_privacy(action).await?;
@@ -1053,26 +1060,67 @@ impl AppStateProcessor {
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
         }
-        if collection == WAPatchName::Regular.as_str()
+        let directory = if collection == WAPatchName::Regular.as_str()
             && (replace
                 || mutations.iter().any(|m| {
                     m.index.first().is_some_and(|k| {
                         k == crate::appstate::schemas::AGENT.name
                             || k == crate::appstate::schemas::CHAT_ASSIGNMENT.name
                     })
-                }))
-        {
+                })) {
             persistence
-                .persist_business_assignments(mutations, replace)
-                .await?;
-        }
+                .prepare_business_assignments(mutations, replace)
+                .await?
+        } else {
+            None
+        };
         if collection == WAPatchName::RegularHigh.as_str() {
-            let updates = ordered_wasa_root_mutations(mutations, version);
+            let updates = ordered_wasa_root_mutations(mutations, state.version);
             if !updates.is_empty() {
                 persistence.persist_wasa_root_secrets(updates).await?;
             }
         }
-        Ok(())
+        Ok(directory)
+    }
+
+    /// Commit one cursor change. With a prepared business directory the
+    /// backend writes it in the same atomic unit; without one the existing
+    /// commit futures run unchanged, with no extra allocation.
+    fn commit_with_directory<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        commit: AppStateCommit<'a>,
+        label_commit: Option<LabelCommit<'a>>,
+        directory: Option<Vec<u8>>,
+    ) -> crate::runtime::BoxFuture<'a, Result<(), crate::store::error::StoreError>> {
+        match directory {
+            Some(bytes) => Box::pin(async move {
+                self.backend
+                    .commit_app_state_with_directory(name, state, commit, label_commit, Some(bytes))
+                    .await
+            }),
+            None => match commit {
+                AppStateCommit::Patch {
+                    removed_index_macs,
+                    added,
+                } => self.backend.commit_patch_with_labels(
+                    name,
+                    state,
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                ),
+                AppStateCommit::Snapshot { mutation_macs } => {
+                    self.backend
+                        .commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                }
+                AppStateCommit::Version => {
+                    self.backend
+                        .set_version_with_labels(name, state, label_commit)
+                }
+            },
+        }
     }
 
     async fn publish_replacement(&self, collection: &str) {
@@ -1645,25 +1693,37 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(true, name, version, &mutations)
+        let state = HashState {
+            version,
+            hash,
+            bootstrapped: true,
+            // The snapshot that could not be validated is the reason we
+            // are here; the collection the primary just handed over is
+            // not in that state.
+            mac_mismatch_fatal: false,
+            ..Default::default()
+        };
+        let directory = self
+            .persist_mutation_effects(true, name, &state, &mutations)
             .await?;
-        self.backend
-            .commit_snapshot_batch(
-                name,
-                HashState {
-                    version,
-                    hash,
-                    bootstrapped: true,
-                    // The snapshot that could not be validated is the reason we
-                    // are here; the collection the primary just handed over is
-                    // not in that state.
-                    mac_mismatch_fatal: false,
-                    ..Default::default()
-                },
-                &mut macs,
-                regular_label_commit(name, true, &label_ops),
-            )
-            .await?;
+        // The directory preparation above awaits store reads, so the check
+        // before it can be stale by a disconnect and a newer sync. Ask again
+        // immediately before the directory and cursor commit. Effects from
+        // persist_mutation_effects may already be persisted by now; that is
+        // the pre-existing hook order and is unchanged.
+        if !still_current() {
+            return Ok(RecoveryOutcome::Retired);
+        }
+        self.commit_with_directory(
+            name,
+            state,
+            AppStateCommit::Snapshot {
+                mutation_macs: &mut macs,
+            },
+            regular_label_commit(name, true, &label_ops),
+            directory,
+        )
+        .await?;
         self.publish_replacement(name).await;
 
         Ok(RecoveryOutcome::Applied(mutations))
@@ -2159,17 +2219,20 @@ impl AppStateProcessor {
             // ends here, and has nothing to record.
             let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
             progress.state.bootstrapped = true;
-            if empty_genesis {
-                self.persist_mutation_effects(true, collection_name, 0, &[])
-                    .await?;
-            }
-            self.backend
-                .set_version_with_labels(
-                    collection_name,
-                    progress.state.clone(),
-                    regular_label_commit(collection_name, empty_genesis, &[]),
-                )
-                .await?;
+            let directory = if empty_genesis {
+                self.persist_mutation_effects(true, collection_name, &progress.state, &[])
+                    .await?
+            } else {
+                None
+            };
+            self.commit_with_directory(
+                collection_name,
+                progress.state.clone(),
+                AppStateCommit::Version,
+                regular_label_commit(collection_name, empty_genesis, &[]),
+                directory,
+            )
+            .await?;
             if empty_genesis {
                 self.publish_replacement(collection_name).await;
                 if let Some(established) = baseline_established {
@@ -2321,21 +2384,24 @@ impl AppStateProcessor {
         // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
         // otherwise the last trailing patch commits completeness after all patches land.
         progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
-        self.persist_mutation_effects(
-            true,
-            collection_name,
-            progress.state.version,
-            &snapshot_result.mutations,
-        )
-        .await?;
-        self.backend
-            .commit_snapshot_batch(
+        let directory = self
+            .persist_mutation_effects(
+                true,
                 collection_name,
-                progress.state.clone(),
-                &mut snapshot_result.mutation_macs,
-                regular_label_commit(collection_name, true, &label_ops),
+                &progress.state,
+                &snapshot_result.mutations,
             )
             .await?;
+        self.commit_with_directory(
+            collection_name,
+            progress.state.clone(),
+            AppStateCommit::Snapshot {
+                mutation_macs: &mut snapshot_result.mutation_macs,
+            },
+            regular_label_commit(collection_name, true, &label_ops),
+            directory,
+        )
+        .await?;
         self.publish_replacement(collection_name).await;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
@@ -2402,22 +2468,25 @@ impl AppStateProcessor {
         };
         // A patch over the empty state starts a new baseline, as a snapshot does.
         let genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
-        self.persist_mutation_effects(
-            genesis,
-            collection_name,
-            prepared.result().state.version,
-            &prepared.result().mutations,
-        )
-        .await?;
-        self.backend
-            .commit_patch_with_labels(
+        let directory = self
+            .persist_mutation_effects(
+                genesis,
                 collection_name,
-                prepared.result().state.clone(),
-                &prepared.result().removed_index_macs,
-                &prepared.result().added_macs,
-                regular_label_commit(collection_name, false, &label_ops),
+                &prepared.result().state,
+                &prepared.result().mutations,
             )
             .await?;
+        self.commit_with_directory(
+            collection_name,
+            prepared.result().state.clone(),
+            AppStateCommit::Patch {
+                removed_index_macs: &prepared.result().removed_index_macs,
+                added: &prepared.result().added_macs,
+            },
+            regular_label_commit(collection_name, false, &label_ops),
+            directory,
+        )
+        .await?;
         if genesis {
             self.publish_replacement(collection_name).await;
         }

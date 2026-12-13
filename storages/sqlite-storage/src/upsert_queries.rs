@@ -142,6 +142,26 @@ impl QueryFragment<Sqlite> for UpsertAppStateVersion<'_> {
     }
 }
 
+#[derive(QueryId)]
+pub(crate) struct UpsertBusinessDirectory<'a> {
+    pub data: &'a [u8],
+    pub device_id: i32,
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertBusinessDirectory<'_> {}
+
+impl QueryFragment<Sqlite> for UpsertBusinessDirectory<'_> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.unsafe_to_cache_prepared();
+        out.push_sql("INSERT INTO business_directory (device_id, data) VALUES (");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Binary, _>(&self.data)?;
+        out.push_sql(") ON CONFLICT (device_id) DO UPDATE SET data = excluded.data");
+        Ok(())
+    }
+}
+
 macro_rules! device_upsert {
     ($first:ident: $first_value:ty => $first_sql:ty, $($column:ident: $value:ty => $sql:ty,)*) => {
         pub(crate) struct DeviceWrite<'a, const UPSERT: bool> {
