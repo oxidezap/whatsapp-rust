@@ -7671,14 +7671,16 @@ impl EventRecorder {
     }
 }
 
-/// The three unrecoverable `<unavailable>` fanout flavours WA Web signals
-/// distinctly, plus a plain (recoverable) fanout.
+/// The unrecoverable `<unavailable>` fanout flavours WA Web signals
+/// distinctly, plus a plain (recoverable) fanout and the ACP `sender_drop`
+/// fanout.
 #[derive(Clone, Copy)]
 enum UnavailableKind {
     ViewOnce,
     Hosted,
     Bot,
     Plain,
+    SenderDrop,
 }
 
 fn build_unavailable_kind_stanza(
@@ -7694,6 +7696,9 @@ fn build_unavailable_kind_stanza(
             .build(),
         UnavailableKind::Hosted => NodeBuilder::new("unavailable")
             .attr("hosted", "true")
+            .build(),
+        UnavailableKind::SenderDrop => NodeBuilder::new("unavailable")
+            .attr("type", "sender_drop")
             .build(),
         UnavailableKind::Bot | UnavailableKind::Plain => NodeBuilder::new("unavailable").build(),
     };
@@ -8306,7 +8311,7 @@ async fn poll_for_message_ack(
     false
 }
 
-/// Bot fanouts (a sibling `<bot>` child) are one of the three subtypes WA Web
+/// Bot fanouts (a sibling `<bot>` child) are one of the subtypes WA Web
 /// never placeholder-resends, so the bare stub must ack directly instead of
 /// gating on a futile PDO.
 #[tokio::test]
@@ -8399,7 +8404,7 @@ async fn hosted_numeric_bool_unavailable_stub_acks_without_pdo() {
 
 /// A plain `<unavailable>` fanout (no bot/hosted/view-once marker) stays
 /// recoverable, so it must classify as `Unknown` and keep the PDO path rather
-/// than being short-circuited like the three unrecoverable subtypes.
+/// than being short-circuited like the unrecoverable subtypes.
 #[tokio::test]
 async fn plain_unavailable_stub_classifies_as_unknown() {
     use crate::types::events::UnavailableType;
@@ -8420,6 +8425,156 @@ async fn plain_unavailable_stub_classifies_as_unknown() {
         1,
         "plain <unavailable> fanout must classify as Unknown (recoverable via PDO)",
     );
+}
+
+/// Seed a session for our own PN so a PDO request can reach the transport.
+async fn seeded_capturing_client(
+    test_id: &str,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    let (client, transport) = capturing_client(test_id).await;
+    use crate::store::commands::DeviceCommand;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let own = client
+        .pn()
+        .expect("capturing client seeds a PN")
+        .to_non_ad();
+    crate::test_utils::seed_peer_session(&client, &own).await;
+    (client, transport)
+}
+
+/// Bare `<unavailable>` stubs. Web excludes bot, hosted, view_once and ACP
+/// fanouts from placeholder resend. Sender_drop keeps the Unknown event, and
+/// only the plain fanout sends a PDO, before its ack.
+#[tokio::test]
+async fn unavailable_stub_seeded_frame_sequence() {
+    use crate::types::events::UnavailableType;
+    const SENDER: &str = "5511777776666@s.whatsapp.net";
+    let cases = [
+        (
+            "sender_drop_seeded",
+            UnavailableKind::SenderDrop,
+            UnavailableType::Unknown,
+            false,
+            "SENDER_DROP_1",
+        ),
+        (
+            "plain_seeded",
+            UnavailableKind::Plain,
+            UnavailableType::Unknown,
+            true,
+            "PLAIN_1",
+        ),
+        (
+            "bot_seeded",
+            UnavailableKind::Bot,
+            UnavailableType::Bot,
+            false,
+            "BOT_1",
+        ),
+        (
+            "hosted_seeded",
+            UnavailableKind::Hosted,
+            UnavailableType::Hosted,
+            false,
+            "HOSTED_1",
+        ),
+        (
+            "view_once_seeded",
+            UnavailableKind::ViewOnce,
+            UnavailableType::ViewOnce,
+            false,
+            "VIEW_ONCE_1",
+        ),
+    ];
+    for (test_id, kind, expected_type, sends_pdo, msg_id) in cases {
+        let (client, transport) = seeded_capturing_client(test_id).await;
+        let own = client
+            .pn()
+            .expect("seeded client PN")
+            .to_non_ad()
+            .to_string();
+        let recorder = Arc::new(EventRecorder::default());
+        client.subscribe_handler(recorder.clone()).detach();
+        let node = build_unavailable_kind_stanza(SENDER, msg_id, kind, false);
+        client.clone().handle_incoming_message(node).await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+
+        assert_eq!(
+            recorder.unavailable_count(expected_type),
+            1,
+            "{test_id} event"
+        );
+        let total: usize = [
+            UnavailableType::Unknown,
+            UnavailableType::Bot,
+            UnavailableType::Hosted,
+            UnavailableType::ViewOnce,
+        ]
+        .iter()
+        .map(|ty| recorder.unavailable_count(*ty))
+        .sum();
+        assert_eq!(
+            total, 1,
+            "{test_id} must dispatch exactly one unavailable event"
+        );
+
+        let frames = transport.sent();
+        let plaintexts = crate::test_utils::decrypt_wire_frames(&frames, &[0; 32]);
+        let nodes: Vec<_> = plaintexts
+            .iter()
+            .map(|buf| {
+                wacore_binary::marshal::unmarshal_packed_ref(buf)
+                    .expect("captured frame must unmarshal")
+            })
+            .collect();
+        let mut expected: Vec<(&str, &str)> = Vec::new();
+        if sends_pdo {
+            expected.push(("message", own.as_str()));
+        }
+        expected.push(("ack", SENDER));
+        assert_eq!(
+            nodes.len(),
+            expected.len(),
+            "{test_id} frame sequence length"
+        );
+        for (node, (tag, to)) in nodes.iter().zip(&expected) {
+            assert!(
+                node.tag.as_ref() == *tag,
+                "{test_id} frame tag must be {tag}"
+            );
+            assert!(
+                node.get_attr("to").expect("frame destination").as_str() == *to,
+                "{test_id} frame destination must be {to}"
+            );
+            if *tag == "ack" {
+                assert!(
+                    node.get_attr("class").expect("ack class").as_str() == "message",
+                    "{test_id} ack class"
+                );
+                assert!(
+                    node.get_attr("id").expect("ack id").as_str() == msg_id,
+                    "{test_id} ack id"
+                );
+                assert!(
+                    node.get_attr("error").is_none(),
+                    "{test_id} ack must not carry an error"
+                );
+            } else {
+                assert!(
+                    node.get_attr("id").is_some(),
+                    "{test_id} PDO frame must carry a request id"
+                );
+            }
+        }
+    }
 }
 
 /// The event struct has no "recovery pending" flag, so consumers cannot
