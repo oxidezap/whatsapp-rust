@@ -875,7 +875,7 @@ pub(crate) async fn handle_group_notification(
                             );
                         }
                     }
-                    PatchableSnapshot::RecoveryFailed
+                    PatchableSnapshot::RecoveryFailed { .. }
                     | PatchableSnapshot::RecoveryRequired { .. } => {
                         debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
@@ -910,13 +910,14 @@ pub(crate) async fn handle_group_notification(
                 // The departed row may live in the other namespace, where the
                 // conditional user-string match would miss it.
                 let recovery_token = match &snapshot {
-                    PatchableSnapshot::RecoveryRequired { token } => *token,
+                    PatchableSnapshot::RecoveryRequired { token }
+                    | PatchableSnapshot::RecoveryFailed { token } => *token,
                     _ => None,
                 };
                 if matches!(
                     snapshot,
                     PatchableSnapshot::Invalidated
-                        | PatchableSnapshot::RecoveryFailed
+                        | PatchableSnapshot::RecoveryFailed { .. }
                         | PatchableSnapshot::RecoveryRequired { .. }
                 ) && let Err(error) = metadata
                     .force_retire_sender_key_on_remove_with_token(recovery_token)
@@ -984,7 +985,7 @@ pub(crate) async fn handle_group_notification(
                             notification.group_jid.observe()
                         );
                     }
-                    PatchableSnapshot::RecoveryFailed => {
+                    PatchableSnapshot::RecoveryFailed { .. } => {
                         debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }

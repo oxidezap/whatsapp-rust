@@ -1604,7 +1604,10 @@ pub(crate) enum PatchableSnapshot {
     RecoveryRequired { token: Option<[u8; 16]> },
     /// A snapshot existed and its recovery delete failed. The blob survives
     /// under the undeleted mark and a redelivery retries the delete.
-    RecoveryFailed,
+    /// Carries the durable intent token when one was recorded before the
+    /// failure, so the forced retirement reuses it instead of recording a
+    /// second intent.
+    RecoveryFailed { token: Option<[u8; 16]> },
 }
 
 impl GroupMetadataGuard<'_> {
@@ -1938,7 +1941,20 @@ impl GroupMetadataGuard<'_> {
         recovery_state::rotation_remember(self.client, self.jid);
         let durable_token = match pre_recorded {
             Some(token) => Some(token),
-            None => self.record_retirement_intent().await?,
+            None => match self.record_retirement_intent().await {
+                Ok(token) => token,
+                Err(error) => {
+                    // The local duty is already armed. Retire through the
+                    // existing path anyway so a failed intent write can
+                    // never leave the old chain in use.
+                    log::warn!(
+                        "Failed to record group retirement intent for {}: {}",
+                        self.jid.observe(),
+                        store_failure_reason(&error)
+                    );
+                    None
+                }
+            },
         };
         let group_jid = self.jid.to_string();
         match self.client.rotate_own_sender_key_state(&group_jid).await {
@@ -2014,26 +2030,37 @@ impl GroupMetadataGuard<'_> {
             }
             recovery_state::rotation_remember(self.client, self.jid);
             recovery_state::blob_remember(self.client, self.jid);
-            let token = self
-                .record_retirement_intent()
-                .await
-                .map_err(GroupMetadataStoreError::Store)?;
-            return match self.client.get_group_cache().try_invalidate(self.jid).await {
-                Ok(()) => Ok(PatchableSnapshot::RecoveryRequired { token }),
+            // Evict before the intent write await, so a blocked or
+            // cancelled put can never leave the rejected warm roster
+            // servable. The blob stays as durable evidence either way.
+            if let Err(error) = self.client.get_group_cache().try_invalidate(self.jid).await {
+                log::warn!(
+                    "Failed to evict group metadata cache for {}: {}",
+                    self.jid.observe(),
+                    cache_failure_reason(&error)
+                );
+                return Ok(PatchableSnapshot::RecoveryFailed { token: None });
+            }
+            let token = match self.record_retirement_intent().await {
+                Ok(token) => token,
                 Err(error) => {
+                    // The local duty and blob mark are already armed.
+                    // Defer anyway so a failed intent write can never
+                    // leave the rejected snapshot in service.
                     log::warn!(
-                        "Failed to evict group metadata cache for {}: {}",
+                        "Failed to record group retirement intent for {}: {}",
                         self.jid.observe(),
-                        cache_failure_reason(&error)
+                        store_failure_reason(&error)
                     );
-                    Ok(PatchableSnapshot::RecoveryFailed)
+                    None
                 }
             };
+            return Ok(PatchableSnapshot::RecoveryRequired { token });
         }
         match self.try_invalidate_scoped(Some(scope), true).await {
             Ok(()) => Ok(PatchableSnapshot::Invalidated),
             Err(GroupMetadataStoreError::StaleScope) => Err(GroupMetadataStoreError::StaleScope),
-            Err(_) => Ok(PatchableSnapshot::RecoveryFailed),
+            Err(_) => Ok(PatchableSnapshot::RecoveryFailed { token: None }),
         }
     }
 
@@ -5547,6 +5574,22 @@ mod tests {
         recovery_state::blob_remember(&client, &group);
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
         recovery_state::blob_forget(&client, &group);
+    }
+
+    #[test]
+    fn intent_unsupported_only_matches_unsupported_io() {
+        use wacore::store::error::StoreError;
+
+        assert!(intent_unsupported(&StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "synthetic unsupported secret 12025550111",
+        ))));
+        assert!(!intent_unsupported(&StoreError::Io(std::io::Error::other(
+            "synthetic backend secret 12025550111",
+        ))));
+        assert!(!intent_unsupported(&StoreError::Validation(
+            "synthetic backend secret 12025550111".into()
+        )));
     }
 
     #[test]
