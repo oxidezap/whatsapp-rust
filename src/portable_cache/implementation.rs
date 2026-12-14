@@ -4346,12 +4346,14 @@ mod managed_hash_budget {
         assert!(seen, "upsert hit observes the current value");
         assert_eq!(hash_count(&hashes), 1, "upsert hit hashes once");
 
+        // Zero TTL makes the stored entry expired on the next probe with no
+        // clock involved. The replacement is read back raw below because a
+        // public get would expire it again in the same instant.
         let expired: PortableCache<Key, u32> = PortableCache::builder()
             .max_capacity(4)
-            .time_to_live(Duration::from_millis(50))
+            .time_to_live(Duration::ZERO)
             .build();
         expired.insert(counting_key(2, &hashes), 7).await;
-        tokio::time::sleep(Duration::from_millis(60)).await;
         reset_hashes(&hashes);
         let seen = expired
             .upsert_with_by_ref(&counting_key(2, &hashes), |current| {
@@ -4364,8 +4366,12 @@ mod managed_hash_budget {
             1,
             "expired upsert reuses the probe hash for removal and placement"
         );
-        reset_hashes(&hashes);
-        assert_eq!(expired.get(&counting_key(2, &hashes)).await, Some(9));
+        let guard = expired.inner.read().await;
+        let stored = match &*guard {
+            Storage::Managed(inner) => inner.get(&counting_key(2, &hashes)).map(|slot| slot.value),
+            Storage::Plain(_) => None,
+        };
+        assert_eq!(stored, Some(9), "replacement entry is stored");
     }
 }
 
