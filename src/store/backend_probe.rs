@@ -147,9 +147,58 @@ macro_rules! forward_domains {
                 fn commit_patch_with_labels<'s, 'a, 'b, 'c, 'd>(this: &'s Self, name: &'a str, state: HashState, removed_index_macs: &'b [Vec<u8>], added: &'c [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'d>>) -> Result<()>;
                 fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
-                fn commit_app_state_with_directory<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, commit: wacore::store::traits::AppStateCommit<'b>, label_commit: Option<wacore::types::labels::LabelCommit<'c>>, directory: Option<Vec<u8>>) -> Result<()>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
                 fn read_all_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
+            }
+            fn commit_app_state_with_directory<'s, 'a, 'b, 'c, 'async_trait>(
+                &'s self,
+                name: &'a str,
+                state: HashState,
+                commit: wacore::store::traits::AppStateCommit<'b>,
+                label_commit: Option<wacore::types::labels::LabelCommit<'c>>,
+                directory: Option<Vec<u8>>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                'c: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("commit_app_state_with_directory").await;
+                    if let Some((method, failing)) = &self.fail_before_method
+                        && *method == "commit_app_state_with_directory"
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    // Legacy modelling: cursor and labels advance, the
+                    // directory payload is discarded. The leased commit
+                    // reaches this method through the trait default.
+                    let directory = if self
+                        .drop_directory
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        None
+                    } else {
+                        directory
+                    };
+                    let result = self
+                        .backend
+                        .commit_app_state_with_directory(name, state, commit, label_commit, directory)
+                        .await;
+                    self.before_call("after:commit_app_state_with_directory")
+                        .await;
+                    if self.fail_after_method == Some("commit_app_state_with_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
             fn read_business_directory<'s, 'async_trait>(
                 &'s self,

@@ -5648,7 +5648,6 @@ impl Client {
                 // the version untouched. Discarding it read that refusal as a
                 // clean apply.
                 Ok((mutations, new_state, list)) => {
-                    wacore::telemetry::appstate_mutations(mutations.len() as u64);
                     // Same semantic context as the sync paths: the conflict
                     // absorb runs through the processor, so `new_state` is
                     // the post-apply cursor and `list.name` the collection —

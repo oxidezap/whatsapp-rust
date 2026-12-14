@@ -89,19 +89,48 @@ impl Directory {
                 obligation.insert_agent(id.clone(), agent.clone());
             }
         }
-        for (key, entry) in &live.chats {
-            // An empty-owner entry is a stored clear, not an announced
-            // addition: never overwrite the still-owed owner with it.
-            if entry.agent.is_empty() {
-                continue;
-            }
-            let newer = obligation
-                .entry(key)
-                .is_none_or(|old| entry.sequence > old.sequence);
-            if newer {
-                obligation.insert_entry(key.clone(), entry.clone());
-            }
+        // A live assignment overlays the comparison by delivery order,
+        // never by raw sequence rank: publication resets the counter,
+        // so a later announcement can carry a lower sequence than the
+        // older entry it supersedes (including an empty tombstone).
+        // An empty-owner live entry is a stored clear, not an announced
+        // addition: never overwrite the still-owed owner with it, so an
+        // undispatched clear cannot hide the owner finalization owes.
+        let mut winners: Vec<(&String, &ChatEntry)> = live
+            .chats
+            .iter()
+            .filter(|(_, entry)| !entry.agent.is_empty())
+            .collect();
+        for (key, _) in &winners {
+            obligation.chats.remove(*key);
         }
+        // Renumber the merged chats into one shared order: surviving
+        // comparison entries first (preserving their relative order),
+        // then live winners (preserving theirs). Finalization compares
+        // aliases within this map, so its sequences must come from a
+        // single counter space.
+        let mut merged: Vec<(String, ChatEntry)> = obligation.chats.into_iter().collect();
+        merged.sort_by(|a, b| a.1.sequence.cmp(&b.1.sequence).then_with(|| a.0.cmp(&b.0)));
+        winners.sort_by(|a, b| a.1.sequence.cmp(&b.1.sequence).then_with(|| a.0.cmp(b.0)));
+        let mut chats: HashMap<String, ChatEntry> = HashMap::with_capacity(merged.len());
+        let mut sequence = 0;
+        for (key, mut entry) in merged {
+            sequence += 1;
+            entry.sequence = sequence;
+            chats.insert(key, entry);
+        }
+        for (key, entry) in winners {
+            sequence += 1;
+            chats.insert(
+                key.clone(),
+                ChatEntry {
+                    agent: entry.agent.clone(),
+                    sequence,
+                },
+            );
+        }
+        obligation.chats = chats;
+        obligation.sequence = sequence;
         obligation
     }
 
@@ -295,7 +324,14 @@ pub(crate) struct LiveDirectory {
     durable_seen: bool,
     retry_reconcile: bool,
     prune_state: PruneState,
+    // Captured row bytes: the latest proposal once preparation runs,
+    // so prunes and discharges CAS against the row they were built
+    // from. `committed_bytes` is kept separate: the last row actually
+    // observed in storage. A rolled-back successor must match against
+    // the committed row, not the unlanded proposal, or reconciliation
+    // would restore owners the pruned comparison already dropped.
     durable_bytes: Option<Vec<u8>>,
+    committed_bytes: Option<Vec<u8>>,
 }
 
 impl LiveDirectory {
@@ -312,6 +348,7 @@ impl LiveDirectory {
             retry_reconcile: false,
             prune_state: PruneState::Clean,
             durable_bytes: None,
+            committed_bytes: None,
         }
     }
 }
@@ -500,6 +537,7 @@ impl ChatAssignments<'_> {
         Ok(match row {
             Some((bytes, directory)) => {
                 let mut live = LiveDirectory::new(directory, version, true);
+                live.committed_bytes = Some(bytes.clone());
                 live.durable_bytes = Some(bytes);
                 live
             }
@@ -523,7 +561,10 @@ impl ChatAssignments<'_> {
     ) -> StoreResult<bool> {
         match self.load_state().await? {
             Some((bytes, directory)) => {
-                let same_row = live.durable_bytes.as_deref() == Some(bytes.as_slice());
+                // Match either capture: the committed row survives a
+                // rolled-back proposal replacing `durable_bytes`.
+                let same_row = live.committed_bytes.as_deref() == Some(bytes.as_slice())
+                    || live.durable_bytes.as_deref() == Some(bytes.as_slice());
                 if same_row && matches!(live.prune_state, PruneState::Failed | PruneState::Carried)
                 {
                     // Proven pending-prune failure against this exact
@@ -547,6 +588,7 @@ impl ChatAssignments<'_> {
                     // finalize_generation intentionally preserved.
                     live.durable_seen = true;
                     live.retry_reconcile = true;
+                    live.committed_bytes = Some(bytes.clone());
                     live.durable_bytes = Some(bytes);
                     return Ok(true);
                 }
@@ -559,6 +601,7 @@ impl ChatAssignments<'_> {
                 live.durable_seen = true;
                 live.retry_reconcile = false;
                 live.prune_state = PruneState::Clean;
+                live.committed_bytes = Some(bytes.clone());
                 live.durable_bytes = Some(bytes);
                 Ok(true)
             }
@@ -904,6 +947,7 @@ impl ChatAssignments<'_> {
             slot.live = Some(match &loaded {
                 Some((bytes, directory)) => {
                     let mut live = LiveDirectory::new(directory.clone(), version, true);
+                    live.committed_bytes = Some(bytes.clone());
                     live.durable_bytes = Some(bytes.clone());
                     live
                 }
@@ -966,6 +1010,16 @@ impl ChatAssignments<'_> {
         let attempt = {
             slot.commit_in_flight = Some(lease.downgrade());
             let current = slot.live.as_mut().expect("live view initialized above");
+            // A previous proposal now found verbatim in storage has
+            // landed: advance the committed target to it before this
+            // preparation replaces the capture with its own proposal.
+            // A rolled-back proposal instead leaves storage at the
+            // committed row, which stays the prune CAS target.
+            if let Some((stored, _)) = &loaded
+                && current.durable_bytes.as_deref() == Some(stored.as_slice())
+            {
+                current.committed_bytes = Some(stored.clone());
+            }
             if current.durable_bytes.as_deref() != Some(bytes.as_slice()) {
                 // A different captured row: a failed prune carries to
                 // this preparation only when its pending obligation
@@ -1085,6 +1139,17 @@ impl ChatAssignments<'_> {
         };
         snapshot.previous = None;
         snapshot.pending = None;
+        // A successor that rolled back leaves storage at the committed
+        // row while the capture holds its unlanded proposal. Retarget
+        // the CAS at the committed row so the pruned comparison is
+        // retained against it instead of chasing the proposal.
+        if current.committed_bytes.is_some()
+            && current.committed_bytes != current.durable_bytes
+            && let Ok(Some((stored, _))) = self.load_state().await
+            && Some(&stored) == current.committed_bytes.as_ref()
+        {
+            current.durable_bytes = current.committed_bytes.clone();
+        }
         let Some(expected) = current.durable_bytes.as_deref() else {
             // No captured durable row: nothing to prune against. The
             // in-memory comparison stays authoritative for this client.
@@ -1104,10 +1169,14 @@ impl ChatAssignments<'_> {
         let mut adopted: Option<Vec<u8>> = None;
         let landed = match outcome {
             DirectoryRewrite::Replaced(replacement) => {
+                current.committed_bytes = Some(replacement.clone());
                 current.durable_bytes = Some(replacement);
                 true
             }
-            DirectoryRewrite::AlreadyCurrent => true,
+            DirectoryRewrite::AlreadyCurrent => {
+                current.committed_bytes = current.durable_bytes.clone();
+                true
+            }
             DirectoryRewrite::Stale(proposed) => {
                 let landed = matches!(
                     (proposed.as_deref(), self.load_state().await),
@@ -1121,6 +1190,7 @@ impl ChatAssignments<'_> {
         };
         if landed {
             if let Some(proposed) = adopted {
+                current.committed_bytes = Some(proposed.clone());
                 current.durable_bytes = Some(proposed);
             }
             current.prune_state = PruneState::Clean;
@@ -1138,6 +1208,7 @@ impl ChatAssignments<'_> {
             if retry_owed_by_prune {
                 current.retry_reconcile = false;
             }
+            current.committed_bytes = None;
             current.durable_bytes = None;
             true
         } else {
@@ -1204,6 +1275,9 @@ impl ChatAssignments<'_> {
             return;
         };
         let pending = current.pending.take().expect("checked above");
+        // Publication proves this attempt's commit landed: advance the
+        // committed prune target to the captured proposal.
+        current.committed_bytes = current.durable_bytes.clone();
         // Explicit clears already announced carry forward renumbered, so
         // finalization does not announce them again after this reset even
         // when a later snapshot supersedes the one that cleared them.
@@ -1353,25 +1427,36 @@ impl ChatAssignments<'_> {
                     continue;
                 };
                 let alt = self.alternate(&jid).await;
+                // Only a nonempty alias supersedes this owner. An empty
+                // alias tombstone never suppresses the other alias's
+                // owner: the tombstone may be an undispatched clear
+                // that subscribers never received, while this owner
+                // was announced.
                 if alt.as_ref().is_some_and(|other| {
-                    previous.entry(other).map(|entry| entry.sequence)
-                        > previous.entry(key).map(|entry| entry.sequence)
+                    previous.entry(other).is_some_and(|entry| {
+                        !entry.agent.is_empty()
+                            && Some(entry.sequence)
+                                > previous.entry(key).map(|entry| entry.sequence)
+                    })
                 }) {
                     continue;
                 }
-                // Delivery evidence is the pending comparison, not a
-                // stored empty entry: an explicit clear prunes the
-                // comparison at dispatch (both aliases), so absence
-                // there proves announcement even if an alias links
-                // later. A stored clear whose dispatch never ran still
-                // has its owner in the comparison and must emit here.
+                // Delivery evidence is absence from the pending
+                // comparison, not a stored empty entry: an explicit
+                // clear prunes the comparison at dispatch, so absence
+                // (with a stored clear in the live view for the alias
+                // form) proves announcement even if an alias links
+                // later. A present entry -- owner or empty tombstone --
+                // establishes no delivery for this owner: an empty
+                // alias entry does not prove this owner's removal was
+                // announced, and a stored clear whose dispatch never
+                // ran still has its owner in the comparison and must
+                // emit here.
                 let cleared = [Some(key.as_str()), alt.as_deref()]
                     .into_iter()
                     .flatten()
                     .any(|form| {
-                        previous
-                            .entry(form)
-                            .is_none_or(|entry| entry.agent.is_empty())
+                        previous.entry(form).is_none()
                             && (form == key
                                 || current
                                     .directory
@@ -1421,14 +1506,19 @@ impl ChatAssignments<'_> {
             // The captured row already has no pending comparison (an
             // empty genesis, or a successor already discharged it):
             // storage needs no rewrite for this obligation to be done.
-            Some(DirectoryRewrite::AlreadyCurrent) => true,
+            Some(DirectoryRewrite::AlreadyCurrent) => {
+                current.committed_bytes = current.durable_bytes.clone();
+                true
+            }
             Some(DirectoryRewrite::Replaced(replacement)) => {
+                current.committed_bytes = Some(replacement.clone());
                 current.durable_bytes = Some(replacement);
                 true
             }
             Some(DirectoryRewrite::Stale(_)) => {
                 let unsupported = self.durable_row_unsupported(current).await;
                 if unsupported {
+                    current.committed_bytes = None;
                     current.durable_bytes = None;
                 }
                 unsupported
@@ -2014,6 +2104,179 @@ mod tests {
                 .filter(|e| matches!(&***e, Event::ChatAssignmentUpdate(_)))
                 .count(),
             1
+        );
+    }
+
+    /// Regression: an undispatched PN clear stored in the old
+    /// comparison at sequence 3 must not shadow a later LID
+    /// assignment at sequence 2 from a reset snapshot. When a
+    /// superseding snapshot omits the chat and the addresses link
+    /// late, before finalization, the announced LID owner must
+    /// still be removed.
+    #[tokio::test]
+    async fn superseded_lid_assignment_removed_despite_older_pn_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let other = "other@s.whatsapp.net";
+        // Seed a durable row whose pending comparison carries the old
+        // PN clear at sequence 3.
+        let seed = Directory {
+            agents: Default::default(),
+            chats: Default::default(),
+            sequence: 0,
+            pending: Some(Box::new(Directory {
+                agents: Default::default(),
+                chats: [(
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: String::new(),
+                        sequence: 3,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                sequence: 3,
+                pending: None,
+                previous: None,
+            })),
+            previous: None,
+        };
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(serde_json::to_vec(&seed).unwrap()),
+            )
+            .await
+            .unwrap();
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let api = client.chat_assignments();
+        // Replacement snapshot: the counter resets, so the LID
+        // assignment lands at sequence 2 (after the unrelated chat).
+        // The addresses are still unlinked, so it announces under
+        // the LID.
+        sync(
+            &client,
+            vec![
+                agent("b", None, false),
+                chat(other, Some("b")),
+                chat(lid, Some("b")),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:b"),
+            "LID assignment announced at dispatch: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        // Superseding snapshot omits the aliased chat (keeps other).
+        sync(
+            &client,
+            vec![agent("b", None, false), chat(other, Some("b"))],
+            true,
+        )
+        .await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "announced LID owner removed once despite the older PN clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression (same-key variant): the baseline holds an empty
+    /// tombstone at sequence 2; snapshot A carries the clear at
+    /// sequence 1, then announces a new assignment for the same PN
+    /// chat at sequence 2. Snapshot B omits the chat. Both merges
+    /// must carry the announced assignment by delivery order (the
+    /// new sequence is not strictly greater), so finalization emits
+    /// its clear instead of discharging silently.
+    #[tokio::test]
+    async fn superseded_assignment_removed_despite_older_same_key_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+                chat(peer, None),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("b")),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:peer@s.whatsapp.net:b"),
+            "reassignment announced at dispatch: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(
+            &client,
+            vec![agent("a", None, false), agent("b", None, false)],
+            true,
+        )
+        .await;
+        recorder.0.lock().unwrap().clear();
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "announced reassignment removed once despite the older clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "second finish announces nothing more"
         );
     }
 
@@ -4647,6 +4910,70 @@ mod tests {
         );
     }
 
+    /// A failed prune carried into a successor preparation must
+    /// survive that successor rolling back: reconciliation reloads
+    /// the old committed row and keeps the pruned comparison against
+    /// it, so the already-delivered explicit removal is not emitted
+    /// again by a later terminal finish.
+    #[tokio::test]
+    async fn prune_failure_survives_successor_rollback_without_reemit() {
+        use std::sync::atomic::Ordering;
+        let scenario = prune_scenario(true, false).await;
+        let PruneScenario {
+            client,
+            recorder,
+            attempt,
+            operation,
+            fail_flag,
+            ..
+        } = scenario;
+        let flag = fail_flag.expect("fail-before scenario carries its flag");
+        let api = client.chat_assignments();
+        flag.store(true, Ordering::SeqCst);
+        api.flush_pending_prune().await;
+        assert_eq!(recorded_events(&recorder), PRUNE_DISPATCHED);
+        api.end_operation().await;
+        drop(operation);
+        // Successor preparation changes the directory bytes and
+        // carries the failed prune, but its commit never lands.
+        let operation = api.begin_operation().await;
+        let state3 = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let _prepared = api
+            .prepare(&[agent("d", None, false)], false, &state3)
+            .await
+            .unwrap()
+            .unwrap();
+        // The error handler reconciles against the old committed row.
+        api.reconcile_business_assignments().await;
+        flag.store(false, Ordering::SeqCst);
+        assert!(
+            api.finish_snapshot(Some(attempt)).await,
+            "finish after rollback completes against the committed row"
+        );
+        assert_eq!(
+            recorded_events(&recorder),
+            PRUNE_FINISHED,
+            "explicit removal emitted once; remaining removals emitted once"
+        );
+        api.end_operation().await;
+        drop(operation);
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(
+            recorded_events(&recorder),
+            PRUNE_FINISHED,
+            "recovery finish duplicates nothing"
+        );
+        assert!(
+            !api.load().await.unwrap().pending_present_for_test(),
+            "durable pending discharged"
+        );
+        drop(_prepared);
+    }
+
     /// A persisted clear whose dispatch never ran is not a delivery
     /// receipt: finalization must emit it once (same process after a
     /// reload, and across restart), while a successfully dispatched
@@ -4862,6 +5189,7 @@ mod tests {
         use crate::store::release::tests::ProbeBackend;
         use std::sync::atomic::Ordering;
         let (probe, _dropped) = ProbeBackend::new();
+        let backing = probe.backend.clone();
         let drop_flag = probe.drop_directory.clone();
         drop_flag.store(true, Ordering::SeqCst);
         let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
@@ -4920,6 +5248,10 @@ mod tests {
             let live = slot.live.as_ref().expect("live view initialized");
             assert!(!live.durable_seen, "no durable row was ever observed");
         }
+        assert!(
+            backing.read_business_directory().await.unwrap().is_none(),
+            "probe discarded directory payloads instead of storing them"
+        );
         api.end_operation().await;
         drop(op);
     }
