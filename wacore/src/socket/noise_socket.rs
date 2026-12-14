@@ -504,6 +504,11 @@ impl NoiseSocket {
         if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
             frame_encoder::encode_inline(write_key, write_counter, &plaintext, out_buf)
         } else {
+            // The batch stays with the caller across this await. Dropping
+            // this future must preserve the staged frames and the counter, so
+            // the seal lands in a separate allocation and appends only after
+            // it returns. The sender task owns its buffer for life and seals
+            // in place instead (see `encrypt_next_frame`).
             let write_key = write_key.clone();
             let ciphertext = crate::runtime::blocking(&**runtime, move || {
                 write_key.encrypt_with_counter(counter, &plaintext)
@@ -524,13 +529,22 @@ impl NoiseSocket {
             encoder.encode_into(&plaintext, out)
         } else {
             encoder.check_ready()?;
-            let (key, counter) = encoder.encryption_inputs();
-            let ciphertext = crate::runtime::blocking(&**runtime, move || {
-                key.encrypt_with_counter(counter, &plaintext)
+            let (key, mut counter) = encoder.encryption_inputs();
+            // Seal straight into the batch buffer on the blocking thread, as
+            // in `encrypt_frame_into`, instead of staging a ciphertext Vec.
+            // Boxed so this future holds a pointer instead of the 24-byte
+            // buffer header. The sender task future is retained for the life
+            // of the connection, and the connected retention gate counts it.
+            let mut buf = Box::new(std::mem::take(out));
+            let (sealed, result) = crate::runtime::blocking(&**runtime, move || {
+                let result = frame_encoder::encode_inline(&key, &mut counter, &plaintext, &mut buf);
+                (buf, result)
             })
-            .await
-            .map_err(EncryptSendError::crypto)?;
-            encoder.append_ciphertext(&ciphertext, out)
+            .await;
+            *out = *sealed;
+            let wire_len = result?;
+            encoder.commit_offloaded_frame();
+            Ok(wire_len)
         }
     }
 
@@ -791,6 +805,9 @@ mod tests {
         }
         let bytes = bytes(NoiseSocket::sender_task);
         // Measured test-build baseline on x86_64 with nightly-2026-06-16.
+        // The in-place seal keeps the batch buffer behind a box in the
+        // offloaded future, so this retained future stays at its baseline
+        // size. The connected retention gate rejects any growth here.
         assert!(bytes <= 736, "sender future grew to {bytes} bytes");
     }
 }
