@@ -2,6 +2,15 @@
 //! The SR's NTP timestamp is taken as a `now_ms` argument so this stays
 //! pure/no-clock (caller passes `wacore::time`).
 
+use super::engine::RTCP_MS;
+
+/// A report interval longer than this many RTCP periods means the stream paused: the window
+/// starts over at the next report instead of averaging across the silence.
+const RATE_WINDOW_RESET_MS: u64 = 3 * RTCP_MS;
+/// How many recent sequence numbers are remembered to ignore repeats in reception statistics.
+const SEEN_SEQUENCE_BITS: usize = 2048;
+const SEEN_SEQUENCE_WORDS: usize = SEEN_SEQUENCE_BITS / 64;
+
 pub const RTCP_PT_SR: u8 = 200;
 pub const RTCP_PT_RR: u8 = 201;
 pub const RTCP_PT_SDES: u8 = 202;
@@ -293,6 +302,9 @@ pub(crate) struct RtpReceptionStats {
     payload_bytes: u64,
     payload_bytes_prior: u64,
     reported_at_ms: Option<u64>,
+    /// Bit `i` marks `max_sequence - i` as already counted, so a repeat or a late original after
+    /// its FEC rebuild neither adds to `received` nor to the payload total.
+    seen_sequences: [u64; SEEN_SEQUENCE_WORDS],
 }
 
 impl RtpReceptionStats {
@@ -304,6 +316,41 @@ impl RtpReceptionStats {
         }
     }
 
+    fn mark_seen(&mut self, offset: usize) {
+        if offset < SEEN_SEQUENCE_BITS {
+            self.seen_sequences[offset / 64] |= 1u64 << (offset % 64);
+        }
+    }
+
+    fn is_seen(&self, offset: usize) -> bool {
+        offset < SEEN_SEQUENCE_BITS
+            && (self.seen_sequences[offset / 64] & (1u64 << (offset % 64))) != 0
+    }
+
+    fn advance_seen(&mut self, advance: usize) {
+        if advance >= SEEN_SEQUENCE_BITS {
+            self.seen_sequences = [0; SEEN_SEQUENCE_WORDS];
+            return;
+        }
+        let words = advance / 64;
+        let bits = advance % 64;
+        if words > 0 {
+            self.seen_sequences
+                .copy_within(0..SEEN_SEQUENCE_WORDS - words, words);
+            self.seen_sequences[..words].fill(0);
+        }
+        if bits > 0 {
+            let mut carry = 0u64;
+            for word in &mut self.seen_sequences {
+                let next_carry = *word >> (64 - bits);
+                *word = (*word << bits) | carry;
+                carry = next_carry;
+            }
+        }
+    }
+
+    /// Records one packet of the stream. Returns `false` for a sequence already counted, so a
+    /// duplicate or an original arriving after its FEC rebuild is not counted a second time.
     pub(crate) fn observe(
         &mut self,
         ssrc: u32,
@@ -311,7 +358,7 @@ impl RtpReceptionStats {
         rtp_timestamp: u32,
         arrival_ms: u64,
         clock_rate: u32,
-    ) {
+    ) -> bool {
         // Whether this packet is the newest of the stream, which decides below whether it may move
         // the timestamp baseline. A fresh stream's first packet is newest by definition.
         let is_newest;
@@ -323,17 +370,33 @@ impl RtpReceptionStats {
                 received: 1,
                 ..Self::default()
             };
+            self.mark_seen(0);
             is_newest = true;
         } else {
-            let delta = sequence.wrapping_sub(self.max_sequence);
-            is_newest = delta != 0 && delta < 0x8000;
-            if is_newest {
+            let ahead = sequence.wrapping_sub(self.max_sequence);
+            if ahead == 0 {
+                return false;
+            }
+            if ahead < 0x8000 {
+                self.advance_seen(usize::from(ahead));
                 if sequence < self.max_sequence {
                     self.sequence_cycles = self.sequence_cycles.wrapping_add(1 << 16);
                 }
                 self.max_sequence = sequence;
+                self.mark_seen(0);
+                self.received = self.received.wrapping_add(1);
+                is_newest = true;
+            } else {
+                let behind = usize::from(self.max_sequence.wrapping_sub(sequence));
+                if behind < SEEN_SEQUENCE_BITS {
+                    if self.is_seen(behind) {
+                        return false;
+                    }
+                    self.mark_seen(behind);
+                }
+                self.received = self.received.wrapping_add(1);
+                is_newest = false;
             }
-            self.received = self.received.wrapping_add(1);
         }
 
         let arrival_rtp = ((arrival_ms as u128 * clock_rate as u128) / 1000) as u32;
@@ -378,6 +441,7 @@ impl RtpReceptionStats {
             // The baseline is deliberately NOT touched: it still tracks the newest packet.
             self.frame_span = None;
         }
+        true
     }
 
     /// The SSRC of the stream currently being tracked, if any.
@@ -439,8 +503,13 @@ impl RtpReceptionStats {
             .reported_at_ms
             .filter(|&at| now_ms > at)
             .map(|at| {
-                let bits = self.payload_bytes.saturating_sub(self.payload_bytes_prior) * 8;
-                (u128::from(bits) * 1000 / u128::from(now_ms - at)).min(u128::from(u32::MAX)) as u32
+                let elapsed = now_ms - at;
+                if elapsed > RATE_WINDOW_RESET_MS {
+                    0
+                } else {
+                    let bits = self.payload_bytes.saturating_sub(self.payload_bytes_prior) * 8;
+                    (u128::from(bits) * 1000 / u128::from(elapsed)).min(u128::from(u32::MAX)) as u32
+                }
             })
             .unwrap_or(0);
         self.payload_bytes_prior = self.payload_bytes;
@@ -1151,6 +1220,53 @@ mod tests {
         let second = reception.report(2_000).expect("a stream");
         assert_eq!(second.bytes_received, 100_800);
         assert_eq!(second.receive_rate_bps, 800_000, "100 kB in a second");
+    }
+
+    #[test]
+    fn reception_stats_reset_the_rate_window_after_a_pause() {
+        let mut reception = RtpReceptionStats::default();
+        reception.observe(0x1111, 1, 0, 1_000, 90_000);
+        reception.count_payload(0x1111, 1_000);
+        let first = reception.report(1_000).expect("a stream");
+        assert_eq!(first.receive_rate_bps, 0);
+
+        reception.observe(0x1111, 2, 0, 2_000, 90_000);
+        reception.count_payload(0x1111, 1_000);
+        let second = reception.report(2_000).expect("a stream");
+        assert_eq!(second.receive_rate_bps, 8_000, "1000 bytes in one second");
+
+        // Longer than three RTCP intervals: the old window would publish 12000 bytes over 18
+        // seconds. It is discarded instead, and this report anchors the next window.
+        reception.observe(0x1111, 3, 0, 20_000, 90_000);
+        reception.count_payload(0x1111, 12_000);
+        let third = reception.report(20_000).expect("a stream");
+        assert_eq!(
+            third.receive_rate_bps, 0,
+            "no stale average across the pause"
+        );
+
+        reception.observe(0x1111, 4, 0, 21_500, 90_000);
+        reception.count_payload(0x1111, 20_000);
+        let fourth = reception.report(21_500).expect("a stream");
+        assert_eq!(
+            fourth.receive_rate_bps, 106_666,
+            "the fresh interval reports only its own 20000 bytes"
+        );
+    }
+
+    #[test]
+    fn duplicate_sequences_are_not_counted_again() {
+        let mut reception = RtpReceptionStats::default();
+        assert!(reception.observe(0x1111, 10, 0, 1_000, 90_000));
+        assert!(reception.observe(0x1111, 11, 0, 1_010, 90_000));
+        assert!(!reception.observe(0x1111, 11, 0, 1_020, 90_000));
+        assert!(!reception.observe(0x1111, 10, 0, 1_030, 90_000));
+        assert!(reception.observe(0x1111, 13, 0, 1_040, 90_000));
+        assert!(reception.observe(0x1111, 12, 0, 1_050, 90_000));
+        assert!(!reception.observe(0x1111, 12, 0, 1_060, 90_000));
+        let report = reception.report(2_000).expect("a stream");
+        assert_eq!(report.fraction_lost, 0, "10..=13 all arrived once");
+        assert_eq!(report.cumulative_lost, 0);
     }
 
     #[test]

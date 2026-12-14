@@ -69,7 +69,7 @@ pub use crate::voip_control::media_stats::NEVER;
 /// drops the client after ~4s without traffic, which is what makes the peer reconnect/terminate.
 const KEEPALIVE_MS: Millis = 1000;
 /// RTCP Sender-Report cadence. WhatsApp's `voip_settings` advertises `rtcp_interval_ms=1500`.
-const RTCP_MS: Millis = 1500;
+pub(crate) const RTCP_MS: Millis = 1500;
 /// Shortest gap between two PLIs asking the peer for a keyframe.
 ///
 /// WhatsApp throttles the same request, but computes its threshold rather than
@@ -1027,6 +1027,29 @@ fn play_out_video(
             timestamp,
             generation: 0,
         }));
+    }
+}
+
+/// Feed reception statistics for video packets rebuilt from the peer's repair packets and count
+/// their payload bytes. A repeated observation of the same sequence is rejected by
+/// [`RtpReceptionStats::observe`], so an original arriving after its rebuild is not counted twice.
+fn fold_recovered_video(v: &mut VideoPlaneState, stats: &mut CallMediaStats, now: Millis) {
+    let recovered = v.pipe.take_recovered_video_packets();
+    for packet in recovered {
+        if v.pipe.inbound_ssrc() == Some(packet.ssrc)
+            && v.reception.observe(
+                packet.ssrc,
+                packet.sequence_number,
+                packet.timestamp,
+                now,
+                VIDEO_CLOCK_RATE,
+            )
+        {
+            v.reception.count_payload(packet.ssrc, packet.payload_bytes);
+            stats.video_fec_recovered_bytes = stats
+                .video_fec_recovered_bytes
+                .saturating_add(packet.payload_bytes as u64);
+        }
     }
 }
 
@@ -3104,15 +3127,24 @@ impl CallEngine {
                     self.outbox.push_back(Output::Transmit(Bytes::from(report)));
                 }
             }
-            if let Some(v) = m.video.as_mut().filter(|v| v.active && !v.send_gated) {
+            if let Some(v) = m.video.as_mut().filter(|v| v.active) {
                 if video_reports.is_empty() {
                     let report = v.pipe.video_sender_report(wallclock_ms, monotonic_ms, None);
+                    self.media_stats.video_reports_sent =
+                        self.media_stats.video_reports_sent.saturating_add(1);
                     self.outbox.push_back(Output::Transmit(Bytes::from(report)));
                 } else {
                     for reception in &video_reports {
                         let report =
                             v.pipe
                                 .video_sender_report(wallclock_ms, monotonic_ms, Some(reception));
+                        self.media_stats.last_video_report_fraction_lost = reception.fraction_lost;
+                        self.media_stats.last_video_report_bytes_received =
+                            reception.bytes_received;
+                        self.media_stats.last_video_report_receive_rate_bps =
+                            reception.receive_rate_bps;
+                        self.media_stats.video_reports_sent =
+                            self.media_stats.video_reports_sent.saturating_add(1);
                         self.outbox.push_back(Output::Transmit(Bytes::from(report)));
                     }
                 }
@@ -3128,11 +3160,18 @@ impl CallEngine {
         );
         self.outbox
             .push_back(Output::Transmit(Bytes::from(audio_sr)));
-        if let Some(v) = m.video.as_mut().filter(|v| v.active && !v.send_gated) {
+        if let Some(v) = m.video.as_mut().filter(|v| v.active) {
             let video_report = v.reception.report(monotonic_ms);
+            if let Some(reception) = &video_report {
+                self.media_stats.last_video_report_fraction_lost = reception.fraction_lost;
+                self.media_stats.last_video_report_bytes_received = reception.bytes_received;
+                self.media_stats.last_video_report_receive_rate_bps = reception.receive_rate_bps;
+            }
             let video_sr =
                 v.pipe
                     .video_sender_report(wallclock_ms, monotonic_ms, video_report.as_ref());
+            self.media_stats.video_reports_sent =
+                self.media_stats.video_reports_sent.saturating_add(1);
             self.outbox
                 .push_back(Output::Transmit(Bytes::from(video_sr)));
         }
@@ -3431,16 +3470,18 @@ impl CallEngine {
                 Some(v) if v.active => match v.pipe.unprotect_video_packet_held(pkt, now) {
                     Ok((header, completed, audio, received_payload_len)) => {
                         reassembly = Some(v.pipe.take_reassembly_stats());
-                        if v.pipe.inbound_ssrc() == Some(header.ssrc) {
-                            v.reception.observe(
+                        if v.pipe.inbound_ssrc() == Some(header.ssrc)
+                            && v.reception.observe(
                                 header.ssrc,
                                 header.sequence_number,
                                 header.timestamp,
                                 now,
                                 VIDEO_CLOCK_RATE,
-                            );
+                            )
+                        {
                             v.reception.count_payload(header.ssrc, received_payload_len);
                         }
+                        fold_recovered_video(v, &mut self.media_stats, now);
                         video_lost = v.missing_before(header.ssrc, header.sequence_number);
                         if video_lost > 0 {
                             v.inbound_gap_timestamp = Some(header.timestamp);
@@ -3545,6 +3586,7 @@ impl CallEngine {
                         && let Some(v) = m.video.as_mut().filter(|v| v.active)
                     {
                         let completed = v.pipe.repair_video(&payload, now);
+                        fold_recovered_video(v, &mut self.media_stats, now);
                         play_out_video(&mut self.outbox, v, completed, self.peer_video_orientation);
                         repaired = Some(v.pipe.take_reassembly_stats());
                     }
@@ -3644,6 +3686,7 @@ impl CallEngine {
             return;
         }
         let completed = v.pipe.poll_video_hold(now);
+        fold_recovered_video(v, &mut self.media_stats, now);
         play_out_video(&mut self.outbox, v, completed, self.peer_video_orientation);
         let reassembly = v.pipe.take_reassembly_stats();
         fold_video_reassembly(&mut self.media_stats, &reassembly);
@@ -3720,14 +3763,15 @@ impl CallEngine {
         if m.audio_reception.ssrc() != Some(header.ssrc) {
             m.codec_probe.stream_restarted();
         }
-        m.audio_reception.observe(
+        if m.audio_reception.observe(
             header.ssrc,
             header.sequence_number,
             header.timestamp,
             now,
             m.audio.format.rtp_clock_rate,
-        );
-        m.audio_reception.count_payload(header.ssrc, payload_len);
+        ) {
+            m.audio_reception.count_payload(header.ssrc, payload_len);
+        }
         // Set when the payload reaching the codec is ciphertext whose tag did not authenticate. Such
         // bytes are passed through by contract but they are NOT evidence about anything: they are
         // whatever the wrong key produced, and three of them structurally resembling 60ms Opus would
@@ -4056,14 +4100,15 @@ impl CallEngine {
                 .video_reception
                 .entry(video.participant_id.clone())
                 .or_default();
-            reception.observe(
+            if reception.observe(
                 video.header.ssrc,
                 video.header.sequence_number,
                 video.header.timestamp,
                 now,
                 VIDEO_CLOCK_RATE,
-            );
-            reception.count_payload(video.header.ssrc, video.payload_len);
+            ) {
+                reception.count_payload(video.header.ssrc, video.payload_len);
+            }
             let orientation = group
                 .video_orientations
                 .get(&video.device_jid)
@@ -4183,17 +4228,18 @@ impl CallEngine {
             .audio_reception
             .entry(participant.participant_id.clone())
             .or_default();
-        reception.observe(
+        if reception.observe(
             participant.header.ssrc,
             participant.header.sequence_number,
             participant.header.timestamp,
             now,
             audio.format.rtp_clock_rate,
-        );
-        reception.count_payload(
-            participant.header.ssrc,
-            super::rtp::received_payload_len(pkt, &participant.payload),
-        );
+        ) {
+            reception.count_payload(
+                participant.header.ssrc,
+                super::rtp::received_payload_len(pkt, &participant.payload),
+            );
+        }
         // The latched promotion is consulted FIRST, because the escape marker cannot tell the two
         // apart: `is_mlow_embedded_opus` tests the top two bits, and every native Opus CELT config
         // (24..=31) sets them -- a native 60ms CELT packet starts 0xC3. Read marker-first, a
@@ -12828,6 +12874,193 @@ mod tests {
                 .any(|o| matches!(o, Output::VideoPlayout(_))),
             "re-enabling after a local mute must play the peer at once"
         );
+    }
+
+    // A stopped camera gates outbound video only. The peer still needs our reception reports and
+    // the native 24-byte extension (bytes received and receive rate), or a native sender lowers
+    // its video to 600 kbit/s a couple of minutes into the call.
+    #[test]
+    fn gated_outbound_still_emits_video_sender_reports_with_reception_extension() {
+        use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
+        use crate::voip::rtcp::RTCP_PT_SR;
+
+        let mut cfg = config(true);
+        cfg.enable_video = true;
+        let call_key = cfg.call_key.clone();
+        let local_video_ssrc = ssrc::derive_video_participant_ssrc(
+            &cfg.call_id,
+            &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
+        );
+        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        eng.start(0, 1_700_000_000_000);
+        let _ = drain(&mut eng);
+        let allocate = allocate_success(&eng);
+        eng.handle_input(1, Input::RelayPacket(&allocate));
+        let _ = drain(&mut eng);
+
+        eng.gate_video_outbound();
+        let transport = derive_srtcp_keys(&call_key, SELF_LID).unwrap();
+        let video_report = |outs: &[Output]| -> Vec<u8> {
+            let protected = outs
+                .iter()
+                .find_map(|output| match output {
+                    Output::Transmit(packet)
+                        if parse_rtcp_sender_ssrc(packet) == Some(local_video_ssrc)
+                            && packet.get(1) == Some(&RTCP_PT_SR) =>
+                    {
+                        Some(packet)
+                    }
+                    _ => None,
+                })
+                .expect("video Sender Report while outbound is gated");
+            unprotect_srtcp(&transport, local_video_ssrc, protected)
+                .unwrap()
+                .0
+        };
+
+        let mut peer = peer_video_pipe();
+        let first = peer.protect_video(&video_au(100)).pop().unwrap();
+        eng.handle_input(100, Input::RelayPacket(&first));
+        let _ = drain(&mut eng);
+        eng.handle_input(1 + RTCP_MS, Input::Timeout);
+        let (outs, _) = drain(&mut eng);
+        let plain = video_report(&outs);
+        assert_eq!(&plain[52..56], &101u32.to_be_bytes());
+        assert_eq!(&plain[72..76], &0u32.to_be_bytes());
+
+        let second = peer.protect_video(&video_au(100)).pop().unwrap();
+        eng.handle_input(1 + RTCP_MS + 100, Input::RelayPacket(&second));
+        let _ = drain(&mut eng);
+        eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
+        let (outs, _) = drain(&mut eng);
+        let plain = video_report(&outs);
+        assert_eq!(
+            &plain[52..56],
+            &202u32.to_be_bytes(),
+            "bytes received include both packets"
+        );
+        assert_eq!(
+            &plain[72..76],
+            &538u32.to_be_bytes(),
+            "the receive rate covers the fresh interval"
+        );
+        let stats = eng.media_stats();
+        assert_eq!(stats.video_reports_sent, 2);
+        assert_eq!(stats.reports_suppressed_by_gate, 0);
+        assert_eq!(stats.last_video_report_fraction_lost, 0);
+        assert_eq!(stats.last_video_report_bytes_received, 202);
+        assert_eq!(stats.last_video_report_receive_rate_bps, 538);
+    }
+
+    // A packet rebuilt from the peer's FEC was received. Counting it only as a recovery hides it
+    // from RTCP: the peer sees it as lost and its 90% cap fires after every loss.
+    #[test]
+    fn fec_recovered_video_counts_once_in_reception_report() {
+        use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        use crate::voip::rtcp::RTCP_PT_SR;
+        use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
+        use crate::voip_control::VideoFecConfig;
+
+        let mut cfg = config(true);
+        cfg.enable_video = true;
+        let call_key = cfg.call_key.clone();
+        let local_video_ssrc = ssrc::derive_video_participant_ssrc(
+            &cfg.call_id,
+            &ssrc::format_e2e_srtp_participant_id(&cfg.self_lid),
+        );
+        let transport = derive_srtcp_keys(&call_key, SELF_LID).unwrap();
+        let video_report = |outs: &[Output]| -> Vec<u8> {
+            let protected = outs
+                .iter()
+                .find_map(|output| match output {
+                    Output::Transmit(packet)
+                        if parse_rtcp_sender_ssrc(packet) == Some(local_video_ssrc)
+                            && packet.get(1) == Some(&RTCP_PT_SR) =>
+                    {
+                        Some(packet)
+                    }
+                    _ => None,
+                })
+                .expect("video Sender Report");
+            unprotect_srtcp(&transport, local_video_ssrc, protected)
+                .unwrap()
+                .0
+        };
+
+        let mut peer = peer_video_pipe();
+        peer.configure_fec(
+            0x0bad_f00d,
+            VideoFecConfig::builder()
+                .clean_group(2)
+                .lossy_group(2)
+                .clean_interleave(1)
+                .lossy_interleave(1)
+                .build(),
+        );
+        let baseline = peer.protect_video(&video_au(100)).pop().unwrap();
+        let second = peer.protect_video(&video_au(3000));
+        assert!(
+            second
+                .iter()
+                .any(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC),
+            "the second AU has a repair packet"
+        );
+        let lost = second
+            .iter()
+            .position(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
+            .expect("a video packet to lose");
+
+        let mut lossless = allocated_video_engine(CallDirection::Incoming);
+        let mut lossy = allocated_video_engine(CallDirection::Incoming);
+        for eng in [&mut lossless, &mut lossy] {
+            eng.handle_input(10, Input::RelayPacket(&baseline));
+            let _ = drain(eng);
+            eng.handle_input(1 + RTCP_MS, Input::Timeout);
+            let _ = drain(eng);
+        }
+        let at = 1 + RTCP_MS + 10;
+        for (n, packet) in second.iter().enumerate() {
+            lossless.handle_input(at + n as u64, Input::RelayPacket(packet));
+            if n != lost {
+                lossy.handle_input(at + n as u64, Input::RelayPacket(packet));
+            }
+            let _ = drain(&mut lossy);
+        }
+        let _ = drain(&mut lossless);
+
+        // The original arrives after its rebuild: reassembly drops it, and reception must not
+        // count its sequence or payload a second time.
+        let late = at + second.len() as u64 + 1;
+        lossy.handle_input(late, Input::RelayPacket(&second[lost]));
+        let _ = drain(&mut lossy);
+
+        let stats = lossy.media_stats();
+        assert_eq!(stats.video_fec_recovered, 1);
+        assert!(stats.video_fec_recovered_bytes > 0);
+
+        for eng in [&mut lossless, &mut lossy] {
+            eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
+        }
+        let (lossless_outs, _) = drain(&mut lossless);
+        let (lossy_outs, _) = drain(&mut lossy);
+        let lossless_plain = video_report(&lossless_outs);
+        let lossy_plain = video_report(&lossy_outs);
+        assert_eq!(
+            lossy_plain[32], 0,
+            "the recovered packet is not counted as lost"
+        );
+        assert_eq!(
+            &lossy_plain[52..56],
+            &lossless_plain[52..56],
+            "bytes received include the rebuilt packet"
+        );
+        assert_eq!(
+            &lossy_plain[72..76],
+            &lossless_plain[72..76],
+            "receive rate includes the rebuilt packet"
+        );
+        assert_ne!(&lossy_plain[72..76], &0u32.to_be_bytes());
     }
 
     /// Ungating an upgrade drops every frame until an IDR arrives, and the

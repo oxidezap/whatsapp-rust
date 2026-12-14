@@ -760,6 +760,16 @@ type VideoPacketSplit = (
     usize,
 );
 
+/// A video packet rebuilt from the peer's repair packets, as reception statistics need it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveredVideoPacket {
+    pub ssrc: u32,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    /// Decrypted payload bytes as the original packet carried them.
+    pub payload_bytes: usize,
+}
+
 /// What inbound reassembly did with authenticated video packets since the last
 /// [`VideoPipeline::take_reassembly_stats`]: the depacketizer's own counters plus the stream
 /// changes that happen before a packet reaches it. Counts only.
@@ -830,6 +840,8 @@ pub struct VideoPipeline {
     inbound_fec: InboundFec,
     /// Audio piggybacked on packets rebuilt from repair packets, not yet taken.
     recovered_audio: Vec<Vec<u8>>,
+    /// Rebuilt video packets handed to reassembly since the previous call, for reception stats.
+    recovered_video_packets: Vec<RecoveredVideoPacket>,
     pkt_scratch: PacketizedAu,
     srtcp: SrtcpSender,
     /// Forward error correction for our video, once the call turns it on.
@@ -971,6 +983,7 @@ impl VideoPipeline {
             retired_ssrc_ignored: 0,
             inbound_fec: InboundFec::default(),
             recovered_audio: Vec::new(),
+            recovered_video_packets: Vec::new(),
             pkt_scratch: PacketizedAu::default(),
             srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, true)?,
             fec: None,
@@ -1156,6 +1169,7 @@ impl VideoPipeline {
     /// would otherwise be completed by fewer stragglers than it takes to earn.
     pub(crate) fn reset_reassembly(&mut self) {
         self.inbound_fec.reset();
+        self.recovered_video_packets.clear();
         self.depacketizer.reset();
         self.frame_orientation = None;
         self.depacketizer_ssrc = None;
@@ -1179,6 +1193,7 @@ impl VideoPipeline {
 
     pub(crate) fn reset_depacketizer(&mut self) {
         self.inbound_fec.reset();
+        self.recovered_video_packets.clear();
         self.depacketizer.reset();
         self.frame_orientation = None;
         self.depacketizer_ssrc = None;
@@ -1435,6 +1450,11 @@ impl VideoPipeline {
         std::mem::take(&mut self.recovered_audio)
     }
 
+    /// Video packets rebuilt from repair packets that reassembly released since the previous call.
+    pub(crate) fn take_recovered_video_packets(&mut self) -> Vec<RecoveredVideoPacket> {
+        std::mem::take(&mut self.recovered_video_packets)
+    }
+
     fn unprotect_video_packet_inner(
         &mut self,
         packet: &[u8],
@@ -1557,10 +1577,19 @@ impl VideoPipeline {
             else {
                 continue;
             };
+            let payload_bytes = super::rtp::received_payload_len(&plain, &plain[header_len..]);
             let mut payload = plain[header_len..].to_vec();
             let audio = super::rtp::split_whatsapp_audio_piggyback(&plain, &mut payload);
-            if rebuilt && let Some(audio) = audio {
-                self.recovered_audio.push(audio);
+            if rebuilt {
+                self.recovered_video_packets.push(RecoveredVideoPacket {
+                    ssrc: header.ssrc,
+                    sequence_number: header.sequence_number,
+                    timestamp: header.timestamp,
+                    payload_bytes,
+                });
+                if let Some(audio) = audio {
+                    self.recovered_audio.push(audio);
+                }
             }
             self.depacketize(&plain, &header, &payload, &mut completed);
         }
