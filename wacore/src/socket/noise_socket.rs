@@ -532,13 +532,16 @@ impl NoiseSocket {
             let (key, mut counter) = encoder.encryption_inputs();
             // Seal straight into the batch buffer on the blocking thread, as
             // in `encrypt_frame_into`, instead of staging a ciphertext Vec.
-            let mut buf = std::mem::take(out);
+            // Boxed so this future holds a pointer instead of the 24-byte
+            // buffer header. The sender task future is retained for the life
+            // of the connection, and the connected retention gate counts it.
+            let mut buf = Box::new(std::mem::take(out));
             let (sealed, result) = crate::runtime::blocking(&**runtime, move || {
                 let result = frame_encoder::encode_inline(&key, &mut counter, &plaintext, &mut buf);
                 (buf, result)
             })
             .await;
-            *out = sealed;
+            *out = *sealed;
             let wire_len = result?;
             encoder.commit_offloaded_frame();
             Ok(wire_len)
@@ -802,9 +805,9 @@ mod tests {
         }
         let bytes = bytes(NoiseSocket::sender_task);
         // Measured test-build baseline on x86_64 with nightly-2026-06-16.
-        // Sealing large frames in place in the batch buffer on the blocking
-        // thread cost 8 B here and removed a ciphertext-sized staging
-        // allocation per large frame.
-        assert!(bytes <= 744, "sender future grew to {bytes} bytes");
+        // The in-place seal keeps the batch buffer behind a box in the
+        // offloaded future, so this retained future stays at its baseline
+        // size. The connected retention gate rejects any growth here.
+        assert!(bytes <= 736, "sender future grew to {bytes} bytes");
     }
 }
