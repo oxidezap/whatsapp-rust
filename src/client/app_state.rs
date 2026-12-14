@@ -304,18 +304,26 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         &self,
         mutations: &[crate::appstate_sync::Mutation],
         replace: bool,
-    ) -> wacore::store::error::Result<Option<Vec<u8>>> {
+        state: &wacore::appstate::hash::HashState,
+    ) -> wacore::store::error::Result<Option<wacore::appstate_sync::PreparedBusinessAssignments>>
+    {
         let client = self.client.upgrade().ok_or_else(|| {
             wacore::store::error::StoreError::Io(std::io::Error::other(
                 "client dropped before assignment preparation",
             ))
         })?;
-        client.chat_assignments().prepare(mutations, replace).await
+        Box::pin(client.chat_assignments().prepare(mutations, replace, state)).await
     }
 
-    async fn publish_business_replacement(&self) {
+    async fn reconcile_business_assignments(&self) {
         if let Some(client) = self.client.upgrade() {
-            client.chat_assignments().publish_replacement().await;
+            Box::pin(client.chat_assignments().reconcile_business_assignments()).await;
+        }
+    }
+
+    async fn publish_business_replacement(&self, attempt: u64) {
+        if let Some(client) = self.client.upgrade() {
+            Box::pin(client.chat_assignments().publish_replacement(attempt)).await;
         }
     }
 
@@ -4371,6 +4379,19 @@ impl Client {
             // The error still ends the run — after what was applied has been
             // dispatched.
             let mut apply_error = None;
+            // One operation lock for the whole batch, only when it holds
+            // a regular list: every list's preparation, publication,
+            // dispatch, and finalization runs without another sync task
+            // interleaving an assignments transition in between. Readers
+            // never take this lock, and unrelated collections never do.
+            let _operation = if patch_lists
+                .iter()
+                .any(|pl| pl.list().name == WAPatchName::Regular)
+            {
+                Some(self.chat_assignments().begin_operation().await)
+            } else {
+                None
+            };
             let mut patch_lists = patch_lists.into_iter();
             loop {
                 let (name, processing) = {
@@ -4408,6 +4429,15 @@ impl Client {
                 }
             }
             drop(patch_lists);
+            // Sampled inside the operation lock, right after this batch's
+            // own publications: the identity finalization must match. A
+            // batch without a regular list never held the operation, so it
+            // must not touch assignments state at all.
+            let snapshot_attempt = if _operation.is_some() {
+                self.chat_assignments().snapshot_attempt().await
+            } else {
+                None
+            };
 
             let mut needs_refetch = Vec::new();
             // A `<sync>` that simply omits a requested `<collection>` parses
@@ -4517,7 +4547,7 @@ impl Client {
                     needs_refetch.push(name);
                 } else {
                     if name == WAPatchName::Regular {
-                        Box::pin(self.chat_assignments().finish_snapshot()).await;
+                        Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
                     }
                     outcome.synced.push(name);
                 }
@@ -4563,10 +4593,20 @@ impl Client {
                 let error = self
                     .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                     .await;
+                // Disarm only after the owed dispatch completes. If that
+                // dispatch is cancelled, `incomplete` stays armed and the
+                // next operation or read reconciles from durable storage
+                // instead of trusting a live view that missed mutations.
+                if _operation.is_some() {
+                    self.chat_assignments().end_operation().await;
+                }
+                drop(_operation);
                 if guard.is_none() {
                     Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
                 }
                 return Err(error);
+            } else if _operation.is_some() {
+                self.chat_assignments().end_operation().await;
             }
             if let Some(error) = baseline_error {
                 return Err(error);
@@ -4640,6 +4680,7 @@ impl Client {
         let mut state = stored.unwrap_or_default();
 
         let mut has_more = true;
+        let mut snapshot_attempt: Option<u64> = None;
         let mut unserved_snapshot_version = None;
         let mut baseline_established = false;
         // Safety cap to prevent infinite loops if the server keeps returning
@@ -4760,6 +4801,25 @@ impl Client {
                     .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
             }
 
+            // Serialize this page's process and dispatch against other
+            // assignments operations. Only the regular collection carries
+            // assignments; other collections never take the lock.
+            let _operation = if name == WAPatchName::Regular {
+                Some(self.chat_assignments().begin_operation().await)
+            } else {
+                None
+            };
+            // Waiting for the operation lock can outlive the connection
+            // scope checked above, so revalidate before any uncommitted
+            // work. Once the process below commits, dispatch is owed no
+            // matter what the scope does afterwards.
+            if _operation.is_some()
+                && let Some(guard) = guard
+            {
+                guard
+                    .ensure_current()
+                    .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
+            }
             let (mutations, new_state, list) = match proc
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
@@ -4777,6 +4837,10 @@ impl Client {
                     let error = self
                         .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                         .await;
+                    if name == WAPatchName::Regular {
+                        self.chat_assignments().end_operation().await;
+                    }
+                    drop(_operation);
                     if guard.is_none() {
                         self.escalate_to_snapshot_recovery(name, &error).await;
                     }
@@ -4803,14 +4867,22 @@ impl Client {
                     .await;
             }
 
-            self.dispatch_collection_mutations(
+            Box::pin(self.dispatch_collection_mutations(
                 mutations,
                 name,
                 new_state.version,
                 full_sync,
                 full_sync,
-            )
+            ))
             .await;
+            if name == WAPatchName::Regular {
+                self.chat_assignments().end_operation().await;
+            }
+            if name == WAPatchName::Regular
+                && let Some(attempt) = self.chat_assignments().snapshot_attempt().await
+            {
+                snapshot_attempt = Some(attempt);
+            }
 
             // A collection the server refused advances nothing: the processor
             // returns the state untouched for a list carrying an error
@@ -4878,7 +4950,9 @@ impl Client {
         }
 
         if name == WAPatchName::Regular && matches!(outcome, SyncOutcome::Completed) {
-            self.chat_assignments().finish_snapshot().await;
+            let _operation = self.chat_assignments().begin_operation().await;
+            Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
+            self.chat_assignments().end_operation().await;
         }
         // No version write here. `process_patch_list` persists each page as it
         // applies it, the snapshot branch persists its baseline, and a bootstrap
@@ -5493,6 +5567,17 @@ impl Client {
             if guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
+            let _operation = if collection_name == WAPatchName::Regular.as_str() {
+                Some(self.chat_assignments().begin_operation().await)
+            } else {
+                None
+            };
+            // The guard check above ran before the operation wait, which
+            // can outlive the connection scope. Revalidate before the
+            // process commits anything.
+            if _operation.is_some() && guard.is_some_and(|guard| guard.ensure_current().is_err()) {
+                return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
+            }
             match proc.process_prepared_patch_list(prepared, true).await {
                 // The third element is the processor's own verdict, and it is
                 // not always agreement: a collection with an empty ltHash and a
@@ -5514,6 +5599,11 @@ impl Client {
                     // `event_full_sync=false` (the base passed `false`
                     // here unconditionally), so the split args below must
                     // not be reunited into one `full_sync`.
+                    let snapshot_attempt = if list.name == WAPatchName::Regular {
+                        self.chat_assignments().snapshot_attempt().await
+                    } else {
+                        None
+                    };
                     let total = mutations.len();
                     for (position, mut m) in mutations.into_iter().enumerate() {
                         self.dispatch_app_state_mutation_inner(
@@ -5528,7 +5618,10 @@ impl Client {
                         && !list.has_more_patches
                         && list.error.is_none()
                     {
-                        self.chat_assignments().finish_snapshot().await;
+                        Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
+                    }
+                    if list.name == WAPatchName::Regular {
+                        self.chat_assignments().end_operation().await;
                     }
                     if let Some(refused) = &list.error {
                         debug!(
@@ -5545,6 +5638,9 @@ impl Client {
                     let error = self
                         .dispatch_committed_mutations_from_error(error, false, replaying_snapshot)
                         .await;
+                    if collection_name == WAPatchName::Regular.as_str() {
+                        self.chat_assignments().end_operation().await;
+                    }
                     warn!(
                         target: "Client/AppState",
                         "Failed to apply the patches {collection_name} conflicted with: {error:#}"
@@ -5813,6 +5909,11 @@ impl Client {
         // apply below fails — defaulting to 0 keeps the log honest about what
         // was observed.
         let recovery_version = offered;
+        let _operation = if name == WAPatchName::Regular.as_str() {
+            Some(self.chat_assignments().begin_operation().await)
+        } else {
+            None
+        };
         match proc
             .apply_snapshot_recovery(recovery, name, &still_current)
             .await
@@ -5836,16 +5937,17 @@ impl Client {
                 // for exactly the recovery path that exists to unstick a
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
-                self.dispatch_collection_mutations(
+                Box::pin(self.dispatch_collection_mutations(
                     mutations,
                     patch_name,
                     recovery_version,
                     true,
                     true,
-                )
+                ))
                 .await;
                 if patch_name == WAPatchName::Regular {
-                    self.chat_assignments().finish_snapshot().await;
+                    let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                    Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
                 }
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
@@ -5878,6 +5980,9 @@ impl Client {
                     "Failed to apply the snapshot recovery for {name}: {e}"
                 );
             }
+        }
+        if name == WAPatchName::Regular.as_str() {
+            self.chat_assignments().end_operation().await;
         }
     }
 
@@ -6559,6 +6664,7 @@ fn log_mutation_dispatched(
 }
 
 impl Client {
+    #[inline(never)]
     async fn dispatch_collection_mutations(
         &self,
         mutations: Vec<crate::appstate_sync::Mutation>,
@@ -6579,6 +6685,9 @@ impl Client {
                 Some((collection, version, position + 1, total)),
             )
             .await;
+        }
+        if collection == WAPatchName::Regular {
+            self.chat_assignments().flush_pending_prune().await;
         }
     }
 
@@ -6788,7 +6897,18 @@ impl Client {
             && (m.index[0] == wacore::appstate::schemas::AGENT.name
                 || m.index[0] == wacore::appstate::schemas::CHAT_ASSIGNMENT.name)
         {
-            let outcome = Box::pin(self.chat_assignments().dispatch(m, event_full_sync)).await;
+            let outcome = Box::pin(self.chat_assignments().dispatch(
+                m,
+                event_full_sync,
+                ctx.map(|(_, version, position, total)| {
+                    (
+                        version,
+                        u32::try_from(position).unwrap_or(u32::MAX),
+                        u32::try_from(total).unwrap_or(u32::MAX),
+                    )
+                }),
+            ))
+            .await;
             return report("chat_assignments", m, outcome, effect_detail);
         }
 
@@ -17146,6 +17266,24 @@ mod sync_outcome_tests {
                 assert!(view.is_complete_empty());
             }
         }
+    }
+
+    #[tokio::test]
+    async fn clean_regular_sync_disarms_assignments_operation() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let (outcome, ()) = tokio::join!(
+            client.process_app_state_sync_task(WAPatchName::Regular, true),
+            answer_empty_snapshot_pages(&client, &transport, None),
+        );
+        assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+        // Checked before any public assignments read: a clean sync
+        // with no pending snapshot must leave the operation marker
+        // disarmed, so the first read needs no reconcile reload.
+        assert!(
+            !client.chat_assignments().operation_armed_for_test().await,
+            "clean completion disarms the final-block operation"
+        );
     }
 
     #[tokio::test]

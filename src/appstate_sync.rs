@@ -16,8 +16,8 @@ pub(crate) mod tests {
     use wacore::appstate::keys::{ExpandedAppStateKeys, expand_app_state_keys};
     use wacore::appstate::patch_decode::{CollectionSyncError, PatchList, WAPatchName};
     use wacore::appstate::processor::AppStateMutationMAC;
-    use wacore::appstate_sync::AppStateMutationPersistence;
     use wacore::appstate_sync::RecoveryOutcome;
+    use wacore::appstate_sync::{AppStateMutationPersistence, PreparedBusinessAssignments};
     use wacore::libsignal::crypto::aes_256_cbc_encrypt_into;
     use wacore::store::error::Result as StoreResult;
     use wacore::store::traits::{
@@ -2735,12 +2735,17 @@ pub(crate) mod tests {
             &self,
             _: &[Mutation],
             replace: bool,
-        ) -> wacore::store::error::Result<Option<Vec<u8>>> {
+            _: &HashState,
+        ) -> wacore::store::error::Result<Option<PreparedBusinessAssignments>> {
             self.0
                 .lock()
                 .unwrap()
                 .push(if replace { "replace" } else { "extend" });
-            Ok(None)
+            Ok(Some(PreparedBusinessAssignments {
+                bytes: Vec::new(),
+                attempt: 0,
+                replace,
+            }))
         }
         async fn persist_status_privacy(
             &self,
@@ -2748,7 +2753,7 @@ pub(crate) mod tests {
         ) -> wacore::store::error::Result<()> {
             Ok(())
         }
-        async fn publish_business_replacement(&self) {
+        async fn publish_business_replacement(&self, _attempt: u64) {
             self.0.lock().unwrap().push("publish");
         }
     }

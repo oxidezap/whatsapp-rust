@@ -412,7 +412,6 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "app_state_mutation_macs",
     "app_state_versions",
     "base_keys",
-    "business_directory",
     "device_registry",
     "group_metadata",
     "identities",
@@ -599,12 +598,24 @@ fn upsert_app_state_version(
     Ok(())
 }
 
+/// Store the prepared business directory on the device row itself, the
+/// same singleton-blob shape as `status_privacy`, so a client that never
+/// syncs assignments pays no extra table page. A missing device row is
+/// an error, never a silent drop: directory writes run inside the
+/// cursor commit, and `NotFound` keeps that failure typed.
+#[inline(never)]
 fn upsert_business_directory(
     conn: &mut SqliteConnection,
     data: &[u8],
     device_id: i32,
 ) -> std::result::Result<(), DieselError> {
-    crate::upsert_queries::UpsertBusinessDirectory { data, device_id }.execute(conn)?;
+    let rows = diesel::sql_query("UPDATE device SET business_directory = ? WHERE id = ?")
+        .bind::<diesel::sql_types::Binary, _>(data)
+        .bind::<diesel::sql_types::Integer, _>(device_id)
+        .execute(conn)?;
+    if rows == 0 {
+        return Err(DieselError::NotFound);
+    }
     Ok(())
 }
 
@@ -4482,20 +4493,45 @@ impl AppSyncStore for SqliteStore {
     async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
         #[derive(diesel::QueryableByName)]
         struct Row {
-            #[diesel(sql_type = diesel::sql_types::Binary)]
-            data: Vec<u8>,
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
+            data: Option<Vec<u8>>,
         }
         let id = self.device_id;
         self.read_query(move |conn| {
-            diesel::sql_query("SELECT data FROM business_directory WHERE device_id = ?")
+            diesel::sql_query("SELECT business_directory AS data FROM device WHERE id = ?")
                 .bind::<diesel::sql_types::Integer, _>(id)
                 .get_result::<Row>(conn)
                 .optional()
-                .map(|row| row.map(|r| r.data))
+                .map(|row| row.and_then(|r| r.data))
                 .map_err(database_error)
         })
         .await
     }
+
+    async fn replace_business_directory_if_match(
+        &self,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<bool> {
+        let id = self.device_id;
+        let expected = expected.to_vec();
+        let replacement = replacement.to_vec();
+        self.write_blocking(move |conn| {
+            // One conditional update compares and replaces atomically, so
+            // a newer obligation that landed meanwhile never matches.
+            diesel::sql_query(
+                "UPDATE device SET business_directory = ? WHERE id = ? AND business_directory = ?",
+            )
+            .bind::<diesel::sql_types::Binary, _>(&replacement)
+            .bind::<diesel::sql_types::Integer, _>(id)
+            .bind::<diesel::sql_types::Binary, _>(&expected)
+            .execute(conn)
+            .map(|rows| rows == 1)
+            .map_err(database_error)
+        })
+        .await
+    }
+
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         self.get_app_state_sync_key_for_device(key_id, self.device_id)
             .await
@@ -6978,6 +7014,14 @@ mod tests {
         let store = SqliteStore::open(&url).await.unwrap();
         store.create_new_device().await.unwrap();
         assert_eq!(store.read_business_directory().await.unwrap(), None);
+        assert!(
+            !store
+                .replace_business_directory_if_match(b"missing", b"replacement")
+                .await
+                .unwrap(),
+            "CAS with no stored directory replaces nothing"
+        );
+        assert_eq!(store.read_business_directory().await.unwrap(), None);
         for (version, blob) in [(1u64, b"first".as_slice()), (2, b"second")] {
             store
                 .commit_app_state_with_directory(
@@ -7017,6 +7061,54 @@ mod tests {
                 .version,
             2
         );
+        // A device save rewrites the device row through its explicit
+        // column list and must leave the directory column untouched.
+        let device = DeviceStore::load(&reopened)
+            .await
+            .unwrap()
+            .expect("device row exists");
+        DeviceStore::save(&reopened, &device).await.unwrap();
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec()),
+            "device save must not clobber the directory column"
+        );
+        // CAS controls: a stale expected blob replaces nothing, the
+        // exact current blob replaces once, and the same expected blob
+        // is stale immediately afterwards.
+        assert!(
+            !reopened
+                .replace_business_directory_if_match(b"first", b"third")
+                .await
+                .unwrap(),
+            "stale CAS must not replace"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec())
+        );
+        assert!(
+            reopened
+                .replace_business_directory_if_match(b"second", b"third")
+                .await
+                .unwrap(),
+            "matching CAS replaces"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"third".to_vec())
+        );
+        assert!(
+            !reopened
+                .replace_business_directory_if_match(b"second", b"fourth")
+                .await
+                .unwrap(),
+            "already-replaced CAS is stale"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"third".to_vec())
+        );
     }
 
     #[tokio::test]
@@ -7045,8 +7137,8 @@ mod tests {
         {
             let mut conn = store.pool.get().unwrap();
             diesel::sql_query(
-                "CREATE TRIGGER reject_business_directory BEFORE UPDATE ON business_directory \
-                 BEGIN SELECT RAISE(ABORT, 'synthetic directory failure'); END",
+                "CREATE TRIGGER reject_business_directory BEFORE UPDATE OF business_directory \
+                 ON device BEGIN SELECT RAISE(ABORT, 'synthetic directory failure'); END",
             )
             .execute(&mut *conn)
             .unwrap();

@@ -6,7 +6,8 @@ use crate::appstate_sync::Mutation;
 use crate::client::{AppStateDispatchOutcome, Client};
 use crate::features::chat_actions::AppStateError;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::sync::Arc;
 use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
 use wacore::store::error::{Result as StoreResult, StoreError};
@@ -22,37 +23,277 @@ struct Agent {
     deleted: bool,
 }
 
-#[derive(Default, Clone, Serialize, Deserialize)]
-pub(crate) struct Directory {
-    agents: BTreeMap<String, Agent>,
-    // Keep entries even when the referenced agent has not synced yet.
-    chats: BTreeMap<String, String>,
-    #[serde(default)]
-    order: BTreeMap<String, u64>,
-    #[serde(default)]
+/// One chat's assignment: the owning agent (empty for an explicit
+/// clear) and the sequence that orders competing aliases of the same
+/// chat. Entries are kept even when the referenced agent has not
+/// synced yet.
+#[derive(Clone)]
+struct ChatEntry {
+    agent: String,
     sequence: u64,
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct Directory {
+    agents: HashMap<String, Agent>,
+    chats: HashMap<String, ChatEntry>,
+    sequence: u64,
+    // Comparison snapshot for an unfinished replacement, persisted with
+    // this directory so a restart mid-snapshot can still announce the
+    // removals. Flat by invariant: its own previous and pending are
+    // always empty. Absent on rows written before this field existed.
+    pending: Option<Box<Directory>>,
     // An unfinished snapshot spans pages. Never serialize the previous view.
-    #[serde(skip)]
     previous: Option<Box<Directory>>,
 }
 
 impl Directory {
+    fn agent(&self, id: &str) -> Option<&Agent> {
+        self.agents.get(id)
+    }
+
+    fn insert_agent(&mut self, id: String, agent: Agent) {
+        self.agents.insert(id, agent);
+    }
+
+    fn remove_agent(&mut self, id: &str) {
+        self.agents.remove(id);
+    }
+
+    fn entry(&self, key: &str) -> Option<&ChatEntry> {
+        self.chats.get(key)
+    }
+
+    fn insert_entry(&mut self, key: String, entry: ChatEntry) {
+        self.chats.insert(key, entry);
+    }
+
+    /// Borrowed entries in key order, for the few outputs whose order
+    /// is observable: serialization, API results, and announcements.
+    fn sorted_agents(&self) -> Vec<(&String, &Agent)> {
+        let mut entries: Vec<(&String, &Agent)> = self.agents.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
+
+    fn sorted_chats(&self) -> Vec<(&String, &ChatEntry)> {
+        let mut entries: Vec<(&String, &ChatEntry)> = self.chats.iter().collect();
+        entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        entries
+    }
+
+    /// Keys of chats assigned to `agent_id`, in lexical order.
+    /// Filtering before sorting keeps this proportional to matches,
+    /// not to the whole directory.
+    fn keys_for_agent(&self, agent_id: &str) -> Vec<&String> {
+        let mut keys: Vec<&String> = self
+            .chats
+            .iter()
+            .filter(|(_, entry)| entry.agent == agent_id)
+            .map(|(key, _)| key)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     fn current<'a>(&'a self, jid: &str, alternate: Option<&str>) -> Option<&'a str> {
         let latest = [Some(jid), alternate]
             .into_iter()
             .flatten()
-            .filter(|key| self.chats.contains_key(*key))
-            .max_by_key(|key| self.order.get(*key).copied().unwrap_or_default())?;
-        self.chats
-            .get(latest)
-            .map(String::as_str)
+            .filter_map(|key| self.entry(key).map(|entry| (key, entry.sequence)))
+            .max_by_key(|(_, sequence)| *sequence)?;
+        self.entry(latest.0)
+            .map(|entry| entry.agent.as_str())
             .filter(|id| !id.is_empty())
     }
 
     fn forget(&mut self, key: &str) {
         self.chats.remove(key);
-        self.order.remove(key);
     }
+}
+
+// The persisted shape splits each entry across the `chats` and `order`
+// maps, as rows written before the two were merged in memory. Manual
+// serialization over sorted borrowed entries keeps that format
+// byte-compatible and deterministic; deserialization goes through a
+// derived shadow with the same required/duplicate-field strictness
+// as the derived form it replaces, merging both maps into the
+// in-memory entries with last-wins map semantics.
+struct ChatOwners<'a>(&'a [(&'a String, &'a ChatEntry)]);
+
+impl Serialize for ChatOwners<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, entry) in self.0 {
+            map.serialize_entry(key, &entry.agent)?;
+        }
+        map.end()
+    }
+}
+
+struct ChatSequences<'a>(&'a [(&'a String, &'a ChatEntry)]);
+
+impl Serialize for ChatSequences<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, entry) in self.0 {
+            map.serialize_entry(key, &entry.sequence)?;
+        }
+        map.end()
+    }
+}
+
+struct AgentEntries<'a>(&'a [(&'a String, &'a Agent)]);
+
+impl Serialize for AgentEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (key, agent) in self.0 {
+            map.serialize_entry(key, agent)?;
+        }
+        map.end()
+    }
+}
+
+impl Serialize for Directory {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let agents = self.sorted_agents();
+        let chats = self.sorted_chats();
+        let mut state = serializer.serialize_struct("Directory", 5)?;
+        state.serialize_field("agents", &AgentEntries(&agents))?;
+        state.serialize_field("chats", &ChatOwners(&chats))?;
+        state.serialize_field("order", &ChatSequences(&chats))?;
+        state.serialize_field("sequence", &self.sequence)?;
+        state.serialize_field("pending", &self.pending)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for Directory {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct DirectoryIn {
+            agents: HashMap<String, Agent>,
+            chats: HashMap<String, String>,
+            #[serde(default)]
+            order: HashMap<String, u64>,
+            #[serde(default)]
+            sequence: u64,
+            #[serde(default)]
+            pending: Option<Box<Directory>>,
+        }
+        let DirectoryIn {
+            agents,
+            chats: chats_in,
+            order,
+            sequence,
+            pending,
+        } = DirectoryIn::deserialize(deserializer)?;
+        let mut chats = HashMap::with_capacity(chats_in.len());
+        for (key, agent) in chats_in {
+            let sequence = order.get(&key).copied().unwrap_or_default();
+            chats.insert(key, ChatEntry { agent, sequence });
+        }
+        Ok(Directory {
+            agents,
+            chats,
+            sequence,
+            pending,
+            previous: None,
+        })
+    }
+}
+
+/// One replacement attempt opened by a preparation. Publication is bound
+/// to its token, so a delayed completion from a retired sync task cannot
+/// publish over a newer view. Finalization is serialized by the
+/// operation lock instead; see `begin_operation`.
+struct PendingAttempt {
+    token: u64,
+    version: u64,
+    total: u32,
+}
+
+/// Live view plus publication state for its dispatch stream. The
+/// watermark `(version, position, total)` is the last assignment dispatch
+/// context actually applied, so a delayed older dispatch cannot overwrite
+/// a newer one under the same lock. `pending` is the replacement attempt
+/// its preparation opened, still awaiting its publication. `durable_seen`
+/// records that a directory row was actually observed; without it the
+/// backend may be a legacy one that drops directory bytes, and reloads
+/// must never clear the in-memory view. `retry_reconcile` marks a failed
+/// reconciliation for retry on the next public read. None of this is
+/// stored in the durable directory blob.
+#[derive(Default)]
+pub(crate) struct LiveDirectory {
+    directory: Directory,
+    version: u64,
+    position: u32,
+    total: u32,
+    generation: u64,
+    pending: Option<PendingAttempt>,
+    finalize_generation: Option<u64>,
+    durable_seen: bool,
+    retry_reconcile: bool,
+    pending_dirty: bool,
+    durable_bytes: Option<Vec<u8>>,
+}
+
+impl LiveDirectory {
+    fn new(directory: Directory, durable_version: u64, durable_seen: bool) -> Self {
+        Self {
+            directory,
+            version: durable_version,
+            position: if durable_seen { u32::MAX } else { 0 },
+            total: 0,
+            generation: 0,
+            pending: None,
+            finalize_generation: None,
+            durable_seen,
+            retry_reconcile: false,
+            pending_dirty: false,
+            durable_bytes: None,
+        }
+    }
+}
+
+/// Held across one sync operation's process, dispatch, and finalization
+/// for the regular collection. Dropping it releases the operation.
+pub(crate) struct AssignmentsOperation {
+    _guard: async_lock::MutexGuardArc<()>,
+}
+
+/// The persistent lazy slot: created without any IO, it owns the
+/// operation lock every caller shares plus the live view once storage
+/// has been read. The lock therefore exists even when initializing the
+/// live view from storage fails, and cold slots cost nothing until a
+/// read, preparation, or dispatch initializes them.
+#[derive(Default)]
+pub(crate) struct LiveSlot {
+    operation: Arc<async_lock::Mutex<()>>,
+    live: Option<LiveDirectory>,
+    /// An operation is in flight (armed by `begin_operation` after it
+    /// acquires the operation lock, disarmed by `end_operation` or a
+    /// successful reconcile). Kept on the slot, not the live view, so
+    /// arming works before the first preparation initializes the view:
+    /// a cold operation cancelled after its first commit must still
+    /// reconcile on the next read. Cancellation while waiting for the
+    /// operation lock never touches it, so it cannot disarm the active
+    /// writer.
+    incomplete: bool,
+}
+
+/// Outcome of a compare-and-swap rewrite of the durable directory
+/// starting from bytes this manager captured. `Stale` installs and
+/// adopts nothing.
+enum DirectoryRewrite {
+    Replaced(Vec<u8>),
+    AlreadyCurrent,
+    Stale,
 }
 
 enum Change {
@@ -113,11 +354,8 @@ impl Client {
 }
 
 impl ChatAssignments<'_> {
-    fn directory(&self) -> &async_lock::Mutex<Option<Directory>> {
-        self.0
-            .persistence_manager
-            .business_directory
-            .get_or_init(|| Box::new(async_lock::Mutex::new(None)))
+    fn directory(&self) -> &async_lock::Mutex<LiveSlot> {
+        self.0.persistence_manager.business_directory_slot()
     }
 
     fn describe(&self, id: &str, a: &Agent) -> BusinessAgent {
@@ -141,29 +379,270 @@ impl ChatAssignments<'_> {
             .build()
     }
 
-    async fn load(&self) -> StoreResult<Directory> {
-        self.0
+    #[inline(never)]
+    async fn load_state(&self) -> StoreResult<Option<(Vec<u8>, Directory)>> {
+        let Some(bytes) = self
+            .0
             .persistence_manager
             .backend()
             .read_business_directory()
             .await?
-            .map(|b| serde_json::from_slice(&b).map_err(|e| StoreError::Serialization(Box::new(e))))
-            .transpose()
-            .map(Option::unwrap_or_default)
+        else {
+            return Ok(None);
+        };
+        let directory: Directory =
+            serde_json::from_slice(&bytes).map_err(|e| StoreError::Serialization(Box::new(e)))?;
+        let directory = Some(directory);
+        // Pending comparisons are flat by invariant; a nested one is
+        // corruption, reported typed like any other unreadable row.
+        if let Some(pending) = directory.as_ref().and_then(|d| d.pending.as_ref())
+            && (pending.previous.is_some() || pending.pending.is_some())
+        {
+            return Err(StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "nested pending directory comparison",
+            ))));
+        }
+        Ok(directory.map(|directory| (bytes, directory)))
+    }
+
+    #[cfg(test)]
+    async fn load_row(&self) -> StoreResult<Option<Directory>> {
+        Ok(self.load_state().await?.map(|(_, directory)| directory))
+    }
+
+    #[cfg(test)]
+    async fn load(&self) -> StoreResult<Directory> {
+        Ok(self.load_row().await?.unwrap_or_default())
+    }
+
+    async fn durable_version(&self) -> StoreResult<u64> {
+        Ok(self
+            .0
+            .persistence_manager
+            .backend()
+            .get_version(schemas::WAPatchName::Regular.as_str())
+            .await?
+            .map(|state| state.version)
+            .unwrap_or(0))
+    }
+
+    async fn init_live(&self) -> StoreResult<LiveDirectory> {
+        let row = self.load_state().await?;
+        let version = self.durable_version().await?;
+        Ok(match row {
+            Some((bytes, directory)) => {
+                let mut live = LiveDirectory::new(directory, version, true);
+                live.durable_bytes = Some(bytes);
+                live
+            }
+            None => LiveDirectory::new(Directory::default(), version, false),
+        })
+    }
+
+    /// Replace the live directory with the verified durable row and
+    /// cursor, clearing any pending attempt and previous view. Returns
+    /// whether a row was present. Absence is not evidence of an empty
+    /// replacement: backends without directory support answer `None`
+    /// forever, and their in-memory view must survive. The retry flag is
+    /// the single record of that decision: set when a row that was seen
+    /// before is now missing, cleared when a row is found or when the
+    /// backend never showed one.
+    #[inline(never)]
+    async fn reload_locked(
+        &self,
+        live: &mut LiveDirectory,
+        durable_version: u64,
+    ) -> StoreResult<bool> {
+        match self.load_state().await? {
+            Some((bytes, directory)) => {
+                live.directory = directory;
+                live.version = durable_version;
+                live.total = 0;
+                live.position = u32::MAX;
+                live.pending = None;
+                live.finalize_generation = None;
+                live.durable_seen = true;
+                live.retry_reconcile = false;
+                live.durable_bytes = Some(bytes);
+                Ok(true)
+            }
+            None => {
+                live.retry_reconcile = live.durable_seen;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Reload the live view from durable storage at its current
+    /// cursor. Shared by the read-side retry, the abandoned-operation
+    /// reconcile, and `begin_operation`.
+    #[inline(never)]
+    async fn reload_from_durable_locked(&self, live: &mut LiveDirectory) -> StoreResult<bool> {
+        let version = self.durable_version().await?;
+        self.reload_locked(live, version).await
+    }
+
+    #[inline(never)]
+    async fn retry_reconcile_locked(&self, live: &mut LiveDirectory) -> StoreResult<()> {
+        if !live.retry_reconcile {
+            return Ok(());
+        }
+        match self.reload_from_durable_locked(live).await? {
+            true => Ok(()),
+            false if !live.durable_seen => Ok(()),
+            false => Err(StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "durable business directory vanished",
+            )))),
+        }
+    }
+
+    /// Serialize one whole assignments operation: preparation, commit,
+    /// publication, dispatch, and finalization for one sync task.
+    /// Acquiring the operation reconciles work a previous operation left
+    /// committed but undispatched (its task died or was cancelled after
+    /// the commit landed) before this operation's preparations begin.
+    /// Readers never take this lock. The slot lock is only ever taken
+    /// after it, never the other way around.
+    #[inline(never)]
+    pub(crate) async fn begin_operation(&self) -> AssignmentsOperation {
+        let operation = {
+            let slot = self.directory().lock().await;
+            slot.operation.clone()
+        };
+        let guard = operation.lock_arc().await;
+        {
+            let mut slot = self.directory().lock().await;
+            let incomplete = slot.incomplete;
+            if let Some(live) = slot.live.as_mut()
+                && (incomplete || live.pending.is_some() || live.durable_seen)
+            {
+                // Reconcile before preparing when the previous
+                // operation never disarmed, left an attempt pending,
+                // or the durable cursor moved past the live version.
+                // One version read serves the drift check and the
+                // reload it may trigger.
+                match self.durable_version().await {
+                    Ok(durable)
+                        if incomplete || live.pending.is_some() || durable != live.version =>
+                    {
+                        if self.reload_locked(live, durable).await.is_err() {
+                            live.retry_reconcile = true;
+                        }
+                        live.pending = None;
+                    }
+                    Ok(_) => {}
+                    Err(_) => {
+                        live.retry_reconcile = true;
+                        live.pending = None;
+                    }
+                }
+            }
+            // This operation is in flight until its explicit disarm
+            // points (dispatch completion and finalization). Arming the
+            // slot marker here, after the operation lock is held and
+            // regardless of whether the live view exists yet, means
+            // cancellation drops the guard without disarming, which is
+            // exactly how abandonment is detected later.
+            slot.incomplete = true;
+        }
+        AssignmentsOperation { _guard: guard }
+    }
+
+    /// Disarm the in-flight marker after this operation's dispatch (and
+    /// finalization where applicable) completed through the durable
+    /// commit. Callers hold the operation lock when they call this.
+    #[inline(never)]
+    pub(crate) async fn end_operation(&self) {
+        // Disarming a slot that was never initialized must not initialize
+        // it: an unrelated sync owes no assignments state at all. A live
+        // view still awaiting a retry reconciliation keeps the marker
+        // armed, so disarming here cannot erase that recovery.
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return;
+        };
+        let mut slot = slot_mutex.lock().await;
+        if !slot.live.as_ref().is_some_and(|live| live.retry_reconcile) {
+            slot.incomplete = false;
+        }
+    }
+
+    /// If a previous operation was abandoned after committing (its lock
+    /// is free again but its completion marker is still set), reconcile
+    /// the live view from durable storage before serving reads. While an
+    /// operation is legitimately in progress the lock is held and reads
+    /// keep serving the ordered live state. Legacy backends with no
+    /// durable row have nothing to reconcile against.
+    #[inline(never)]
+    async fn reconcile_abandoned(&self) -> StoreResult<()> {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return Ok(());
+        };
+        let operation = {
+            let slot = slot_mutex.lock().await;
+            if slot.incomplete {
+                slot.operation.clone()
+            } else {
+                return Ok(());
+            }
+        };
+        let Some(_guard) = operation.try_lock_arc() else {
+            return Ok(());
+        };
+        let mut slot = slot_mutex.lock().await;
+        if !slot.incomplete {
+            return Ok(());
+        }
+        let Some(live) = slot.live.as_mut() else {
+            // Armed before the live view was ever initialized and
+            // cancelled before any preparation: nothing committed, and
+            // the next read initializes from storage anyway.
+            slot.incomplete = false;
+            return Ok(());
+        };
+        let outcome = match self.reload_from_durable_locked(live).await {
+            Ok(true) => Ok(()),
+            Ok(false) if !live.durable_seen => Ok(()),
+            Ok(false) => Err(StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "durable business directory vanished",
+            )))),
+            Err(error) => Err(error),
+        };
+        if outcome.is_ok() {
+            slot.incomplete = false;
+        }
+        outcome
+    }
+
+    /// Initialize the live view from storage on first use, or retry a
+    /// reconciliation a previous read left pending.
+    async fn ensure_live<'a>(
+        &self,
+        live: &'a mut Option<LiveDirectory>,
+    ) -> StoreResult<&'a mut LiveDirectory> {
+        if live.is_none() {
+            *live = Some(self.init_live().await?);
+        }
+        if live.as_ref().is_some_and(|live| live.retry_reconcile) {
+            let current = live.as_mut().expect("initialized above");
+            self.retry_reconcile_locked(current).await?;
+        }
+        Ok(live.get_or_insert_with(LiveDirectory::default))
     }
 
     async fn read<T>(&self, f: impl FnOnce(&Directory) -> T) -> StoreResult<T> {
+        self.reconcile_abandoned().await?;
         let mut slot = self.directory().lock().await;
-        if slot.is_none() {
-            *slot = Some(self.load().await?);
-        }
-        Ok(f(slot.get_or_insert_with(Directory::default)))
+        let live = self.ensure_live(&mut slot.live).await?;
+        Ok(f(&live.directory))
     }
 
     /// Includes soft-deleted agents until a hard removal arrives.
     pub async fn agents(&self) -> StoreResult<Vec<BusinessAgent>> {
         self.read(|d| {
-            d.agents
+            d.sorted_agents()
                 .iter()
                 .map(|(id, a)| self.describe(id, a))
                 .collect()
@@ -177,7 +656,7 @@ impl ChatAssignments<'_> {
         let alt = self.alternate(&chat).await;
         self.read(|d| {
             let id = d.current(&chat.to_string(), alt.as_deref())?;
-            Some(self.describe(id, d.agents.get(id)?))
+            Some(self.describe(id, d.agent(id)?))
         })
         .await
     }
@@ -193,21 +672,20 @@ impl ChatAssignments<'_> {
         let Some(alt) = self.alternate(chat).await else {
             return true;
         };
-        !d.chats.contains_key(&alt) || d.order.get(key) > d.order.get(&alt)
+        d.entry(&alt).is_none()
+            || d.entry(key).map(|entry| entry.sequence) > d.entry(&alt).map(|entry| entry.sequence)
     }
 
     /// Returns the known agent's chat JIDs in lexical order.
     pub async fn assigned_chats(&self, id: &str) -> StoreResult<Vec<Jid>> {
+        self.reconcile_abandoned().await?;
         let mut slot = self.directory().lock().await;
-        if slot.is_none() {
-            *slot = Some(self.load().await?);
-        }
-        let d = slot.get_or_insert_with(Directory::default);
+        let live = self.ensure_live(&mut slot.live).await?;
+        let d = &live.directory;
         let mut out = Vec::new();
-        if d.agents.contains_key(id) {
-            for (key, owner) in &d.chats {
-                if owner == id
-                    && let Ok(chat) = key.parse()
+        if d.agent(id).is_some() {
+            for key in d.keys_for_agent(id) {
+                if let Ok(chat) = key.parse()
                     && self.is_current(d, key, &chat).await
                 {
                     out.push(chat);
@@ -252,89 +730,421 @@ impl ChatAssignments<'_> {
     // atomically with the cursor inside the backend commit, so nothing
     // durable is written here and a failed cursor commit leaves the stored
     // directory at the state the stored cursor still describes.
+    #[inline(never)]
     pub(crate) async fn prepare(
         &self,
         mutations: &[Mutation],
         replace: bool,
-    ) -> StoreResult<Option<Vec<u8>>> {
-        let mut live = self.directory().lock().await;
+        state: &wacore::appstate::hash::HashState,
+    ) -> StoreResult<Option<wacore::appstate_sync::PreparedBusinessAssignments>> {
+        let mut slot = self.directory().lock().await;
+        // One storage read serves both the cold live initialization and
+        // the durable base this preparation builds on.
+        let loaded = self.load_state().await?;
+        if slot.live.is_none() {
+            let version = self.durable_version().await?;
+            slot.live = Some(match &loaded {
+                Some((bytes, directory)) => {
+                    let mut live = LiveDirectory::new(directory.clone(), version, true);
+                    live.durable_bytes = Some(bytes.clone());
+                    live
+                }
+                None => LiveDirectory::new(Directory::default(), version, false),
+            });
+        }
+        let loaded_dir = loaded.as_ref().map(|(_, directory)| directory);
         let mut next = if replace {
             Directory::default()
         } else {
-            self.load().await?
+            loaded_dir.cloned().unwrap_or_default()
         };
-        if live.is_none() {
-            *live = Some(if replace {
-                self.load().await?
-            } else {
-                next.clone()
-            });
+        if loaded.is_some() {
+            slot.live.as_mut().expect("initialized above").durable_seen = true;
+        }
+        {
+            // The pending comparison lives in the directory itself, in
+            // exactly one place: captured here on the first replacement
+            // from the durable row it replaces, carried unchanged into
+            // every later preparation, taken into the previous view at
+            // publication, and discharged at finalization. No sticky
+            // cleared flag: after discharge both copies are gone, so the
+            // next replacement captures fresh.
+            let current = slot.live.as_mut().expect("initialized above");
+            if replace
+                && current.directory.pending.is_none()
+                && current.directory.previous.is_none()
+                && let Some(row) = loaded_dir
+                && row.pending.is_none()
+            {
+                let mut captured = row.clone();
+                captured.previous = None;
+                captured.pending = None;
+                current.directory.pending = Some(Box::new(captured));
+            }
+            next.pending = current
+                .directory
+                .pending
+                .clone()
+                .or_else(|| loaded_dir.and_then(|row| row.pending.clone()));
         }
         for change in mutations.iter().filter_map(parse) {
             self.apply(&mut next, change, None).await;
         }
         let bytes =
             serde_json::to_vec(&next).map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        Ok(Some(bytes))
+        let attempt = {
+            let current = slot.live.as_mut().expect("live view initialized above");
+            current.durable_bytes = Some(bytes.clone());
+            if replace {
+                current.generation += 1;
+                let token = current.generation;
+                current.pending = Some(PendingAttempt {
+                    token,
+                    version: state.version,
+                    total: u32::try_from(mutations.len()).unwrap_or(u32::MAX),
+                });
+                token
+            } else {
+                current.generation
+            }
+        };
+        Ok(Some(wacore::appstate_sync::PreparedBusinessAssignments {
+            bytes,
+            attempt,
+            replace,
+        }))
+    }
+
+    /// Rewrite the durable directory from the exact bytes this
+    /// manager captured: parse them, mutate the row, serialize the
+    /// proposal once, and replace storage only if it still holds the
+    /// captured bytes. A proposal that serializes back to the
+    /// captured bytes is already current; anything else (storage
+    /// moved, a newer obligation landed, a failed write) is stale and
+    /// installs and adopts nothing, so a delayed writer can never
+    /// clobber or resurrect a newer row. The cursor and MACs are
+    /// never touched.
+    #[inline(never)]
+    async fn rewrite_captured_directory(
+        &self,
+        expected: &[u8],
+        pending: Option<Box<Directory>>,
+    ) -> DirectoryRewrite {
+        let Ok(mut row) = serde_json::from_slice::<Directory>(expected) else {
+            return DirectoryRewrite::Stale;
+        };
+        row.pending = pending;
+        let Ok(replacement) = serde_json::to_vec(&row) else {
+            return DirectoryRewrite::Stale;
+        };
+        if replacement == expected {
+            return DirectoryRewrite::AlreadyCurrent;
+        }
+        let backend = self.0.persistence_manager.backend();
+        match backend
+            .replace_business_directory_if_match(expected, &replacement)
+            .await
+        {
+            Ok(true) => DirectoryRewrite::Replaced(replacement),
+            _ => DirectoryRewrite::Stale,
+        }
+    }
+
+    /// Persist explicit removals already pruned from the in-memory
+    /// comparison, so a restart mid-snapshot does not announce them
+    /// again. Runs at dispatch batch end, the only point where pruning
+    /// is both complete for the batch and still under the operation
+    /// lock. The write is a compare-and-swap on the captured blob:
+    /// a newer obligation that landed meanwhile is never clobbered, the
+    /// cursor and MACs are untouched, and failure just leaves the dirty
+    /// mark for the next flush. No-op when nothing was pruned.
+    #[inline(never)]
+    pub(crate) async fn flush_pending_prune(&self) {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return;
+        };
+        let mut slot = slot_mutex.lock().await;
+        let Some(current) = slot.live.as_mut() else {
+            return;
+        };
+        if !current.pending_dirty {
+            return;
+        }
+        let Some(mut snapshot) = current
+            .directory
+            .previous
+            .clone()
+            .or_else(|| current.directory.pending.clone())
+        else {
+            current.pending_dirty = false;
+            return;
+        };
+        snapshot.previous = None;
+        snapshot.pending = None;
+        let Some(expected) = current.durable_bytes.as_deref() else {
+            // No captured durable row: nothing to prune against. The
+            // in-memory comparison stays authoritative for this client.
+            current.pending_dirty = false;
+            return;
+        };
+        let outcome = self
+            .rewrite_captured_directory(expected, Some(snapshot))
+            .await;
+        match outcome {
+            DirectoryRewrite::Replaced(replacement) => {
+                current.pending_dirty = false;
+                current.durable_bytes = Some(replacement);
+            }
+            DirectoryRewrite::AlreadyCurrent => {
+                current.pending_dirty = false;
+            }
+            DirectoryRewrite::Stale => {
+                current.retry_reconcile = true;
+            }
+        }
+    }
+
+    /// Reload the live view from committed storage without emitting
+    /// events. Runs after a directory commit reported failure, which may
+    /// still have landed durably. The blob and cursor are only paired
+    /// when both were verified; any fetch failure keeps the retained view
+    /// and marks it for retry on the next public read. An absent row
+    /// keeps the live view too: it is the only copy on backends without
+    /// directory support, and never-written state otherwise.
+    #[inline(never)]
+    pub(crate) async fn reconcile_business_assignments(&self) {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return;
+        };
+        let mut slot = slot_mutex.lock().await;
+        let Some(current) = slot.live.as_mut() else {
+            return;
+        };
+        match self.reload_from_durable_locked(current).await {
+            Ok(_) => {
+                current.pending = None;
+            }
+            Err(_) => {
+                current.retry_reconcile = true;
+                current.pending = None;
+            }
+        }
     }
 
     // Until the cursor commits, reads keep the view it still describes.
-    pub(crate) async fn publish_replacement(&self) {
-        let mut live = self.directory().lock().await;
-        let mut old = live.take().unwrap_or_default();
-        let previous = old.previous.take().unwrap_or_else(|| Box::new(old));
-        *live = Some(Directory {
+    // A publication only lands for the attempt its preparation opened;
+    // a delayed completion from a retired sync task finds no matching
+    // pending attempt and cannot wipe the newer live view.
+    #[inline(never)]
+    pub(crate) async fn publish_replacement(&self, attempt: u64) {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return;
+        };
+        let mut slot = slot_mutex.lock().await;
+        let Some(current) = slot.live.as_mut() else {
+            return;
+        };
+        if current
+            .pending
+            .as_ref()
+            .is_none_or(|pending| pending.token != attempt)
+        {
+            return;
+        }
+        let pending = current.pending.take().expect("checked above");
+        // Explicit clears already announced carry forward renumbered, so
+        // finalization does not announce them again after this reset even
+        // when a later snapshot supersedes the one that cleared them.
+        let mut clears: Vec<String> = current
+            .directory
+            .chats
+            .iter()
+            .filter(|(_, entry)| entry.agent.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
+        clears.sort_unstable();
+        let previous = match current.directory.pending.take() {
+            Some(obligation) => obligation,
+            None => {
+                let mut old = std::mem::take(&mut current.directory);
+                old.previous.take().unwrap_or_else(|| Box::new(old))
+            }
+        };
+        current.directory = Directory {
             previous: Some(previous),
             ..Default::default()
-        });
+        };
+        for key in clears {
+            current.directory.sequence += 1;
+            let sequence = current.directory.sequence;
+            current.directory.insert_entry(
+                key,
+                ChatEntry {
+                    agent: String::new(),
+                    sequence,
+                },
+            );
+        }
+        current.version = pending.version;
+        current.total = pending.total;
+        current.position = 0;
+        current.finalize_generation = Some(attempt);
+    }
+
+    /// The attempt identity a following finalization must match: the
+    /// publication currently setting the previous view, if any. Callers
+    /// capture it inside their operation lock right after their process
+    /// returns, never by sampling after dispatch.
+    #[cfg(test)]
+    pub(crate) async fn operation_armed_for_test(&self) -> bool {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return false;
+        };
+        slot_mutex.lock().await.incomplete
+    }
+
+    pub(crate) async fn snapshot_attempt(&self) -> Option<u64> {
+        // Observation only: a client that never ran a regular operation
+        // must not allocate the slot (or touch storage) to answer this.
+        let slot_mutex = self.0.persistence_manager.business_directory_existing()?;
+        let slot = slot_mutex.lock().await;
+        slot.live.as_ref().and_then(|live| live.finalize_generation)
     }
 
     // Diff only after all committed pages have dispatched, including a recovery or 409.
-    pub(crate) async fn finish_snapshot(&self) {
-        let Some(slot) = self.0.persistence_manager.business_directory.get() else {
+    // Callers capture `attempt` from `snapshot_attempt` inside their
+    // operation lock right after their process returns, and run this
+    // under the operation lock (reacquired where a sync path dropped
+    // its per-page guard), so the previous view being taken belongs
+    // to the completing operation. Identity is checked against
+    // `finalize_generation` rather than lock continuity: a stale
+    // completion whose attempt was superseded, or a `None` captured
+    // before a successor published, leaves the obligation intact for
+    // its owner instead of finalizing against a newer live view. A
+    // cold restart captures and finds `None` on both sides and still
+    // discharges the durable pending comparison.
+    #[inline(never)]
+    pub(crate) async fn finish_snapshot(&self, attempt: Option<u64>) {
+        let mut slot = self.directory().lock().await;
+        // A cold slot after a mid-snapshot restart initializes from the
+        // durable row, whose pending comparison carries the view this
+        // finalization must diff against.
+        if slot.live.is_none()
+            && let Ok(live) = self.init_live().await
+        {
+            slot.live = Some(live);
+        }
+        let Some(current) = slot.live.as_mut() else {
             return;
         };
-        let mut slot = slot.lock().await;
-        let Some(d) = slot.as_mut() else { return };
-        let Some(previous) = d.previous.take() else {
+        if current.directory.previous.is_none() && current.directory.pending.is_none() {
             return;
-        };
-        for (key, owner) in &previous.chats {
-            if owner.is_empty() {
-                continue;
-            }
-            let Ok(jid) = key.parse::<Jid>() else {
-                continue;
+        }
+        if attempt != current.finalize_generation {
+            return;
+        }
+        // Phase 1: resolve every alias against the borrowed baseline.
+        // Nothing is taken or mutated yet, so cancellation here leaves
+        // the comparison intact for a retry.
+        let mut chat_clears: Vec<Jid> = Vec::new();
+        let mut agent_removals: Vec<String> = Vec::new();
+        {
+            let previous: &Directory = match &current.directory.previous {
+                Some(previous) => previous,
+                None => current.directory.pending.as_deref().expect("checked above"),
             };
-            let alt = self.alternate(&jid).await;
-            if alt
-                .as_ref()
-                .is_some_and(|other| previous.order.get(other) > previous.order.get(key))
-            {
-                continue;
+            for (key, entry) in previous.sorted_chats() {
+                if entry.agent.is_empty() {
+                    continue;
+                }
+                let Ok(jid) = key.parse::<Jid>() else {
+                    continue;
+                };
+                let alt = self.alternate(&jid).await;
+                if alt.as_ref().is_some_and(|other| {
+                    previous.entry(other).map(|entry| entry.sequence)
+                        > previous.entry(key).map(|entry| entry.sequence)
+                }) {
+                    continue;
+                }
+                // An explicit clear was already announced, even if its alias linked later.
+                let cleared = [Some(key.as_str()), alt.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|k| {
+                        current
+                            .directory
+                            .entry(k)
+                            .is_some_and(|entry| entry.agent.is_empty())
+                    });
+                if !cleared && current.directory.current(key, alt.as_deref()).is_none() {
+                    chat_clears.push(jid);
+                }
             }
-            // An explicit clear was already announced, even if its alias linked later.
-            let cleared = [Some(key.as_str()), alt.as_deref()]
-                .into_iter()
-                .flatten()
-                .any(|k| d.chats.get(k).is_some_and(String::is_empty));
-            if !cleared && d.current(key, alt.as_deref()).is_none() {
-                self.emit_chat(jid, None, true);
+            for (id, _) in previous.sorted_agents() {
+                if current.directory.agent(id).is_none() {
+                    agent_removals.push(id.clone());
+                }
             }
         }
-        for id in previous.agents.keys() {
-            if !d.agents.contains_key(id) {
-                self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
-                    DeviceAgentUpdate::builder()
-                        .agent_id(id.clone())
-                        .from_full_sync(true)
-                        .build(),
-                ));
-            }
+        // Phase 2: emit synchronously. No awaits remain in this phase, so
+        // cancellation cannot land halfway through the announcements.
+        for jid in chat_clears {
+            self.emit_chat(jid, None, true);
         }
+        for id in agent_removals {
+            self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
+                DeviceAgentUpdate::builder()
+                    .agent_id(id)
+                    .from_full_sync(true)
+                    .build(),
+            ));
+        }
+        // Phase 3: discharge. The obligation leaves live ownership now;
+        // the durable copy clears by compare-and-swap against the exact
+        // blob it was loaded from, so a newer obligation that landed
+        // meanwhile is never clobbered and the cursor and MACs are never
+        // rewritten. Failure here (crash or store error) leaves the
+        // durable obligation for a repeated finish to announce from, so
+        // delivery across such a crash is at-least-once, never
+        // exactly-once; the next preparation carries it and clears it.
+        current.directory.previous = None;
+        current.directory.pending = None;
+        current.finalize_generation = None;
+        let outcome = match current.durable_bytes.as_deref() {
+            Some(expected) => Some(self.rewrite_captured_directory(expected, None).await),
+            None => None,
+        };
+        let discharged = match outcome {
+            None => true,
+            // The captured row already has no pending comparison (an
+            // empty genesis, or a successor already discharged it):
+            // storage needs no rewrite for this obligation to be done.
+            Some(DirectoryRewrite::AlreadyCurrent) => true,
+            Some(DirectoryRewrite::Replaced(replacement)) => {
+                current.durable_bytes = Some(replacement);
+                true
+            }
+            Some(DirectoryRewrite::Stale) => false,
+        };
+        if !discharged {
+            current.retry_reconcile = true;
+        }
+        slot.incomplete = !discharged;
     }
 
-    pub(crate) async fn dispatch(&self, m: &Mutation, full: bool) -> AppStateDispatchOutcome {
+    // `ctx` is `(version, position, total)` for the batch this mutation
+    // committed with, when the caller supplies it. A dispatch from a
+    // retired sync task carries an older version than the watermark the
+    // live view already applied, or a position this batch already passed,
+    // and is dropped under the lock instead of overwriting newer state.
+    #[inline(never)]
+    pub(crate) async fn dispatch(
+        &self,
+        m: &Mutation,
+        full: bool,
+        ctx: Option<(u64, u32, u32)>,
+    ) -> AppStateDispatchOutcome {
         if m.index[0] == schemas::CHAT_ASSIGNMENT.name && m.operation == SyncdOperation::Remove {
             return AppStateDispatchOutcome::Skipped("unsupported assignment removal");
         }
@@ -342,12 +1152,31 @@ impl ChatAssignments<'_> {
             return AppStateDispatchOutcome::Malformed("business assignment");
         };
         let mut slot = self.directory().lock().await;
-        self.apply(
-            slot.get_or_insert_with(Directory::default),
-            change,
-            Some(full),
-        )
-        .await
+        let current = slot.live.get_or_insert_with(LiveDirectory::default);
+        if let Some((version, position, total)) = ctx {
+            let accept = version > current.version
+                || (version == current.version
+                    && total == current.total
+                    && position > current.position)
+                || (version == current.version
+                    && total != current.total
+                    && position == 1
+                    && current.position == 0);
+            if !accept {
+                return AppStateDispatchOutcome::Skipped("stale assignment dispatch");
+            }
+        }
+        let explicit_removal = matches!(change, Change::Agent(_, None) | Change::Chat(_, None));
+        let outcome = self.apply(&mut current.directory, change, Some(full)).await;
+        if explicit_removal {
+            current.pending_dirty = true;
+        }
+        if let Some((version, position, total)) = ctx {
+            current.version = version;
+            current.position = position;
+            current.total = total;
+        }
+        outcome
     }
 
     fn emit_chat(&self, jid: Jid, id: Option<String>, full: bool) {
@@ -360,6 +1189,7 @@ impl ChatAssignments<'_> {
         ));
     }
 
+    #[inline(never)]
     async fn apply(
         &self,
         d: &mut Directory,
@@ -368,27 +1198,29 @@ impl ChatAssignments<'_> {
     ) -> AppStateDispatchOutcome {
         match change {
             Change::Agent(id, agent) => {
-                let new = agent.is_some() && !d.agents.contains_key(&id);
+                let new = agent.is_some() && d.agent(&id).is_none();
                 if let Some(a) = agent {
-                    d.agents.insert(id.clone(), a);
+                    d.insert_agent(id.clone(), a);
                 } else {
-                    d.agents.remove(&id);
+                    d.remove_agent(&id);
                     if let Some(old) = d.previous.as_mut() {
-                        old.agents.remove(&id);
+                        old.remove_agent(&id);
+                    }
+                    if let Some(pending) = d.pending.as_mut() {
+                        pending.remove_agent(&id);
                     }
                 }
                 if let Some(full) = emit {
                     self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                         DeviceAgentUpdate::builder()
                             .agent_id(id.clone())
-                            .maybe_agent(d.agents.get(&id).map(|a| self.describe(&id, a)))
+                            .maybe_agent(d.agent(&id).map(|a| self.describe(&id, a)))
                             .from_full_sync(full)
                             .build(),
                     ));
                     if new {
-                        for (jid, owner) in &d.chats {
-                            if owner == &id
-                                && let Ok(chat) = jid.parse()
+                        for jid in d.keys_for_agent(&id) {
+                            if let Ok(chat) = jid.parse()
                                 && self.is_current(d, jid, &chat).await
                             {
                                 self.emit_chat(chat, Some(id.clone()), full);
@@ -404,28 +1236,37 @@ impl ChatAssignments<'_> {
                 if let Some(other) = &alt {
                     d.forget(other);
                 }
-                if id.is_none()
-                    && let Some(old) = d.previous.as_mut()
-                {
-                    old.forget(&key);
-                    if let Some(other) = &alt {
-                        old.forget(other);
+                if id.is_none() {
+                    if let Some(old) = d.previous.as_mut() {
+                        old.forget(&key);
+                        if let Some(other) = &alt {
+                            old.forget(other);
+                        }
+                    }
+                    if let Some(pending) = d.pending.as_mut() {
+                        pending.forget(&key);
+                        if let Some(other) = &alt {
+                            pending.forget(other);
+                        }
                     }
                 }
                 if id.is_some()
                     || (alt.is_none()
                         && (chat.server.is_lid_family() || chat.server.is_pn_family()))
                 {
-                    d.sequence += 1;
-                    d.order.insert(key.clone(), d.sequence);
-                    d.chats.insert(key, id.clone().unwrap_or_default());
+                    d.sequence = d.sequence.saturating_add(1);
+                    let sequence = d.sequence;
+                    d.insert_entry(
+                        key,
+                        ChatEntry {
+                            agent: id.clone().unwrap_or_default(),
+                            sequence,
+                        },
+                    );
                 } else {
                     d.forget(&key);
                 }
-                if id
-                    .as_ref()
-                    .is_some_and(|owner| !d.agents.contains_key(owner))
-                {
+                if id.as_ref().is_some_and(|owner| d.agent(owner).is_none()) {
                     return AppStateDispatchOutcome::Skipped("pending agent");
                 }
                 if let Some(full) = emit {
@@ -479,6 +1320,13 @@ mod tests {
         }
     }
 
+    /// Finalize whatever snapshot is currently published, sampling
+    /// its identity first (the production callers' pattern).
+    async fn finish_current(api: &ChatAssignments<'_>) {
+        let attempt = api.snapshot_attempt().await;
+        api.finish_snapshot(attempt).await;
+    }
+
     async fn sync(client: &Client, mut batch: Vec<Mutation>, replace: bool) {
         // Simulate the processor commit that follows the directory save: the
         // cursor advances to the state the saved directory was prepared for.
@@ -496,23 +1344,25 @@ mod tests {
             bootstrapped: true,
             ..Default::default()
         };
-        let directory = client
+        let prepared = client
             .chat_assignments()
-            .prepare(&batch, replace)
+            .prepare(&batch, replace, &state)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("sync helper always prepares a directory");
+        let attempt = prepared.attempt;
         backend
             .commit_app_state_with_directory(
                 "regular",
                 state,
                 wacore::store::traits::AppStateCommit::Version,
                 None,
-                directory,
+                Some(prepared.bytes),
             )
             .await
             .unwrap();
         if replace {
-            client.chat_assignments().publish_replacement().await;
+            client.chat_assignments().publish_replacement(attempt).await;
         }
         let total = batch.len();
         for (n, m) in batch.iter_mut().enumerate() {
@@ -520,7 +1370,7 @@ mod tests {
                 .dispatch_app_state_mutation(
                     m,
                     replace,
-                    (schemas::WAPatchName::Regular, 1, n + 1, total),
+                    (schemas::WAPatchName::Regular, version, n + 1, total),
                 )
                 .await;
         }
@@ -714,8 +1564,8 @@ mod tests {
         .await;
         recorder.0.lock().unwrap().clear();
         sync(&client, vec![], true).await;
-        client.chat_assignments().finish_snapshot().await;
-        client.chat_assignments().finish_snapshot().await;
+        finish_current(&client.chat_assignments()).await;
+        finish_current(&client.chat_assignments()).await;
         let got = recorder.0.lock().unwrap();
         assert_eq!(
             got.iter()
@@ -729,6 +1579,60 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn observation_paths_do_not_initialize_assignments_state() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        assert_eq!(api.snapshot_attempt().await, None);
+        api.end_operation().await;
+        api.flush_pending_prune().await;
+        assert!(
+            client
+                .persistence_manager
+                .business_directory_existing()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn directory_serde_keeps_the_split_chats_and_order_format() {
+        // A blob written before chats and order merged in memory: the
+        // owner lives in `chats`, its rank in `order`.
+        let old_format = r#"{"agents":{},"chats":{"peer@s.whatsapp.net":"a"},"order":{"peer@s.whatsapp.net":7},"sequence":7,"pending":null}"#;
+        let directory: Directory = serde_json::from_str(old_format).unwrap();
+        let entry = directory.entry("peer@s.whatsapp.net").unwrap();
+        assert_eq!(entry.agent, "a");
+        assert_eq!(entry.sequence, 7);
+        let written = serde_json::to_string(&directory).unwrap();
+        assert!(written.contains(r#""chats":{"peer@s.whatsapp.net":"a"}"#));
+        assert!(written.contains(r#""order":{"peer@s.whatsapp.net":7}"#));
+        assert_eq!(directory.sequence, 7);
+    }
+
+    #[test]
+    fn directory_deserialize_rejects_malformed_shapes() {
+        // Missing required fields and duplicate top-level fields are
+        // rejected, never silently decoded to an empty roster.
+        for malformed in [
+            "{}",
+            r#"{"agents":{}}"#,
+            r#"{"chats":{}}"#,
+            r#"{"agents":{},"agents":{},"chats":{}}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<Directory>(malformed).is_err(),
+                "must reject {malformed}"
+            );
+        }
+        // Field order in the blob does not matter, and duplicate map
+        // keys keep map last-wins semantics.
+        let reordered = r#"{"sequence":7,"pending":null,"order":{"peer@s.whatsapp.net":1,"peer@s.whatsapp.net":7},"chats":{"peer@s.whatsapp.net":"x","peer@s.whatsapp.net":"a"},"agents":{}}"#;
+        let directory: Directory = serde_json::from_str(reordered).unwrap();
+        let entry = directory.entry("peer@s.whatsapp.net").unwrap();
+        assert_eq!(entry.agent, "a");
+        assert_eq!(entry.sequence, 7);
     }
 
     #[tokio::test]
@@ -760,7 +1664,7 @@ mod tests {
             .lid_pn_cache
             .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
             .await;
-        client.chat_assignments().finish_snapshot().await;
+        finish_current(&client.chat_assignments()).await;
         assert_eq!(
             recorder
                 .0
@@ -793,9 +1697,21 @@ mod tests {
         recorder.0.lock().unwrap().clear();
         // Prepare a replacement directory, then fail the cursor commit that
         // would have carried it: nothing durable was written.
-        let _prepared = api.prepare(&[], true).await.unwrap();
+        let _prepared = api
+            .prepare(
+                &[],
+                true,
+                &wacore::appstate::hash::HashState {
+                    version: 999,
+                    hash: [7u8; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
         assert_eq!(api.load().await.unwrap().agents.len(), 1);
-        api.finish_snapshot().await;
+        finish_current(&api).await;
         assert!(recorder.0.lock().unwrap().is_empty());
         assert!(
             api.assigned_agent(&peer.parse().unwrap())
@@ -834,7 +1750,20 @@ mod tests {
             .await;
             // The replacement directory is prepared, then the cursor commit
             // fails: no publish, no dispatch, process exits.
-            let _prepared = client.chat_assignments().prepare(&[], true).await.unwrap();
+            let _prepared = client
+                .chat_assignments()
+                .prepare(
+                    &[],
+                    true,
+                    &wacore::appstate::hash::HashState {
+                        version: 2,
+                        hash: [9u8; 128],
+                        bootstrapped: true,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
         }
         let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
         let client = crate::test_utils::create_test_client_with_backend(
@@ -861,8 +1790,8 @@ mod tests {
         );
         // The replayed replacement lands and removes the agent exactly once.
         sync(&client, vec![], true).await;
-        api.finish_snapshot().await;
-        api.finish_snapshot().await;
+        finish_current(&api).await;
+        finish_current(&api).await;
         let got = recorder.0.lock().unwrap();
         assert_eq!(
             got.iter()
@@ -878,6 +1807,2417 @@ mod tests {
         );
         drop(got);
         drop(client);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn delayed_older_dispatch_does_not_overwrite_newer_assignment() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        // A newer assignment dispatches first (reconnect won the race).
+        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
+            .await;
+        // The delayed older assignment arrives afterwards.
+        api.dispatch(&chat(peer, Some("a")), false, Some((1, 1, 1)))
+            .await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+    }
+
+    #[tokio::test]
+    async fn same_version_batch_applies_in_order_and_duplicate_skips() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        // Two valid changes in one version apply in position order.
+        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
+            .await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        api.dispatch(&chat(peer, Some("a")), false, Some((5, 2, 2)))
+            .await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        // A duplicate replay of the first item does not regress the view.
+        api.dispatch(&chat(peer, Some("b")), false, Some((5, 1, 2)))
+            .await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_publish_does_not_wipe_newer_view() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
+            .await;
+        // A delayed snapshot completion publishes without a preceding
+        // replacement preparation in this generation.
+        api.publish_replacement(999).await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+    }
+
+    #[tokio::test]
+    async fn premature_finish_does_not_announce_unseen_removals() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let backend = client.persistence_manager.backend();
+        let version = backend
+            .get_version("regular")
+            .await
+            .unwrap()
+            .map_or(1, |s| s.version + 1);
+        // First serialized operation: replacement snapshot with only
+        // agent a. Its finalization announces only b's removal.
+        {
+            let _operation = api.begin_operation().await;
+            let state = wacore::appstate::hash::HashState {
+                version,
+                bootstrapped: true,
+                ..Default::default()
+            };
+            let prepared = api
+                .prepare(
+                    &[agent("a", None, false), chat(peer, Some("a"))],
+                    true,
+                    &state,
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state,
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&agent("a", None, false), true, Some((version, 1, 2)))
+                .await;
+            api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 2)))
+                .await;
+            finish_current(&api).await;
+            let got = recorder.0.lock().unwrap();
+            assert_eq!(
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(
+                        |e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                    )
+                    .count(),
+                0
+            );
+            drop(got);
+            recorder.0.lock().unwrap().clear();
+        }
+        // Second serialized operation: replacement snapshot with only
+        // agent b. Its finalization announces agent a and the chat
+        // assignment removals, exactly once.
+        {
+            let _operation = api.begin_operation().await;
+            let state = wacore::appstate::hash::HashState {
+                version: version + 1,
+                bootstrapped: true,
+                ..Default::default()
+            };
+            let prepared = api
+                .prepare(&[agent("b", None, false)], true, &state)
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state,
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&agent("b", None, false), true, Some((version + 1, 1, 1)))
+                .await;
+            finish_current(&api).await;
+            let got = recorder.0.lock().unwrap();
+            assert_eq!(
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(
+                        |e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                    )
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn uncertain_commit_reconciles_live_with_durable_on_next_prepare() {
+        use crate::store::release::tests::ProbeBackend;
+        let (probe, _dropped) = ProbeBackend::new();
+        let mut probe = probe;
+        probe.fail_after_method = Some("commit_app_state_with_directory");
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        // Seed durable v1 (agent a) directly; the probe reports the seed
+        // commit as failed after it lands, which this test ignores.
+        let seed = Directory {
+            agents: [(
+                "a".to_owned(),
+                Agent {
+                    name: "a".to_owned(),
+                    device_id: None,
+                    deleted: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            chats: [(
+                "peer@s.whatsapp.net".to_owned(),
+                ChatEntry {
+                    agent: "a".to_owned(),
+                    sequence: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            sequence: 1,
+            pending: None,
+            previous: None,
+        };
+        let _ = backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(serde_json::to_vec(&seed).unwrap()),
+            )
+            .await;
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        recorder.0.lock().unwrap().clear();
+        // Prepare the b assignment and commit through the failing probe:
+        // the commit lands durably but reports an error.
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let bytes = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let result = backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(bytes.bytes),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            api.load()
+                .await
+                .unwrap()
+                .entry(peer)
+                .map(|entry| entry.agent.as_str()),
+            Some("b")
+        );
+        // The processor reconciles through the hook on this error path.
+        api.reconcile_business_assignments().await;
+        // Preparation and reads after that serve the reconciled view,
+        // without inventing a notification.
+        let _ = api
+            .prepare(
+                &[],
+                false,
+                &wacore::appstate::hash::HashState {
+                    version: 3,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "reconciliation invented a notification"
+        );
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert_eq!(
+            api.assigned_chats("b").await.unwrap(),
+            vec![peer.parse::<Jid>().unwrap()]
+        );
+        // A second uncertain commit lands durably without the processor
+        // hook running (direct backend call). The next operation's begin
+        // reconciles the live view before anything serves from it.
+        let state = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[chat(peer, Some("a"))], false, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        let result = backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b",
+            "live view is stale until the next operation begins"
+        );
+        let _operation = api.begin_operation().await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        drop(_operation);
+        // A reopened manager agrees.
+        let reopened = crate::test_utils::create_test_client_with_backend(backend).await;
+        assert_eq!(
+            reopened
+                .chat_assignments()
+                .assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn definite_rollback_keeps_live_and_durable() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+        let (probe, _dropped) = ProbeBackend::new();
+        let mut probe = probe;
+        probe.fail_before_method = Some(("commit_app_state_with_directory", flag.clone()));
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        flag.store(true, Ordering::SeqCst);
+        let state = wacore::appstate::hash::HashState {
+            version: 99,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let bytes = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let result = backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(bytes.bytes),
+            )
+            .await;
+        assert!(result.is_err());
+        api.reconcile_business_assignments().await;
+        assert_eq!(
+            api.load()
+                .await
+                .unwrap()
+                .entry(peer)
+                .map(|entry| entry.agent.as_str()),
+            Some("a")
+        );
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_after_unrelated_tail_mutations_still_finalizes() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let backend = client.persistence_manager.backend();
+        let version = backend
+            .get_version("regular")
+            .await
+            .unwrap()
+            .map_or(1, |s| s.version + 1);
+        let state = wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("a", None, false), chat(peer, Some("a"))],
+                true,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = prepared.attempt;
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(attempt).await;
+        // Batch positions run over ALL regular mutations: position 3 is an
+        // unrelated action dispatched through other handlers.
+        api.dispatch(&agent("a", None, false), true, Some((version, 1, 3)))
+            .await;
+        api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 3)))
+            .await;
+        finish_current(&api).await;
+        let got = recorder.0.lock().unwrap();
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                .count(),
+            1,
+            "unrelated tail must not block finalization"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_assignment_snapshot_still_finalizes() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let backend = client.persistence_manager.backend();
+        let version = backend
+            .get_version("regular")
+            .await
+            .unwrap()
+            .map_or(1, |s| s.version + 1);
+        let unrelated = || Mutation {
+            index: vec!["somethingElse".into()],
+            operation: SyncdOperation::Set,
+            action_value: Some(Default::default()),
+        };
+        let state = wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[unrelated(), unrelated()], true, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = prepared.attempt;
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(attempt).await;
+        finish_current(&api).await;
+        let got = recorder.0.lock().unwrap();
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none()))
+                .count(),
+            1
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_durable_directory_is_never_reloaded_as_empty() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        // Live-only assignments, as on a backend without directory support:
+        // mutations dispatch into the live view, nothing is durable.
+        api.dispatch(&agent("a", None, false), false, None).await;
+        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // The cursor advances without any directory landing.
+        let backend = client.persistence_manager.backend();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 5,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let _ = api
+            .prepare(
+                &[],
+                false,
+                &wacore::appstate::hash::HashState {
+                    version: 6,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_some(),
+            "absent durable directory must not clear the live view"
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_publish_after_newer_prepare_does_not_consume_it() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let backend = client.persistence_manager.backend();
+        let state2 = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared_a = api.prepare(&[], true, &state2).await.unwrap().unwrap();
+        let attempt_a = prepared_a.attempt;
+        let bytes_a = prepared_a.bytes;
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state2,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(bytes_a),
+            )
+            .await
+            .unwrap();
+        // A newer snapshot prepares before the delayed A publication lands.
+        let state3 = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared_b = api
+            .prepare(&[agent("b", None, false)], true, &state3)
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt_b = prepared_b.attempt;
+        let bytes_b = prepared_b.bytes;
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state3,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(bytes_b),
+            )
+            .await
+            .unwrap();
+        // Delayed A publication must not consume B's pending slot.
+        api.publish_replacement(attempt_a).await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a",
+            "delayed publication wiped the live view"
+        );
+        // B's own publication still lands.
+        api.publish_replacement(attempt_b).await;
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn processor_uncertain_commit_reconciles_before_return() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::appstate::patch_decode::{PatchList, WAPatchName};
+        let (probe, _dropped) = ProbeBackend::new();
+        let mut probe = probe;
+        probe.fail_after_method = Some("commit_app_state_with_directory");
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        api.dispatch(&agent("a", None, false), false, None).await;
+        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        // A genesis patch with no mutations replaces the directory with an
+        // empty one. Its commit lands durably, then the probe fails it.
+        let mut patch = wa::SyncdPatch::default();
+        patch.version.get_or_insert_default().version = Some(1);
+        let list = PatchList {
+            name: WAPatchName::Regular,
+            has_more_patches: false,
+            patches: vec![patch],
+            snapshot: None,
+            snapshot_ref: None,
+            error: None,
+        };
+        let processor = client.get_app_state_processor().clone();
+        let result = processor.process_patch_list(list, false).await;
+        assert!(result.is_err());
+        // No manual reconcile or prepare ran in between.
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "live view must agree with durable storage after uncertain commit"
+        );
+        assert!(api.agents().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn begin_operation_serializes_even_when_live_init_fails() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        // Corrupt durable bytes: initializing the live view from storage
+        // fails typed, on every attempt.
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(vec![255u8; 3]),
+            )
+            .await
+            .unwrap();
+        let api = client.chat_assignments();
+        let _operation = api.begin_operation().await;
+        let second =
+            tokio::time::timeout(std::time::Duration::from_millis(200), api.begin_operation())
+                .await;
+        assert!(
+            second.is_err(),
+            "second operation must wait for the first even when live init failed"
+        );
+        drop(_operation);
+        let _second =
+            tokio::time::timeout(std::time::Duration::from_millis(200), api.begin_operation())
+                .await
+                .expect("second operation completes after the first releases");
+    }
+
+    #[cfg(feature = "sqlite-storage")]
+    #[tokio::test]
+    async fn restart_mid_snapshot_still_announces_removals_once() {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wa_assignments_mid_snapshot_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = path.to_string_lossy().into_owned();
+        let peer = "peer@s.whatsapp.net";
+        let second = "second@s.whatsapp.net";
+        let state = |version: u64| wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        // Client 1: seed, then page 1 of a replacement snapshot (only
+        // agent a remains; peer stays assigned to a; second is explicitly
+        // cleared). No finalization runs before the restart.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let api = client.chat_assignments();
+            sync(
+                &client,
+                vec![
+                    agent("a", None, false),
+                    agent("b", None, false),
+                    chat(peer, Some("a")),
+                    chat(second, Some("a")),
+                ],
+                false,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let backend = client.persistence_manager.backend();
+            let prepared = api
+                .prepare(
+                    &[
+                        agent("a", None, false),
+                        chat(peer, Some("a")),
+                        chat(second, None),
+                    ],
+                    true,
+                    &state(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(2),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes.clone()),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
+                .await;
+            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
+                .await;
+            api.dispatch(&chat(second, None), true, Some((2, 3, 3)))
+                .await;
+            // A prepared replacement that never commits changes nothing.
+            let _uncommitted = api
+                .prepare(&[agent("b", None, false)], true, &state(3))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                api.load()
+                    .await
+                    .unwrap()
+                    .entry(second)
+                    .map(|entry| entry.agent.as_str()),
+                Some("")
+            );
+            let got = recorder.0.lock().unwrap();
+            assert_eq!(
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                0,
+                "premature removal before completion"
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(
+                        |e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                    )
+                    .count(),
+                1,
+                "explicit clear announced once at dispatch"
+            );
+        }
+        // Client 2: cold reopen. A second replacement prepares and
+        // commits before completion; an unrelated empty page follows.
+        // No assignments read prewarms the live slot before finishing.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let api = client.chat_assignments();
+            let backend = client.persistence_manager.backend();
+            let prepared = api
+                .prepare(
+                    &[agent("a", None, false), chat(peer, Some("a"))],
+                    true,
+                    &state(3),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(3),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&agent("a", None, false), true, Some((3, 1, 2)))
+                .await;
+            api.dispatch(&chat(peer, Some("a")), true, Some((3, 2, 2)))
+                .await;
+            let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(4),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            finish_current(&api).await;
+            let (agent_removals, chat_clears, all_full_sync) = {
+                let got = recorder.0.lock().unwrap();
+                (
+                    got.iter()
+                        .filter(|e| {
+                            matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none())
+                        })
+                        .count(),
+                    got.iter()
+                        .filter(|e| {
+                            matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                        })
+                        .count(),
+                    got.iter().all(|e| {
+                        !matches!(&**e, Event::DeviceAgentUpdate(a) if !a.from_full_sync)
+                    }),
+                )
+            };
+            assert_eq!(
+                agent_removals, 1,
+                "agent b removal announced exactly once after restart"
+            );
+            assert_eq!(
+                chat_clears, 0,
+                "restored and explicitly cleared chats announce nothing"
+            );
+            assert!(all_full_sync, "removal carries the full sync flag");
+            finish_current(&api).await;
+            let agent_removals = {
+                let got = recorder.0.lock().unwrap();
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count()
+            };
+            assert_eq!(agent_removals, 1, "second finish announces nothing more");
+        }
+        // Client 3: clean reopen after completion announces nothing.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            finish_current(&client.chat_assignments()).await;
+            assert!(recorder.0.lock().unwrap().is_empty());
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[cfg(feature = "sqlite-storage")]
+    #[tokio::test]
+    async fn second_replacement_on_same_manager_survives_restart() {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wa_assignments_second_replacement_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = path.to_string_lossy().into_owned();
+        let peer = "peer@s.whatsapp.net";
+        let state = |version: u64| wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        // Client 1: seed, complete replacement 1 (removing b) and finish
+        // it, then start an independent replacement 2 (removing a) on the
+        // SAME manager, commit only its first page, and drop everything.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let api = client.chat_assignments();
+            sync(
+                &client,
+                vec![
+                    agent("a", None, false),
+                    agent("b", None, false),
+                    chat(peer, Some("a")),
+                ],
+                false,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let backend = client.persistence_manager.backend();
+            // Replacement 1: only agent a remains.
+            let prepared = api
+                .prepare(
+                    &[agent("a", None, false), chat(peer, Some("a"))],
+                    true,
+                    &state(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(2),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+                .await;
+            api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 2)))
+                .await;
+            finish_current(&api).await;
+            assert_eq!(
+                recorder
+                    .0
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                1,
+                "replacement 1 removal announced"
+            );
+            recorder.0.lock().unwrap().clear();
+            // Replacement 2 on the same manager: nothing remains. Commit
+            // page one only, publish, dispatch nothing, then drop.
+            let prepared = api.prepare(&[], true, &state(3)).await.unwrap().unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(3),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            assert!(
+                recorder.0.lock().unwrap().is_empty(),
+                "no premature removals after replacement 2 page one"
+            );
+        }
+        // Client 2: cold reopen, quiet last page, finish. Replacement 2's
+        // removals (agent a and the chat assignment) announce exactly
+        // once, from the comparison captured at its first replacement.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let api = client.chat_assignments();
+            let backend = client.persistence_manager.backend();
+            let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(4),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            finish_current(&api).await;
+            let got = recorder.0.lock().unwrap();
+            assert_eq!(
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                1,
+                "agent a removal announced after restart"
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(
+                        |e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                    )
+                    .count(),
+                1,
+                "chat clear announced after restart"
+            );
+        }
+        // Client 3: clean reopen announces nothing more.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            finish_current(&client.chat_assignments()).await;
+            assert!(recorder.0.lock().unwrap().is_empty());
+        }
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    struct ParkStore {
+        armed: std::sync::atomic::AtomicBool,
+        entered: async_channel::Sender<()>,
+        release: async_lock::Mutex<async_channel::Receiver<()>>,
+        values: Mutex<HashMap<(String, String), Vec<u8>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::cache_store::CacheStore for ParkStore {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = self.entered.send(()).await;
+                let _ = self.release.lock().await.recv().await;
+            }
+            Ok(self
+                .values
+                .lock()
+                .unwrap()
+                .get(&(namespace.to_owned(), key.to_owned()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            self.values
+                .lock()
+                .unwrap()
+                .insert((namespace.to_owned(), key.to_owned()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+            self.values
+                .lock()
+                .unwrap()
+                .remove(&(namespace.to_owned(), key.to_owned()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+            self.values
+                .lock()
+                .unwrap()
+                .retain(|(ns, _), _| ns != namespace);
+            Ok(())
+        }
+    }
+
+    async fn parked_finish_client() -> (
+        Arc<Client>,
+        Arc<ParkStore>,
+        async_channel::Sender<()>,
+        async_channel::Receiver<()>,
+    ) {
+        let (entered, arrived) = async_channel::bounded(1);
+        let (release, gate) = async_channel::bounded(1);
+        let store = Arc::new(ParkStore {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            entered,
+            release: async_lock::Mutex::new(gate),
+            values: Mutex::default(),
+        });
+        let config = crate::cache_config::CacheConfig {
+            cache_stores: crate::cache_config::CacheStores {
+                lid_pn_cache: Some(store.clone()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = crate::test_utils::create_test_client_with_config(
+            "parked_finish",
+            Arc::new(crate::test_utils::MockHttpClient),
+            config,
+        )
+        .await;
+        (client, store, release, arrived)
+    }
+
+    #[tokio::test]
+    async fn cancelled_finish_retries_removals_exactly_once() {
+        let (client, store, release, arrived) = parked_finish_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        let second = "second@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(peer, Some("a")),
+                chat(second, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let backend = client.persistence_manager.backend();
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(prepared.attempt).await;
+        let token = api.snapshot_attempt().await;
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let finisher = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client.chat_assignments().finish_snapshot(token).await;
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        finisher.abort();
+        let _ = release.send(()).await;
+        store
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        api.finish_snapshot(token).await;
+        let got = recorder.0.lock().unwrap();
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none()))
+                .count(),
+            2,
+            "both chat clears announced exactly once after cancelled finish"
+        );
+        assert_eq!(
+            got.iter()
+                .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_finish_cannot_clear_newer_pending() {
+        let (client, store, release, arrived) = parked_finish_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let backend = client.persistence_manager.backend();
+        let state = |version: u64| wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        // Snapshot removes the chat assignment; publish but do not finish.
+        let prepared = api
+            .prepare(&[agent("a", None, false)], true, &state(2))
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state(2),
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(prepared.attempt).await;
+        api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
+            .await;
+        let token = api.snapshot_attempt().await;
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        let finisher = {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client.chat_assignments().finish_snapshot(token).await;
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), arrived.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        // A newer obligation lands durably while the finisher is parked.
+        let newer = Directory {
+            agents: [(
+                "z".to_owned(),
+                Agent {
+                    name: "z".to_owned(),
+                    device_id: None,
+                    deleted: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            chats: Default::default(),
+            sequence: 9,
+            pending: Some(Box::new(Directory {
+                agents: Default::default(),
+                chats: Default::default(),
+                sequence: 9,
+                pending: None,
+                previous: None,
+            })),
+            previous: None,
+        };
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state(3),
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(serde_json::to_vec(&newer).unwrap()),
+            )
+            .await
+            .unwrap();
+        let _ = release.send(()).await;
+        finisher.await.unwrap();
+        store
+            .armed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            api.load().await.unwrap().pending.is_some(),
+            "newer pending obligation must survive the stale discharge"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_dispatch_reconciles_on_next_read() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        let second = "second@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let backend = client.persistence_manager.backend();
+        // An operation commits a two-item batch durably, dispatches only
+        // the chat item, then is cancelled before the agent item and
+        // before any successful completion signal.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("c", None, false), chat(peer, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.dispatch(&chat(peer, Some("b")), false, Some((2, 2, 2)))
+            .await;
+        drop(operation);
+        // The next read reconciles with committed storage on its own.
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert!(
+            api.agents()
+                .await
+                .unwrap()
+                .iter()
+                .any(|agent| agent.id == "c"),
+            "committed agent c visible after cancelled dispatch"
+        );
+        // A later unrelated mutation applies on the reconciled view.
+        api.dispatch(&chat(second, Some("b")), false, Some((3, 1, 1)))
+            .await;
+        assert_eq!(
+            api.assigned_chats("b").await.unwrap(),
+            vec![peer.parse::<Jid>().unwrap(), second.parse::<Jid>().unwrap(),]
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_first_operation_cancelled_after_commit_reconciles_on_read() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        // First-ever regular operation on a client with no live view and
+        // no durable row: begin arms the slot, prepare initializes the
+        // live view, the commit lands, and the operation is dropped
+        // before any dispatch.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 1,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("a", None, false), chat(peer, Some("a"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .persistence_manager
+            .backend()
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a",
+            "first public read reconciles the cancelled cold operation"
+        );
+        assert!(api.agents().await.unwrap().iter().any(|a| a.id == "a"));
+    }
+
+    #[tokio::test]
+    async fn cold_operation_over_existing_row_cancelled_after_commit_reconciles_on_read() {
+        let backend: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let peer = "peer@s.whatsapp.net";
+        let seed = Directory {
+            agents: [(
+                "a".to_owned(),
+                Agent {
+                    name: "a".to_owned(),
+                    device_id: None,
+                    deleted: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            chats: [(
+                peer.to_owned(),
+                ChatEntry {
+                    agent: "a".to_owned(),
+                    sequence: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            sequence: 1,
+            pending: None,
+            previous: None,
+        };
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(serde_json::to_vec(&seed).unwrap()),
+            )
+            .await
+            .unwrap();
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        // Cold client over an existing durable row: the operation arms
+        // the slot before prepare initializes the live view from that
+        // row, commits a transfer, and is dropped before dispatch.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b",
+            "read reconciles to the committed transfer, not the seeded row"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_operation_reconciles_first_cancelled_cold_commit() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        let backend = client.persistence_manager.backend();
+        let commit = |state: wacore::appstate::hash::HashState, bytes: Vec<u8>| {
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_app_state_with_directory(
+                        "regular",
+                        state,
+                        wacore::store::traits::AppStateCommit::Version,
+                        None,
+                        Some(bytes),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        // Cold first operation commits durably and is dropped before
+        // any dispatch. Its live view was initialized from no row, so
+        // it has never seen a durable directory.
+        let operation = api.begin_operation().await;
+        // A waiter cancelled while this operation is active must not
+        // disarm it.
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), api.begin_operation(),)
+                .await
+                .is_err()
+        );
+        let state = wacore::appstate::hash::HashState {
+            version: 1,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("a", None, false), chat(peer, Some("a"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit(state, prepared.bytes).await;
+        drop(operation);
+        // A second, unrelated operation runs to a clean end before any
+        // public read. Its begin must reconcile the first operation's
+        // committed directory instead of its end disarming the marker.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
+        commit(state, prepared.bytes).await;
+        api.end_operation().await;
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a",
+            "second operation reconciled the first cancelled cold commit"
+        );
+    }
+
+    #[tokio::test]
+    async fn second_operation_reconciles_partially_dispatched_commit_at_cursor() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        let backend = client.persistence_manager.backend();
+        // The operation commits agent c plus its chat assignment,
+        // dispatches only the chat item (live version reaches the
+        // cursor), and is dropped before the agent item.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("c", None, false), chat(peer, Some("c"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.dispatch(&chat(peer, Some("c")), false, Some((2, 2, 2)))
+            .await;
+        drop(operation);
+        // A clean second operation before any read must still recover
+        // the undispatched agent item, even though the live version
+        // already equals the durable cursor.
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.end_operation().await;
+        drop(operation);
+        assert!(
+            api.agents().await.unwrap().iter().any(|a| a.id == "c"),
+            "undispatched agent c recovered by the second operation"
+        );
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "c"
+        );
+    }
+
+    #[tokio::test]
+    async fn flush_pending_prune_persists_pruned_comparison() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let backend = client.persistence_manager.backend();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[agent("a", None, false)], true, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(prepared.attempt).await;
+        let mut remove_b = agent("b", None, false);
+        remove_b.operation = SyncdOperation::Remove;
+        remove_b.action_value = None;
+        api.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        api.flush_pending_prune().await;
+        drop(operation);
+        let stored: Directory =
+            serde_json::from_slice(&backend.read_business_directory().await.unwrap().unwrap())
+                .unwrap();
+        let pending = stored.pending.expect("pruned comparison persists durably");
+        assert!(
+            pending.agent("a").is_some() && pending.agent("b").is_none(),
+            "explicit removal pruned from the durable comparison"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_flush_cannot_resurrect_cleared_pending() {
+        let backend: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let a_client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let b_client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let a = a_client.chat_assignments();
+        let b = b_client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &a_client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(
+            b.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        // A captures the seeded comparison, commits its replacement,
+        // publishes, and prunes agent b explicitly. A has not flushed.
+        let a_operation = a.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = a
+            .prepare(&[agent("a", None, false)], true, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        a.publish_replacement(prepared.attempt).await;
+        let mut remove_b = agent("b", None, false);
+        remove_b.operation = SyncdOperation::Remove;
+        remove_b.action_value = None;
+        a.dispatch(&remove_b, true, Some((2, 1, 1))).await;
+        // B finishes its own replacement over the same seeded
+        // comparison first, clearing the durable pending obligation.
+        let b_operation = b.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = b
+            .prepare(&[agent("a", None, false)], true, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        b.publish_replacement(prepared.attempt).await;
+        b.dispatch(&agent("a", None, false), true, Some((3, 1, 1)))
+            .await;
+        finish_current(&b).await;
+        drop(b_operation);
+        let stored: Directory =
+            serde_json::from_slice(&backend.read_business_directory().await.unwrap().unwrap())
+                .unwrap();
+        assert!(
+            stored.pending.is_none(),
+            "B discharge cleared the obligation"
+        );
+        // A's stale flush must not resurrect its pruned snapshot over
+        // B's row, even though A's snapshot is older than B's bytes.
+        a.flush_pending_prune().await;
+        drop(a_operation);
+        let stored: Directory =
+            serde_json::from_slice(&backend.read_business_directory().await.unwrap().unwrap())
+                .unwrap();
+        assert!(
+            stored.pending.is_none(),
+            "stale flush must not resurrect a cleared obligation"
+        );
+        assert!(stored.agent("a").is_some());
+    }
+
+    #[tokio::test]
+    async fn publish_renumbers_multiple_clears_in_lexical_order() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let backend = client.persistence_manager.backend();
+        let peers = [
+            "first@s.whatsapp.net",
+            "second@s.whatsapp.net",
+            "third@s.whatsapp.net",
+        ];
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(peers[0], Some("a")),
+                chat(peers[1], Some("a")),
+                chat(peers[2], Some("a")),
+            ],
+            false,
+        )
+        .await;
+        sync(
+            &client,
+            vec![
+                chat(peers[0], None),
+                chat(peers[1], None),
+                chat(peers[2], None),
+            ],
+            false,
+        )
+        .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(prepared.attempt).await;
+        drop(operation);
+        let slot = client
+            .persistence_manager
+            .business_directory_slot()
+            .lock()
+            .await;
+        let live = slot.live.as_ref().expect("live view initialized");
+        let sequences: Vec<u64> = peers
+            .iter()
+            .map(|peer| {
+                live.directory
+                    .entry(peer)
+                    .expect("clear carries forward")
+                    .sequence
+            })
+            .collect();
+        assert_eq!(
+            sequences,
+            [1, 2, 3],
+            "clears renumber in lexical key order, not hash iteration order"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_attempt_finish_cannot_discharge_successor_pending() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        sync(&client, vec![agent("b", None, false)], true).await;
+        let stale_attempt = api
+            .snapshot_attempt()
+            .await
+            .expect("first replacement published");
+        sync(&client, vec![agent("c", None, false)], true).await;
+        // A finisher holding the first replacement's attempt must not
+        // finalize (or discharge) the successor's pending snapshot.
+        api.finish_snapshot(Some(stale_attempt)).await;
+        {
+            let slot = client
+                .persistence_manager
+                .business_directory_slot()
+                .lock()
+                .await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.directory.previous.is_some(),
+                "successor obligation intact after stale finish"
+            );
+        }
+        assert!(
+            api.load().await.unwrap().pending.is_some(),
+            "durable successor pending intact after stale finish"
+        );
+        let attempt = api
+            .snapshot_attempt()
+            .await
+            .expect("successor replacement published");
+        api.finish_snapshot(Some(attempt)).await;
+        assert!(
+            api.load().await.unwrap().pending.is_none(),
+            "successor discharge clears the durable pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn captured_none_finish_refuses_successor_publication() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        // Capture identity before any successor publication: an
+        // incremental page sampled here sees no publication yet.
+        let captured = api.snapshot_attempt().await;
+        assert_eq!(captured, None, "no publication sampled yet");
+        // Successor publishes a replacement: finalize generation is
+        // now Some, with its previous view and durable pending open.
+        sync(&client, vec![agent("b", None, false)], true).await;
+        // The finisher holding the pre-publication capture must not
+        // discharge the successor.
+        api.finish_snapshot(captured).await;
+        {
+            let slot = client
+                .persistence_manager
+                .business_directory_slot()
+                .lock()
+                .await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.directory.previous.is_some(),
+                "successor obligation intact after captured-None finish"
+            );
+        }
+        assert!(
+            api.load().await.unwrap().pending.is_some(),
+            "durable successor pending intact after captured-None finish"
+        );
+        // The captured identity of the successor itself discharges it.
+        let attempt = api
+            .snapshot_attempt()
+            .await
+            .expect("successor replacement published");
+        api.finish_snapshot(Some(attempt)).await;
+        assert!(
+            api.load().await.unwrap().pending.is_none(),
+            "successor discharge clears the durable pending"
+        );
+    }
+
+    #[tokio::test]
+    async fn captured_none_finish_preserves_cold_restart_discharge() {
+        let backend: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let peer = "peer@s.whatsapp.net";
+        let seed = Directory {
+            agents: [(
+                "a".to_owned(),
+                Agent {
+                    name: "a".to_owned(),
+                    device_id: None,
+                    deleted: false,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            chats: Default::default(),
+            sequence: 1,
+            pending: Some(Box::new(Directory {
+                agents: [
+                    (
+                        "a".to_owned(),
+                        Agent {
+                            name: "a".to_owned(),
+                            device_id: None,
+                            deleted: false,
+                        },
+                    ),
+                    (
+                        "b".to_owned(),
+                        Agent {
+                            name: "b".to_owned(),
+                            device_id: None,
+                            deleted: false,
+                        },
+                    ),
+                ]
+                .into_iter()
+                .collect(),
+                chats: [(
+                    peer.to_owned(),
+                    ChatEntry {
+                        agent: "a".to_owned(),
+                        sequence: 1,
+                    },
+                )]
+                .into_iter()
+                .collect(),
+                sequence: 1,
+                pending: None,
+                previous: None,
+            })),
+            previous: None,
+        };
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                wacore::appstate::hash::HashState {
+                    version: 2,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(serde_json::to_vec(&seed).unwrap()),
+            )
+            .await
+            .unwrap();
+        // Cold client: live initializes from the durable row, whose
+        // pending comparison carries no publication identity on
+        // either side (None captured, None current).
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let captured = api.snapshot_attempt().await;
+        assert_eq!(captured, None, "cold client has sampled no publication");
+        api.finish_snapshot(captured).await;
+        assert!(
+            api.load().await.unwrap().pending.is_none(),
+            "cold-restart captured-None finish discharges the durable pending"
+        );
+        assert_eq!(
+            api.agents().await.unwrap().len(),
+            1,
+            "cold live view initialized from the durable row"
+        );
+    }
+
+    #[tokio::test]
+    async fn abandoned_operation_without_durable_row_keeps_live_view() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        // Legacy memory-only semantics: dispatch populates the live view
+        // with no durable directory row behind it. An abandoned armed
+        // operation must not wipe that view on the next read.
+        api.dispatch(&agent("a", None, false), false, None).await;
+        api.dispatch(&chat(peer, Some("a")), false, None).await;
+        let operation = api.begin_operation().await;
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
+
+    #[cfg(feature = "sqlite-storage")]
+    #[tokio::test]
+    async fn explicit_removals_not_reannounced_after_restart() {
+        use portable_atomic::AtomicU64;
+        use std::sync::atomic::Ordering;
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "wa_assignments_explicit_prune_{}_{}.db",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_file(&path);
+        let url = path.to_string_lossy().into_owned();
+        let peer = "peer@s.whatsapp.net";
+        let second = "second@s.whatsapp.net";
+        let state = |version: u64| wacore::appstate::hash::HashState {
+            version,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let api = client.chat_assignments();
+            sync(
+                &client,
+                vec![
+                    agent("a", None, false),
+                    chat(peer, Some("a")),
+                    chat(second, Some("a")),
+                ],
+                false,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let backend = client.persistence_manager.backend();
+            let mut remove_a = agent("a", None, false);
+            remove_a.operation = SyncdOperation::Remove;
+            remove_a.action_value = None;
+            let prepared = api
+                .prepare(
+                    &[remove_a.clone(), chat(peer, None), chat(second, Some("a"))],
+                    true,
+                    &state(2),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(2),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            api.publish_replacement(prepared.attempt).await;
+            api.dispatch(&remove_a, true, Some((2, 1, 3))).await;
+            api.dispatch(&chat(peer, None), true, Some((2, 2, 3))).await;
+            api.dispatch(&chat(second, Some("a")), true, Some((2, 3, 3)))
+                .await;
+            api.flush_pending_prune().await;
+            let got = recorder.0.lock().unwrap();
+            assert_eq!(
+                got.iter()
+                    .filter(|e| matches!(&***e, Event::DeviceAgentUpdate(a) if a.agent.is_none()))
+                    .count(),
+                1,
+                "explicit agent removal announced at dispatch"
+            );
+            assert_eq!(
+                got.iter()
+                    .filter(
+                        |e| matches!(&***e, Event::ChatAssignmentUpdate(c) if c.agent_id.is_none())
+                    )
+                    .count(),
+                1,
+                "explicit chat clear announced at dispatch"
+            );
+        }
+        // Cold reopen: finish must not re-announce either explicit removal.
+        {
+            let store = Arc::new(crate::store::SqliteStore::open(&url).await.unwrap());
+            let client = crate::test_utils::create_test_client_with_backend(
+                store as Arc<dyn wacore::store::traits::Backend>,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            let api = client.chat_assignments();
+            let backend = client.persistence_manager.backend();
+            let prepared = api.prepare(&[], false, &state(3)).await.unwrap().unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    state(3),
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+            finish_current(&api).await;
+            assert!(
+                recorder.0.lock().unwrap().is_empty(),
+                "explicit removals re-announced after restart"
+            );
+        }
         for suffix in ["", "-wal", "-shm"] {
             let mut p = path.clone().into_os_string();
             p.push(suffix);
@@ -916,7 +4256,10 @@ mod tests {
                 .unwrap();
             let loaded = client.chat_assignments().load().await.unwrap();
             assert_eq!(loaded.agents.len(), 1);
-            assert_eq!(loaded.chats.get(peer).map(String::as_str), Some("a"));
+            assert_eq!(
+                loaded.entry(peer).map(|entry| entry.agent.as_str()),
+                Some("a")
+            );
         }
     }
 
@@ -999,7 +4342,7 @@ mod tests {
         recorder.0.lock().unwrap().clear();
         sync(&client, vec![], true).await;
         sync(&client, batch(), false).await;
-        client.chat_assignments().finish_snapshot().await;
+        finish_current(&client.chat_assignments()).await;
         assert_eq!(recorder.0.lock().unwrap().len(), 2);
     }
 }

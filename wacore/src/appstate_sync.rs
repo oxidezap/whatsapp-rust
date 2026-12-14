@@ -113,6 +113,16 @@ fn committed_mutations_error(
     }
 }
 
+/// A prepared business directory and the attempt identity its preparation
+/// opened. The processor publishes exactly this attempt after the commit
+/// carrying `bytes` succeeds, so a delayed completion from a retired sync
+/// task cannot publish over a newer attempt.
+pub struct PreparedBusinessAssignments {
+    pub bytes: Vec<u8>,
+    pub attempt: u64,
+    pub replace: bool,
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 /// Persists mutation-derived state that must not lag its app-state cursor.
@@ -129,17 +139,27 @@ fn committed_mutations_error(
 pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     /// Materialize verified business assignments for the commit that
     /// follows. `None` means this batch does not touch the directory.
+    /// `state` is the cursor state the prepared directory belongs to.
     async fn prepare_business_assignments(
         &self,
         _mutations: &[Mutation],
         _replace: bool,
-    ) -> crate::store::error::Result<Option<Vec<u8>>> {
+        _state: &HashState,
+    ) -> crate::store::error::Result<Option<PreparedBusinessAssignments>> {
         Ok(None)
     }
 
+    /// Reconcile the live business directory with committed storage after
+    /// a directory commit failed uncertainly: the backend may have
+    /// committed the cursor and directory together and only then reported
+    /// failure, in which case the retained live view is behind durable
+    /// state and no later sync may ever revisit those mutations.
+    async fn reconcile_business_assignments(&self) {}
+
     /// Publish a replacement prepared by [`Self::prepare_business_assignments`]
-    /// once the regular cursor has committed.
-    async fn publish_business_replacement(&self) {}
+    /// once the regular cursor has committed. `attempt` is the identity the
+    /// preparation returned; only that attempt may publish.
+    async fn publish_business_replacement(&self, _attempt: u64) {}
 
     /// Persist the complete status privacy action, including unknown modes.
     async fn persist_status_privacy(
@@ -1045,7 +1065,7 @@ impl AppStateProcessor {
         collection: &str,
         state: &HashState,
         mutations: &[Mutation],
-    ) -> Result<Option<Vec<u8>>, crate::store::error::StoreError> {
+    ) -> Result<Option<PreparedBusinessAssignments>, crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
             return Ok(None);
         };
@@ -1069,7 +1089,7 @@ impl AppStateProcessor {
                     })
                 })) {
             persistence
-                .prepare_business_assignments(mutations, replace)
+                .prepare_business_assignments(mutations, replace, state)
                 .await?
         } else {
             None
@@ -1092,13 +1112,42 @@ impl AppStateProcessor {
         state: HashState,
         commit: AppStateCommit<'a>,
         label_commit: Option<LabelCommit<'a>>,
-        directory: Option<Vec<u8>>,
+        directory: Option<PreparedBusinessAssignments>,
     ) -> crate::runtime::BoxFuture<'a, Result<(), crate::store::error::StoreError>> {
         match directory {
-            Some(bytes) => Box::pin(async move {
-                self.backend
-                    .commit_app_state_with_directory(name, state, commit, label_commit, Some(bytes))
-                    .await
+            Some(prepared) => Box::pin(async move {
+                let result = self
+                    .backend
+                    .commit_app_state_with_directory(
+                        name,
+                        state,
+                        commit,
+                        label_commit,
+                        Some(prepared.bytes),
+                    )
+                    .await;
+                match &result {
+                    Ok(()) => {
+                        if prepared.replace
+                            && let Some(persistence) = self.mutation_persistence.as_ref()
+                        {
+                            persistence
+                                .publish_business_replacement(prepared.attempt)
+                                .await;
+                        }
+                    }
+                    Err(_) => {
+                        if let Some(persistence) = self.mutation_persistence.as_ref() {
+                            // The write may have committed and only failed
+                            // at a post-commit barrier. Reconcile the live
+                            // directory with committed storage before
+                            // propagating, so reads cannot stay behind a
+                            // durable cursor that advanced.
+                            persistence.reconcile_business_assignments().await;
+                        }
+                    }
+                }
+                result
             }),
             None => match commit {
                 AppStateCommit::Patch {
@@ -1120,14 +1169,6 @@ impl AppStateProcessor {
                         .set_version_with_labels(name, state, label_commit)
                 }
             },
-        }
-    }
-
-    async fn publish_replacement(&self, collection: &str) {
-        if collection == WAPatchName::Regular.as_str()
-            && let Some(persistence) = self.mutation_persistence.as_ref()
-        {
-            persistence.publish_business_replacement().await;
         }
     }
 
@@ -1724,7 +1765,6 @@ impl AppStateProcessor {
             directory,
         )
         .await?;
-        self.publish_replacement(name).await;
 
         Ok(RecoveryOutcome::Applied(mutations))
     }
@@ -2233,11 +2273,8 @@ impl AppStateProcessor {
                 directory,
             )
             .await?;
-            if empty_genesis {
-                self.publish_replacement(collection_name).await;
-                if let Some(established) = baseline_established {
-                    *established = true;
-                }
+            if empty_genesis && let Some(established) = baseline_established {
+                *established = true;
             }
         }
 
@@ -2402,7 +2439,6 @@ impl AppStateProcessor {
             directory,
         )
         .await?;
-        self.publish_replacement(collection_name).await;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
         // collection-sized buffer at the memory peak. is_empty falls back to extend.
@@ -2487,9 +2523,6 @@ impl AppStateProcessor {
             directory,
         )
         .await?;
-        if genesis {
-            self.publish_replacement(collection_name).await;
-        }
         Ok(preparation::publish_patch(
             prepared,
             &mut progress.state,

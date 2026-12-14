@@ -1114,6 +1114,21 @@ pub trait AppSyncStore: Send + Sync {
         Ok(None)
     }
 
+    /// Replace the stored directory bytes only if they still equal
+    /// `expected`, atomically under the same lock or transaction that
+    /// guards directory writes. Used to discharge a snapshot comparison
+    /// after its removals were announced, without touching the cursor,
+    /// MACs, or a newer obligation that landed meanwhile. Returns
+    /// whether the replacement happened. Backends without directory
+    /// storage return `Ok(false)`.
+    async fn replace_business_directory_if_match(
+        &self,
+        _expected: &[u8],
+        _replacement: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Commit a collection state change, optionally writing the prepared
     /// `regular` business directory in the same atomic unit. Backends that
     /// persist a directory must override this so the directory and the

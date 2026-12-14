@@ -149,6 +149,7 @@ macro_rules! forward_domains {
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
                 fn commit_app_state_with_directory<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, commit: wacore::store::traits::AppStateCommit<'b>, label_commit: Option<wacore::types::labels::LabelCommit<'c>>, directory: Option<Vec<u8>>) -> Result<()>;
                 fn read_business_directory<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
+                fn replace_business_directory_if_match<'s, 'a, 'b>(this: &'s Self, expected: &'a [u8], replacement: &'b [u8]) -> Result<bool>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
                 fn read_all_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
             }
