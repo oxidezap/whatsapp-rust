@@ -702,6 +702,8 @@ struct DrainedUpgrades {
     settles: Option<(SyncSettles, u64)>,
     settlement: Option<SplitSettlementAttach>,
     settlement_mask: CollectionSet,
+    admitted: AdmittedAuthority,
+    drained_settles_mask: CollectionSet,
 }
 
 /// Authority an admission seal has covered, with the exact name set
@@ -1025,6 +1027,8 @@ impl RetrySchedulerShared {
             settles,
             settlement,
             settlement_mask,
+            admitted: state.admitted,
+            drained_settles_mask: state.drained_settles_mask,
         }
     }
 
@@ -1696,6 +1700,10 @@ impl CollectionSet {
 
     fn contains(self, name: WAPatchName) -> bool {
         self.0 & (1 << name.reservation_rank()) != 0
+    }
+
+    fn remove(&mut self, name: WAPatchName) {
+        self.0 &= !(1 << name.reservation_rank());
     }
 
     fn union(self, other: Self) -> Self {
@@ -3248,7 +3256,13 @@ impl Client {
             .union(settles_diff)
             .union(drained_diff);
         let debt_covered = live_debt_mask.is_subset_of(late_mask);
-        let transfer_settles = !settles_diff.is_empty() && debt_covered;
+        // A still-pending settles slot has never been drained, so no
+        // completed round consumed it, admitted or not. It transfers
+        // whenever the successor covers the full live debt.
+        let transfer_settles = matches!(
+            settles,
+            Some((SyncSettles::InitialSync, generation)) if generation == live_generation
+        ) && debt_covered;
         let post_admission_absorbed = absorbed_generation == Some(live_generation)
             && !drained_diff.is_empty()
             && debt_covered;
@@ -3356,7 +3370,8 @@ impl Client {
             // the scope rebinds, so retired-generation facts cannot poison
             // a replacement settlement. A transient skip is in neither set:
             // it stays pending and clears when a later fetch lands it.
-            let mut gen_fatal_stranded = false;
+            // Eligible fatal names under the per-name rule below.
+            let mut gen_fatal_mask = CollectionSet::default();
             let mut gen_absorbed_stranded = already_stranded;
             // Generation whose settles authority this owner has absorbed
             // by draining an upgrade, or was created with. Rebinds clear
@@ -3395,7 +3410,7 @@ impl Client {
                     // arrives is the one this attempt belongs to.
                     if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst))
                     {
-                        gen_fatal_stranded = false;
+                        gen_fatal_mask = CollectionSet::default();
                         gen_absorbed_stranded = false;
                         absorbed_generation = None;
                     }
@@ -3458,7 +3473,7 @@ impl Client {
                 // retired socket's refusal could have a consumer log out the
                 // live session, while abandoning the names would strand them.
                 if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst)) {
-                    gen_fatal_stranded = false;
+                    gen_fatal_mask = CollectionSet::default();
                     gen_absorbed_stranded = false;
                     absorbed_generation = None;
                     debug!(target: "Client/AppState", "App state retry outcome dropped; rebound");
@@ -3483,6 +3498,8 @@ impl Client {
                             settles: merged_settles,
                             settlement: settlement_pending,
                             settlement_mask,
+                            admitted: admitted_then,
+                            drained_settles_mask: drained_mask,
                         } = shared.drain_upgrades(scope.generation);
                         let merged_stranded = stranded_generation == Some(scope.generation);
                         if let Some(pending) = settlement_pending
@@ -3490,6 +3507,7 @@ impl Client {
                         {
                             obligation_mask = settlement_mask;
                         }
+                        let absorbed_before_round = absorbed_generation;
                         let settles_upgrade = match merged_settles {
                             Some((settles, generation)) if generation == scope.generation => {
                                 if settles == SyncSettles::InitialSync {
@@ -3501,7 +3519,41 @@ impl Client {
                         };
                         recovery.absorb(settles_upgrade, merged_stranded);
                         gen_absorbed_stranded |= merged_stranded;
-                        gen_fatal_stranded |= !outcome.fatal.is_empty();
+                        // Fatal evidence is eligible per name. A refusal
+                        // counts when an admitted authority covered that
+                        // name at this fetch's seal, or when no authority
+                        // had been absorbed yet. A same-round arrival
+                        // supersedes only the names it covers, and a
+                        // covering clean answer supersedes earlier
+                        // refusals for the names it actually synced.
+                        if !outcome.fatal.is_empty() || !outcome.synced.is_empty() {
+                            let admitted_now = admitted_then.settles
+                                == Some((SyncSettles::InitialSync, scope.generation));
+                            let arrived_this_round = settles_upgrade
+                                == SyncSettles::InitialSync
+                                && absorbed_before_round != Some(scope.generation)
+                                && !admitted_now;
+                            for &name in &outcome.synced {
+                                if (admitted_now
+                                    && admitted_then.settles_mask.contains(name))
+                                    || (arrived_this_round && drained_mask.contains(name))
+                                {
+                                    gen_fatal_mask.remove(name);
+                                }
+                            }
+                            for &name in &outcome.fatal {
+                                let eligible = if admitted_now {
+                                    admitted_then.settles_mask.contains(name)
+                                } else if arrived_this_round {
+                                    !drained_mask.contains(name)
+                                } else {
+                                    absorbed_before_round.is_none()
+                                };
+                                if eligible {
+                                    gen_fatal_mask.insert(name);
+                                }
+                            }
+                        }
                         let progress = recovery.observe(&outcome);
                         // Skipped names stay owed: a holder retaken in the
                         // gap after the admission wait must not complete
@@ -3534,7 +3586,7 @@ impl Client {
                                     // would open the gate over a collection
                                     // stranded earlier on this generation.
                                     if let Some(outstanding) = arc.report(
-                                        gen_fatal_stranded || gen_absorbed_stranded,
+                                        !gen_fatal_mask.is_empty() || gen_absorbed_stranded,
                                         scope.generation,
                                     )
                                     {
@@ -3551,7 +3603,7 @@ impl Client {
                                     if bootstrap_outstanding.is_some() {
                                         client.settle_bootstrap(
                                             scope,
-                                            gen_fatal_stranded || gen_absorbed_stranded,
+                                            !gen_fatal_mask.is_empty() || gen_absorbed_stranded,
                                         );
                                     }
                                 }
@@ -3578,7 +3630,8 @@ impl Client {
             let mut prepared = client.close_retry_and_prepare_successor(
                 &shared,
                 absorbed_generation,
-                (gen_absorbed_stranded || gen_fatal_stranded).then_some(scope.generation()),
+                (gen_absorbed_stranded || !gen_fatal_mask.is_empty())
+                    .then_some(scope.generation()),
                 &pending,
                 obligation.take(),
                 obligation_mask,
@@ -10813,6 +10866,77 @@ mod retry_scheduler_coalescing_tests {
         }
     }
 
+    /// Reports a first same-generation InitialSync for Regular from
+    /// inside the failure dispatch, once armed. The merge therefore
+    /// lands after the outcome was produced and before its drain.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    struct FirstInitialSyncOnFailure {
+        client: std::sync::Weak<Client>,
+        armed: AtomicBool,
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    impl crate::types::events::EventHandler for FirstInitialSyncOnFailure {
+        fn handle_event(&self, event: Arc<Event>) {
+            if !matches!(&*event, Event::AppStateSyncFailed(_)) {
+                return;
+            }
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(client) = self.client.upgrade()
+            {
+                let outcome = BatchedSyncOutcome {
+                    retryable: vec![WAPatchName::Regular],
+                    ..Default::default()
+                };
+                client.report_background_sync(
+                    "callback first initial test",
+                    client.sync_scope(None),
+                    SyncSettles::InitialSync,
+                    &[WAPatchName::Regular],
+                    Ok(outcome),
+                );
+            }
+        }
+
+        fn interest(&self) -> crate::types::events::EventInterest {
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ])
+        }
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn subscribe_first_initial_sync_on_failure(
+        client: &Arc<Client>,
+    ) -> (
+        Arc<FirstInitialSyncOnFailure>,
+        crate::types::events::Subscription,
+    ) {
+        let handler = Arc::new(FirstInitialSyncOnFailure {
+            client: Arc::downgrade(client),
+            armed: AtomicBool::new(false),
+        });
+        let guard = client.subscribe(
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ]),
+            Arc::clone(&handler) as Arc<dyn crate::types::events::EventHandler>,
+        );
+        (handler, guard)
+    }
+
     #[cfg(all(
         feature = "instance-clock",
         feature = "tokio-runtime",
@@ -13902,7 +14026,8 @@ mod retry_scheduler_coalescing_tests {
             old.admit_for_fetch(&[WAPatchName::Regular], true, floor),
             AdmissionStep::Admitted
         ));
-        old.merge(&[WAPatchName::Regular], None, None, None);
+        let _drained = old.drain_upgrades(generation);
+        old.merge(&[WAPatchName::Regular], Some(generation), None, None);
         let prepared = client.close_retry_and_prepare_successor(
             &old,
             Some(generation),
@@ -14488,13 +14613,16 @@ mod retry_scheduler_coalescing_tests {
             &[WAPatchName::Regular],
             Ok(late_outcome),
         );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
         answer_frame_at(&client, &transport, 6, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the owner to park for the eighth round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
         assert!(
             client.needs_initial_full_sync.is_armed(),
             "the seventh result predates the authority"
         );
-
-        await_sleep_registered(&clock).await;
         clock.inner.advance(Duration::from_secs(3600)).unwrap();
         crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
         let dying =
@@ -14741,12 +14869,16 @@ mod retry_scheduler_coalescing_tests {
             &[WAPatchName::Regular],
             Ok(late_outcome),
         );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
         answer_frame_at(&client, &transport, 2, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
         assert!(
             client.needs_initial_full_sync.is_armed(),
             "settlement waits for the covering round"
         );
-        await_sleep_registered(&clock).await;
         clock.inner.advance(Duration::from_secs(3600)).unwrap();
         crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
         assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
@@ -14929,6 +15061,355 @@ mod retry_scheduler_coalescing_tests {
             );
             assert_eq!(transport.sent().len(), 9);
         }
+    }
+
+    /// A first InitialSync merged during the final backoff is admitted
+    /// by the eighth seal but never drained when that fetch fails
+    /// globally. The still-undrained upgrade rides the successor when
+    /// the successor covers the full outstanding debt, and settles
+    /// there instead of leaving the gate armed forever.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_pre_admission_initial_sync_on_a_global_error_transfers_to_the_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..7 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            assert_eq!(asked_collections(&transport, frame).await, ["regular"]);
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_sync(
+            "pre admission initial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            Ok(late_outcome),
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 7).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the undrained admitted upgrade settles through the successor"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A final fatal refusal predates the first InitialSync, which a
+    /// synchronous failure callback merges during dispatch. The
+    /// refusal must not seed the successor covering the new authority,
+    /// so its clean fetch settles the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_first_initial_sync_after_a_final_fatal_does_not_inherit_the_refusal() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        handler.armed.store(true, Ordering::SeqCst);
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("404"))]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the pre-authority refusal does not seed the covering successor"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Earlier-round twin of the callback case. The fatal refusal and
+    /// the first InitialSync merge land in dispatch during round
+    /// three, and the covering round four fetch settles clean because
+    /// the refusal predates the authority it is charged against.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_first_initial_sync_after_an_early_fatal_settles_on_the_covering_round() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..2 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the third frame", || transport.sent().len() >= 3).await;
+        handler.armed.store(true, Ordering::SeqCst);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 2, &[("regular", Some("404"))]).await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "settlement waits for the covering round"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
+        assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
+        answer_frame_at(&client, &transport, 3, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the pre-authority refusal does not poison the covering round"
+        );
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    /// A plain refusal superseded by a later covering attempt. Regular
+    /// is refused fatally while plain, RegularLow keeps the owner
+    /// alive, and the first InitialSync for Regular merges during the
+    /// next backoff. The covering clean round supersedes the refusal
+    /// for Regular without touching any other evidence.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_refusal_superseded_by_a_later_covering_attempt_settles_clean() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the first frame", || !transport.sent().is_empty()).await;
+        let mut asked = asked_collections(&transport, 0).await;
+        asked.sort();
+        assert_eq!(asked, ["regular", "regular_low"]);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", Some("404")), ("regular_low", Some("500"))],
+        )
+        .await;
+        crate::test_utils::poll_until("the owner to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_sync(
+            "next backoff initial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            Ok(late_outcome),
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 2).await;
+        let mut asked = asked_collections(&transport, 1).await;
+        asked.sort();
+        assert_eq!(asked, ["regular", "regular_low"]);
+        answer_frame_at(
+            &client,
+            &transport,
+            1,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the covering clean answer supersedes the plain Regular refusal"
+        );
+        assert_eq!(transport.sent().len(), 2);
+    }
+
+    /// Same-round callback with an unrelated fatal. Round three
+    /// refuses both names fatally while its dispatch merges the first
+    /// InitialSync for Regular only. Regular is superseded by the
+    /// covering fetch, RegularLow is not covered by that authority,
+    /// and its refusal keeps the gate armed after the clean cover.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_upgrade_supersedes_only_the_names_it_covers() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..2 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(
+                &client,
+                &transport,
+                frame,
+                &[("regular", Some("500")), ("regular_low", Some("500"))],
+            )
+            .await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the third frame", || transport.sent().len() >= 3).await;
+        handler.armed.store(true, Ordering::SeqCst);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(
+            &client,
+            &transport,
+            2,
+            &[("regular", Some("404")), ("regular_low", Some("404"))],
+        )
+        .await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "settlement waits for the covering round"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
+        assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
+        answer_frame_at(&client, &transport, 3, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the uncovered RegularLow refusal remains stranded"
+        );
+        assert_eq!(transport.sent().len(), 4);
     }
 
     /// A duplicate arriving during the eighth fetch is new work the
