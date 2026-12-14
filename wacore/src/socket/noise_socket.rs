@@ -504,22 +504,18 @@ impl NoiseSocket {
         if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
             frame_encoder::encode_inline(write_key, write_counter, &plaintext, out_buf)
         } else {
-            // Seal straight into the batch buffer on the blocking thread.
-            // Encrypting into a fresh Vec and copying it in held plaintext,
-            // ciphertext and batch capacity for one frame at the same time.
+            // The batch stays with the caller across this await. Dropping
+            // this future must preserve the staged frames and the counter, so
+            // the seal lands in a separate allocation and appends only after
+            // it returns. The sender task owns its buffer for life and seals
+            // in place instead (see `encrypt_next_frame`).
             let write_key = write_key.clone();
-            let mut buf = std::mem::take(out_buf);
-            let mut counter = counter;
-            let (sealed, counter, result) = crate::runtime::blocking(&**runtime, move || {
-                let result =
-                    frame_encoder::encode_inline(&write_key, &mut counter, &plaintext, &mut buf);
-                (buf, counter, result)
+            let ciphertext = crate::runtime::blocking(&**runtime, move || {
+                write_key.encrypt_with_counter(counter, &plaintext)
             })
-            .await;
-            *out_buf = sealed;
-            let wire_len = result?;
-            *write_counter = counter;
-            Ok(wire_len)
+            .await
+            .map_err(EncryptSendError::crypto)?;
+            frame_encoder::append_ciphertext(write_counter, &ciphertext, out_buf)
         }
     }
 

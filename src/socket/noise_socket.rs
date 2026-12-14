@@ -393,6 +393,78 @@ mod tests {
         assert_eq!(&body[..], &second_plain[..]);
     }
 
+    /// Dropping this helper mid-await must leave the caller's staged frames
+    /// and counter untouched, so the batch can still be sent and extended.
+    /// The megabyte frame keeps the blocking seal in flight past the first
+    /// poll, which makes the cancellation point deterministic.
+    #[tokio::test]
+    async fn cancelling_a_large_frame_preserves_staged_frames_and_counter() {
+        let key = [0x25u8; 32];
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::runtime_impl::TokioRuntime);
+        let write_key = Arc::new(NoiseCipher::new(&key).expect("32-byte key"));
+        let mut write_counter: u32 = 0;
+        let mut out_buf = BytesMut::new();
+
+        let first_plain = vec![0xA1u8; 40];
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(first_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("first frame");
+        let staged = out_buf.to_vec();
+        assert_eq!(write_counter, 1);
+
+        let mut pending = Box::pin(NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(vec![0xB2u8; 1024 * 1024]),
+            &mut out_buf,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "the large frame must still be sealing at cancellation"
+        );
+        drop(pending);
+        assert_eq!(
+            out_buf.to_vec(),
+            staged,
+            "staged frames survive cancellation"
+        );
+        assert_eq!(write_counter, 1, "a cancelled frame burns no counter");
+
+        let second_plain = vec![0xC3u8; 24];
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(second_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("append after cancellation");
+        assert_eq!(write_counter, 2);
+
+        let read_key = NoiseCipher::new(&key).expect("32-byte key");
+        let mut first = BytesMut::from(&staged[FRAME_LENGTH_SIZE..]);
+        read_key
+            .decrypt_in_place_with_counter(0, &mut first)
+            .expect("staged frame still decrypts under counter 0");
+        assert_eq!(&first[..], &first_plain[..]);
+        let second = &out_buf[staged.len() + FRAME_LENGTH_SIZE..];
+        let mut body = BytesMut::from(second);
+        read_key
+            .decrypt_in_place_with_counter(1, &mut body)
+            .expect("next frame decrypts under counter 1");
+        assert_eq!(&body[..], &second_plain[..]);
+    }
+
     /// The AEAD grows and shrinks the buffer through this view, so every one of
     /// its operations has to be relative to the frame's own start. An absolute
     /// `resize` or `truncate` here would silently eat the frames already staged

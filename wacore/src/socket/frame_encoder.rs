@@ -120,6 +120,21 @@ pub(crate) fn encode_inline(
     Ok(out.len() - before)
 }
 
+/// Append an already-sealed frame and burn its counter. Callers that stage
+/// frames in a buffer they still own across an await use this shape. Their
+/// cancellation must find the staged bytes and the counter untouched, so the
+/// seal happens in a separate allocation first.
+pub(crate) fn append_ciphertext(
+    counter: &mut u32,
+    ciphertext: &[u8],
+    out: &mut BytesMut,
+) -> Result<usize, EncryptSendError> {
+    let before = out.len();
+    crate::framing::append_frame_into(ciphertext, None, out).map_err(EncryptSendError::framing)?;
+    *counter += 1;
+    Ok(out.len() - before)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
