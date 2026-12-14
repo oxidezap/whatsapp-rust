@@ -16,8 +16,12 @@ pub(crate) mod favorites;
 mod group_history;
 mod groups;
 pub(crate) use groups::GroupHistorySendContext;
+#[cfg(test)]
+pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
-    GroupMetadataRegistry, group_history_audience_is_current, notice_receivers_are_current,
+    GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
+    group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
+    sender_key_failure_reason,
 };
 pub(crate) mod labels;
 mod media_reupload;

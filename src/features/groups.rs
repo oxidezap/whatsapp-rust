@@ -32,6 +32,7 @@ use wacore::iq::groups::{
 };
 use wacore::iq::mex_operations::update_group_property;
 use wacore::iq::props::GroupPropsSpec;
+use wacore::stanza::groups::GroupParticipantInfo;
 use wacore::types::message::AddressingMode;
 use wacore_binary::{Jid, JidExt as _};
 use waproto::whatsapp as wa;
@@ -128,6 +129,52 @@ impl std::fmt::Debug for GroupError {
     #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self, f)
+    }
+}
+
+/// Typed category for a store failure, safe to log. Backend message text
+/// never reaches the log through this. I/O errors keep their kind and OS
+/// code through [`wacore::diagnostics::ErrorSummary`].
+pub(crate) fn store_failure_reason(error: &wacore::store::error::StoreError) -> String {
+    use wacore::store::error::StoreError;
+
+    match error {
+        StoreError::Io(io) => format!("io {}", wacore::diagnostics::ErrorSummary(io)),
+        StoreError::Serialization(_) => "serialization".into(),
+        StoreError::Validation(_) | StoreError::InvalidMessageSecret(_) => "validation".into(),
+        StoreError::Connection(_)
+        | StoreError::Database(_)
+        | StoreError::RetriesExhausted { .. } => "database".into(),
+        StoreError::Migration(_) => "migration".into(),
+        StoreError::InvalidConfig(_) => "configuration".into(),
+        StoreError::DeviceNotFound(_) => "not found".into(),
+        _ => "storage".into(),
+    }
+}
+
+/// Typed category for a group metadata publish failure, safe to log
+/// alongside an observed JID. The raw error can carry the snapshot JID,
+/// whose legacy form embeds a creator phone number, and arbitrary backend
+/// validation text, so neither is ever formatted here.
+pub(crate) fn publish_failure_reason(error: &GroupMetadataStoreError) -> String {
+    match error {
+        GroupMetadataStoreError::StaleScope => "stale scope".into(),
+        GroupMetadataStoreError::Corrupt { .. } => "corrupt".into(),
+        GroupMetadataStoreError::Serialize { .. } => "serialization".into(),
+        GroupMetadataStoreError::Persist { source, .. } => store_failure_reason(source),
+        GroupMetadataStoreError::Store(source) => store_failure_reason(source),
+    }
+}
+
+/// Typed category for a sender-key retirement failure, safe to log
+/// alongside an observed JID. Raw backend text never reaches the log.
+pub(crate) fn sender_key_failure_reason(error: &crate::client::SenderKeyResetError) -> String {
+    use crate::client::SenderKeyResetError;
+
+    match error {
+        SenderKeyResetError::Store(source) => store_failure_reason(source),
+        SenderKeyResetError::FallbackRead { .. } => "fallback read".into(),
+        SenderKeyResetError::FallbackWrite { .. } => "fallback write".into(),
     }
 }
 
@@ -1519,6 +1566,29 @@ impl LoadedGroupMetadata {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ParticipantModeEvidence {
+    None,
+    Mode(AddressingMode),
+    Contradictory,
+}
+
+/// What the notification loader found under the lane.
+pub(crate) enum PatchableSnapshot {
+    /// A snapshot the notification may patch in place, with its load origin
+    /// preserved so a disk-only patch stays cold until routing validates it.
+    Patchable(LoadedGroupMetadata),
+    /// No snapshot exists. Nothing was invalidated.
+    Absent,
+    /// A snapshot existed and its recovery delete completed. The roster that
+    /// named the old identities is gone, so a Remove cannot resolve its
+    /// departed rows by comparing incoming user strings.
+    Invalidated,
+    /// A snapshot existed and its recovery delete failed. The blob survives
+    /// under the undeleted mark and a redelivery retries the delete.
+    RecoveryFailed,
+}
+
 impl GroupMetadataGuard<'_> {
     pub(crate) async fn current(&self) -> Option<Arc<GroupRoutingInfo>> {
         self.client.get_group_cache().get(self.jid).await
@@ -1568,6 +1638,7 @@ impl GroupMetadataGuard<'_> {
             .await;
     }
 
+    #[cfg(test)]
     pub(crate) async fn rotate_sender_key_on_participant_remove(
         &self,
         users: &[&str],
@@ -1678,6 +1749,161 @@ impl GroupMetadataGuard<'_> {
         res
     }
 
+    fn jid_mode_family(jid: &Jid) -> Option<AddressingMode> {
+        if jid.server.is_pn_family() {
+            Some(AddressingMode::Pn)
+        } else if jid.server.is_lid_family() {
+            Some(AddressingMode::Lid)
+        } else {
+            None
+        }
+    }
+
+    /// Addressing-mode evidence from one notification's participants.
+    ///
+    /// The roster identity is the participant `jid` family. The `phone_number`
+    /// and `lid` fields are aliases for that identity, so each must sit in its
+    /// own family or the shape itself is contradictory. Participants outside
+    /// both families (bots, interop agents) carry no mode evidence and never
+    /// contradict a snapshot.
+    fn participant_mode_evidence(participants: &[GroupParticipantInfo]) -> ParticipantModeEvidence {
+        let mut evidence: Option<AddressingMode> = None;
+        for participant in participants {
+            if participant
+                .phone_number
+                .as_ref()
+                .is_some_and(|pn| Self::jid_mode_family(pn) != Some(AddressingMode::Pn))
+                || participant
+                    .lid
+                    .as_ref()
+                    .is_some_and(|lid| Self::jid_mode_family(lid) != Some(AddressingMode::Lid))
+            {
+                return ParticipantModeEvidence::Contradictory;
+            }
+            if let Some(participant_family) = Self::jid_mode_family(&participant.jid) {
+                match evidence {
+                    None => evidence = Some(participant_family),
+                    Some(previous) if previous == participant_family => {}
+                    Some(_) => return ParticipantModeEvidence::Contradictory,
+                }
+            }
+        }
+        match evidence {
+            Some(mode) => ParticipantModeEvidence::Mode(mode),
+            None => ParticipantModeEvidence::None,
+        }
+    }
+
+    /// Rotation for a notification Remove, decided from one device-row
+    /// read. A matching warm row rotates through the shared state reset.
+    /// Without a match, force only when the namespace cannot be proved
+    /// from the incoming evidence. Contradictory evidence proves nothing,
+    /// so any warm row forces. A read failure forces, mirroring the
+    /// conditional path. Neutral evidence never forces.
+    pub(crate) async fn rotate_sender_key_on_remove(
+        &self,
+        users: &[&str],
+        participants: &[GroupParticipantInfo],
+    ) -> Result<(), crate::client::SenderKeyResetError> {
+        let rows = match self
+            .client
+            .persistence_manager
+            .get_sender_key_devices(&self.jid.to_string())
+            .await
+        {
+            Ok(rows) => rows,
+            Err(_) => return self.force_rotate_own_sender_key().await,
+        };
+        if rows
+            .iter()
+            .any(|row| Client::sender_key_row_matches_removed(row, users))
+        {
+            return self
+                .client
+                .rotate_own_sender_key_state(&self.jid.to_string())
+                .await;
+        }
+        let force = match Self::participant_mode_evidence(participants) {
+            ParticipantModeEvidence::Mode(incoming) => rows.iter().any(|(jid_str, warm)| {
+                *warm
+                    && jid_str.parse::<Jid>().ok().is_some_and(|row_jid| {
+                        Self::jid_mode_family(&row_jid).is_some_and(|family| family != incoming)
+                    })
+            }),
+            ParticipantModeEvidence::Contradictory => rows.iter().any(|(_, warm)| *warm),
+            ParticipantModeEvidence::None => false,
+        };
+        if force {
+            self.force_rotate_own_sender_key().await
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn recover_snapshot(
+        &self,
+        scope: crate::client::NotificationScope<'_>,
+    ) -> Result<PatchableSnapshot, GroupMetadataStoreError> {
+        match self.try_invalidate_scoped(Some(scope)).await {
+            Ok(()) => Ok(PatchableSnapshot::Invalidated),
+            Err(GroupMetadataStoreError::StaleScope) => Err(GroupMetadataStoreError::StaleScope),
+            Err(_) => Ok(PatchableSnapshot::RecoveryFailed),
+        }
+    }
+
+    /// Load the snapshot a participant notification may patch in place.
+    ///
+    /// A snapshot is unpatchable when any mode evidence contradicts it, and a
+    /// blob that no longer parses is dropped the same way. The loaded origin
+    /// is preserved in the outcome, so a disk-only patch stays cold through
+    /// `publish_patch_scoped` until conditional routing validates it. The
+    /// scope cancels only the read. A started recovery delete finishes under
+    /// this lane, and the caller rechecks the scope before dispatching or
+    /// ACKing. A stale scope before the delete, and transient read errors,
+    /// change nothing. A failed delete returns `RecoveryFailed`, so a Remove
+    /// can still retire its sender key under the lane while withholding the
+    /// ACK. The undeleted mark routes the redelivery back through
+    /// `recover_snapshot`.
+    pub(crate) async fn patchable_snapshot_scoped(
+        &self,
+        scope: crate::client::NotificationScope<'_>,
+        explicit_mode: Option<AddressingMode>,
+        participants: &[GroupParticipantInfo],
+    ) -> Result<PatchableSnapshot, GroupMetadataStoreError> {
+        let loaded = match scope.run(self.client, self.current_or_persisted()).await {
+            Some(loaded) => loaded,
+            None => return Err(GroupMetadataStoreError::StaleScope),
+        };
+        let participant_evidence = Self::participant_mode_evidence(participants);
+        match loaded {
+            Ok(Some(loaded)) => {
+                let contradicts = matches!(
+                    participant_evidence,
+                    ParticipantModeEvidence::Contradictory
+                ) || explicit_mode
+                    .is_some_and(|mode| mode != loaded.info().addressing_mode)
+                    || matches!(
+                        participant_evidence,
+                        ParticipantModeEvidence::Mode(mode) if mode != loaded.info().addressing_mode
+                    );
+                if contradicts {
+                    self.recover_snapshot(scope).await
+                } else {
+                    Ok(PatchableSnapshot::Patchable(loaded))
+                }
+            }
+            Ok(None) => {
+                if undeleted_blob::contains(self.client, self.jid) {
+                    self.recover_snapshot(scope).await
+                } else {
+                    Ok(PatchableSnapshot::Absent)
+                }
+            }
+            Err(GroupMetadataStoreError::Corrupt { .. }) => self.recover_snapshot(scope).await,
+            Err(error) => Err(error),
+        }
+    }
+
     /// Drop this group's snapshot, in memory and on disk.
     ///
     /// The cache goes first. A lookup defaults to `Freshness::CachePreferred`
@@ -1693,8 +1919,15 @@ impl GroupMetadataGuard<'_> {
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) {
+        let _ = self.try_invalidate_scoped(scope).await;
+    }
+
+    async fn try_invalidate_scoped(
+        &self,
+        scope: Option<crate::client::NotificationScope<'_>>,
+    ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
-            return;
+            return Err(GroupMetadataStoreError::StaleScope);
         }
         self.client.get_group_cache().invalidate(self.jid).await;
         match self
@@ -1704,13 +1937,18 @@ impl GroupMetadataGuard<'_> {
             .delete_group_metadata(&self.jid.to_string())
             .await
         {
-            Ok(()) => undeleted_blob::forget(self.client, self.jid),
+            Ok(()) => {
+                undeleted_blob::forget(self.client, self.jid);
+                Ok(())
+            }
             Err(error) => {
                 log::warn!(
-                    "Failed to invalidate persisted group metadata for {}: {error}",
-                    self.jid
+                    "Failed to invalidate persisted group metadata for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
                 );
                 undeleted_blob::remember(self.client, self.jid);
+                Err(error.into())
             }
         }
     }
@@ -4997,6 +5235,64 @@ mod tests {
         undeleted_blob::remember(&client, &group);
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
         undeleted_blob::forget(&client, &group);
+    }
+
+    #[test]
+    fn notification_failure_reasons_keep_categories_without_raw_text() {
+        use crate::client::SenderKeyResetError;
+        use wacore::store::error::StoreError;
+
+        let jid: Jid = "15550009999@s.whatsapp.net".parse().unwrap();
+        let secret = "synthetic backend secret 15550009999";
+        let validation = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Validation(secret.into()),
+        };
+        let reason = publish_failure_reason(&validation);
+        assert_eq!(reason, "validation");
+        assert!(!reason.contains("15550009999"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let io = GroupMetadataStoreError::Store(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            secret,
+        )));
+        let reason = publish_failure_reason(&io);
+        assert!(reason.contains("PermissionDenied"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let database = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Database(Box::new(std::io::Error::other(secret))),
+        };
+        assert_eq!(publish_failure_reason(&database), "database");
+
+        let corrupt = GroupMetadataStoreError::Corrupt {
+            jid: jid.clone(),
+            source: serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err(),
+        };
+        assert_eq!(publish_failure_reason(&corrupt), "corrupt");
+        assert_eq!(
+            publish_failure_reason(&GroupMetadataStoreError::StaleScope),
+            "stale scope"
+        );
+
+        let store = sender_key_failure_reason(&SenderKeyResetError::Store(StoreError::Validation(
+            secret.into(),
+        )));
+        assert_eq!(store, "validation");
+        let fallback_read = sender_key_failure_reason(&SenderKeyResetError::FallbackRead {
+            clear: StoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, secret)),
+            fallback: StoreError::Validation(secret.into()),
+        });
+        assert_eq!(fallback_read, "fallback read");
+        assert!(!fallback_read.contains(secret), "{fallback_read}");
+        let fallback_write = sender_key_failure_reason(&SenderKeyResetError::FallbackWrite {
+            clear: StoreError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, secret)),
+            fallback: StoreError::Validation(secret.into()),
+        });
+        assert_eq!(fallback_write, "fallback write");
+        assert_ne!(fallback_read, fallback_write);
     }
 
     #[derive(Clone, Copy)]
