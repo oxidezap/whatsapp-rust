@@ -684,8 +684,21 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.get_mut_with_hash(key).1
+    }
+
+    /// Like `get_mut`, but also returns the hash computed for the probe so a
+    /// following insert or removal can reuse it instead of hashing the key a
+    /// second time. The borrowed-query hash must already match the owned key
+    /// hash for the probe to work, which is the same assumption `get` makes.
+    fn get_mut_with_hash<Q>(&mut self, key: &Q) -> (u64, Option<&mut Slot<K, V>>)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash_of(key);
-        self.table.find_mut(hash, |slot| slot.key.borrow() == key)
+        let slot = self.table.find_mut(hash, |slot| slot.key.borrow() == key);
+        (hash, slot)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &Slot<K, V>)> {
@@ -736,7 +749,14 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
+        self.remove_key_with_hash(key, self.hash_of(key))
+    }
+
+    fn remove_key_with_hash<Q>(&mut self, key: &Q, hash: u64) -> Option<Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let (slot, _) = self
             .table
             .find_entry(hash, |slot| slot.key.borrow() == key)
@@ -848,13 +868,26 @@ where
         max_capacity: Option<u64>,
         evict_guard: Option<fn(&V) -> bool>,
     ) {
+        let hash = self.hash_of(&key);
+        self.insert_new_with_hash(key, value, now, max_capacity, evict_guard, hash);
+    }
+
+    #[inline(never)]
+    fn insert_new_with_hash(
+        &mut self,
+        key: K,
+        value: V,
+        now: Instant,
+        max_capacity: Option<u64>,
+        evict_guard: Option<fn(&V) -> bool>,
+        hash: u64,
+    ) {
         if let Some(cap) = max_capacity {
             self.evict_to_capacity(cap, evict_guard);
         }
 
         let seq = self.next_seq;
         self.next_seq += 1;
-        let hash = self.hash_of(&key);
         if self.track_order {
             self.order.insert(seq, hash);
         }
@@ -1477,18 +1510,20 @@ where
                 inner.insert(key, value);
             }
             Storage::Managed(inner) => {
-                if let Some(entry) = inner.get_mut(&key) {
+                let (hash, entry) = inner.get_mut_with_hash(&key);
+                if let Some(entry) = entry {
                     entry.value = value;
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
                     return;
                 }
-                inner.insert_new(
+                inner.insert_new_with_hash(
                     key,
                     value,
                     now,
                     self.capacity_limit(),
                     self.eviction_guard(),
+                    hash,
                 );
             }
         }
@@ -1528,13 +1563,13 @@ where
                 result
             }
             Storage::Managed(inner) => {
-                let mut current = inner.get_mut(key);
+                let (hash, mut current) = inner.get_mut_with_hash(key);
                 if current
                     .as_ref()
                     .is_some_and(|entry| self.is_expired(entry, now))
                 {
                     current = None;
-                    inner.remove_key(key);
+                    inner.remove_key_with_hash(key, hash);
                 }
 
                 let (next, result) = update(current.as_ref().map(|entry| &entry.value));
@@ -1547,12 +1582,13 @@ where
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
                 } else if self.capacity_limit() != Some(0) {
-                    inner.insert_new(
+                    inner.insert_new_with_hash(
                         key.to_owned(),
                         next,
                         now,
                         self.capacity_limit(),
                         self.eviction_guard(),
+                        hash,
                     );
                 }
 
@@ -1575,7 +1611,8 @@ where
                 ret
             }
             Storage::Managed(inner) => {
-                if let Some(entry) = inner.get_mut(&key) {
+                let (hash, entry) = inner.get_mut_with_hash(&key);
+                if let Some(entry) = entry {
                     let ret = value.clone();
                     entry.value = value;
                     entry.inserted_at = now;
@@ -1584,12 +1621,13 @@ where
                 }
 
                 let ret = value.clone();
-                inner.insert_new(
+                inner.insert_new_with_hash(
                     key,
                     value,
                     now,
                     self.capacity_limit(),
                     self.eviction_guard(),
+                    hash,
                 );
                 ret
             }
