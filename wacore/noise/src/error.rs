@@ -49,8 +49,8 @@ impl fmt::Debug for NoiseError {
                 .field("expected", expected)
                 .field("got", got)
                 .finish(),
-            Self::Encrypt(error) => write!(f, "Encrypt({error:?})"),
-            Self::Decrypt(error) => write!(f, "Decrypt({error:?})"),
+            Self::Encrypt(error) => f.debug_tuple("Encrypt").field(error).finish(),
+            Self::Decrypt(error) => f.debug_tuple("Decrypt").field(error).finish(),
             Self::CiphertextTooShort => f.write_str("CiphertextTooShort"),
             Self::HkdfExpandFailed => f.write_str("HkdfExpandFailed"),
             Self::InvalidKeyLength {
@@ -99,6 +99,20 @@ mod tests {
         assert_eq!(
             format!("{:?}", NoiseError::Decrypt(CryptoProviderError::AuthFailed)),
             "Decrypt(AuthFailed)"
+        );
+        assert_eq!(
+            format!(
+                "{:#?}",
+                NoiseError::Encrypt(CryptoProviderError::BackendFailed)
+            ),
+            "Encrypt(\n    BackendFailed,\n)"
+        );
+        assert_eq!(
+            format!(
+                "{:#?}",
+                NoiseError::Decrypt(CryptoProviderError::AuthFailed)
+            ),
+            "Decrypt(\n    AuthFailed,\n)"
         );
         assert_eq!(
             format!("{:?}", NoiseError::CiphertextTooShort),
