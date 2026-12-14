@@ -395,10 +395,51 @@ mod tests {
 
     /// Dropping this helper mid-await must leave the caller's staged frames
     /// and counter untouched, so the batch can still be sent and extended.
-    /// The megabyte frame keeps the blocking seal in flight past the first
-    /// poll, which makes the cancellation point deterministic.
+    /// The gated runtime holds the blocking seal behind an explicit release,
+    /// which makes the cancellation point deterministic. Payload size alone
+    /// cannot do that, since the blocking worker can finish before the first
+    /// poll returns.
+    #[cfg(not(target_arch = "wasm32"))]
     #[tokio::test]
     async fn cancelling_a_large_frame_preserves_staged_frames_and_counter() {
+        struct GatedRuntime {
+            inner: Arc<dyn Runtime>,
+            released: Arc<tokio::sync::watch::Sender<bool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Runtime for GatedRuntime {
+            fn spawn(
+                &self,
+                future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> wacore::runtime::AbortHandle {
+                self.inner.spawn(future)
+            }
+
+            fn sleep(
+                &self,
+                duration: std::time::Duration,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.inner.sleep(duration)
+            }
+
+            fn spawn_blocking(
+                &self,
+                f: Box<dyn FnOnce() + Send + 'static>,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                let inner = Arc::clone(&self.inner);
+                let mut released = self.released.subscribe();
+                Box::pin(async move {
+                    let _ = released.wait_for(|value| *value).await;
+                    inner.spawn_blocking(f).await;
+                })
+            }
+
+            fn yield_now(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+                self.inner.yield_now()
+            }
+        }
+
         let key = [0x25u8; 32];
         let runtime: Arc<dyn Runtime> = Arc::new(crate::runtime_impl::TokioRuntime);
         let write_key = Arc::new(NoiseCipher::new(&key).expect("32-byte key"));
@@ -418,20 +459,28 @@ mod tests {
         let staged = out_buf.to_vec();
         assert_eq!(write_counter, 1);
 
+        let (release_tx, _release_rx) = tokio::sync::watch::channel(false);
+        let release_tx = Arc::new(release_tx);
+        let gated_runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime {
+            inner: Arc::clone(&runtime),
+            released: Arc::clone(&release_tx),
+        });
+
         let mut pending = Box::pin(NoiseSocket::encrypt_frame_into(
-            &runtime,
+            &gated_runtime,
             &write_key,
             &mut write_counter,
-            bytes::Bytes::from(vec![0xB2u8; 1024 * 1024]),
+            bytes::Bytes::from(vec![0xB2u8; 64 * 1024]),
             &mut out_buf,
         ));
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(
             matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Pending),
-            "the large frame must still be sealing at cancellation"
+            "the gated seal must still be pending at cancellation"
         );
         drop(pending);
+        let _ = release_tx.send(true);
         assert_eq!(
             out_buf.to_vec(),
             staged,
