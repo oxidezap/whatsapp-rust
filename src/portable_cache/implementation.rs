@@ -4253,6 +4253,123 @@ mod sync_hash_budget {
 }
 
 #[cfg(test)]
+mod managed_hash_budget {
+    use super::*;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Key {
+        value: u64,
+        hashes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
+    }
+    impl Eq for Key {}
+    impl Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.hashes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.value.hash(state);
+        }
+    }
+
+    fn counting_key(value: u64, hashes: &Arc<std::sync::atomic::AtomicUsize>) -> Key {
+        Key {
+            value,
+            hashes: Arc::clone(hashes),
+        }
+    }
+
+    fn hash_count(hashes: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        hashes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_hashes(hashes: &Arc<std::sync::atomic::AtomicUsize>) {
+        hashes.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn managed_insert_hashes_a_missed_key_once() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        cache.insert(counting_key(1, &hashes), 7).await;
+        assert_eq!(hash_count(&hashes), 1, "insert miss reuses the probe hash");
+        reset_hashes(&hashes);
+        cache.insert(counting_key(1, &hashes), 8).await;
+        assert_eq!(hash_count(&hashes), 1, "insert hit hashes once");
+        reset_hashes(&hashes);
+        assert_eq!(cache.get(&counting_key(1, &hashes)).await, Some(8));
+    }
+
+    #[tokio::test]
+    async fn managed_insert_and_return_hashes_a_missed_key_once() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        assert_eq!(
+            cache.insert_and_return(counting_key(1, &hashes), 7).await,
+            7
+        );
+        assert_eq!(
+            hash_count(&hashes),
+            1,
+            "insert_and_return miss reuses the probe hash"
+        );
+        reset_hashes(&hashes);
+        assert_eq!(
+            cache.insert_and_return(counting_key(1, &hashes), 8).await,
+            8
+        );
+        assert_eq!(hash_count(&hashes), 1, "insert_and_return hit hashes once");
+    }
+
+    #[tokio::test]
+    async fn managed_upsert_hashes_once_on_miss_hit_and_expired_hit() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        let seen = cache
+            .upsert_with_by_ref(&counting_key(1, &hashes), |current| {
+                (Some(7), current.is_some())
+            })
+            .await;
+        assert!(!seen, "upsert miss observes no current value");
+        assert_eq!(hash_count(&hashes), 1, "upsert miss reuses the probe hash");
+        reset_hashes(&hashes);
+        let seen = cache
+            .upsert_with_by_ref(&counting_key(1, &hashes), |current| {
+                (Some(8), current.is_some())
+            })
+            .await;
+        assert!(seen, "upsert hit observes the current value");
+        assert_eq!(hash_count(&hashes), 1, "upsert hit hashes once");
+
+        let expired: PortableCache<Key, u32> = PortableCache::builder()
+            .max_capacity(4)
+            .time_to_live(Duration::from_millis(50))
+            .build();
+        expired.insert(counting_key(2, &hashes), 7).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        reset_hashes(&hashes);
+        let seen = expired
+            .upsert_with_by_ref(&counting_key(2, &hashes), |current| {
+                (Some(9), current.is_some())
+            })
+            .await;
+        assert!(!seen, "expired entry reads as absent");
+        assert_eq!(
+            hash_count(&hashes),
+            1,
+            "expired upsert reuses the probe hash for removal and placement"
+        );
+        reset_hashes(&hashes);
+        assert_eq!(expired.get(&counting_key(2, &hashes)).await, Some(9));
+    }
+}
+
+#[cfg(test)]
 mod sync_metadata_tests {
     use super::*;
 
