@@ -40,9 +40,19 @@ use super::member_index::{ChangedMembers, MemberIndex};
 /// that never touches a group never writes an entry.
 pub(crate) const TOPOLOGY_LOG_CAPACITY: usize = 4096;
 
+/// Whether a topology entry is a data change or a verdict-only forget.
+/// Forget entries stale miss snapshots through `unchanged_for` but must
+/// not invalidate a group apply's compare-and-publish, whose response
+/// predates the forget by construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchKind {
+    Data,
+    Forget,
+}
+
 struct TopologyLog {
-    /// (generation, the users that change touched), oldest first.
-    entries: VecDeque<(u64, ChangedMembers)>,
+    /// (generation, the users that change touched, kind), oldest first.
+    entries: VecDeque<(u64, ChangedMembers, TouchKind)>,
     /// Fingerprints held across `entries`, the quantity the bound is on.
     fingerprints: usize,
     /// Highest generation evicted from `entries` (0 = nothing evicted).
@@ -146,13 +156,21 @@ impl DeviceTopology {
     }
 
     fn record_change<'a>(&self, users: impl IntoIterator<Item = &'a str>) {
+        self.record_change_kind(users, TouchKind::Data);
+    }
+
+    fn record_change_kind<'a>(&self, users: impl IntoIterator<Item = &'a str>, kind: TouchKind) {
         // Fingerprinted before taking the lock: a refresh for a large group
         // records hundreds of identifiers in one change, and hashing them is
         // the bulk of the work.
-        self.record_index(MemberIndex::from_users(users));
+        self.record_index_kind(MemberIndex::from_users(users), kind);
     }
 
     pub(crate) fn record_index(&self, touched: MemberIndex) {
+        self.record_index_kind(touched, TouchKind::Data);
+    }
+
+    fn record_index_kind(&self, touched: MemberIndex, kind: TouchKind) {
         if touched.len() > TOPOLOGY_LOG_CAPACITY {
             self.record_global();
             return;
@@ -165,9 +183,9 @@ impl DeviceTopology {
         // ordering is unchanged.
         if let Some(touched) = touched {
             log.fingerprints += touched.len();
-            log.entries.push_back((generation, touched));
+            log.entries.push_back((generation, touched, kind));
             while log.fingerprints > TOPOLOGY_LOG_CAPACITY
-                && let Some((evicted_gen, evicted)) = log.entries.pop_front()
+                && let Some((evicted_gen, evicted, _kind)) = log.entries.pop_front()
             {
                 log.fingerprints -= evicted.len();
                 log.floor = evicted_gen;
@@ -177,6 +195,17 @@ impl DeviceTopology {
         // reader that observes the new generation can always find (or rule
         // out) the corresponding entries.
         self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Record a verdict-only forget while holding the registry guard.
+    /// Counts for miss-snapshot validity (`unchanged_for`) but is
+    /// invisible to apply-time partitioning (`touched_since`).
+    pub(crate) fn record_forget_registry<'a>(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.record_change_kind(users, TouchKind::Forget);
     }
 
     /// Record a registry mutation while holding its serialization guard, so a
@@ -218,13 +247,15 @@ impl DeviceTopology {
             return None;
         }
         let mut touched_fingerprints = Vec::new();
-        for (_, touched) in log
+        for (_, touched, kind) in log
             .entries
             .iter()
             .rev()
-            .take_while(|(generation, _)| *generation > since)
+            .take_while(|(generation, _, _)| *generation > since)
         {
-            touched_fingerprints.extend_from_slice(touched.fingerprints());
+            if *kind == TouchKind::Data {
+                touched_fingerprints.extend_from_slice(touched.fingerprints());
+            }
         }
         let touched = MemberIndex::from_fingerprints(touched_fingerprints);
         Some(
@@ -253,8 +284,8 @@ impl DeviceTopology {
         log.entries
             .iter()
             .rev()
-            .take_while(|(generation, _)| *generation > since)
-            .all(|(_, touched)| !touched.intersects(members))
+            .take_while(|(generation, _, _)| *generation > since)
+            .all(|(_, touched, _)| !touched.intersects(members))
     }
 }
 

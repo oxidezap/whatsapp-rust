@@ -1055,21 +1055,21 @@ impl Client {
     /// in-flight miss snapshots for these contacts even when no verdict
     /// or registry record existed yet, and log overflow fails closed
     /// the same way. No per-contact state is retained.
+    #[inline(never)]
     pub(crate) async fn forget_group_identity_misses_for(
         &self,
         primary: &Jid,
         known_alias: Option<&Jid>,
     ) {
         let primary = primary.to_non_ad();
-        let alias = self.device_list_identity_alias(&primary).await;
         let known_alias = known_alias.map(|known| known.to_non_ad());
-        let known_resolved = match &known_alias {
-            Some(known) if *known != primary && Some(known) != alias.as_ref() => {
-                self.device_list_identity_alias(known).await
+        let mut subjects: [Option<Jid>; 4] = [Some(primary), None, known_alias, None];
+        for index in [0usize, 2] {
+            if let Some(subject) = &subjects[index] {
+                let resolved = self.device_list_identity_alias(subject).await;
+                subjects[index + 1] = resolved;
             }
-            _ => None,
-        };
-        let mut subjects: [Option<Jid>; 4] = [Some(primary), alias, known_alias, known_resolved];
+        }
         for index in 1..subjects.len() {
             if let Some(candidate) = &subjects[index]
                 && subjects[..index]
@@ -1084,7 +1084,7 @@ impl Client {
         for subject in subjects.iter().flatten() {
             self.forget_group_identity_miss(subject);
         }
-        self.device_topology.record_registry(
+        self.device_topology.record_forget_registry(
             &guard,
             subjects
                 .iter()

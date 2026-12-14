@@ -3408,3 +3408,210 @@ async fn trim_recheck_stops_on_shutdown_before_probe_release() {
     release_tx.send(()).await.unwrap();
     client.signal_shutdown_sync();
 }
+
+fn lid_row_with_pn(lid: &Jid, pn: &Jid, signature: Vec<u8>) -> wacore_binary::Node {
+    NodeBuilder::new("user")
+        .attr("jid", lid.to_string())
+        .attr("pn_jid", pn.to_string())
+        .children([NodeBuilder::new("devices")
+            .children([
+                NodeBuilder::new("device-list")
+                    .children([
+                        NodeBuilder::new("device").attr("id", "0").build(),
+                        NodeBuilder::new("device")
+                            .attr("id", "2")
+                            .attr("key-index", "1")
+                            .build(),
+                    ])
+                    .build(),
+                NodeBuilder::new("key-index-list")
+                    .attr("ts", "1700000000")
+                    .bytes(signature)
+                    .build(),
+            ])
+            .build()])
+        .build()
+}
+
+/// Leader DM resolve over PN A+B. The server answers A under its LID
+/// with an unverifiable signature, so the targeted retry goes out for
+/// the LID only. The PN joiner for A is already waiting on the flight
+/// when the retry IQ is captured (but not yet answered). With
+/// `contradictory`, a second entry maps the same LID to a different PN.
+#[allow(clippy::too_many_arguments)]
+async fn narrower_lid_retry_setup(
+    contradictory: bool,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+    Jid,
+    Jid,
+    tokio::task::JoinHandle<Result<Vec<Jid>, DeviceSyncError>>,
+    tokio::task::JoinHandle<Result<Vec<Jid>, DeviceSyncError>>,
+    Arc<wacore_binary::OwnedNodeRef>,
+    usize,
+) {
+    let (client, transport) = create_iq_test_client().await;
+    let a_pn = Jid::pn("12025550601");
+    let a_lid = Jid::lid("100000000000601");
+    let b_pn = Jid::pn("12025550602");
+    for user in [&a_pn, &b_pn] {
+        seed_adv_primary(&client, user).await;
+    }
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            a_lid.user.as_str(),
+            a_pn.user.as_str(),
+            crate::lid_pn_cache::LearningSource::DeviceNotification,
+        ))
+        .await;
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a_pn.clone(), b_pn.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let first_id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let bad_a = lid_row_with_pn(&a_lid, &a_pn, vec![0xff; 16]);
+    let good_b = adv_wire_response(&b_pn, signed_key_index_bytes(vec![1], 1))
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone();
+    let mut rows = vec![bad_a, good_b];
+    if contradictory {
+        // A second entry for the same LID names a different PN, so the
+        // response-local association is ambiguous.
+        rows.insert(
+            1,
+            lid_row_with_pn(&a_lid, &Jid::pn("12025550699"), vec![0xff; 16]),
+        );
+    }
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children(rows).build()])
+            .build()])
+        .build();
+    answer_iq(&client, &first_id, &response).await;
+    // Drive any identity bootstrap answers until the targeted retry IQ.
+    let mut retry_index = 1usize;
+    let retry_iq = loop {
+        let iq = decode_sent_iq(&transport, retry_index).await;
+        retry_index += 1;
+        let node = iq.get().clone();
+        if node.get_optional_child("usync").is_some() {
+            break iq;
+        }
+        let id = node.attrs().optional_string("id").unwrap().into_owned();
+        let bootstrap_response = if node.get_optional_child("identity").is_some() {
+            NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list").build()])
+                .build()
+        } else {
+            NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "error")
+                .attr("from", "s.whatsapp.net")
+                .children([NodeBuilder::new("error")
+                    .attr("code", "400")
+                    .attr("text", "bad-request")
+                    .build()])
+                .build()
+        };
+        answer_iq(&client, &id, &bootstrap_response).await;
+    };
+    let retry_requested: Vec<Jid> = retry_iq
+        .get()
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    assert_eq!(
+        retry_requested,
+        vec![a_lid.clone()],
+        "targeted retry asks only for the failed LID identity"
+    );
+    let joiner = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a_pn.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &a_pn).await;
+    (
+        client,
+        transport,
+        a_pn,
+        a_lid,
+        leader,
+        joiner,
+        retry_iq,
+        retry_index,
+    )
+}
+
+/// The PN joiner inherits the LID retry's refusal through the
+/// unambiguous response-local mapping, with code and backoff intact,
+/// and spends no IQ of its own.
+#[tokio::test]
+async fn pn_joiner_inherits_lid_retry_refusal_via_response_mapping() {
+    let (client, transport, _a_pn, _a_lid, leader, joiner, retry_iq, _next) =
+        narrower_lid_retry_setup(false).await;
+    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+    let leader_error = leader.await.unwrap().unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=503"),
+        "{leader_error}"
+    );
+    let joiner_error = joiner.await.unwrap().unwrap_err();
+    assert!(
+        joiner_error.to_string().contains("code=503"),
+        "PN joiner inherits the translated refusal: {joiner_error}"
+    );
+    assert!(
+        joiner_error.to_string().contains("backoff=Some(45)"),
+        "backoff preserved: {joiner_error}"
+    );
+    assert_eq!(transport.sent_count(), 2, "joiner spends no IQ");
+    client.signal_shutdown_sync();
+}
+
+/// Contradictory mappings (one LID, two PNs) cannot misattribute the
+/// retry refusal. The PN joiner fetches for itself instead.
+#[tokio::test]
+async fn contradictory_alias_mapping_cannot_misattribute_refusal() {
+    let (client, transport, a_pn, _a_lid, leader, joiner, retry_iq, next_index) =
+        narrower_lid_retry_setup(true).await;
+    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+    let leader_error = leader.await.unwrap().unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=503"),
+        "{leader_error}"
+    );
+    let iq = decode_sent_iq(&transport, next_index).await;
+    let requested = answer_usync_request(&client, &iq).await;
+    assert_eq!(
+        requested,
+        vec![a_pn.clone()],
+        "joiner fetches for itself when attribution is ambiguous"
+    );
+    let devices = joiner.await.unwrap().unwrap();
+    assert_devices_for(&devices, &[&a_pn]);
+    client.signal_shutdown_sync();
+}

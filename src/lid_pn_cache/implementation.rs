@@ -742,7 +742,13 @@ impl LidPnCache {
             }
         }
 
-        if record_topology && let Some(topology) = self.topology.get() {
+        // Re-adding the already-known pair changes nothing, so it must
+        // not invalidate in-flight snapshots either (same gate as the
+        // identity-continuity change above).
+        if record_topology
+            && mapping_changed
+            && let Some(topology) = self.topology.get()
+        {
             topology.record([&*entry.lid, &*entry.phone_number]);
         }
     }

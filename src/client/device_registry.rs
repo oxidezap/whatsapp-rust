@@ -834,6 +834,7 @@ impl Client {
     }
 
     /// Replace earlier cached aliases with the identities covered by a network result.
+    #[inline(never)]
     pub(crate) async fn remove_superseded_cached_devices(
         &self,
         cached: &mut Vec<Jid>,
