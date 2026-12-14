@@ -307,6 +307,16 @@ impl UserLookupKeys {
     }
 }
 
+/// Alias pair and account-type resolution for one guarded write,
+/// captured under the mapping guard so publication cannot drift to
+/// a remapped canonical key mid-write.
+struct GuardedWriteResolution {
+    canonical_key: Arc<str>,
+    original_user: Arc<str>,
+    lookup: UserLookupKeys,
+    update: wacore::store::traits::DeviceAccountTypeUpdate,
+}
+
 impl Client {
     pub(crate) async fn canonical_device_record_key(
         &self,
@@ -1105,6 +1115,7 @@ impl Client {
     /// Checked variant for notification writes: a failed flip
     /// deletion surfaces as an error so callers withhold their
     /// acknowledgement and a replay can finish the deletion.
+    #[cfg(test)]
     pub(crate) async fn update_device_list_guarded_with_account_type_checked(
         &self,
         record: wacore::store::traits::DeviceListRecord,
@@ -1122,6 +1133,37 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
         checked_flip_delete: bool,
     ) -> Result<(), wacore::store::error::StoreError> {
+        let resolved = self.resolve_guarded_write(&mut record, update).await?;
+        // Publish cache first, as before. Readers that must wait for
+        // the durable ACK do so through the registry guard and
+        // topology generations, not through this ordering. On a write
+        // failure the published cache row is retained, matching the
+        // established cache-first semantics. Callers that need a
+        // durable-coherent view re-read the backend under the guard.
+        self.device_registry_cache
+            .insert(
+                guard,
+                Arc::clone(&resolved.canonical_key),
+                Arc::new(record.clone()),
+                resolved
+                    .lookup
+                    .all_keys()
+                    .chain(std::iter::once(&*resolved.original_user)),
+            )
+            .await;
+        self.persist_guarded_write_backend(record, &resolved, guard, checked_flip_delete, true)
+            .await
+    }
+
+    /// Resolve the exact alias pair and account-type carry for one
+    /// guarded write. Runs under the caller's mapping and registry
+    /// guards so the chosen canonical key cannot shift between
+    /// resolution and the durable write that follows it.
+    async fn resolve_guarded_write(
+        &self,
+        record: &mut wacore::store::traits::DeviceListRecord,
+        update: wacore::store::traits::DeviceAccountTypeUpdate,
+    ) -> Result<GuardedWriteResolution, wacore::store::error::StoreError> {
         use wacore::store::traits::DeviceAccountTypeUpdate;
 
         let original_user = Arc::clone(&record.user);
@@ -1146,22 +1188,35 @@ impl Client {
         } else {
             update
         };
+        Ok(GuardedWriteResolution {
+            canonical_key,
+            original_user,
+            lookup,
+            update,
+        })
+    }
 
-        // Publish cache first, as before. Readers that must wait for
-        // the durable ACK do so through the registry guard and
-        // topology generations, not through this ordering. On a write
-        // failure the published cache row is retained, matching the
-        // established cache-first semantics. Callers that need a
-        // durable-coherent view re-read the backend under the guard.
-        self.device_registry_cache
-            .insert(
-                guard,
-                Arc::clone(&canonical_key),
-                Arc::new(record.clone()),
-                lookup.all_keys().chain(std::iter::once(&*original_user)),
-            )
-            .await;
-        let write_result = match update {
+    /// Durable half of a guarded write: the backend record write and,
+    /// on a canonical flip, the stale alias deletion. With
+    /// `cache_published`, the caller already published the cache row
+    /// and the alias invalidations run around the delete here. Without
+    /// it, only the backend delete runs, under the registry guard,
+    /// and the caller invalidates the alias cache outside the guards
+    /// afterwards.
+    async fn persist_guarded_write_backend(
+        &self,
+        record: wacore::store::traits::DeviceListRecord,
+        resolved: &GuardedWriteResolution,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        checked_flip_delete: bool,
+        cache_published: bool,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        use wacore::store::traits::DeviceAccountTypeUpdate;
+
+        let backend = self.persistence_manager.backend();
+        let canonical_key = &resolved.canonical_key;
+        let original_user = &resolved.original_user;
+        let write_result = match resolved.update {
             DeviceAccountTypeUpdate::Preserve => backend.update_device_list(record).await,
             other => {
                 backend
@@ -1172,31 +1227,38 @@ impl Client {
         write_result?;
 
         if *canonical_key != *original_user {
-            // Invalidate before + after delete so a concurrent reader that
-            // resurrects the cache from the about-to-be-deleted DB row still
-            // gets cleared. Run the second invalidate unconditionally: even
-            // if delete fails, the cache may have been repopulated with data
-            // that no longer reflects our intent.
-            self.device_registry_cache
-                .invalidate(guard, &original_user)
-                .await;
-            let delete_result = backend.delete_devices(&original_user).await;
-            self.device_registry_cache
-                .invalidate(guard, &original_user)
-                .await;
+            if cache_published {
+                // Invalidate before + after delete so a concurrent reader that
+                // resurrects the cache from the about-to-be-deleted DB row still
+                // gets cleared. Run the second invalidate unconditionally: even
+                // if delete fails, the cache may have been repopulated with data
+                // that no longer reflects our intent.
+                self.device_registry_cache
+                    .invalidate(guard, original_user)
+                    .await;
+            }
+            let delete_result = backend.delete_devices(original_user).await;
+            if cache_published {
+                self.device_registry_cache
+                    .invalidate(guard, original_user)
+                    .await;
+            } else {
+                self.device_topology
+                    .record_registry(guard, [original_user.as_ref()]);
+            }
             if let Err(e) = delete_result {
                 if checked_flip_delete {
                     return Err(e);
                 }
                 warn!(
                     "Failed to delete stale device row under {} after canonical flip: {e}",
-                    wacore_binary::jid::ObservedJid::from(&original_user)
+                    wacore_binary::jid::ObservedJid::from(original_user)
                 );
             }
             debug!(
                 "Device registry: stored under LID {} (resolved from {})",
-                wacore_binary::jid::ObservedJid::from(&canonical_key),
-                wacore_binary::jid::ObservedJid::from(&original_user)
+                wacore_binary::jid::ObservedJid::from(canonical_key),
+                wacore_binary::jid::ObservedJid::from(original_user)
             );
         }
 
@@ -1510,6 +1572,20 @@ impl Client {
         records: &[Option<&wacore::store::traits::DeviceListRecord>],
         prefer_canonical: bool,
     ) -> Result<DurableRowSelection, wacore::store::error::StoreError> {
+        self.select_durable_rows_inner(records, prefer_canonical, None)
+            .await
+    }
+
+    /// `first_lookup` carries the caller's already-resolved keys for
+    /// position zero. A notification resolved only its forward
+    /// direction, so re-resolving from the loaded projection can miss
+    /// the reverse key and lose the durable source row.
+    async fn select_durable_rows_inner(
+        &self,
+        records: &[Option<&wacore::store::traits::DeviceListRecord>],
+        prefer_canonical: bool,
+        first_lookup: Option<&UserLookupKeys>,
+    ) -> Result<DurableRowSelection, wacore::store::error::StoreError> {
         let backend = self.persistence_manager.backend();
         let mut selection = DurableRowSelection {
             rows: Vec::new(),
@@ -1522,15 +1598,28 @@ impl Client {
         if prefer_canonical {
             for (position, slot) in records.iter().enumerate() {
                 if let Some(existing) = slot {
-                    lookups.insert(position, self.resolve_lookup_keys(&existing.user).await);
+                    let lookup = match (position, first_lookup) {
+                        (0, Some(given)) => given.clone(),
+                        _ => self.resolve_lookup_keys(&existing.user).await,
+                    };
+                    lookups.insert(position, lookup);
                 }
             }
         }
         let keys: Vec<&str> = if prefer_canonical {
-            lookups
+            // Union the resolved keys with each loaded record's own
+            // key, so a one-direction lookup still fetches both rows.
+            let mut keys: Vec<&str> = Vec::new();
+            for key in lookups
                 .values()
                 .flat_map(|lookup| lookup.all_keys())
-                .collect()
+                .chain(records.iter().flatten().map(|record| record.user.as_ref()))
+            {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            keys
         } else {
             records
                 .iter()
@@ -1619,7 +1708,9 @@ impl Client {
         let lookup = self.resolve_lookup_keys(user).await;
         let canonical: Arc<str> = Arc::from(lookup.canonical_key());
         let records: [Option<&wacore::store::traits::DeviceListRecord>; 1] = [Some(record)];
-        let core = self.select_durable_rows(&records, true).await?;
+        let core = self
+            .select_durable_rows_inner(&records, true, Some(&lookup))
+            .await?;
         let mut selection = DurableSourceSelection {
             cleanup_record: None,
             cached_devices: None,
@@ -1656,30 +1747,40 @@ impl Client {
         Ok(selection)
     }
 
-    /// Delete the stale alias row left behind by a completed flip.
-    /// Returns false on failure so the caller withholds its
-    /// acknowledgement and a replay retries the deletion.
-    async fn delete_stale_alias_key(
+    /// The exact alias row a completed canonical flip still owes
+    /// deletion for, independent of account-type support. Only the
+    /// non-canonical key from the caller's lookup qualifies, and
+    /// only while a durable row still exists under it, so a replay
+    /// after a failed flip delete converges without touching the
+    /// canonical row.
+    async fn outstanding_alias_key(
         &self,
-        guard: &DeviceRegistryMutationGuard<'_>,
-        key: Option<&Arc<str>>,
-    ) -> bool {
-        let Some(key) = key else {
-            return true;
-        };
+        lookup: &UserLookupKeys,
+    ) -> Result<Option<Arc<str>>, wacore::store::error::StoreError> {
         let backend = self.persistence_manager.backend();
-        self.device_registry_cache.invalidate(guard, key).await;
-        if let Err(error) = backend.delete_devices(key).await {
-            warn!(
-                "device registry: stale alias deletion failed for {}: {}",
-                wacore_binary::jid::ObservedJid::from(key),
-                store_error_classification(&error)
-            );
-            self.device_registry_cache.invalidate(guard, key).await;
-            return false;
+        let canonical = lookup.canonical_key();
+        for key in lookup.all_keys() {
+            if key != canonical && backend.get_devices(key).await?.is_some() {
+                return Ok(Some(Arc::from(key)));
+            }
         }
-        self.device_registry_cache.invalidate(guard, key).await;
-        true
+        Ok(None)
+    }
+
+    /// Whether two alias resolutions name the same canonical key
+    /// and the same lookup key set, in order.
+    /// Alias stability for phased publication. The after snapshot
+    /// may know one more direction than the before snapshot (the
+    /// notification resolved forward while the loaded projection
+    /// resolved reverse-only, or vice versa). Learning an extra key
+    /// for the same canonical destination is not a remap. A changed
+    /// canonical key, or a before key the after snapshot no longer
+    /// names, is.
+    fn same_lookup_keys(left: &UserLookupKeys, right: &UserLookupKeys) -> bool {
+        left.canonical_key() == right.canonical_key()
+            && left
+                .all_keys()
+                .all(|key| right.all_keys().any(|after| after == key))
     }
 
     /// Replace loaded records with their durable counterparts where
@@ -1702,6 +1803,121 @@ impl Client {
             }
         }
         Ok(())
+    }
+
+    /// Phased guarded publication shared by the Add and Update
+    /// notification paths. The alias pair is resolved under the
+    /// caller's mapping and registry guards and stays stable through
+    /// cleanup. Cache publication then runs with neither guard held,
+    /// because a custom cache host callback may reenter mapping
+    /// learns and registry migrations, which take Mapping then
+    /// Registry. Reacquiring in that order and revalidating the alias
+    /// snapshot plus the topology touch count proves no remap or
+    /// competing writer landed during the unlocked window. On
+    /// revalidation failure the cache is repaired from durable state
+    /// outside the guards and the caller withholds acknowledgement
+    /// so the replay converges. The durable write and stale alias
+    /// deletion then run under reacquired guards with the exact
+    /// resolved pair. Returns false on any failure.
+    async fn publish_record_phased(
+        &self,
+        mut record: wacore::store::traits::DeviceListRecord,
+        update: wacore::store::traits::DeviceAccountTypeUpdate,
+        stale_alias_key: Option<Arc<str>>,
+        user: &str,
+        mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        guard: DeviceRegistryMutationGuard<'_>,
+    ) -> bool {
+        let resolved = match self.resolve_guarded_write(&mut record, update).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                warn!(
+                    "guarded device write resolution failed for {}: {}",
+                    wacore_binary::jid::ObservedJid::from(user),
+                    store_error_classification(&error)
+                );
+                return false;
+            }
+        };
+        let alias_before = resolved.lookup.clone();
+        let members = MemberIndex::from_users(alias_before.all_keys());
+        let gen_snapshot = self.device_topology.current();
+        drop(mapping_guard);
+        drop(guard);
+        self.device_registry_cache
+            .insert_published(
+                Arc::clone(&resolved.canonical_key),
+                Arc::new(record.clone()),
+                resolved
+                    .lookup
+                    .all_keys()
+                    .chain(std::iter::once(&*resolved.original_user)),
+            )
+            .await;
+        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+        let guard = self.device_topology.lock_registry().await;
+        let alias_after = self.resolve_lookup_keys(user).await;
+        let intact = Self::same_lookup_keys(&alias_before, &alias_after)
+            && self
+                .device_topology
+                .touch_count_since(gen_snapshot, &members)
+                .is_some_and(|count| count <= 1);
+        if !intact {
+            // Repair by invalidation only. Reinserting a snapshot
+            // row here would let a stale callback-era value overwrite
+            // a newer writer that landed during the unlocked repair
+            // window. Dropping the snapshot keys lets the next read
+            // reload durable state under the existing discipline.
+            drop(mapping_guard);
+            drop(guard);
+            for key in alias_before.all_keys() {
+                self.device_registry_cache.invalidate_published(key).await;
+            }
+            return false;
+        }
+        if let Err(error) = self
+            .persist_guarded_write_backend(record, &resolved, &guard, true, false)
+            .await
+        {
+            warn!(
+                "guarded device write failed for {}: {}",
+                wacore_binary::jid::ObservedJid::from(user),
+                store_error_classification(&error)
+            );
+            return false;
+        }
+        let mut stale_deleted = true;
+        if let Some(key) = &stale_alias_key
+            && key.as_ref() != resolved.original_user.as_ref()
+        {
+            let backend = self.persistence_manager.backend();
+            match backend.delete_devices(key).await {
+                Ok(()) => {
+                    self.device_topology.record_registry(&guard, [key.as_ref()]);
+                }
+                Err(error) => {
+                    warn!(
+                        "guarded device write stale alias deletion failed for {}: {}",
+                        wacore_binary::jid::ObservedJid::from(user),
+                        store_error_classification(&error)
+                    );
+                    stale_deleted = false;
+                }
+            }
+        }
+        drop(mapping_guard);
+        drop(guard);
+        if *resolved.canonical_key != *resolved.original_user {
+            self.device_registry_cache
+                .invalidate_published(&resolved.original_user)
+                .await;
+        }
+        if let Some(key) = &stale_alias_key
+            && key.as_ref() != resolved.original_user.as_ref()
+        {
+            self.device_registry_cache.invalidate_published(key).await;
+        }
+        stale_deleted
     }
 
     /// Patch device registry after a device add notification.
@@ -1769,7 +1985,7 @@ impl Client {
             };
             // Mapping before Registry, held through cleanup and
             // publication so the alias cannot change mid-operation.
-            let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
+            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
             let guard = self.device_topology.lock_registry().await;
 
             let Some(mut record) = self.load_device_record_guarded(user, &guard).await else {
@@ -1785,15 +2001,39 @@ impl Client {
                 return true;
             };
             let mut account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Preserve;
-            let mut stale_alias_key: Option<Arc<str>> = None;
+            let stale_alias_key: Option<Arc<str>>;
             if let Some(verified) = wacore::adv::verify_key_index_list_typed(bytes, &identity) {
                 let decoded = verified.decoded();
+                // Web ordering for device adds: the notification ts
+                // must not predate the stored record, and the signed
+                // details timestamp must equal it. A stale or
+                // mismatched Add is acknowledged without applying or
+                // retiring anything, so a delayed older notification
+                // cannot roll back a newer account type. The signed
+                // timestamp inside the verified bytes is the ordering
+                // authority for the transition itself; the local
+                // record timestamp only bounds the notification ts.
+                let node_ts = key_index_info.map(|info| info.timestamp);
+                let signed_ts = i64::try_from(decoded.timestamp).ok();
+                // Equality first: the signed time must match the
+                // notification ts before anything is compared. The
+                // ordering bound against the durable row is checked
+                // after selection below, because the loaded record
+                // may be a stale cache lead or an uncommitted cache
+                // row ahead of the durable source.
+                let mismatched = match (node_ts, signed_ts) {
+                    (Some(node), Some(signed)) => signed != node,
+                    _ => true,
+                };
+                if mismatched {
+                    return true;
+                }
                 let backend = self.persistence_manager.backend();
                 let supports_types = backend.supports_device_account_types();
                 let mut stored_type = None;
                 let mut cleanup_record: Option<wacore::store::traits::DeviceListRecord> = None;
                 let mut cached_devices: Option<Vec<wacore::store::traits::DeviceInfo>> = None;
-                if supports_types {
+                let ordering_bound: Option<i64> = if supports_types {
                     let selection = match self.select_durable_source(&mut record, user, true).await
                     {
                         Ok(selection) => selection,
@@ -1822,10 +2062,52 @@ impl Client {
                             }
                         }
                     }
+                    selection.selected.then_some(record.timestamp)
                     // No backend row under either alias. Keep the
                     // loaded record with unknown stored type, so a
                     // cache-only record still patches exactly as
                     // before and never clears on type alone.
+                } else {
+                    // Legacy adapters skip durable selection above, so
+                    // a replay after a committed flip would never
+                    // derive the owed alias deletion. Detect it from
+                    // the notification keys instead.
+                    let lookup = self.resolve_lookup_keys(user).await;
+                    match self.outstanding_alias_key(&lookup).await {
+                        Ok(key) => stale_alias_key = key,
+                        Err(error) => {
+                            warn!(
+                                "patch_device_add: stored alias read failed for {}: {}",
+                                wacore_binary::jid::ObservedJid::from(user),
+                                store_error_classification(&error)
+                            );
+                            return false;
+                        }
+                    }
+                    match backend.get_devices(lookup.canonical_key()).await {
+                        Ok(row) => row.map(|row| row.timestamp),
+                        Err(error) => {
+                            warn!(
+                                "patch_device_add: stored record read failed for {}: {}",
+                                wacore_binary::jid::ObservedJid::from(user),
+                                store_error_classification(&error)
+                            );
+                            return false;
+                        }
+                    }
+                };
+                if let (Some(node), Some(bound)) = (node_ts, ordering_bound)
+                    && node < bound
+                {
+                    return true;
+                }
+                // Accepted Adds stamp the record with the signed
+                // time, so the stored timestamp becomes the durable
+                // ordering authority for later notifications. This
+                // runs after durable selection, which may have
+                // replaced the loaded record with the stored row.
+                if let Some(signed) = signed_ts {
+                    record.timestamp = signed;
                 }
                 if supports_types {
                     account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Store(
@@ -1962,19 +2244,15 @@ impl Client {
                 warn!("patch_device_add: retired processing scope: {error}");
                 return false;
             }
-            if let Err(e) = self
-                .update_device_list_guarded_with_account_type_checked(
-                    record,
-                    account_type_update,
-                    &guard,
-                )
-                .await
-            {
-                warn!("patch_device_add: failed to persist: {e}");
-                return false;
-            }
-            self.delete_stale_alias_key(&guard, stale_alias_key.as_ref())
-                .await
+            self.publish_record_phased(
+                record,
+                account_type_update,
+                stale_alias_key,
+                user,
+                mapping_guard,
+                guard,
+            )
+            .await
         })
     }
 
@@ -2237,7 +2515,7 @@ impl Client {
         user: &str,
         device: &wacore::stanza::devices::DeviceElement,
     ) -> bool {
-        let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
+        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
         let Ok(device_id) = u16::try_from(device.device_id()) else {
             return true;
@@ -2248,7 +2526,7 @@ impl Client {
             // mapping, so a replay after a failed flip carries the
             // original row's type and alias cleanup instead of
             // publishing from the warm cache row's key.
-            let selection = match self.select_durable_source(&mut record, user, false).await {
+            let mut selection = match self.select_durable_source(&mut record, user, false).await {
                 Ok(selection) => selection,
                 Err(error) => {
                     warn!(
@@ -2259,6 +2537,28 @@ impl Client {
                     return false;
                 }
             };
+            if selection.stale_alias_key.is_none()
+                && !self
+                    .persistence_manager
+                    .backend_ref()
+                    .supports_device_account_types()
+            {
+                // Legacy adapters derive no stale alias from durable
+                // selection. Detect the owed deletion directly so a
+                // replay after a failed flip delete still converges.
+                let lookup = self.resolve_lookup_keys(user).await;
+                match self.outstanding_alias_key(&lookup).await {
+                    Ok(key) => selection.stale_alias_key = key,
+                    Err(error) => {
+                        warn!(
+                            "patch_device_update: stored alias read failed for {}: {}",
+                            wacore_binary::jid::ObservedJid::from(user),
+                            store_error_classification(&error)
+                        );
+                        return false;
+                    }
+                }
+            }
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -2268,20 +2568,15 @@ impl Client {
                 }
             });
             if updated
-                && let Err(e) = self
-                    .update_device_list_guarded_with_account_type_checked(
+                && !self
+                    .publish_record_phased(
                         record,
                         wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
-                        &guard,
+                        selection.stale_alias_key.clone(),
+                        user,
+                        mapping_guard,
+                        guard,
                     )
-                    .await
-            {
-                warn!("patch_device_update: failed to persist: {e}");
-                return false;
-            }
-            if updated
-                && !self
-                    .delete_stale_alias_key(&guard, selection.stale_alias_key.as_ref())
                     .await
             {
                 return false;
@@ -4046,12 +4341,12 @@ mod tests {
 
         let mut details = waproto::whatsapp::ADVKeyIndexList::default();
         details.raw_id = Some(1);
-        details.timestamp = Some(100);
+        details.timestamp = Some(300);
         details.current_index = Some(1);
         details.valid_indexes = vec![7];
         details.account_type = Some(Type::HOSTED);
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 300,
             signed_bytes: Some(crate::test_utils::sign_adv_key_index(
                 waproto::codec::adv_key_index_list_to_vec(&details),
             )),
@@ -4234,7 +4529,7 @@ mod tests {
                     wacore::store::traits::DeviceInfo::new(id, if id == 0 { None } else { Some(7) })
                 })
                 .collect(),
-            timestamp: 1000,
+            timestamp: 100,
             phash: None,
             raw_id: Some(raw_id),
         }
@@ -5454,6 +5749,866 @@ mod tests {
             .await
             .unwrap();
         assert!(!has_session7, "the type change must retire companion 7");
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn add_after_reverse_eviction_recovers_durable_pn_source() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("15551234567");
+        let lid = Jid::lid("100000000000123");
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        let devices: [DeviceInfo; 2] = [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))];
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.user.clone().into(),
+                    devices: devices.into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        // Warm canonical cache row as a failed flip would leave behind.
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                lid.user.clone().into(),
+                Arc::new(DeviceListRecord {
+                    user: lid.user.clone().into(),
+                    devices: devices.into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                }),
+            )
+            .await;
+        let session7_pn = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(7));
+        let session7_lid = wacore::types::jid::JidExt::to_protocol_address(&lid.with_device(7));
+        for session in [&session7_pn, &session7_lid] {
+            client
+                .signal_cache
+                .put_session(
+                    session,
+                    wacore::libsignal::protocol::SessionRecord::new_fresh(),
+                )
+                .await;
+        }
+        client.flush_signal_cache_batch_safe().await.unwrap();
+        // Forward PN to LID still resolves, reverse LID to PN is gone.
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_current_lid(&pn.user)
+                .await
+                .as_deref(),
+            Some(lid.user.as_str())
+        );
+        client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+        assert!(
+            client
+                .lid_pn_cache
+                .get_phone_number_compact(&lid.user)
+                .await
+                .is_none(),
+            "setup: reverse direction must miss"
+        );
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(100);
+        details.current_index = Some(1);
+        details.valid_indexes = vec![7];
+        details.account_type = Some(Type::HOSTED);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+        assert!(client.patch_device_add(&pn.user, &elem, Some(&info)).await);
+        assert!(
+            backend.get_devices(&pn.user).await.unwrap().is_none(),
+            "the durable PN source must be found through the notification keys and moved"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        for session in [&session7_pn, &session7_lid] {
+            assert!(
+                !client
+                    .signal_cache
+                    .has_session(
+                        session,
+                        &*client.persistence_manager.get_device_snapshot().backend,
+                    )
+                    .await
+                    .unwrap(),
+                "the E2EE companion session must retire on the HOSTED transition"
+            );
+        }
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn legacy_add_replay_retries_stale_pn_deletion() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.force_no_device_account_types = true;
+        probe.fail_before_method = Some(("delete_devices", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let pn = Jid::pn("15551234568");
+        let lid = Jid::lid("100000000000124");
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.user.clone().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(100);
+        details.current_index = Some(1);
+        details.valid_indexes = vec![7];
+        details.account_type = Some(Type::HOSTED);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+
+        failing.store(true, Ordering::SeqCst);
+        assert!(
+            !client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the failed flip delete must withhold acknowledgement"
+        );
+        assert!(
+            backend.get_devices(&lid.user).await.unwrap().is_some(),
+            "setup: the flip commits at LID before the delete fails"
+        );
+        assert!(
+            backend.get_devices(&pn.user).await.unwrap().is_some(),
+            "setup: the stale PN row survives the failed delete"
+        );
+        failing.store(false, Ordering::SeqCst);
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the replay must converge"
+        );
+        assert!(
+            backend.get_devices(&pn.user).await.unwrap().is_none(),
+            "the replay must retry the owed PN deletion on legacy storage"
+        );
+        let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+        assert!(
+            record.devices.iter().any(|device| device.device_id() == 7),
+            "stale alias deletion must leave the canonical row untouched"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn stale_add_cannot_roll_back_newer_type() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        fn signed_info(
+            ty: Type,
+            signed_ts: u64,
+            node_ts: i64,
+        ) -> wacore::stanza::devices::KeyIndexInfo {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(signed_ts);
+            details.current_index = Some(9);
+            details.valid_indexes = vec![9];
+            details.account_type = Some(ty);
+            wacore::stanza::devices::KeyIndexInfo {
+                timestamp: node_ts,
+                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            }
+        }
+
+        fn elem_for(pn: &Jid) -> wacore::stanza::devices::DeviceElement {
+            wacore::stanza::devices::DeviceElement {
+                jid: pn.with_device(9),
+                key_index: Some(9),
+                lid: None,
+            }
+        }
+
+        async fn has_session(client: &Arc<Client>, pn: &Jid, device: u16) -> bool {
+            let session = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(device));
+            client
+                .signal_cache
+                .has_session(
+                    &session,
+                    &*client.persistence_manager.get_device_snapshot().backend,
+                )
+                .await
+                .unwrap()
+        }
+
+        async fn seed_session(client: &Arc<Client>, pn: &Jid, device: u16) {
+            let session = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(device));
+            client
+                .signal_cache
+                .put_session(
+                    &session,
+                    wacore::libsignal::protocol::SessionRecord::new_fresh(),
+                )
+                .await;
+            client.flush_signal_cache_batch_safe().await.unwrap();
+        }
+
+        // Live sequence: seed at 100, a real HOSTED Add at 300 applies
+        // and stamps the record, then a delayed E2EE Add at 200 must
+        // not roll the type back or retire companions. The same
+        // holds after a restart on the same backend.
+        {
+            let (probe, _dropped) = ProbeBackend::new();
+            let raw_backend = probe.backend.clone();
+            let (client, _transport) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            let pn = Jid::pn("15551234572");
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            let backend = client.persistence_manager.backend();
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: pn.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 100,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::E2EE),
+                )
+                .await
+                .unwrap();
+            seed_session(&client, &pn, 7).await;
+
+            let hosted300 = signed_info(Type::HOSTED, 300, 300);
+            assert!(
+                client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&hosted300))
+                    .await,
+                "the newer HOSTED Add must apply"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::HOSTED)
+            );
+            assert_eq!(
+                backend
+                    .get_devices(&pn.user)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .timestamp,
+                300,
+                "the applied Add must stamp the record with its signed time"
+            );
+            assert!(
+                !has_session(&client, &pn, 7).await,
+                "the HOSTED transition retires the E2EE companion"
+            );
+            seed_session(&client, &pn, 9).await;
+
+            let delayed200 = signed_info(Type::E2EE, 200, 200);
+            assert!(
+                client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&delayed200))
+                    .await,
+                "the delayed Add is acknowledged without applying"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the delayed older Add must not roll the type back"
+            );
+            assert!(
+                has_session(&client, &pn, 9).await,
+                "the delayed older Add must not retire companions"
+            );
+            client.signal_shutdown_sync();
+
+            let (client2, _transport2) =
+                crate::test_utils::create_iq_test_client_with_backend(raw_backend).await;
+            crate::test_utils::seed_adv_primary(&client2, &pn).await;
+            assert!(
+                client2
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&delayed200))
+                    .await,
+                "the delayed Add stays ignored after restart"
+            );
+            let backend2 = client2.persistence_manager.backend();
+            assert_eq!(
+                backend2.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "restart must not resurrect the rolled-back type"
+            );
+            client2.signal_shutdown_sync();
+        }
+
+        // A failed-before-commit HOSTED Add at 300 does not stamp the
+        // record, so its retry applies; a later equal-time Add also
+        // applies.
+        {
+            let failing = Arc::new(AtomicBool::new(false));
+            let (mut probe, _dropped) = ProbeBackend::new();
+            probe.fail_before_method =
+                Some(("update_device_list_with_account_type", failing.clone()));
+            let (client, _transport) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            let pn = Jid::pn("15551234573");
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            let backend = client.persistence_manager.backend();
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: pn.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 100,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::E2EE),
+                )
+                .await
+                .unwrap();
+            let hosted300 = signed_info(Type::HOSTED, 300, 300);
+            failing.store(true, Ordering::SeqCst);
+            assert!(
+                !client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&hosted300))
+                    .await,
+                "the failed write withholds acknowledgement"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::E2EE),
+                "the failed write must not stamp or flip"
+            );
+            failing.store(false, Ordering::SeqCst);
+            assert!(
+                client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&hosted300))
+                    .await,
+                "the retry applies after the failed write"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::HOSTED)
+            );
+            seed_session(&client, &pn, 9).await;
+            let equal300 = signed_info(Type::E2EE, 300, 300);
+            assert!(
+                client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&equal300))
+                    .await,
+                "an equal-time transition applies"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::E2EE)
+            );
+            assert!(
+                !has_session(&client, &pn, 9).await,
+                "the equal-time transition retires the companion"
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Missing signed timestamp cannot be ordered or verified:
+        // the Add is ignored without flipping the type.
+        {
+            let client = create_test_client().await;
+            let pn = Jid::pn("15551234574");
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            let backend = client.persistence_manager.backend();
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: pn.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 100,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::HOSTED),
+                )
+                .await
+                .unwrap();
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.current_index = Some(9);
+            details.valid_indexes = vec![9];
+            details.account_type = Some(Type::E2EE);
+            let missing = wacore::stanza::devices::KeyIndexInfo {
+                timestamp: 300,
+                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            };
+            assert!(
+                client
+                    .patch_device_add(&pn.user, &elem_for(&pn), Some(&missing))
+                    .await,
+                "an unverifiable Add is acknowledged without applying"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&pn.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "a missing signed timestamp must not flip the type"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn out_of_range_signed_add_rejected_before_retirement() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("15551234578");
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 300,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        let session7 = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(7));
+        client
+            .signal_cache
+            .put_session(
+                &session7,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some((i64::MAX as u64) + 1);
+        details.current_index = Some(7);
+        details.valid_indexes = vec![7];
+        details.account_type = Some(Type::E2EE);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: i64::MAX,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "an out-of-range signed Add is acknowledged without applying"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&pn.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "rejection must happen before any retirement or type flip"
+        );
+        let record = backend.get_devices(&pn.user).await.unwrap().unwrap();
+        assert_eq!(
+            record.timestamp, 300,
+            "the stored record must stay untouched"
+        );
+        assert!(
+            client
+                .signal_cache
+                .has_session(
+                    &session7,
+                    &*client.persistence_manager.get_device_snapshot().backend,
+                )
+                .await
+                .unwrap(),
+            "companions must stay intact on admission rejection"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn add_signed_timestamp_beyond_i32_roundtrips() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let (probe, _dropped) = ProbeBackend::new();
+        let raw_backend = probe.backend.clone();
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let pn = Jid::pn("15551234579");
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(4_000_000_000);
+        details.current_index = Some(9);
+        details.valid_indexes = vec![9];
+        details.account_type = Some(Type::HOSTED);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 4_000_000_000,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(9),
+            key_index: Some(9),
+            lid: None,
+        };
+        assert!(client.patch_device_add(&pn.user, &elem, Some(&info)).await);
+        assert_eq!(
+            backend.get_device_account_type(&pn.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        assert_eq!(
+            backend
+                .get_devices(&pn.user)
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            4_000_000_000,
+            "the signed time beyond i32 must roundtrip losslessly"
+        );
+        client.signal_shutdown_sync();
+
+        let (client2, _transport2) =
+            crate::test_utils::create_iq_test_client_with_backend(raw_backend).await;
+        let record2 = client2
+            .persistence_manager
+            .backend()
+            .get_devices(&pn.user)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            record2.timestamp, 4_000_000_000,
+            "the beyond-i32 signed time must survive restart"
+        );
+        client2.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn stale_add_gate_uses_durable_row_not_cache_lead() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        fn signed_info(ty: Type, ts: u64) -> wacore::stanza::devices::KeyIndexInfo {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(ts);
+            details.current_index = Some(7);
+            details.valid_indexes = vec![7];
+            details.account_type = Some(ty);
+            wacore::stanza::devices::KeyIndexInfo {
+                timestamp: ts as i64,
+                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            }
+        }
+
+        fn elem_for(pn: &Jid) -> wacore::stanza::devices::DeviceElement {
+            wacore::stanza::devices::DeviceElement {
+                jid: pn.with_device(7),
+                key_index: Some(7),
+                lid: None,
+            }
+        }
+
+        async fn seed_session(client: &Arc<Client>, pn: &Jid) {
+            let session = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(7));
+            client
+                .signal_cache
+                .put_session(
+                    &session,
+                    wacore::libsignal::protocol::SessionRecord::new_fresh(),
+                )
+                .await;
+            client.flush_signal_cache_batch_safe().await.unwrap();
+        }
+
+        async fn has_session(client: &Arc<Client>, pn: &Jid) -> bool {
+            let session = wacore::types::jid::JidExt::to_protocol_address(&pn.with_device(7));
+            client
+                .signal_cache
+                .has_session(
+                    &session,
+                    &*client.persistence_manager.get_device_snapshot().backend,
+                )
+                .await
+                .unwrap()
+        }
+
+        // Direction A: stale cache at 100, durable HOSTED at 300. A
+        // delayed E2EE Add at 200 must be ignored against the durable
+        // row, not accepted against the cache lead.
+        {
+            let client = create_test_client().await;
+            let pn = Jid::pn("15551234575");
+            let lid = Jid::lid("100000000000128");
+            setup_lid_pn(&client, &lid.user, &pn.user).await;
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            let backend = client.persistence_manager.backend();
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 300,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::HOSTED),
+                )
+                .await
+                .unwrap();
+            client
+                .device_registry_cache
+                .raw_insert_for_tests(
+                    lid.user.clone().into(),
+                    Arc::new(DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 100,
+                        phash: None,
+                        raw_id: Some(1),
+                    }),
+                )
+                .await;
+            seed_session(&client, &pn).await;
+            assert!(
+                client
+                    .patch_device_add(
+                        &pn.user,
+                        &elem_for(&pn),
+                        Some(&signed_info(Type::E2EE, 200))
+                    )
+                    .await,
+                "the stale Add is acknowledged without applying"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the durable 300 row must bound the stale 200 Add"
+            );
+            assert!(
+                has_session(&client, &pn).await,
+                "the stale Add must not retire companions"
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Direction B: uncommitted cache lead at 300, durable E2EE at
+        // 100. A valid HOSTED Add at 200 must apply against the
+        // durable row, not be suppressed by the cache lead.
+        {
+            let client = create_test_client().await;
+            let pn = Jid::pn("15551234576");
+            let lid = Jid::lid("100000000000129");
+            setup_lid_pn(&client, &lid.user, &pn.user).await;
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            let backend = client.persistence_manager.backend();
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 100,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::E2EE),
+                )
+                .await
+                .unwrap();
+            client
+                .device_registry_cache
+                .raw_insert_for_tests(
+                    lid.user.clone().into(),
+                    Arc::new(DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp: 300,
+                        phash: None,
+                        raw_id: Some(1),
+                    }),
+                )
+                .await;
+            seed_session(&client, &pn).await;
+            assert!(
+                client
+                    .patch_device_add(
+                        &pn.user,
+                        &elem_for(&pn),
+                        Some(&signed_info(Type::HOSTED, 200))
+                    )
+                    .await,
+                "the valid Add must apply against the durable row"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the cache lead must not suppress a valid retry"
+            );
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(
+                record.timestamp, 200,
+                "the applied Add stamps its signed time"
+            );
+            assert!(
+                !has_session(&client, &pn).await,
+                "the valid transition must retire the old companion"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn add_with_forward_only_mapping_and_lid_only_row_applies() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("15551234577");
+        let lid = Jid::lid("100000000000130");
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: lid.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                lid.user.clone().into(),
+                Arc::new(DeviceListRecord {
+                    user: lid.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                }),
+            )
+            .await;
+        client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_current_lid(&pn.user)
+                .await
+                .as_deref(),
+            Some(lid.user.as_str()),
+            "setup: forward PN to LID resolution must remain"
+        );
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(9);
+        details.valid_indexes = vec![9];
+        details.account_type = Some(Type::HOSTED);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(9),
+            key_index: Some(9),
+            lid: None,
+        };
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "forward-only resolution with a LID-only durable row must apply, not retry-loop"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+        assert!(record.devices.iter().any(|device| device.device_id() == 9));
         client.signal_shutdown_sync();
     }
 

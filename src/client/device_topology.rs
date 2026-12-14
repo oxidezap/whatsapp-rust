@@ -240,6 +240,24 @@ impl DeviceTopology {
         )
     }
 
+    /// How many changes after `since` touched `members`, or `None`
+    /// when the log floor passed `since` and the count is unprovable.
+    /// Fingerprint collisions only ever inflate the count.
+    pub(crate) fn touch_count_since(&self, since: u64, members: &MemberIndex) -> Option<usize> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.floor > since {
+            return None;
+        }
+        Some(
+            log.entries
+                .iter()
+                .rev()
+                .take_while(|(generation, _)| *generation > since)
+                .filter(|(_, touched)| touched.intersects(members))
+                .count(),
+        )
+    }
+
     /// Whether every change after `since` only touched users outside
     /// `members`. `false` on any doubt (log overflow past `since`, a
     /// fingerprint collision), so callers recompute.
@@ -328,6 +346,28 @@ impl DeviceRegistryCache {
     pub(crate) async fn invalidate(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.cache.invalidate(key).await;
         self.topology.record_registry(guard, [key]);
+    }
+
+    /// Cache publication with no publication guards held. The custom
+    /// store `set` callback runs host code that may reenter mapping
+    /// learns and registry migrations, so callers that already hold
+    /// those guards must publish through here after releasing them
+    /// and revalidate before any durable write.
+    pub(crate) async fn insert_published<'a>(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+        touched: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.cache.insert(key, record).await;
+        self.topology.record(touched);
+    }
+
+    /// Unguarded counterpart of [`invalidate`](Self::invalidate) for
+    /// cache effects deferred until after guarded publication.
+    pub(crate) async fn invalidate_published(&self, key: &str) {
+        self.cache.invalidate(key).await;
+        self.topology.record([key]);
     }
 
     /// The publication worker releases all guards before invoking host code,

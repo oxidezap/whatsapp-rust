@@ -79,7 +79,6 @@ impl PersistedPairState {
 }
 
 /// Registry reconciliation owed after warm-up installs markers.
-#[allow(dead_code)]
 pub(crate) enum WarmPending<'a> {
     Empty,
     Phones(&'a HashSet<Arc<str>>),
@@ -936,21 +935,12 @@ impl LidPnCache {
         self.warm_up_impl(entries, WarmPending::Empty).await;
     }
 
-    pub(crate) async fn warm_up_reconciling(
+    pub(crate) async fn warm_up_impl(
         &self,
         entries: impl IntoIterator<Item = LidPnEntry>,
         pending: WarmPending<'_>,
     ) {
-        self.warm_up_impl(entries, pending).await;
-    }
-
-    async fn warm_up_impl(
-        &self,
-        entries: impl IntoIterator<Item = LidPnEntry>,
-        pending: WarmPending<'_>,
-    ) {
-        let start = wacore::time::Instant::now();
-        let mut count = 0;
+        let mut saw_entry = false;
         let guard = self.lock_mutation().await;
         let topology = self.topology.get();
         let mut touched = topology.map(|_| crate::client::member_index::MemberIndex::builder(0));
@@ -1023,24 +1013,16 @@ impl LidPnCache {
                     .await;
                 }
             }
-            count += 1;
+            saw_entry = true;
         }
         // One record for the batch; see `add_guarded_impl`. A batch wider
         // than the log's bound overflows it, which poisons every memo once,
         // exactly what per-entry records would have done. An empty batch
         // changed nothing and records nothing: a generation bump with no
         // users would still send every memo through a restamp.
-        if count != 0
-            && let (Some(topology), Some(touched)) = (topology, touched)
-        {
+        if saw_entry && let (Some(topology), Some(touched)) = (topology, touched) {
             topology.record_index(touched.build());
         }
-
-        log::debug!(
-            "LID-PN cache warmed up with {} entries in {:?}",
-            count,
-            start.elapsed()
-        );
     }
 
     /// Clear all entries from the cache.

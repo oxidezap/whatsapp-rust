@@ -42,7 +42,7 @@ diesel::table! {
     device_registry (user_id, device_id) {
         user_id -> Text,
         devices_json -> Text,
-        timestamp -> Integer,
+        timestamp -> BigInt,
         phash -> Nullable<Text>,
         device_id -> Integer,
         updated_at -> Integer,

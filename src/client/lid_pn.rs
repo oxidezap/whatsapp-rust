@@ -237,16 +237,23 @@ impl Client {
             }
         }
 
+        let pending = if read_failed {
+            crate::lid_pn_cache::WarmPending::All
+        } else if unmoved.is_empty() {
+            crate::lid_pn_cache::WarmPending::Empty
+        } else {
+            crate::lid_pn_cache::WarmPending::Phones(&unmoved)
+        };
+        let count = entries.len();
+        let start = self.runtime.monotonic_time();
         self.lid_pn_cache
-            .warm_up_reconciling(
-                entries.into_iter().map(mapping_to_entry),
-                if read_failed {
-                    crate::lid_pn_cache::WarmPending::All
-                } else {
-                    crate::lid_pn_cache::WarmPending::Phones(&unmoved)
-                },
-            )
+            .warm_up_impl(entries.into_iter().map(mapping_to_entry), pending)
             .await;
+        debug!(
+            "LID-PN cache warmed up with {} entries in {:?}",
+            count,
+            self.runtime.monotonic_time() - start
+        );
         Ok(())
     }
 
@@ -2994,8 +3001,17 @@ mod tests {
             )
             .await
             .unwrap();
-        client1
-            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+        // Persist the mapping row directly, leaving the PN roster
+        // unmoved: a client learn would await the registry move here
+        // and the retry below would prove nothing.
+        backend1
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: phone.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
             .await
             .unwrap();
         client1.signal_shutdown_sync();
@@ -3012,13 +3028,34 @@ mod tests {
             PersistedPairState::RegistryPending,
             "a failed reconciliation read must not look complete"
         );
+        let backend2 = client2.persistence_manager.backend();
+        assert!(
+            backend2.get_devices(phone).await.unwrap().is_some(),
+            "setup: the roster must start unmoved under PN"
+        );
+        assert!(
+            backend2.get_devices(lid).await.unwrap().is_none(),
+            "setup: no LID row may exist before the retry"
+        );
         failing.store(false, Ordering::SeqCst);
         client2
             .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
             .await
             .unwrap();
-        let backend2 = client2.persistence_manager.backend();
-        assert!(backend2.get_devices(lid).await.unwrap().is_some());
+        assert!(
+            backend2.get_devices(phone).await.unwrap().is_none(),
+            "the retry must move the roster off PN"
+        );
+        assert_eq!(
+            backend2.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED),
+            "the retry must land the roster at LID with its original type"
+        );
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted,
+            "the retry must complete the persisted marker"
+        );
         client2.signal_shutdown_sync();
     }
 

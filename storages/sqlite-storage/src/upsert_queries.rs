@@ -542,7 +542,7 @@ impl QueryId for UpsertDeviceRegistryQuery {
 pub struct UpsertDeviceRegistryTyped<'a> {
     pub user_id: &'a str,
     pub devices_json: &'a str,
-    pub timestamp: i32,
+    pub timestamp: i64,
     pub phash: Option<&'a str>,
     pub device_id: i32,
     pub updated_at: i32,
@@ -568,7 +568,7 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryTyped<'a> {
         out.push_sql(", ");
         out.push_bind_param::<Text, _>(&self.devices_json)?;
         out.push_sql(", ");
-        out.push_bind_param::<Integer, _>(&self.timestamp)?;
+        out.push_bind_param::<BigInt, _>(&self.timestamp)?;
         out.push_sql(", ");
         out.push_bind_param::<Nullable<Text>, _>(&self.phash)?;
         out.push_sql(", ");
@@ -608,7 +608,7 @@ impl QueryId for UpsertDeviceRegistryPreserveQuery {
 pub struct UpsertDeviceRegistryPreserve<'a> {
     pub user_id: &'a str,
     pub devices_json: &'a str,
-    pub timestamp: i32,
+    pub timestamp: i64,
     pub phash: Option<&'a str>,
     pub device_id: i32,
     pub updated_at: i32,
@@ -633,7 +633,7 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryPreserve<'a> {
         out.push_sql(", ");
         out.push_bind_param::<Text, _>(&self.devices_json)?;
         out.push_sql(", ");
-        out.push_bind_param::<Integer, _>(&self.timestamp)?;
+        out.push_bind_param::<BigInt, _>(&self.timestamp)?;
         out.push_sql(", ");
         out.push_bind_param::<Nullable<Text>, _>(&self.phash)?;
         out.push_sql(", ");
@@ -1422,7 +1422,7 @@ mod tests {
                     UpsertDeviceRegistryTyped {
                         user_id: "fictional",
                         devices_json: "[]",
-                        timestamp: i32::from(turn),
+                        timestamp: i64::from(turn),
                         phash: (turn % 2 == 0).then_some("hash"),
                         device_id,
                         updated_at: i32::from(turn),

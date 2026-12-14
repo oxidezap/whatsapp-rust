@@ -156,7 +156,7 @@ pub(crate) async fn signed_device_add(
     let index = *device.key_index.get_or_insert(u32::from(device.jid.device));
     let mut details = waproto::whatsapp::ADVKeyIndexList::default();
     details.raw_id = record.raw_id.or(Some(1));
-    details.timestamp = Some(100);
+    details.timestamp = u64::try_from(record.timestamp).ok();
     details.valid_indexes = record
         .devices
         .iter()
@@ -165,7 +165,7 @@ pub(crate) async fn signed_device_add(
         .collect();
     details.current_index = details.valid_indexes.iter().copied().max();
     let signed = wacore::stanza::devices::KeyIndexInfo {
-        timestamp: 100,
+        timestamp: record.timestamp,
         signed_bytes: Some(sign_adv_key_index(
             waproto::codec::adv_key_index_list_to_vec(&details),
         )),

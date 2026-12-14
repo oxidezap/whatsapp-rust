@@ -1638,6 +1638,39 @@ impl Client {
                         authentication_epoch,
                         epoch_users.iter().map(String::as_str),
                     ) {
+                        // Signed rows keep their terminal epoch check in
+                        // staging. An unsigned row has no signature for
+                        // that check to protect, so a reply begun before
+                        // the retirement would reach the planner and
+                        // flip a stored HOSTED type back to E2EE. Stay
+                        // terminal for those accounts instead.
+                        for list in &response.device_lists {
+                            if list.key_index_bytes.is_some() {
+                                continue;
+                            }
+                            let mut users = vec![list.user.user.to_string()];
+                            if let Some(phone) = self
+                                .lid_pn_cache
+                                .get_phone_number_compact(&list.user.user)
+                                .await
+                            {
+                                users.push(phone.to_string());
+                            }
+                            if let Some(lid) =
+                                self.lid_pn_cache.get_current_lid(&list.user.user).await
+                            {
+                                users.push(lid.to_string());
+                            }
+                            if !self.signal_cache.identity_continuity.unchanged_primary_for(
+                                authentication_epoch,
+                                users.iter().map(String::as_str),
+                            ) {
+                                return Err(
+                                    DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
+                                        .into(),
+                                );
+                            }
+                        }
                         return self
                             .process_device_list_response_in_epoch(
                                 &response,
@@ -2695,6 +2728,25 @@ impl Client {
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
             let Some(bytes) = list.key_index_bytes.as_deref() else {
+                // An unsigned row carries no signature to verify, so
+                // the epoch check the hosted branch performs below is
+                // the only thing standing between a reply begun before
+                // a primary retirement and a stale type flip. Mirror
+                // it: terminal for non-group calls, reject for groups.
+                let unsigned_user = list.user.with_device(0);
+                if !self.signal_cache.identity_continuity.unchanged_primary_for(
+                    identities.authentication_epoch,
+                    std::iter::once(unsigned_user.user.as_str())
+                        .chain(alias_for(&unsigned_user).map(|alias| alias.user.as_str())),
+                ) {
+                    if !mode.is_group() {
+                        return Err(
+                            DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication.into()
+                        );
+                    }
+                    accounts.reject(&unsigned_user);
+                    continue;
+                }
                 if metadata_only && previous_record.is_some() {
                     let devices = project_adv_devices(list, None, previous_record.as_ref());
                     let index = accounts.track(&list.user.with_device(0));
@@ -2783,6 +2835,16 @@ impl Client {
                 }
                 .into());
             };
+            // Signed times above the i64 storage range cannot be
+            // stamped losslessly. Reject here, before planning,
+            // eviction, or any retirement work runs.
+            if i64::try_from(verified.decoded().timestamp).is_err() {
+                return Err(wacore::store::error::StoreError::Validation(format!(
+                    "signed device-list timestamp {} exceeds the i64 storage range",
+                    verified.decoded().timestamp
+                ))
+                .into());
+            }
             let replacement = hosted
                 || identities
                     .recovered
@@ -3685,6 +3747,7 @@ impl Client {
             // Update device registry (single source of truth for device lists).
             // Preserve key_index values from existing records (set via account_sync)
             let mut existing_record = existing_records.next().flatten();
+            let prior_timestamp = existing_record.as_ref().map(|existing| existing.timestamp);
 
             let hosted = user_list.devices.iter().any(|device| device.is_hosted);
             let proof = proofs
@@ -4163,7 +4226,24 @@ impl Client {
                     .remove(&position)
                     .unwrap_or_else(|| std::sync::Arc::from(user_list.user.user.as_str())),
                 devices: devices.into_boxed_slice(),
-                timestamp: self.runtime.wall_time_secs(),
+                // Signed lists stamp the record with their verified
+                // signed time so device-add ordering survives restart
+                // in the same domain. Unsigned lists keep the prior
+                // record timestamp, falling back to wall time only
+                // when there is no prior record.
+                timestamp: match &verified_key_index {
+                    Some(verified) => match i64::try_from(verified.decoded().timestamp) {
+                        Ok(ts) => ts,
+                        Err(_) => {
+                            return Err(wacore::store::error::StoreError::Validation(format!(
+                                "signed device-list timestamp {} exceeds the i64 storage range",
+                                verified.decoded().timestamp
+                            ))
+                            .into());
+                        }
+                    },
+                    None => prior_timestamp.unwrap_or_else(|| self.runtime.wall_time_secs()),
+                },
                 phash: user_list.phash.clone().map(Box::<str>::from),
                 raw_id,
             });
@@ -5202,7 +5282,7 @@ mod tests {
         let signed_for = |wire: Option<Type>, valid_indexes: Vec<u32>| {
             let mut details = waproto::whatsapp::ADVKeyIndexList::default();
             details.raw_id = Some(1);
-            details.timestamp = Some(100);
+            details.timestamp = Some(2_000_000_000);
             details.current_index = Some(1);
             details.valid_indexes = valid_indexes;
             details.account_type = wire;
@@ -5255,7 +5335,7 @@ mod tests {
                 .unwrap();
 
             let info = wacore::stanza::devices::KeyIndexInfo {
-                timestamp: 100,
+                timestamp: 2_000_000_000,
                 signed_bytes: Some(signed_for(second_wire, vec![1, 2])),
             };
             let elem = wacore::stanza::devices::DeviceElement {
@@ -5298,6 +5378,99 @@ mod tests {
             );
             client.signal_shutdown_sync();
         }
+    }
+
+    #[tokio::test]
+    async fn out_of_range_signed_usync_rejected_before_retirement() {
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let signed_with_ts = |wire: Type, ts: u64, valid: Vec<u32>| {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(ts);
+            details.current_index = Some(1);
+            details.valid_indexes = valid;
+            details.account_type = Some(wire);
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+        };
+        let response_with = |user: &Jid, signed: Vec<u8>| DeviceListResponse {
+            device_lists: vec![wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(1)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed),
+            }],
+            lid_mappings: Vec::new(),
+        };
+
+        let client = create_test_client().await;
+        let user = Jid::pn("12025550144");
+        let group = "120363000000000144@g.us";
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .process_device_list_response(
+                &response_with(&user, signed_with_ts(Type::HOSTED, 2_000_000_000, vec![1])),
+                Freshness::Refresh,
+            )
+            .await
+            .unwrap();
+        let backend = client.persistence_manager.backend();
+        assert_eq!(
+            backend.get_device_account_type(&user.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        let companion = user.with_device(7).to_string();
+        let primary = user.to_string();
+        client
+            .persistence_manager
+            .set_sender_key_status(
+                group,
+                &[(primary.as_str(), true), (companion.as_str(), true)],
+            )
+            .await
+            .unwrap();
+
+        let result = client
+            .process_device_list_response(
+                &response_with(&user, signed_with_ts(Type::E2EE, u64::MAX, vec![1])),
+                Freshness::Refresh,
+            )
+            .await;
+        assert!(
+            result.is_err(),
+            "a signed time beyond i64 must be rejected at admission: {result:?}"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&user.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "rejection must happen before any type flip"
+        );
+        let record = client.load_device_record_for_jid(&user).await.unwrap();
+        assert!(
+            record.devices.iter().any(|d| d.device_id() == 7),
+            "rejection must leave the roster intact"
+        );
+        assert!(
+            has_session(&client, &session).await,
+            "rejection must leave companion sessions intact"
+        );
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(group)
+            .await
+            .unwrap();
+        assert!(
+            rows.iter()
+                .any(|(jid, has_key)| jid == &companion && *has_key),
+            "rejection must leave sender-key marks intact: {rows:?}"
+        );
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]
@@ -6576,7 +6749,7 @@ mod tests {
 
             let valid: &[u32] = if fanout_device == 9 { &[7, 9] } else { &[7] };
             let info = wacore::stanza::devices::KeyIndexInfo {
-                timestamp: 100,
+                timestamp: 2_000_000_000,
                 signed_bytes: Some(signed_divergent_key_index(incoming_wire, 1, valid)),
             };
             let elem = wacore::stanza::devices::DeviceElement {
@@ -6675,7 +6848,7 @@ mod tests {
         let backend = client.persistence_manager.backend();
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2_000_000_000,
             signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7, 9])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
@@ -6820,7 +6993,7 @@ mod tests {
     ) -> Vec<u8> {
         let mut details = waproto::whatsapp::ADVKeyIndexList::default();
         details.raw_id = Some(raw_id);
-        details.timestamp = Some(1_700_000_000);
+        details.timestamp = Some(2_000_000_000);
         details.current_index = Some(1);
         details.valid_indexes = valid_indexes.to_vec();
         details.account_type = Some(wire);
@@ -7395,7 +7568,7 @@ mod tests {
         client.flush_signal_cache_batch_safe().await.unwrap();
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2_000_000_000,
             signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
@@ -7447,7 +7620,7 @@ mod tests {
         let signed_custom = |wire: Type, current: u32, valid: &[u32]| {
             let mut details = waproto::whatsapp::ADVKeyIndexList::default();
             details.raw_id = Some(1);
-            details.timestamp = Some(100);
+            details.timestamp = Some(2000);
             details.current_index = Some(current);
             details.valid_indexes = valid.to_vec();
             details.account_type = Some(wire);
@@ -7508,7 +7681,7 @@ mod tests {
         failing_write.store(false, Ordering::SeqCst);
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2000,
             signed_bytes: Some(signed_custom(Type::E2EE, 2, &[1])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
@@ -8763,7 +8936,7 @@ mod tests {
         client.flush_signal_cache_batch_safe().await.unwrap();
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2_000_000_000,
             signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
@@ -8868,7 +9041,7 @@ mod tests {
             .unwrap();
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2_000_000_000,
             signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
@@ -9299,7 +9472,7 @@ mod tests {
             .unwrap();
 
         let info = wacore::stanza::devices::KeyIndexInfo {
-            timestamp: 100,
+            timestamp: 2_000_000_000,
             signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
         };
         let elem = wacore::stanza::devices::DeviceElement {
