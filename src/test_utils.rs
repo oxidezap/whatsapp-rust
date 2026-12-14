@@ -582,7 +582,7 @@ pub(crate) fn spawn_scripted_iq_server(
                         .build()
                 }
             };
-            answer_iq(&client, &id, &response).await;
+            answer_iq_if_waiting(&client, &id, &response).await;
             frame += 1;
         }
     })
@@ -607,17 +607,6 @@ pub(crate) async fn asked_collections(
                 .into_owned()
         })
         .collect()
-}
-
-/// Let work spawned on the current-thread test runtime run to its next
-/// parking point. One yield reschedules the test task behind every task
-/// already queued, so a wrongly spawned scheduler reaches its first sleep
-/// call, recording it, before the test resumes. Used only where completion
-/// itself has no observable event; everywhere else tests poll the actual
-/// sleep, dispatch, frame, or gate state.
-#[cfg(test)]
-pub(crate) async fn yield_to_spawned() {
-    tokio::task::yield_now().await;
 }
 
 use crate::http::{HttpClient, HttpRequest, HttpResponse};
@@ -1298,8 +1287,6 @@ pub(crate) async fn answer_iq(
     request_id: &str,
     response: &Node,
 ) -> Arc<OwnedNodeRef> {
-    use crate::client::{ResponseWaiter, StreamedResponse};
-
     let sender = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
             if let Some(sender) = client.response_waiters_guard().remove(request_id) {
@@ -1311,8 +1298,20 @@ pub(crate) async fn answer_iq(
     .await
     .unwrap_or_else(|_| panic!("an IQ waiter should be registered for {request_id}"));
 
+    deliver_waiter(client, sender, request_id, response)
+}
+
+#[cfg(test)]
+fn deliver_waiter(
+    _client: &Arc<Client>,
+    sender: crate::client::ResponseWaiter,
+    request_id: &str,
+    response: &Node,
+) -> Arc<OwnedNodeRef> {
+    use crate::client::{ResponseWaiter, StreamedResponse};
+
     #[cfg(feature = "voip-control")]
-    client.bind_pending_call_link_join_ack(&response.as_node_ref());
+    _client.bind_pending_call_link_join_ack(&response.as_node_ref());
     let delivered = node_to_owned_ref(response);
     match sender {
         ResponseWaiter::Iq(sender) => {
@@ -1328,6 +1327,27 @@ pub(crate) async fn answer_iq(
         }
     }
     delivered
+}
+
+/// Answer a scripted frame only if its waiter is still registered. The
+/// waiter is removed atomically in this one lock acquisition, so a
+/// bound send cancelled by a fired connection signal at any moment
+/// before it either wins the removal cleanly or reports `false` —
+/// there is no check-then-answer window for the waiter to vanish in.
+/// Scripted servers use this where retirement is expected, skipping
+/// answers nobody is waiting for instead of panicking the server task
+/// and starving every later frame it owes.
+#[cfg(test)]
+pub(crate) async fn answer_iq_if_waiting(
+    client: &Arc<Client>,
+    request_id: &str,
+    response: &Node,
+) -> bool {
+    let Some(sender) = client.response_waiters_guard().remove(request_id) else {
+        return false;
+    };
+    deliver_waiter(client, sender, request_id, response);
+    true
 }
 
 #[cfg(all(test, feature = "mobile-core"))]

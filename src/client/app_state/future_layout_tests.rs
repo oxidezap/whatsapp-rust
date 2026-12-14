@@ -52,6 +52,7 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
                 false,
                 &mut outcome,
                 None,
+                true,
             )),
         ),
         (

@@ -1675,6 +1675,7 @@ mod tests {
         use crate::client::batch_result;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         assert!(
             client
                 .persistence_manager
@@ -2352,8 +2353,10 @@ mod tests {
         .await;
         let (_, initial_id) = sent_iq_id(&transport, 0).await;
 
-        // A typeless IQ classifies as neither fatal nor retryable-global.
+        // A result IQ carrying no sync classifies as neither fatal nor
+        // retryable-global, so the initial failure stays unclassified.
         let response = NodeBuilder::new("iq")
+            .attr("type", "result")
             .attr("id", &initial_id)
             .attr("from", "s.whatsapp.net")
             .build();
@@ -2371,7 +2374,14 @@ mod tests {
             "skipped names stay with the scheduler fallback, not the runner"
         );
 
-        let (_, retry_id) = sent_iq_id(&transport, 1).await;
+        let (retry_frame, retry_id) = sent_iq_id(&transport, 1).await;
+        let mut asked = asked_collection_names(&retry_frame);
+        asked.sort_unstable();
+        assert_eq!(
+            asked,
+            vec!["regular".to_owned(), "regular_low".to_owned()],
+            "the fallback hands every requested name to the scheduler"
+        );
         crate::test_utils::answer_iq(
             &client,
             &retry_id,
@@ -3072,8 +3082,14 @@ mod tests {
             &batch_result(&initial_id, &[("regular_low", None)]),
         )
         .await;
-        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
         let _ = runner.await;
+        // After the runner has processed the clean answer: the bound
+        // batch now (correctly) refuses a response whose connection
+        // stopped being reachable before it was polled, and this flip
+        // is only meant to park the retained scheduler below. Its
+        // budget sleep still has to elapse before it asks, so flipping
+        // here still parks it deterministically.
+        client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
         crate::test_utils::poll_until("the scheduler to park on reachability", || {
             client.session_state_notifier.total_listeners() >= 1
         })

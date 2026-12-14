@@ -657,6 +657,11 @@ pub struct InMemoryBackend {
     /// which is the window a caller's re-read exists to close.
     #[cfg(any(test, feature = "test-util"))]
     signed_prekey_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    /// Parks the next `get_version` on a barrier. Test hook: lets a harness
+    /// retire a connection while a batch is between its scope check and
+    /// its send, which is the window the bound-send checks exist to close.
+    #[cfg(any(test, feature = "test-util"))]
+    version_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
 }
 
 impl InMemoryBackend {
@@ -812,6 +817,8 @@ impl InMemoryBackend {
             fail_sender_key_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
             signed_prekey_read_gate: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            version_read_gate: std::sync::Mutex::new(None),
         }
     }
 
@@ -873,6 +880,16 @@ impl InMemoryBackend {
     pub fn gate_next_signed_prekey_read(&self, gate: Arc<async_lock::Barrier>) {
         *self
             .signed_prekey_read_gate
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+    }
+
+    /// Park the next `get_version` on `gate`, which it waits on twice:
+    /// once to signal it has arrived, once to be released.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
+        *self
+            .version_read_gate
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
     }
@@ -1485,6 +1502,20 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_version(&self, name: &str) -> Result<Option<HashState>> {
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            // Taken, not borrowed, so the guard never crosses the await and
+            // only the first read after arming is gated.
+            let gate = self
+                .version_read_gate
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            if let Some(gate) = gate {
+                gate.wait().await;
+                gate.wait().await;
+            }
+        }
         Ok(self.state.lock().await.versions.get(name).cloned())
     }
 
