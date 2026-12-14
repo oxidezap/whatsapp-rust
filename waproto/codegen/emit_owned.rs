@@ -772,19 +772,12 @@ impl<'a> Emitter<'a> {
     fn message_source(&self, message: &Message) -> String {
         let inline_attr = if self.unoptimized { "#[inline] " } else { "" };
         let name = ident(&message.name);
-        let pinned_clone = matches!(
-            message.full_name.as_str(),
-            ".whatsapp.Message"
-                | ".whatsapp.ContextInfo"
-                | ".whatsapp.BotMetadata"
-                | ".whatsapp.Message.VideoMessage"
-                | ".whatsapp.Message.ImageMessage"
-                | ".whatsapp.Message.InteractiveMessage"
-                | ".whatsapp.Message.ExtendedTextMessage"
-        );
-        let clone = if pinned_clone { "" } else { "Clone," };
+        // Manual clone for every message, never inlined. The derived impl
+        // inlines nested clones into their parents, so a wide parent such as
+        // Message carried a copy of its whole subtree in its own body while
+        // the standalone nested clones stayed linked for other callers.
         let mut out = format!(
-            "#[derive({clone}Debug,PartialEq,::serde::Serialize)] #[cfg_attr(feature=\"serde-deserialize\",derive(::serde::Deserialize),serde(default))] #[non_exhaustive] pub struct {name}{{\n"
+            "#[derive(Debug,PartialEq,::serde::Serialize)] #[cfg_attr(feature=\"serde-deserialize\",derive(::serde::Deserialize),serde(default))] #[non_exhaustive] pub struct {name}{{\n"
         );
         for id in &message.fields {
             let field = self.schema.field(*id);
@@ -831,25 +824,23 @@ impl<'a> Emitter<'a> {
             ));
         }
         out.push_str("}\n");
-        if pinned_clone {
-            out.push_str(&format!("impl ::core::clone::Clone for {name}{{#[inline(never)]#[allow(clippy::clone_on_copy)]fn clone(&self)->Self{{Self{{"));
-            for id in &message.fields {
-                let field = self.schema.field(*id);
-                if !matches!(field.shape, FieldShape::Oneof { .. }) {
-                    let slot = member(&field.name);
-                    out.push_str(&format!(
-                        "{slot}: ::core::clone::Clone::clone(&self.{slot}),\n"
-                    ));
-                }
-            }
-            for id in &message.oneofs {
-                let slot = member(&self.schema.oneof(*id).name);
+        out.push_str(&format!("impl ::core::clone::Clone for {name}{{#[inline(never)]#[allow(clippy::clone_on_copy)]fn clone(&self)->Self{{Self{{"));
+        for id in &message.fields {
+            let field = self.schema.field(*id);
+            if !matches!(field.shape, FieldShape::Oneof { .. }) {
+                let slot = member(&field.name);
                 out.push_str(&format!(
                     "{slot}: ::core::clone::Clone::clone(&self.{slot}),\n"
                 ));
             }
-            out.push_str("}}}\n");
         }
+        for id in &message.oneofs {
+            let slot = member(&self.schema.oneof(*id).name);
+            out.push_str(&format!(
+                "{slot}: ::core::clone::Clone::clone(&self.{slot}),\n"
+            ));
+        }
+        out.push_str("}}}\n");
         let mut initial = String::new();
         for id in &message.fields {
             let field = self.schema.field(*id);
