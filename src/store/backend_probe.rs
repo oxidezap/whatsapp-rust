@@ -22,7 +22,7 @@ macro_rules! forward_methods {
                 }
                 let result = self.backend.$method($($arg),*).await;
                 self.before_call(concat!("after:", stringify!($method))).await;
-                if self.fail_after_method == Some(stringify!($method)) {
+                if self.should_fail_after(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }
                 result
@@ -178,7 +178,6 @@ macro_rules! forward_domains {
                 fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;
-                fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
                 fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
                 fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
                 fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
@@ -203,6 +202,36 @@ macro_rules! forward_domains {
                 fn delete_pending_inbound_if<'s, 'a>(this: &'s Self, key: PendingInboundKey<'a>, expected: PendingInboundRevision, max_bytes: usize, lease: PendingInboundLease) -> Result<PendingInboundMutation>;
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
+            }
+            fn delete_group_metadata<'s, 'a, 'async_trait>(
+                &'s self,
+                group_jid: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_group_metadata").await;
+                    if self.should_fail_before("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if self.noop_group_delete {
+                        Ok(())
+                    } else {
+                        self.backend.delete_group_metadata(group_jid).await
+                    };
+                    self.before_call("after:delete_group_metadata").await;
+                    if self.should_fail_after("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
         }
         impl MsgSecretStore for $owner {

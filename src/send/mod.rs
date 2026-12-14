@@ -157,6 +157,8 @@ pub(crate) enum SendInternalError {
     HistoryDeviceResolutionIncomplete,
     #[error("group repair could not encrypt for any missed device")]
     GroupRepairNoEncryptedDevices,
+    #[error("timed out waiting for group distribution lock")]
+    GroupDistributionLockTimeout,
     #[error("missing active WASA root secret for {0}")]
     MissingWasaRootSecret(String),
     #[error("missing active WASA root secret for {0}: no root state has been synced")]
@@ -1242,7 +1244,28 @@ impl Drop for SendAckContext {
     }
 }
 
-pub(crate) type MarkedDevicesRecord = std::sync::Arc<std::sync::Mutex<Option<Vec<Jid>>>>;
+/// How a group 420/421 rollback completion is owed to the settler.
+/// `NotRequired` needs no wait. `Unconfirmed` means cleanup was
+/// required but never confirmed, so the retry wire must not return.
+/// `Waiting` carries the rollback task's completion receiver.
+pub(crate) enum GroupRollbackCompletion {
+    NotRequired,
+    Unconfirmed,
+    Waiting(futures::channel::oneshot::Receiver<()>),
+}
+
+/// What a caller-owned attempt recorded about its marking work.
+/// `Marked` is settled truth. `Uncertain` keeps the topology-filtered
+/// candidates when the write outcome could not be confirmed, so
+/// rollback reconciles them instead of assuming they never landed.
+pub(crate) enum MarkedDevicesState {
+    Marked(Vec<Jid>),
+    Uncertain(Vec<Jid>),
+}
+
+pub(crate) type MarkedDevicesRecord = std::sync::Arc<std::sync::Mutex<Option<MarkedDevicesState>>>;
+
+pub(crate) const OWNED_MARKING_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(crate) struct ScheduledAckRepair {
     pub(crate) generation: u64,
@@ -2807,9 +2830,9 @@ impl Client {
         topology_generation: u64,
         group_info: Option<&wacore::client::context::GroupRoutingInfo>,
         record: bool,
-    ) -> Vec<Jid> {
+    ) -> MarkedDevicesState {
         if devices.is_empty() {
-            return Vec::new();
+            return MarkedDevicesState::Marked(Vec::new());
         }
 
         // Callers retain the distribution lock. Registry cleanup must finish either
@@ -2867,11 +2890,13 @@ impl Client {
                 .device_topology
                 .touched_since(topology_generation, &candidates)
             else {
-                return Vec::new();
+                return MarkedDevicesState::Marked(Vec::new());
             };
             match touched.iter().filter(|&&is_touched| is_touched).count() {
                 0 => devices,
-                count if count == touched.len() => return Vec::new(),
+                count if count == touched.len() => {
+                    return MarkedDevicesState::Marked(Vec::new());
+                }
                 _ => {
                     kept_devices = devices
                         .iter()
@@ -2896,44 +2921,93 @@ impl Client {
         // already drops the cached map when it actually writes new warm marks,
         // and an own-devices-only set (never memoized) writes nothing —
         // invalidating for it would force a DB re-read on every warm send.
-        if let Err(e) = self
+        enum MarkingOutcome {
+            Committed,
+            Cleared,
+            Uncertain,
+        }
+        let outcome = match self
             .set_sender_key_status_for_devices(group_jid, devices_to_mark, true, true)
             .await
         {
-            log::warn!(
-                "Failed to update sender key devices for {}: {:?}",
-                ObservedJid::from(group_jid),
-                e
-            );
-            // A failed write may still have partially landed (backend
-            // implementations are not required to be atomic), so drop the
-            // cached map rather than risk serving pre-write state if rotation
-            // below also fails.
-            self.sender_key_device_cache.invalidate(group_jid).await;
-            // Release the registry lock before sender-key storage cleanup;
-            // callers still hold group_distribution_lock. Without a durable
-            // delivery mark, a later participant removal would skip rotation.
-            drop(_registry);
-            if let Err(rotate_err) = self.rotate_own_sender_key_state(group_jid).await {
+            Ok(()) => MarkingOutcome::Committed,
+            Err(e) => {
                 log::warn!(
-                    "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
-                    ObservedJid::from(group_jid)
+                    "Failed to update sender key devices for {}: {:?}",
+                    ObservedJid::from(group_jid),
+                    e
                 );
+                // A failed write may still have partially landed (backend
+                // implementations are not required to be atomic), so drop the
+                // cached map rather than risk serving pre-write state if rotation
+                // below also fails.
+                self.sender_key_device_cache.invalidate(group_jid).await;
+                // Release the registry lock before sender-key storage cleanup;
+                // callers still hold group_distribution_lock. Without a durable
+                // delivery mark, a later participant removal would skip rotation.
+                drop(_registry);
+                match self.rotate_own_sender_key_state(group_jid).await {
+                    Ok(()) => MarkingOutcome::Cleared,
+                    Err(rotate_err) => {
+                        log::warn!(
+                            "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
+                            ObservedJid::from(group_jid)
+                        );
+                        MarkingOutcome::Uncertain
+                    }
+                }
             }
-            return Vec::new();
+        };
+        match outcome {
+            MarkingOutcome::Committed => MarkedDevicesState::Marked(if record {
+                devices_to_mark.to_vec()
+            } else {
+                Vec::new()
+            }),
+            MarkingOutcome::Cleared => MarkedDevicesState::Marked(Vec::new()),
+            // The write may have committed before the error surfaced, and
+            // retirement failed to clear it. Re-reading the candidate
+            // rows under the caller's distribution guard separates the
+            // committed subset from the rest. A failed reread keeps the
+            // uncertainty explicit for rollback to reconcile again.
+            MarkingOutcome::Uncertain if record => {
+                match self
+                    .warm_marked_candidates(group_jid, devices_to_mark)
+                    .await
+                {
+                    Some(warm) => MarkedDevicesState::Marked(warm),
+                    None => MarkedDevicesState::Uncertain(devices_to_mark.to_vec()),
+                }
+            }
+            MarkingOutcome::Uncertain => MarkedDevicesState::Uncertain(Vec::new()),
         }
-        if record {
-            devices_to_mark.to_vec()
-        } else {
-            Vec::new()
-        }
+    }
+
+    pub(crate) async fn warm_marked_candidates(
+        &self,
+        group_jid: &str,
+        candidates: &[Jid],
+    ) -> Option<Vec<Jid>> {
+        let rows = self
+            .persistence_manager
+            .get_sender_key_devices(group_jid)
+            .await
+            .ok()?;
+        let map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        Some(
+            candidates
+                .iter()
+                .filter(|jid| map.device_has_key(&jid.user, jid.device) == Some(true))
+                .cloned()
+                .collect(),
+        )
     }
 
     /// Apply one send's SKDM marking and stale-user invalidations.
     /// When a record is supplied it receives the devices actually
     /// marked, while the caller still holds the distribution guard.
     async fn apply_skdm_update(&self, update: SkdmUpdate, record: Option<&MarkedDevicesRecord>) {
-        let marked = self
+        let outcome = self
             .update_sender_key_devices_inner(
                 &update.to_str,
                 &update.devices,
@@ -2943,10 +3017,30 @@ impl Client {
             )
             .await;
         if let Some(record) = record {
-            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(marked);
+            *record.lock().unwrap_or_else(|p| p.into_inner()) = Some(outcome);
         }
         for user in &update.stale_users {
             self.invalidate_device_cache(user).await;
+        }
+    }
+
+    /// Cold group sends wait for the distribution guard only up to the
+    /// owned-marking bound. Past it the send fails closed instead of
+    /// hanging behind a stalled marking operation. The holder of the
+    /// guard is unaffected and still owns its ordering.
+    async fn group_distribution_lock_bounded(
+        &self,
+        group: &Jid,
+    ) -> Result<async_lock::MutexGuardArc<()>, SendError> {
+        match wacore::runtime::timeout(
+            &*self.runtime,
+            OWNED_MARKING_WAIT,
+            self.group_distribution_lock(group),
+        )
+        .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(SendInternalError::GroupDistributionLockTimeout.into()),
         }
     }
 
@@ -2954,7 +3048,11 @@ impl Client {
     /// holding `guard` until the marking and record update complete.
     /// The returned receiver resolves when that work is done. Keeping
     /// the spawned future in this helper keeps its state out of the
-    /// send pipeline future.
+    /// send pipeline future. The backend write itself is not
+    /// cancellable: a stalled store holds the guard until it answers
+    /// or the runtime task is torn down, and a committed write may
+    /// still land after teardown, so completion here is bounded by
+    /// the store rather than by a timeout.
     fn spawn_owned_skdm_marking(
         &self,
         client: std::sync::Arc<Client>,
@@ -4131,7 +4229,14 @@ impl Client {
                     std::sync::Arc::clone(record),
                     distribution_guard.take(),
                 );
-                let _ = done_rx.await;
+                // The caller stops waiting here on shutdown or the
+                // bounded deadline. The owned operation keeps the
+                // guard and finishes the admitted write regardless.
+                let bounded = wacore::runtime::timeout(&*self.runtime, OWNED_MARKING_WAIT, done_rx);
+                let shutdown =
+                    wacore::runtime::wait_for_shutdown(&self.connection_shutdown_signal());
+                futures::pin_mut!(bounded, shutdown);
+                let _ = futures::future::select(bounded, shutdown).await;
             } else {
                 Box::pin(self.apply_skdm_update(update, ack_marking_record.as_ref())).await;
             }
@@ -4353,7 +4458,7 @@ impl Client {
                 // merely raced the winner's delete->recreate window sees the
                 // fresh record here and downgrades to a warm send instead of
                 // redistributing to every member again.
-                distribution_guard = Some(self.group_distribution_lock(to).await);
+                distribution_guard = Some(self.group_distribution_lock_bounded(to).await?);
                 let (key_exists, needs_rotation, chain_identity) = read_sender_key_state().await?;
                 expected_chain = chain_identity;
                 force_skdm = !key_exists || needs_rotation;
@@ -4431,7 +4536,7 @@ impl Client {
                         // already marked warm by the winner and downgrades to a
                         // plain skmsg send; if the winner failed, the targets
                         // are still cold and this send distributes normally.
-                        distribution_guard = Some(self.group_distribution_lock(to).await);
+                        distribution_guard = Some(self.group_distribution_lock_bounded(to).await?);
                         // Force a DB re-read: a concurrent warm send may have
                         // started the cache init before the winner's marking
                         // landed and then published that stale (empty) map,
@@ -4492,7 +4597,7 @@ impl Client {
                     // Same single-flight as the cold path: a 420/421 rollback
                     // takes this guard, so it must wait for this send's marking.
                     if distribution_guard.is_none() {
-                        distribution_guard = Some(self.group_distribution_lock(to).await);
+                        distribution_guard = Some(self.group_distribution_lock_bounded(to).await?);
                     }
                     let cached_map = self.skdm_device_map(&to_str).await;
                     let targets = self.filter_skdm_targets(
@@ -4576,7 +4681,8 @@ impl Client {
                         // single-flight guard as a cold send (a warm send that
                         // lost its sender key arrives here without one).
                         if distribution_guard.is_none() {
-                            distribution_guard = Some(self.group_distribution_lock(to).await);
+                            distribution_guard =
+                                Some(self.group_distribution_lock_bounded(to).await?);
                         }
 
                         // Re-check under the guard: a concurrent retry may have
@@ -16213,6 +16319,898 @@ mod tests {
         for code in ["420", "421"] {
             dropped_group_publish_gate_marking_rolls_back(code).await;
         }
+    }
+
+    /// Marking write outcome controls. A write that committed warm and
+    /// then errored, with retirement also failing, leaves real marks the
+    /// rejection must roll back. A definite no-write and a successful
+    /// retirement leave nothing to roll back.
+    async fn dropped_group_publish_marking_error_case(
+        fail_after_set: bool,
+        fail_before_set: bool,
+        fail_delete: bool,
+        expect_after_publish: Option<bool>,
+    ) {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        if fail_after_set {
+            probe.fail_after_method = Some("set_sender_key_status");
+        }
+        if fail_before_set {
+            probe.fail_before_method = Some((
+                "set_sender_key_status",
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ));
+        } else if fail_delete {
+            probe.fail_before_method = Some((
+                "delete_sender_key",
+                Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            ));
+        }
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(10), capture)
+                .await
+                .expect("publish stanza must reach the wire")
+                .expect("capture must survive");
+            assert_eq!(
+                stanza.attrs().optional_string("id").as_deref(),
+                Some(id.as_str())
+            );
+            // Acquiring the distribution lock waits for the epilogue
+            // marking attempt to finish either way.
+            drop(client.group_distribution_lock(&fixture.group).await);
+            assert_eq!(
+                fixture.member_has_sender_key().await,
+                expect_after_publish,
+                "marking outcome after the epilogue"
+            );
+            assert!(
+                fixture.deliver_nack(id.as_str(), "420"),
+                "the settler must claim the rejection"
+            );
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            crate::ScheduledAcknowledgement::Rejected {
+                code: "420".to_owned()
+            }
+        );
+
+        wait_for_group_cache_invalidation(&fixture).await;
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        // The committed case rolls its marks back (the faulted rollback
+        // write then clears tracking), and the other cases never leave
+        // a warm mark behind either.
+        assert_ne!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "rollback outcome after the rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dropped_group_publish_marking_error_outcomes_roll_back_correctly() {
+        // Committed warm, then errored, and retirement failed: the real
+        // marks survive the epilogue and must roll back on rejection.
+        dropped_group_publish_marking_error_case(true, false, true, Some(true)).await;
+        // Definite no-write: nothing was ever marked.
+        dropped_group_publish_marking_error_case(false, true, false, None).await;
+        // Committed, errored, then successfully retired: the rotation
+        // already cleared the marks, so rollback has nothing to undo.
+        dropped_group_publish_marking_error_case(true, false, false, None).await;
+    }
+
+    /// Reconciliation reads per-device storage truth. A companion
+    /// committed warm while its primary stayed cold is still a real
+    /// mark for rollback, even though the combined send gate reads it
+    /// as cold.
+    #[tokio::test]
+    async fn warm_marked_candidates_are_per_device() {
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let companion = fixture.member.with_device(2);
+        client
+            .set_sender_key_status_for_devices(
+                &fixture.group.to_string(),
+                std::slice::from_ref(&companion),
+                true,
+                true,
+            )
+            .await
+            .expect("companion mark must land");
+        client
+            .set_sender_key_status_for_devices(
+                &fixture.group.to_string(),
+                std::slice::from_ref(&fixture.member),
+                false,
+                true,
+            )
+            .await
+            .expect("primary cold mark must land");
+
+        let reconciled = client
+            .warm_marked_candidates(
+                &fixture.group.to_string(),
+                &[companion.clone(), fixture.member.clone()],
+            )
+            .await;
+        assert_eq!(reconciled, Some(vec![companion]));
+    }
+
+    /// The marking reread fails while the outcome is uncertain, then
+    /// storage recovers before the rejection. Rollback reconciles at
+    /// rollback time and un-marks only the committed devices, leaving
+    /// unrelated warm rows alone.
+    #[tokio::test]
+    async fn a_dropped_group_publish_marking_error_recovers_on_rollback_reread() {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let set_toggle = Arc::new(AtomicBool::new(false));
+        let reread_toggle = Arc::new(AtomicBool::new(false));
+        probe.fail_after_method = Some("set_sender_key_status");
+        probe.fail_after_enabled = Some(set_toggle.clone());
+        probe.fail_before_method = Some(("delete_sender_key", Arc::new(AtomicBool::new(true))));
+        probe.fail_before_method_2 = Some(("get_sender_key_devices", reread_toggle.clone()));
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        // The own primary is never a marking candidate, so its warm row
+        // must survive a targeted rollback untouched.
+        let unrelated = fixture.own_sending.clone();
+        // Warm the group up first so the scheduled attempt resolves in
+        // the warm path with only the target member cold. The unrelated
+        // member stays warm and outside the attempt's candidate set.
+        fixture.send_with_id("WARMUP").await;
+        client
+            .set_sender_key_status_for_devices(
+                &fixture.group.to_string(),
+                std::slice::from_ref(&fixture.member),
+                false,
+                true,
+            )
+            .await
+            .expect("target member must go cold before faults arm");
+        client
+            .set_sender_key_status_for_devices(
+                &fixture.group.to_string(),
+                std::slice::from_ref(&unrelated),
+                true,
+                false,
+            )
+            .await
+            .expect("own warm row must land before faults arm");
+        client
+            .sender_key_device_cache
+            .invalidate(&fixture.group.to_string())
+            .await;
+        set_toggle.store(true, Ordering::Relaxed);
+        reread_toggle.store(true, Ordering::Relaxed);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(10), capture)
+                .await
+                .expect("publish stanza must reach the wire")
+                .expect("capture must survive");
+            assert_eq!(
+                stanza.attrs().optional_string("id").as_deref(),
+                Some(id.as_str())
+            );
+            drop(client.group_distribution_lock(&fixture.group).await);
+            set_toggle.store(false, Ordering::Relaxed);
+            reread_toggle.store(false, Ordering::Relaxed);
+            assert_eq!(
+                fixture.member_has_sender_key().await,
+                Some(true),
+                "the committed write landed despite the error and failed reread"
+            );
+            assert!(
+                fixture.deliver_nack(id.as_str(), "420"),
+                "the settler must claim the rejection"
+            );
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            crate::ScheduledAcknowledgement::Rejected {
+                code: "420".to_owned()
+            }
+        );
+
+        wait_for_group_cache_invalidation(&fixture).await;
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(false),
+            "rollback reconciles the uncertain record after recovery"
+        );
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&fixture.group.to_string())
+            .await
+            .expect("rows must read after recovery");
+        let map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        assert_eq!(
+            map.device_has_key(&unrelated.user, unrelated.device),
+            Some(true),
+            "unrelated warm rows survive the rollback"
+        );
+    }
+
+    /// A stalled marking backend must not trap the live caller. Past
+    /// the bounded wait the publish returns indeterminate while the
+    /// admitted write stays owned by the marking operation. Releasing
+    /// the gate then converges: the late commit records, and the late
+    /// rejection rolls exactly those marks back.
+    #[tokio::test]
+    async fn a_live_publish_bounded_wait_survives_stalled_marking() {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            stanza = capture => {
+                stanza.expect("capture must survive");
+            }
+        }
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            entered = entry.recv() => {
+                entered.expect("entered channel must survive");
+            }
+        }
+        assert_ne!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the gated write has not landed yet"
+        );
+
+        // Advance virtual time in steps until the bounded epilogue wait
+        // and the ack deadline have both passed.
+        let mut result = None;
+        for _ in 0..10 {
+            if let std::task::Poll::Ready(done) = futures::poll!(&mut publish) {
+                result = Some(done.expect("publish must settle"));
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        let result = result.expect("publish must return on the bounded wait");
+        drop(publish);
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Indeterminate
+        );
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "a timed-out publish keeps its wire consumed"
+        );
+        assert_ne!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the gate is still held, so no mark landed yet"
+        );
+
+        unpark.send(()).await.expect("gate receiver must live");
+        // The marking task held the guard throughout. Acquiring it
+        // proves the late commit and record update finished.
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the late commit lands after gate release"
+        );
+        drop(_guard);
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "no phantom rollback follows the timed-out publish"
+        );
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the wire stays consumed after the late commit"
+        );
+    }
+
+    /// The settler waits for rollback only up to its bound. Past it,
+    /// the known rejection still settles, the wire stays consumed, and
+    /// the late rollback still converges without a late restore.
+    #[tokio::test]
+    async fn a_rejected_group_publish_bounded_rollback_wait_converges_late() {
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(futures::poll!(&mut publish).is_pending());
+        drop(publish);
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        tokio::time::pause();
+        let held = client.group_distribution_lock(&fixture.group).await;
+        let lock = client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .expect("cached distribution lock");
+        let lock_refs = Arc::strong_count(&lock);
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the rejection"
+        );
+        wait_for_lock_waiter(&lock, lock_refs).await;
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the wire stays consumed while rollback is blocked"
+        );
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "an expired rollback wait must not restore the wire"
+        );
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the blocked rollback has not un-marked yet"
+        );
+
+        drop(held);
+        wait_for_group_cache_invalidation(&fixture).await;
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(false),
+            "the late rollback still un-marks the recorded devices"
+        );
+        drop(_guard);
+        crate::test_utils::poll_until("late rollback restores the wire", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+        tokio::time::resume();
+        retry_rejected_schedule(&fixture, &mut prepared, &id).await;
+    }
+
+    /// Live caller form of the bounded rollback wait. Past the bound
+    /// the publish returns the known rejection while rollback is still
+    /// parked, the wire stays consumed, and only the late successful
+    /// rollback makes the schedule retryable again.
+    #[tokio::test]
+    async fn a_live_rejected_publish_returns_at_the_bound_then_restores_after_rollback() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(futures::poll!(&mut publish).is_pending());
+
+        tokio::time::pause();
+        let held = client.group_distribution_lock(&fixture.group).await;
+        let lock = client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .expect("cached distribution lock");
+        let lock_refs = Arc::strong_count(&lock);
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the rejection"
+        );
+        wait_for_lock_waiter(&lock, lock_refs).await;
+        assert!(futures::poll!(&mut publish).is_pending());
+
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::task::yield_now().await;
+        let result = match futures::poll!(&mut publish) {
+            std::task::Poll::Ready(result) => result.expect("publish must settle Rejected"),
+            std::task::Poll::Pending => {
+                panic!("publish must return the known rejection at the bound")
+            }
+        };
+        drop(publish);
+        assert_eq!(
+            result.acknowledgement,
+            ScheduledAcknowledgement::Rejected {
+                code: "421".to_owned()
+            }
+        );
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the wire stays consumed until rollback confirms"
+        );
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the blocked rollback has not un-marked yet"
+        );
+
+        drop(held);
+        wait_for_group_cache_invalidation(&fixture).await;
+        let _guard = client.group_distribution_lock(&fixture.group).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(false),
+            "the late rollback un-marks the recorded devices"
+        );
+        drop(_guard);
+        crate::test_utils::poll_until("late rollback restores the wire", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+        tokio::time::resume();
+        retry_rejected_schedule(&fixture, &mut prepared, &id).await;
+    }
+
+    /// A later cold group send blocked behind a stalled marking task
+    /// fails closed on the bounded distribution wait instead of
+    /// hanging. After the gate opens, the stalled attempt converges
+    /// and a fresh send succeeds.
+    #[tokio::test]
+    async fn a_cold_group_send_times_out_on_a_stalled_distribution_guard() {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            stanza = capture => {
+                stanza.expect("capture must survive");
+            }
+        }
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            entered = entry.recv() => {
+                entered.expect("entered channel must survive");
+            }
+        }
+        drop(publish);
+
+        let blocked = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("newer"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("BLOCKED-SEND").unwrap()),
+                    )
+                    .await
+            }
+        });
+        for _ in 0..10 {
+            if blocked.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            blocked.is_finished(),
+            "cold send must fail on the bounded wait"
+        );
+        match blocked.await.expect("blocked task must not panic") {
+            Err(SendError::Internal(error)) => {
+                assert!(
+                    error.to_string().contains("distribution lock"),
+                    "unexpected cold-send error: {error}"
+                );
+            }
+            other => panic!("cold send must fail closed, got: {other:?}"),
+        }
+        assert_eq!(
+            scheduled_message_frame_count(&fixture.transport, "BLOCKED-SEND").await,
+            0,
+            "a timed-out cold send writes no stanza"
+        );
+
+        unpark.send(()).await.expect("gate receiver must live");
+        drop(client.group_distribution_lock(&fixture.group).await);
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the stalled marking converges after gate release"
+        );
+        fixture.send_with_id("AFTER-GATE").await;
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+    }
+
+    /// Retry a rejected group schedule whose rollback invalidated the
+    /// routing cache. The retry must re-query group metadata instead of
+    /// reusing the rejected addressing mode. Answers that query with
+    /// the same membership, then settles the retry ack as Accepted.
+    async fn retry_rejected_schedule(
+        fixture: &GroupSendFixture,
+        prepared: &mut crate::features::scheduled::PreparedScheduledMessage<'_>,
+        id: &crate::MessageId,
+    ) {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+
+        let client = &fixture.client;
+        let frames_before = fixture.transport.sent_count();
+        let answerer = tokio::spawn({
+            let client = Arc::clone(&fixture.client);
+            let transport = Arc::clone(&fixture.transport);
+            let group = fixture.group.clone();
+            let member = fixture.member.clone();
+            async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let request_id = loop {
+                    let mut found = None;
+                    for index in frames_before..transport.sent_count() {
+                        let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+                        let node = node.get();
+                        if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
+                            found = node.attrs().optional_string("id").map(|id| id.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(request_id) = found {
+                        break request_id;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "retry must re-query group metadata after invalidation"
+                    );
+                    tokio::task::yield_now().await;
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", request_id.clone())
+                    .attr("from", group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .children([NodeBuilder::new("participant")
+                            .attr("jid", member.to_string())
+                            .build()])
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &request_id, &response).await;
+            }
+        });
+
+        let capture = client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id.as_str()));
+        let (result, ()) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(Duration::from_secs(10), capture)
+                .await
+                .expect("retry stanza must reach the wire")
+                .expect("capture must survive");
+            assert_eq!(
+                stanza.attrs().optional_string("id").as_deref(),
+                Some(id.as_str())
+            );
+            assert!(
+                fixture.deliver_ack(id.as_str(), None).await,
+                "the settler must claim the retry ack"
+            );
+        });
+        assert_eq!(
+            result.unwrap().acknowledgement,
+            ScheduledAcknowledgement::Accepted
+        );
+        tokio::time::timeout(Duration::from_secs(10), answerer)
+            .await
+            .expect("metadata answerer must finish")
+            .expect("metadata answerer must not panic");
+    }
+
+    /// A group rejection queues its rollback before the retry wire
+    /// becomes visible again. While that rollback is blocked on the
+    /// distribution guard, a retry must still see the wire consumed.
+    /// Once the rollback finishes, the retry proceeds against the
+    /// invalidated metadata.
+    #[tokio::test]
+    async fn a_rejected_group_publish_waits_for_rollback_before_retry() {
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(futures::poll!(&mut publish).is_pending());
+        drop(publish);
+
+        let held = client.group_distribution_lock(&fixture.group).await;
+        let lock = client
+            .group_distribution_locks
+            .get(&fixture.group)
+            .await
+            .expect("cached distribution lock");
+        let lock_refs = Arc::strong_count(&lock);
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the rejection"
+        );
+        wait_for_lock_waiter(&lock, lock_refs).await;
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the retry wire stays consumed while rollback is blocked"
+        );
+        let mut blocked_retry = Box::pin(prepared.publish());
+        match futures::poll!(&mut blocked_retry) {
+            std::task::Poll::Ready(Err(crate::ScheduledError::AlreadyAttempted)) => {}
+            other => panic!("retry must be AlreadyAttempted while rollback runs: {other:?}"),
+        }
+        drop(blocked_retry);
+        drop(held);
+
+        wait_for_group_cache_invalidation(&fixture).await;
+        crate::test_utils::poll_until("rejected wire restored after rollback", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+
+        retry_rejected_schedule(&fixture, &mut prepared, &id).await;
+    }
+
+    /// Rotating the connection generation before the rejection lands
+    /// makes the queued rollback stale. The settler must not restore
+    /// the wire or touch successor-generation state.
+    #[tokio::test]
+    async fn a_group_rejection_after_generation_rotation_never_restores_the_wire() {
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(futures::poll!(&mut publish).is_pending());
+        drop(publish);
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        client.set_generation_for_test(generation + 1, std::sync::atomic::Ordering::Release);
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the rejection"
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            assert!(
+                !prepared.has_retry_wire_for_tests(),
+                "stale generation rollback must not restore the wire"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "successor-generation marks stay untouched"
+        );
+        assert!(
+            fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .is_some(),
+            "successor routing cache stays untouched"
+        );
+        assert!(matches!(
+            prepared.publish().await,
+            Err(crate::ScheduledError::AlreadyAttempted)
+        ));
     }
 
     /// Cubic #2250: a dropped publish rejected after the drop settles its

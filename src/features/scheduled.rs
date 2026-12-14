@@ -266,7 +266,10 @@ impl PreparedScheduledMessage<'_> {
     /// Publish this schedule. A pre-write error or a rejected ACK leaves it
     /// available to retry. The reference, envelope, key and retry wire
     /// survive a dropped publication future, so an uncertain attempt can
-    /// still be reconciled or retried.
+    /// still be reconciled or retried. On a group rejection the retry
+    /// becomes available only once the rollback invalidation confirms,
+    /// which can trail the rejected result when cleanup is slow. An
+    /// unconfirmed rollback never makes the schedule retryable.
     pub async fn publish(&mut self) -> Result<ScheduledSendResult, ScheduledError> {
         let kind = self
             .wire
@@ -631,7 +634,10 @@ fn settle_scheduled_ack(
     ack: Option<&Arc<wacore_binary::OwnedNodeRef>>,
     context: &mut SendAckContext,
     settle: &ScheduledAckSettle<'_>,
-) -> ScheduledAcknowledgement {
+) -> (
+    ScheduledAcknowledgement,
+    crate::send::GroupRollbackCompletion,
+) {
     let ScheduledAckSettle {
         client,
         to,
@@ -641,16 +647,27 @@ fn settle_scheduled_ack(
         message_id,
     } = settle;
     let Some(ack) = ack else {
-        return ScheduledAcknowledgement::Indeterminate;
+        return (
+            ScheduledAcknowledgement::Indeterminate,
+            crate::send::GroupRollbackCompletion::NotRequired,
+        );
     };
     let ack = ack.get();
     let result = parse_ack(ack, message_id);
-    if to.is_group()
-        && matches!(&result, ScheduledAcknowledgement::Rejected { code } if matches!(code.as_str(), "420" | "421"))
+    let group_rejected = to.is_group()
+        && matches!(&result, ScheduledAcknowledgement::Rejected { code } if matches!(code.as_str(), "420" | "421"));
+    // A group rejection owes rollback cleanup. Missing repair context
+    // or a missing client leaves it unconfirmed rather than not owed.
+    let mut rollback_done = if group_rejected {
+        crate::send::GroupRollbackCompletion::Unconfirmed
+    } else {
+        crate::send::GroupRollbackCompletion::NotRequired
+    };
+    if group_rejected
         && let Some(repair) = context.repair.take()
         && let Some(client) = client
     {
-        client.check_scheduled_phash(ack, repair, None);
+        rollback_done = client.check_scheduled_phash(ack, repair, None);
     }
     if (*publishes || to.is_group() || (!to.is_group() && context.scheduled_cancel_rkid.is_some()))
         && matches!(result, ScheduledAcknowledgement::Accepted)
@@ -691,11 +708,14 @@ fn settle_scheduled_ack(
             } else {
                 None
             };
-            client.check_scheduled_phash(ack, repair, scheduled);
+            let _ = client.check_scheduled_phash(ack, repair, scheduled);
         }
-        ScheduledAcknowledgement::Indeterminate
+        (
+            ScheduledAcknowledgement::Indeterminate,
+            crate::send::GroupRollbackCompletion::NotRequired,
+        )
     } else {
-        result
+        (result, rollback_done)
     }
 }
 
@@ -774,20 +794,90 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
             publishes,
             message_id: &message_id,
         };
-        let acknowledgement = settle_scheduled_ack(ack.as_ref(), &mut context, &settle);
+        let (acknowledgement, mut rollback_done) =
+            settle_scheduled_ack(ack.as_ref(), &mut context, &settle);
         // Free the waiter before any restoration makes the wire visible
         // again, and before the result goes out, so a caller that retries
-        // on either can immediately re-register this id. The detached
-        // wire guard in the context drops right after without restoring,
-        // so only the rejection below puts the wire back.
+        // on either can immediately re-register this id. A queued group
+        // rollback must also finish before the wire returns, so a retry
+        // cannot prepare from the stale routing cache the rollback is
+        // about to invalidate. The detached wire guard in the context
+        // drops right after without restoring, so only the rejection
+        // below puts the wire back.
         drop(context.ack_waiter_guard.take());
-        if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
-            && let Some(guard) = context.scheduled.as_mut()
+        // The rollback wait is bounded and shutdown-aware. On expiry
+        // the known rejection is reported below while the wire stays
+        // consumed until cleanup confirms: restoring it before
+        // confirmed invalidation would let a retry reuse the stale
+        // routing cache.
+        let mut rollback_finished = matches!(
+            rollback_done,
+            crate::send::GroupRollbackCompletion::NotRequired
+        );
+        let mut done_terminated = false;
+        if let crate::send::GroupRollbackCompletion::Waiting(done) = &mut rollback_done {
+            let bounded =
+                wacore::runtime::timeout(&*runtime, crate::send::OWNED_MARKING_WAIT, &mut *done);
+            let finished = match &client {
+                Some(client) => {
+                    let shutdown =
+                        wacore::runtime::wait_for_shutdown(&client.connection_shutdown_signal());
+                    futures::pin_mut!(bounded, shutdown);
+                    match futures::future::select(bounded, shutdown).await {
+                        futures::future::Either::Left((Ok(Ok(())), _)) => true,
+                        futures::future::Either::Left((Ok(Err(_)), _)) => {
+                            done_terminated = true;
+                            false
+                        }
+                        _ => false,
+                    }
+                }
+                None => match bounded.await {
+                    Ok(Ok(())) => true,
+                    Ok(Err(_)) => {
+                        done_terminated = true;
+                        false
+                    }
+                    Err(_) => false,
+                },
+            };
+            rollback_finished = finished;
+        }
+        if rollback_finished {
+            if matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. })
+                && let Some(guard) = context.scheduled.as_mut()
+            {
+                guard.restore();
+            }
+            drop(context);
+            let _ = result_tx.send(acknowledgement);
+            return;
+        }
+        // The bound or shutdown expired first. Report the known
+        // acknowledgement now, drop everything except the wire guard
+        // and the completion receiver, then keep waiting only for
+        // rollback confirmation. No second shutdown race runs here: a
+        // signal that already fired must not abandon the wire when
+        // cleanup confirms right after. A late confirmed rollback
+        // still restores the wire exactly once for a dropped or
+        // timed-out caller, and an unconfirmed one never does.
+        let rejected = matches!(acknowledgement, ScheduledAcknowledgement::Rejected { .. });
+        let _ = result_tx.send(acknowledgement);
+        let mut guard = context.scheduled.take();
+        drop(context);
+        drop(client);
+        drop(to);
+        drop(message);
+        drop(key);
+        drop(runtime);
+        if let crate::send::GroupRollbackCompletion::Waiting(done) = rollback_done
+            && !done_terminated
+            && matches!(done.await, Ok(()))
+            && rejected
+            && let Some(guard) = guard.as_mut()
         {
             guard.restore();
         }
-        drop(context);
-        let _ = result_tx.send(acknowledgement);
     }));
 }
 

@@ -1610,6 +1610,19 @@ pub(crate) enum PatchableSnapshot {
     RecoveryFailed { token: Option<[u8; 16]> },
 }
 
+/// How thoroughly [`GroupMetadataGuard::try_invalidate_scoped`] must
+/// confirm that a persisted blob is gone before reporting success.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvalidateMode {
+    /// Trust the delete result without a readback.
+    Fast,
+    /// Require a readback showing the blob absent.
+    Absence,
+    /// Require a readback, but a surviving or unverifiable blob counts
+    /// as cleaned up once it is quarantined for unconditional reload.
+    AbsenceOrQuarantine,
+}
+
 impl GroupMetadataGuard<'_> {
     pub(crate) async fn current(&self) -> Option<Arc<GroupRoutingInfo>> {
         // A warm entry can outlive a failed eviction of a rejected roster.
@@ -2207,7 +2220,10 @@ impl GroupMetadataGuard<'_> {
                 return Ok(PatchableSnapshot::RecoveryFailed { token: None });
             }
         }
-        match self.try_invalidate_scoped(Some(scope), true).await {
+        match self
+            .try_invalidate_scoped(Some(scope), InvalidateMode::Absence)
+            .await
+        {
             Ok(()) => Ok(PatchableSnapshot::Invalidated),
             Err(GroupMetadataStoreError::StaleScope) => Err(GroupMetadataStoreError::StaleScope),
             Err(_) => Ok(PatchableSnapshot::RecoveryFailed { token: None }),
@@ -2221,7 +2237,8 @@ impl GroupMetadataGuard<'_> {
         &self,
         scope: crate::client::NotificationScope<'_>,
     ) -> Result<(), GroupMetadataStoreError> {
-        self.try_invalidate_scoped(Some(scope), true).await
+        self.try_invalidate_scoped(Some(scope), InvalidateMode::Absence)
+            .await
     }
 
     /// Load the snapshot a participant notification may patch in place.
@@ -2287,21 +2304,37 @@ impl GroupMetadataGuard<'_> {
     /// readable a concurrent send can encrypt to a participant set the group no
     /// longer has — and the persisted delete is an `await` on storage, which is
     /// exactly the pause that would let one through.
-    pub(crate) async fn invalidate(&self) {
-        self.invalidate_scoped(None).await;
+    pub(crate) async fn invalidate(&self) -> bool {
+        self.invalidate_scoped(None).await
     }
 
+    /// True only when the snapshot cannot be served again: the cache
+    /// eviction landed and the persisted blob is either deleted or
+    /// quarantined for unconditional reload.
     pub(crate) async fn invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
-    ) {
-        let _ = self.try_invalidate_scoped(scope, false).await;
+    ) -> bool {
+        self.try_invalidate_scoped(scope, InvalidateMode::Fast)
+            .await
+            .is_ok()
+    }
+
+    /// Like [`Self::invalidate`], but confirms the persisted blob is
+    /// actually gone afterwards. A delete that reports Ok while the
+    /// blob survives, which the trait default permits, quarantines the
+    /// blob for unconditional reload instead of forgetting it, and that
+    /// quarantine qualifies as confirmed cleanup.
+    pub(crate) async fn invalidate_verified(&self) -> bool {
+        self.try_invalidate_scoped(None, InvalidateMode::AbsenceOrQuarantine)
+            .await
+            .is_ok()
     }
 
     async fn try_invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
-        confirm_absence: bool,
+        mode: InvalidateMode,
     ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
@@ -2335,7 +2368,10 @@ impl GroupMetadataGuard<'_> {
             .await
         {
             Ok(()) => {
-                if confirm_absence {
+                if mode == InvalidateMode::Fast {
+                    recovery_state::blob_forget(self.client, self.jid);
+                    Ok(())
+                } else {
                     match self
                         .client
                         .persistence_manager
@@ -2353,27 +2389,36 @@ impl GroupMetadataGuard<'_> {
                                 self.jid.observe()
                             );
                             recovery_state::blob_remember(self.client, self.jid);
-                            Err(GroupMetadataStoreError::Store(
-                                wacore::store::error::StoreError::Io(std::io::Error::other(
-                                    "group metadata survived deletion",
-                                )),
-                            ))
+                            if mode == InvalidateMode::AbsenceOrQuarantine {
+                                Ok(())
+                            } else {
+                                Err(GroupMetadataStoreError::Store(
+                                    wacore::store::error::StoreError::Io(std::io::Error::other(
+                                        "group metadata survived deletion",
+                                    )),
+                                ))
+                            }
                         }
                         Err(error) => {
                             self.warn_blob_delete_failed("confirm deletion of", &error);
                             recovery_state::blob_remember(self.client, self.jid);
-                            Err(error.into())
+                            if mode == InvalidateMode::AbsenceOrQuarantine {
+                                Ok(())
+                            } else {
+                                Err(error.into())
+                            }
                         }
                     }
-                } else {
-                    recovery_state::blob_forget(self.client, self.jid);
-                    Ok(())
                 }
             }
             Err(error) => {
                 self.warn_blob_delete_failed("invalidate persisted", &error);
                 recovery_state::blob_remember(self.client, self.jid);
-                Err(error.into())
+                if mode == InvalidateMode::AbsenceOrQuarantine {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
             }
         }
     }
@@ -7383,6 +7428,153 @@ mod tests {
                 .is_none(),
             "invalidation must delete the persisted blob"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidate_reports_failed_cache_eviction() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleStore {
+            entries: Mutex<HashMap<(String, String), Vec<u8>>>,
+            fail_delete: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::cache_store::CacheStore for ToggleStore {
+            async fn get(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.to_owned(), key.to_owned()))
+                    .cloned())
+            }
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _ttl: Option<std::time::Duration>,
+            ) -> crate::cache_store::CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.to_owned(), key.to_owned()), value.to_vec());
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<()> {
+                if self.fail_delete.load(Ordering::Relaxed) {
+                    return Err(wacore::store::cache::CacheError::new(
+                        std::io::Error::other("synthetic cache delete failure"),
+                    ));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.to_owned(), key.to_owned()));
+                Ok(())
+            }
+            async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .retain(|(ns, _), _| ns != namespace);
+                Ok(())
+            }
+        }
+
+        let fail_delete = Arc::new(AtomicBool::new(true));
+        let store = ToggleStore {
+            entries: Mutex::new(HashMap::new()),
+            fail_delete: Arc::clone(&fail_delete),
+        };
+        let config = crate::cache_config::CacheConfig {
+            cache_stores: crate::cache_config::CacheStores {
+                group_cache: Some(Arc::new(store)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = crate::test_utils::create_test_client_with_config(
+            "group_metadata_eviction",
+            Arc::new(crate::test_utils::MockHttpClient),
+            config,
+        )
+        .await;
+        let group_jid: Jid = "123456789@g.us".parse().unwrap();
+        let participant: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group_jid.clone(),
+                Arc::new(GroupRoutingInfo::new(vec![participant], AddressingMode::Pn)),
+            )
+            .await;
+        let guard = client.lock_group_metadata(&group_jid).await;
+        assert!(
+            !guard.invalidate().await,
+            "a failed cache eviction cannot qualify as confirmed invalidation"
+        );
+        assert!(
+            client.get_group_cache().get(&group_jid).await.is_some(),
+            "the stale cache entry survives a failed eviction"
+        );
+
+        fail_delete.store(false, Ordering::Relaxed);
+        assert!(guard.invalidate().await);
+        assert!(client.get_group_cache().get(&group_jid).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn verified_invalidation_quarantines_a_surviving_blob() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.noop_group_delete = true;
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000978@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+
+        let guard = client.lock_group_metadata(&group).await;
+        assert!(
+            guard.invalidate_verified().await,
+            "quarantine for unconditional reload qualifies as confirmed"
+        );
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "the surviving blob is quarantined"
+        );
+        assert!(
+            guard.current_or_persisted().await.unwrap().is_none(),
+            "the surviving blob is not served"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_some(),
+            "the no-op delete left the blob behind"
+        );
+        recovery_state::blob_forget(&client, &group);
     }
 
     // Protocol-level tests (node building, parsing, validation) are in wacore/src/iq/groups.rs

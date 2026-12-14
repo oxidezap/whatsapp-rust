@@ -193,9 +193,9 @@ impl SenderKeyDeviceMap {
         self.devices.is_empty()
     }
 
-    /// Single (user, device) lookup. Retained for tests that cross-check the
-    /// warm gate; production resolves both lookups via `device_and_primary_warm`.
-    #[cfg(test)]
+    /// Single (user, device) lookup. Production resolves both lookups
+    /// via `device_and_primary_warm`; marking reconciliation reads this
+    /// per-device truth instead.
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
         Some(
             device_state(self.devices.get(user)?.as_slice(), device)?

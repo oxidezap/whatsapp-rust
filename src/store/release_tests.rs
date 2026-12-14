@@ -31,6 +31,8 @@ pub(crate) struct ProbeBackend {
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
+    pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) noop_group_delete: bool,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
@@ -56,6 +58,8 @@ impl ProbeBackend {
                 fail_before_method: None,
                 fail_before_method_2: None,
                 fail_after_method: None,
+                fail_after_enabled: None,
+                noop_group_delete: false,
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
@@ -74,6 +78,14 @@ impl ProbeBackend {
                 slot.as_ref()
                     .is_some_and(|(m, failing)| *m == method && failing.load(Ordering::Relaxed))
             })
+    }
+
+    pub(crate) fn should_fail_after(&self, method: &str) -> bool {
+        self.fail_after_method == Some(method)
+            && self
+                .fail_after_enabled
+                .as_ref()
+                .is_none_or(|enabled| enabled.load(Ordering::Relaxed))
     }
 
     pub(crate) async fn before_call(&self, method: &str) {
@@ -103,20 +115,13 @@ impl ProbeBackend {
 impl DeviceStore for ProbeBackend {
     async fn save(&self, device: &wacore::store::Device) -> Result<()> {
         self.before_call("save").await;
-        if self.fail_save
-            || self
-                .fail_before_method
-                .as_ref()
-                .is_some_and(|(method, failing)| {
-                    *method == "save" && failing.load(Ordering::Relaxed)
-                })
-        {
+        if self.fail_save || self.should_fail_before("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure",
             )));
         }
         let result = self.backend.save(device).await;
-        if self.fail_after_method == Some("save") {
+        if self.should_fail_after("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure after commit",
             )));

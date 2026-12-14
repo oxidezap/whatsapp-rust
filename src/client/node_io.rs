@@ -2580,10 +2580,17 @@ impl Client {
                 }
             }
             ResponseWaiter::Phash(waiter) => {
-                self.check_phash_against_ack(node.get(), waiter, None, None, None)
+                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices), None, None)
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    Some(devices),
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
@@ -2610,10 +2617,17 @@ impl Client {
                 }
             }
             ResponseWaiter::Phash(waiter) => {
-                self.check_phash_against_ack(node.get(), waiter, None, None, None)
+                let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
             }
             ResponseWaiter::GroupPhash(waiter, devices) => {
-                self.check_phash_against_ack(node.get(), waiter, Some(devices), None, None)
+                let _ = self.check_phash_against_ack(
+                    node.get(),
+                    waiter,
+                    Some(devices),
+                    None,
+                    None,
+                    false,
+                );
             }
             ResponseWaiter::StatusSkdm(waiter) => self.settle_status_skdm_ack(node.get(), waiter),
             ResponseWaiter::Stream(_) => Self::warn_ack_for_stream_waiter(),
@@ -2715,18 +2729,28 @@ impl Client {
         node: &wacore_binary::NodeRef<'_>,
         repair: crate::send::ScheduledAckRepair,
         scheduled: Option<crate::send::ScheduledDmRepair>,
-    ) {
+    ) -> crate::send::GroupRollbackCompletion {
         if self.connection_generation.load(Ordering::Acquire) != repair.generation {
-            return;
+            // A stale generation on a group rejection means its
+            // rollback will never run. That is unconfirmed cleanup,
+            // not a free pass to restore the retry wire.
+            let required = scheduled.is_none()
+                && node
+                    .get_attr("code")
+                    .or_else(|| node.get_attr("error"))
+                    .is_some_and(|code| matches!(code.as_str().as_ref(), "420" | "421"));
+            return if required {
+                crate::send::GroupRollbackCompletion::Unconfirmed
+            } else {
+                crate::send::GroupRollbackCompletion::NotRequired
+            };
         }
         if let Some(scheduled) = scheduled {
-            let Some(id) = node.attrs().optional_string("id") else {
-                return;
-            };
-            let Some(phash) = node.attrs().optional_string("phash") else {
-                return;
-            };
-            if phash.as_ref() != repair.waiter.expected.as_str() {
+            if let (Some(id), Some(phash)) = (
+                node.attrs().optional_string("id"),
+                node.attrs().optional_string("phash"),
+            ) && phash.as_ref() != repair.waiter.expected.as_str()
+            {
                 self.spawn_scheduled_dm_repair(
                     repair.waiter,
                     id.into_owned(),
@@ -2734,6 +2758,7 @@ impl Client {
                     scheduled,
                 );
             }
+            crate::send::GroupRollbackCompletion::NotRequired
         } else {
             self.check_phash_against_ack(
                 node,
@@ -2741,7 +2766,8 @@ impl Client {
                 repair.group,
                 repair.resend_payload,
                 repair.marked_devices,
-            );
+                true,
+            )
         }
     }
 
@@ -2755,34 +2781,50 @@ impl Client {
         group_devices: Option<crate::send::group_repair::GroupSendSnapshot>,
         resend_payload: Option<Arc<Vec<u8>>>,
         marked_devices: Option<crate::send::MarkedDevicesRecord>,
-    ) {
+        scheduled: bool,
+    ) -> crate::send::GroupRollbackCompletion {
         // Same precedence as the scheduled path's `parse_ack`.
-        if let Some(sent) = group_devices.as_ref()
-            && let Some(code) = node.get_attr("code").or_else(|| node.get_attr("error"))
-            && matches!(code.as_str().as_ref(), "420" | "421")
-        {
-            if self.connection_generation.load(Ordering::Acquire) == sent.connection_generation {
-                self.spawn_group_send_rejected(
-                    waiter.jid,
-                    waiter.ack_devices,
-                    sent.connection_generation,
-                    marked_devices,
-                );
+        let rejected_group_code = node
+            .get_attr("code")
+            .or_else(|| node.get_attr("error"))
+            .is_some_and(|code| matches!(code.as_str().as_ref(), "420" | "421"));
+        if rejected_group_code && (scheduled || group_devices.is_some()) {
+            let Some(sent) = group_devices.as_ref() else {
+                return crate::send::GroupRollbackCompletion::Unconfirmed;
+            };
+            if self.connection_generation.load(Ordering::Acquire) != sent.connection_generation {
+                return crate::send::GroupRollbackCompletion::Unconfirmed;
             }
-            return;
+            // Only the scheduled settler waits for rollback completion,
+            // so only it builds a channel. Ordinary rejects that discard
+            // the receiver immediately pay nothing for one.
+            let (completion_tx, completion_rx) = scheduled
+                .then(futures::channel::oneshot::channel::<()>)
+                .unzip();
+            self.spawn_group_send_rejected(
+                waiter.jid,
+                waiter.ack_devices,
+                sent.connection_generation,
+                marked_devices,
+                completion_tx,
+            );
+            return completion_rx.map_or(
+                crate::send::GroupRollbackCompletion::NotRequired,
+                crate::send::GroupRollbackCompletion::Waiting,
+            );
         }
         let Some(server) = node.get_attr("phash") else {
-            return;
+            return crate::send::GroupRollbackCompletion::NotRequired;
         };
         if server.as_str() == waiter.expected {
-            return;
+            return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let generation = group_devices.as_ref().map_or_else(
             || self.connection_generation.load(Ordering::Acquire),
             |sent| sent.connection_generation,
         );
         if self.connection_generation.load(Ordering::Acquire) != generation {
-            return;
+            return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let ack_at = self.runtime.monotonic_time();
         let client = Arc::clone(self);
@@ -2872,6 +2914,7 @@ impl Client {
                 let _ = scoped.await;
             }
         }));
+        crate::send::GroupRollbackCompletion::NotRequired
     }
 
     /// A group stanza acked with 420 (MessageNotAllowed) or 421
@@ -2890,52 +2933,112 @@ impl Client {
         skdm_devices: Vec<Jid>,
         generation: u64,
         marked_devices: Option<crate::send::MarkedDevicesRecord>,
+        completion: Option<futures::channel::oneshot::Sender<()>>,
     ) {
         let client = Arc::clone(self);
+        let verified = completion.is_some();
         self.runtime.spawn_detached(Box::pin(async move {
-            // One distribution guard for both steps: the epilogue marks under
-            // it and the ack can only follow the write, so the un-marking lands
-            // after the marking, and no send runs between the two steps.
-            let metadata = client.lock_group_metadata(&group).await;
-            // A reconnect while waiting for the guard: the marks are the new
-            // connection's now.
-            if client.connection_generation.load(Ordering::Acquire) != generation {
-                return;
-            }
-            metadata.invalidate().await;
-            // The record is written under this same guard before the
-            // epilogue drops it, so it is settled by the time the guard
-            // reaches this task. Ordinary sends carry no record and keep
-            // the planned-target un-marking their in-order guard gives.
-            let to_unmark = match &marked_devices {
-                Some(record) => record
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .take()
-                    .unwrap_or_default(),
-                None => skdm_devices,
-            };
-            if to_unmark.is_empty() {
-                return;
-            }
-            let group_str = group.to_string();
-            if let Err(e) = client
-                .set_sender_key_status_for_devices(&group_str, &to_unmark, false, true)
-                .await
-            {
-                // The persisted rows still say warm; reloading them would skip
-                // the SKDM again. Dropping the whole tracking forces a full
-                // redistribution instead.
-                warn!(
-                    "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
-                    group.observe()
-                );
-                if let Err(e) = client.reset_sender_key_device_tracking(&group_str).await {
-                    warn!(
-                        "Failed to reset sender key tracking for {}: {e:?}",
-                        group.observe()
-                    );
+            let work = async move {
+                // One distribution guard for both steps: the epilogue marks under
+                // it and the ack can only follow the write, so the un-marking lands
+                // after the marking, and no send runs between the two steps.
+                let metadata = client.lock_group_metadata(&group).await;
+                // A reconnect while waiting for the guard: the marks are the new
+                // connection's now.
+                if client.connection_generation.load(Ordering::Acquire) != generation {
+                    return false;
                 }
+                let evicted = if verified {
+                    metadata.invalidate_verified().await
+                } else {
+                    metadata.invalidate().await
+                };
+                // The record is written under this same guard before the
+                // epilogue drops it, so it is settled by the time the guard
+                // reaches this task. Ordinary sends carry no record and keep
+                // the planned-target un-marking their in-order guard gives.
+                let group_str = group.to_string();
+                let to_unmark = match &marked_devices {
+                    Some(record) => {
+                        let taken = record.lock().unwrap_or_else(|p| p.into_inner()).take();
+                        match taken {
+                            Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                            Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
+                                match client.warm_marked_candidates(&group_str, &candidates).await {
+                                    Some(warm) => warm,
+                                    None => {
+                                        warn!(
+                                            "Failed to reconcile uncertain sender-key marks for {}: writing candidates cold without readback",
+                                            group.observe()
+                                        );
+                                        candidates
+                                    }
+                                }
+                            }
+                            None => Vec::new(),
+                        }
+                    }
+                    None => skdm_devices,
+                };
+                // The generation may have rotated while the waits above
+                // were parked. The admitted invalidation stands, but no
+                // new cold write or reset starts against successor state.
+                if client.connection_generation.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                if to_unmark.is_empty() {
+                    return evicted;
+                }
+                let write_confirmed = match client
+                    .set_sender_key_status_for_devices(&group_str, &to_unmark, false, true)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(e) => {
+                        // The persisted rows still say warm; reloading them would skip
+                        // the SKDM again. Dropping the whole tracking forces a full
+                        // redistribution instead. Caller-owned rollbacks skip the
+                        // wholesale reset so unrelated warm rows survive, and stay
+                        // unconfirmed instead.
+                        warn!(
+                            "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
+                            group.observe()
+                        );
+                        if marked_devices.is_some()
+                            || client.connection_generation.load(Ordering::Acquire) != generation
+                        {
+                            false
+                        } else {
+                            match client.reset_sender_key_device_tracking(&group_str).await {
+                                Ok(()) => true,
+                                Err(e) => {
+                                    warn!(
+                                        "Failed to reset sender key tracking for {}: {e:?}",
+                                        group.observe()
+                                    );
+                                    false
+                                }
+                            }
+                        }
+                    }
+                };
+                // The cold write may have committed while parked, and
+                // that admitted write stands. But a generation that
+                // rotated during the wait must not confirm completion
+                // or start the fallback reset above against successor
+                // state.
+                if client.connection_generation.load(Ordering::Acquire) != generation {
+                    return false;
+                }
+                write_confirmed && evicted
+            };
+            // Signal only a confirmed rollback. Unresolved exits drop
+            // the sender without sending, so the settler never treats
+            // them as cleanup completion.
+            if work.await
+                && let Some(tx) = completion
+            {
+                let _ = tx.send(());
             }
         }));
     }
@@ -4191,6 +4294,447 @@ mod tests {
         assert!(!client.shutdown_signal().is_fired());
     }
 
+    #[tokio::test]
+    async fn group_reject_completion_signals_only_confirmed_rollback() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let group: Jid = "120363000000000042@g.us".parse().unwrap();
+        let member: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+        let unrelated: Jid = "5511000000011@s.whatsapp.net".parse().unwrap();
+
+        async fn seeded_client(probe: ProbeBackend, group: &Jid, devices: &[Jid]) -> Arc<Client> {
+            let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+            client
+                .set_sender_key_status_for_devices(&group.to_string(), devices, true, true)
+                .await
+                .unwrap();
+            client
+        }
+
+        async fn member_row(client: &Arc<Client>, group: &Jid, device: &Jid) -> Option<bool> {
+            let rows = client
+                .persistence_manager
+                .get_sender_key_devices(&group.to_string())
+                .await
+                .unwrap();
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
+                .device_has_key(&device.user, device.device)
+        }
+
+        // Generation mismatch: no rollback work runs, so no success.
+        {
+            let (probe, _dropped) = ProbeBackend::new();
+            let client = seeded_client(probe, &group, std::slice::from_ref(&member)).await;
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                vec![member.clone()],
+                generation + 1,
+                None,
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "stale generation must not signal confirmed rollback: {signaled:?}"
+            );
+            assert_eq!(member_row(&client, &group, &member).await, Some(true));
+        }
+
+        // Uncertain record whose rollback reread fails again: candidates
+        // are neutralized to cold under the guard and eviction confirms,
+        // so success is signaled despite the unavailable read.
+        {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let reread_toggle = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("get_sender_key_devices", reread_toggle.clone()));
+            let client = seeded_client(probe, &group, &[member.clone(), unrelated.clone()]).await;
+            let record: crate::send::MarkedDevicesRecord = Arc::new(std::sync::Mutex::new(Some(
+                crate::send::MarkedDevicesState::Uncertain(vec![member.clone()]),
+            )));
+            reread_toggle.store(true, Ordering::Relaxed);
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                Vec::new(),
+                generation,
+                Some(record),
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Ok(()))),
+                "neutralized candidates plus confirmed eviction signal success: {signaled:?}"
+            );
+            reread_toggle.store(false, Ordering::Relaxed);
+            assert_eq!(member_row(&client, &group, &member).await, Some(false));
+            assert_eq!(
+                member_row(&client, &group, &unrelated).await,
+                Some(true),
+                "unrelated warm rows survive"
+            );
+        }
+
+        // Uncertain record, reread fails again, and the cold write
+        // itself fails: candidates land cold from the committed write,
+        // unrelated rows survive, but nothing may signal success.
+        {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let set_toggle = Arc::new(AtomicBool::new(false));
+            let reread_toggle = Arc::new(AtomicBool::new(false));
+            probe.fail_after_method = Some("set_sender_key_status");
+            probe.fail_after_enabled = Some(set_toggle.clone());
+            probe.fail_before_method = Some(("delete_sender_key", Arc::new(AtomicBool::new(true))));
+            probe.fail_before_method_2 = Some(("get_sender_key_devices", reread_toggle.clone()));
+            let client = seeded_client(probe, &group, &[member.clone(), unrelated.clone()]).await;
+            let record: crate::send::MarkedDevicesRecord = Arc::new(std::sync::Mutex::new(Some(
+                crate::send::MarkedDevicesState::Uncertain(vec![member.clone()]),
+            )));
+            set_toggle.store(true, Ordering::Relaxed);
+            reread_toggle.store(true, Ordering::Relaxed);
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                Vec::new(),
+                generation,
+                Some(record),
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "failed cold write must not signal confirmed rollback: {signaled:?}"
+            );
+            set_toggle.store(false, Ordering::Relaxed);
+            reread_toggle.store(false, Ordering::Relaxed);
+            assert_eq!(member_row(&client, &group, &member).await, Some(false));
+            assert_eq!(
+                member_row(&client, &group, &unrelated).await,
+                Some(true),
+                "unrelated warm rows survive the failed cold write"
+            );
+        }
+
+        // Ordinary path: the cold write fails after committing and the
+        // wholesale reset also fails. No success may be signaled.
+        {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let set_toggle = Arc::new(AtomicBool::new(false));
+            probe.fail_after_method = Some("set_sender_key_status");
+            probe.fail_after_enabled = Some(set_toggle.clone());
+            probe.fail_before_method =
+                Some(("clear_sender_key_devices", Arc::new(AtomicBool::new(true))));
+            let client = seeded_client(probe, &group, &[member.clone(), unrelated.clone()]).await;
+            set_toggle.store(true, Ordering::Relaxed);
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                vec![member.clone()],
+                generation,
+                None,
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "failed cold write plus failed reset must not signal success: {signaled:?}"
+            );
+        }
+
+        // Failed cache eviction: the un-mark lands, but the stale
+        // routing snapshot staying cached means rollback is not
+        // confirmed, so no success is signaled. Once eviction works
+        // again, the same rollback confirms.
+        {
+            use std::sync::Mutex as StdMutex;
+            use std::sync::atomic::{AtomicBool, Ordering};
+
+            struct ToggleStore {
+                entries: StdMutex<HashMap<(String, String), Vec<u8>>>,
+                fail_delete: Arc<AtomicBool>,
+            }
+            #[async_trait::async_trait]
+            impl crate::cache_store::CacheStore for ToggleStore {
+                async fn get(
+                    &self,
+                    namespace: &str,
+                    key: &str,
+                ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+                    Ok(self
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .get(&(namespace.to_owned(), key.to_owned()))
+                        .cloned())
+                }
+                async fn set(
+                    &self,
+                    namespace: &str,
+                    key: &str,
+                    value: &[u8],
+                    _ttl: Option<Duration>,
+                ) -> crate::cache_store::CacheResult<()> {
+                    self.entries
+                        .lock()
+                        .unwrap()
+                        .insert((namespace.to_owned(), key.to_owned()), value.to_vec());
+                    Ok(())
+                }
+                async fn delete(
+                    &self,
+                    namespace: &str,
+                    key: &str,
+                ) -> crate::cache_store::CacheResult<()> {
+                    if self.fail_delete.load(Ordering::Relaxed) {
+                        return Err(wacore::store::cache::CacheError::new(
+                            std::io::Error::other("synthetic cache delete failure"),
+                        ));
+                    }
+                    self.entries
+                        .lock()
+                        .unwrap()
+                        .remove(&(namespace.to_owned(), key.to_owned()));
+                    Ok(())
+                }
+                async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+                    self.entries
+                        .lock()
+                        .unwrap()
+                        .retain(|(ns, _), _| ns != namespace);
+                    Ok(())
+                }
+            }
+
+            let fail_delete = Arc::new(AtomicBool::new(false));
+            let store = ToggleStore {
+                entries: StdMutex::new(HashMap::new()),
+                fail_delete: Arc::clone(&fail_delete),
+            };
+            let config = CacheConfig {
+                cache_stores: crate::cache_config::CacheStores {
+                    group_cache: Some(Arc::new(store)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let client = crate::test_utils::create_test_client_with_config(
+                "group_reject_eviction",
+                Arc::new(MockHttpClient),
+                config,
+            )
+            .await;
+            client
+                .set_sender_key_status_for_devices(
+                    &group.to_string(),
+                    std::slice::from_ref(&member),
+                    true,
+                    true,
+                )
+                .await
+                .unwrap();
+            client
+                .get_group_cache()
+                .insert(
+                    group.clone(),
+                    Arc::new(GroupRoutingInfo::new(
+                        vec![member.clone()],
+                        wacore::types::message::AddressingMode::Pn,
+                    )),
+                )
+                .await;
+            let generation = client.connection_generation.load(Ordering::Acquire);
+
+            fail_delete.store(true, Ordering::Relaxed);
+            let record: crate::send::MarkedDevicesRecord = Arc::new(std::sync::Mutex::new(Some(
+                crate::send::MarkedDevicesState::Marked(vec![member.clone()]),
+            )));
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                Vec::new(),
+                generation,
+                Some(record),
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "failed cache eviction must not signal confirmed rollback: {signaled:?}"
+            );
+            assert_eq!(member_row(&client, &group, &member).await, Some(false));
+            assert!(
+                client.get_group_cache().get(&group).await.is_some(),
+                "the stale cache entry survives the failed eviction"
+            );
+
+            fail_delete.store(false, Ordering::Relaxed);
+            let record: crate::send::MarkedDevicesRecord = Arc::new(std::sync::Mutex::new(Some(
+                crate::send::MarkedDevicesState::Marked(vec![member.clone()]),
+            )));
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(
+                group.clone(),
+                Vec::new(),
+                generation,
+                Some(record),
+                Some(tx),
+            );
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Ok(()))),
+                "successful eviction confirms the rollback: {signaled:?}"
+            );
+            assert!(client.get_group_cache().get(&group).await.is_none());
+        }
+
+        // Generation rotates while the rollback is parked in the
+        // invalidation readback. The stale completion must not newly
+        // initiate a cold write or reset against successor state.
+        for marked in [true, false] {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let (unpark, parked) = async_channel::bounded(1);
+            let (entered, entry) = async_channel::bounded(1);
+            probe.gate_method = "after:get_group_metadata";
+            probe.gate_once = true;
+            probe.gate = Some(parked);
+            probe.entered = Some(entered);
+            let client = seeded_client(probe, &group, std::slice::from_ref(&member)).await;
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let record = marked.then(|| {
+                Arc::new(std::sync::Mutex::new(Some(
+                    crate::send::MarkedDevicesState::Marked(vec![member.clone()]),
+                )))
+            });
+            let devices = if marked {
+                Vec::new()
+            } else {
+                vec![member.clone()]
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(group.clone(), devices, generation, record, Some(tx));
+            tokio::time::timeout(Duration::from_secs(5), entry.recv())
+                .await
+                .expect("rollback must park in the readback gate")
+                .expect("entered channel must survive");
+            client.set_generation_for_test(generation + 1, Ordering::Release);
+            assert_eq!(
+                member_row(&client, &group, &member).await,
+                Some(true),
+                "no write initiated while parked"
+            );
+            unpark.send(()).await.expect("gate receiver must live");
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "stale completion after rotation must not signal success: {signaled:?}"
+            );
+            assert_eq!(
+                member_row(&client, &group, &member).await,
+                Some(true),
+                "stale completion must not initiate a cold write or reset"
+            );
+        }
+
+        // Ordinary rejects carry no completion sender, so they take
+        // the plain invalidation path and never pay for a readback.
+        {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let (entered, entry) = async_channel::bounded(1);
+            probe.gate_method = "get_group_metadata";
+            probe.gate_once = true;
+            probe.entered = Some(entered);
+            let client = seeded_client(probe, &group, std::slice::from_ref(&member)).await;
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            client.spawn_group_send_rejected(
+                group.clone(),
+                vec![member.clone()],
+                generation,
+                None,
+                None,
+            );
+            let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
+            while member_row(&client, &group, &member).await != Some(false) {
+                assert!(
+                    wacore::time::Instant::now() < deadline,
+                    "ordinary rollback must un-mark without a readback"
+                );
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                matches!(entry.try_recv(), Err(async_channel::TryRecvError::Empty)),
+                "ordinary rollback must not enter the verified readback"
+            );
+        }
+
+        // Generation rotates while the cold write is parked after
+        // committing. The admitted write stands, but the stale
+        // completion must not signal or start a reset afterwards.
+        for marked in [true, false] {
+            let (mut probe, _dropped) = ProbeBackend::new();
+            let set_toggle = Arc::new(AtomicBool::new(false));
+            let (unpark, parked) = async_channel::bounded(1);
+            let (entered, entry) = async_channel::bounded(1);
+            probe.gate_method = "after:set_sender_key_status";
+            probe.gate_once = true;
+            probe.gate = Some(parked);
+            probe.entered = Some(entered);
+            let gate_toggle = Arc::new(AtomicBool::new(false));
+            probe.gate_enabled = Some(gate_toggle.clone());
+            if !marked {
+                probe.fail_after_method = Some("set_sender_key_status");
+                probe.fail_after_enabled = Some(set_toggle.clone());
+            }
+            let client = seeded_client(probe, &group, &[member.clone(), unrelated.clone()]).await;
+            gate_toggle.store(true, Ordering::Relaxed);
+            set_toggle.store(true, Ordering::Relaxed);
+            let generation = client.connection_generation.load(Ordering::Acquire);
+            let record = marked.then(|| {
+                Arc::new(std::sync::Mutex::new(Some(
+                    crate::send::MarkedDevicesState::Marked(vec![member.clone()]),
+                )))
+            });
+            let devices = if marked {
+                Vec::new()
+            } else {
+                vec![member.clone()]
+            };
+            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            client.spawn_group_send_rejected(group.clone(), devices, generation, record, Some(tx));
+            tokio::time::timeout(Duration::from_secs(5), entry.recv())
+                .await
+                .expect("cold write must park at the gate")
+                .expect("entered channel must survive");
+            assert_eq!(
+                member_row(&client, &group, &member).await,
+                Some(false),
+                "the admitted cold write landed before parking"
+            );
+            client.set_generation_for_test(generation + 1, Ordering::Release);
+            unpark.send(()).await.expect("gate receiver must live");
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Err(_))),
+                "stale completion after rotation during the cold write must not signal: {signaled:?}"
+            );
+            assert_eq!(
+                member_row(&client, &group, &member).await,
+                Some(false),
+                "the admitted cold write stands"
+            );
+            assert_eq!(
+                member_row(&client, &group, &unrelated).await,
+                Some(true),
+                "no reset starts against successor state"
+            );
+        }
+    }
+
     #[test]
     fn group_repair_deadline_includes_task_and_property_delay() {
         let ack = wacore::time::Instant::ZERO;
@@ -4236,7 +4780,14 @@ mod tests {
             .attr("id", "OLDGROUPACK")
             .attr("phash", "2:new")
             .build();
-        client.check_phash_against_ack(&ack.as_node_ref(), waiter, Some(sent), None, None);
+        let _rollback = client.check_phash_against_ack(
+            &ack.as_node_ref(),
+            waiter,
+            Some(sent),
+            None,
+            None,
+            false,
+        );
         assert_eq!(
             client.pending_group_device_resync.retained_message_count(),
             0
