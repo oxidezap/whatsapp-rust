@@ -1173,7 +1173,9 @@ impl Client {
         let lookup = self.resolve_lookup_keys(user).await;
 
         // Writers invalidate before refetching, so no remembered verdict
-        // for this account may survive into that refetch.
+        // for this account may survive into that refetch. Cache-only
+        // removal here: this path already holds the registry guard, and
+        // the cache invalidations below record the topology touch.
         for key in lookup.all_keys() {
             self.forget_group_identity_miss(&Jid::pn(key));
             self.forget_group_identity_miss(&Jid::lid(key));
@@ -1888,6 +1890,18 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> (Vec<Jid>, Vec<Jid>) {
+        self.get_devices_from_registry_batch_inner(&jids, None)
+            .await
+    }
+
+    /// Borrowed-subject form of [`Self::get_devices_from_registry_batch`]:
+    /// resolved subjects are not cloned, so a caller that must preserve
+    /// its normalized input list across the probe pays nothing for it on
+    /// the warm path.
+    pub(crate) async fn get_devices_from_registry_batch_ref(
+        &self,
+        jids: &[Jid],
+    ) -> (Vec<Jid>, Vec<Jid>) {
         self.get_devices_from_registry_batch_inner(jids, None).await
     }
 
@@ -1896,14 +1910,14 @@ impl Client {
         jids: Vec<Jid>,
         publication: &DeviceRegistryMutationGuard<'_>,
     ) -> (Vec<Jid>, Vec<Jid>) {
-        self.get_devices_from_registry_batch_inner(jids, Some(publication))
+        self.get_devices_from_registry_batch_inner(&jids, Some(publication))
             .await
     }
 
     /// Resolve cached device sets first and batch the remaining durable lookups under publication ordering.
     async fn get_devices_from_registry_batch_inner(
         &self,
-        jids: Vec<Jid>,
+        jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>) {
         let mut devices = Vec::with_capacity(jids.len() * 2);
@@ -1917,23 +1931,23 @@ impl Client {
                 && let Some(record) = self.device_registry_cache.get(&jid.user).await
                 && !record.devices.is_empty()
             {
-                devices.extend(Self::device_jids(&jid, &record));
+                devices.extend(Self::device_jids(jid, &record));
                 continue;
             }
 
-            let lookup = self.resolve_lookup_keys_for_jid(&jid).await;
+            let lookup = self.resolve_lookup_keys_for_jid(jid).await;
             if lid_first {
                 if let UserLookupKeys::LidWithPn { pn, .. } = &lookup
                     && let Some(record) = self.device_registry_cache.get(pn).await
                     && !record.devices.is_empty()
                 {
-                    devices.extend(Self::device_jids(&jid, &record));
+                    devices.extend(Self::device_jids(jid, &record));
                     continue;
                 }
             } else {
                 for key in lookup.all_keys() {
                     if let Some(record) = self.device_registry_cache.get(key).await {
-                        let found = Self::device_jids(&jid, &record);
+                        let found = Self::device_jids(jid, &record);
                         if found.len() != 0 {
                             devices.extend(found);
                             continue 'users;
@@ -1941,7 +1955,7 @@ impl Client {
                     }
                 }
             }
-            pending.push((jid, lookup));
+            pending.push((jid.clone(), lookup));
         }
         if pending.is_empty() {
             return (devices, Vec::new());

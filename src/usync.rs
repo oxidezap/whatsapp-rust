@@ -90,22 +90,35 @@ struct ServerRefusal {
     users: Vec<Jid>,
 }
 
-struct DeviceListFlightLease {
+/// Shared lease ownership. The leader holds one share through its fetch;
+/// the admitted publication worker receives another, so the flight's
+/// entries (and its joiner release) survive exactly until that worker
+/// settles, with no global counter or settler task.
+struct FlightLeaseInner {
     registry: std::sync::Arc<crate::prekeys::AdvBootstrapRegistry>,
     generation: u64,
     users: std::sync::Arc<[Jid]>,
     flight: std::sync::Arc<DeviceListFlight>,
+    /// Joiners wake when the last share drops: the sender lives here so
+    /// a worker-held share defers the wake until publication settles.
     _release: async_channel::Sender<std::convert::Infallible>,
 }
 
-impl Drop for DeviceListFlightLease {
+/// The leader's lease ownership. Cloning the inner Arc hands a share to
+/// the admitted publication worker; entries retire when the last share
+/// drops.
+type DeviceListFlightLease = std::sync::Arc<FlightLeaseInner>;
+
+/// A share of the leader lease handed to an admitted publication worker.
+type FlightLeaseShare = std::sync::Arc<FlightLeaseInner>;
+
+impl Drop for FlightLeaseInner {
     /// Remove only this lease's entries so a replacement flight for the same
-    /// user is never erased, drop the sender to wake every joiner, and
-    /// release the generation table when its last flight ends. When the
-    /// outer map empties, its storage is given back entirely rather than
-    /// held at burst capacity until the next shrink threshold. A cancelled
-    /// leader therefore releases its joiners instead of stranding them,
-    /// matching `AdvBootstrapLease` in `prekeys.rs`.
+    /// user is never erased, and release the generation table when its
+    /// last flight ends. When the outer map empties, its storage is given
+    /// back entirely rather than held at burst capacity until the next
+    /// shrink threshold. Runs when the last share drops: the leader's,
+    /// or the publication worker's if the leader already returned.
     fn drop(&mut self) {
         let mut flights = self
             .registry
@@ -221,13 +234,13 @@ impl crate::prekeys::AdvBootstrapRegistry {
                 by_generation.insert(user.clone(), flight.clone());
             }
             let shared: std::sync::Arc<[Jid]> = std::sync::Arc::from(uncovered);
-            let lease = Some(DeviceListFlightLease {
+            let lease = Some(std::sync::Arc::new(FlightLeaseInner {
                 registry: self.clone(),
                 generation,
                 users: shared.clone(),
                 flight,
                 _release: release,
-            });
+            }));
             (lease, shared)
         };
         DeviceListClaim {
@@ -334,6 +347,22 @@ impl DeviceListFlights {
     }
 }
 
+/// Race a registry probe against the captured shutdown. The biased
+/// shutdown branch wins ties, so a probe completing in the same poll as
+/// the signal still stops the operation instead of feeding stale rows
+/// into the next claim.
+async fn race_scope_shutdown<T>(
+    scope: &ColdFetchScope,
+    future: impl Future<Output = T>,
+) -> Result<T, DeviceSyncError> {
+    use futures::FutureExt as _;
+    futures::pin_mut!(future);
+    futures::select_biased! {
+        _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => Err(not_connected_error()),
+        value = future.fuse() => Ok(value),
+    }
+}
+
 /// Wait until every flight ends or the connection ends, whichever comes
 /// first. A flight ends when its lease drops, which closes the channel, so
 /// completion covers leader success, failure, and cancellation alike.
@@ -403,22 +432,44 @@ fn not_connected_error() -> DeviceSyncError {
     DeviceSyncErrorKind::Iq(IqError::NotConnected).into()
 }
 
-/// Capture a leader fetch's server refusal, if that is how it ended,
-/// scoped to `asked_users`, the users that fetch actually sent. The user
-/// list is cloned only on this refusal path.
-fn server_refusal(
-    error: &DeviceSyncError,
-    asked_users: &[Jid],
-) -> Option<std::sync::Arc<ServerRefusal>> {
-    let DeviceSyncErrorKind::Iq(IqError::ServerError {
-        code,
-        text,
-        error_type,
-        backoff,
-        response,
-    }) = error.kind()
-    else {
-        return None;
+/// Wrap a device-list IQ failure with the subjects that IQ asked for.
+/// Only server refusals are wrapped, and the subject list is cloned
+/// only on that error path.
+fn wrap_server_refusal(error: DeviceSyncError, asked_users: &[Jid]) -> DeviceSyncError {
+    if !matches!(
+        error.kind(),
+        DeviceSyncErrorKind::Iq(IqError::ServerError { .. })
+    ) {
+        return error;
+    }
+    match error.into_iq() {
+        Ok(iq) => DeviceSyncErrorKind::IqServerRefusal {
+            error: iq,
+            users: asked_users.to_vec(),
+        }
+        .into(),
+        Err(error) => error,
+    }
+}
+
+/// Capture a leader fetch's server refusal, if that is how it ended.
+/// Only scoped refusals (raised at a wrapped execute site with proven
+/// subjects) are shared. A bare refusal without proven subjects stays
+/// with its leader and is never attributed to other callers.
+fn server_refusal(error: &DeviceSyncError) -> Option<std::sync::Arc<ServerRefusal>> {
+    let (code, text, error_type, backoff, response, users) = match error.kind() {
+        DeviceSyncErrorKind::IqServerRefusal {
+            error:
+                IqError::ServerError {
+                    code,
+                    text,
+                    error_type,
+                    backoff,
+                    response,
+                },
+            users,
+        } => (code, text, error_type, backoff, response, users.clone()),
+        _ => return None,
     };
     Some(std::sync::Arc::new(ServerRefusal {
         code: *code,
@@ -426,7 +477,7 @@ fn server_refusal(
         error_type: error_type.clone(),
         backoff: *backoff,
         response: response.clone(),
-        users: asked_users.to_vec(),
+        users,
     }))
 }
 
@@ -508,6 +559,8 @@ type PreparedDeviceListIdentities = Vec<(Jid, PreparedAccountIdentity)>;
 struct DeviceListAuthentication {
     prepared: PreparedDeviceListIdentities,
     primary_epoch: Option<u64>,
+    /// Leader lease share carried into the owned publication worker.
+    lease: Option<FlightLeaseShare>,
 }
 
 #[derive(Clone)]
@@ -733,6 +786,7 @@ impl DeviceSyncError {
     pub(crate) fn into_iq(self) -> Result<IqError, Self> {
         match *self.0 {
             DeviceSyncErrorKind::Iq(error) => Ok(error),
+            DeviceSyncErrorKind::IqServerRefusal { error, .. } => Ok(error),
             other => Err(Self::new(other)),
         }
     }
@@ -761,6 +815,11 @@ impl std::error::Error for DeviceSyncError {
 pub(crate) enum DeviceSyncErrorKind {
     #[error("{0}")]
     Iq(#[from] IqError),
+    /// A server refusal of one device-list IQ, scoped to the subjects
+    /// that IQ actually asked for. Narrower retries (targeted recovery,
+    /// group pending subsets) refuse only their own subjects.
+    #[error("{error}")]
+    IqServerRefusal { error: IqError, users: Vec<Jid> },
     #[error("{0}")]
     Store(#[from] wacore::store::error::StoreError),
     #[error("{0}")]
@@ -1356,9 +1415,12 @@ impl Client {
         // Topology generation sampled before the probe. Cache
         // promotion during the probe does not bump it, so it moves only
         // when a real publication lands in the gap.
-        let mut probe_seq = self.device_topology.current();
+        let probe_seq = self.device_topology.current();
         let jids: Vec<Jid> = jids.into_iter().map(Jid::into_non_ad).collect();
-        let (mut all_devices, mut outstanding) = self.get_devices_from_registry_batch(jids).await;
+        // Probed by reference so the normalized subjects stay available
+        // verbatim for a pre-claim restart re-read. Inferring them back
+        // from returned devices would lose hosted forms.
+        let (all_devices, mut outstanding) = self.get_devices_from_registry_batch_ref(&jids).await;
         if outstanding.is_empty() {
             return Ok((all_devices, true));
         }
@@ -1383,6 +1445,30 @@ impl Client {
         // `unresolved` and never re-enter `pending`. The captured scope is
         // rechecked after every wait and reread, before any claim, merge,
         // or return.
+        Box::pin(self.get_user_devices_cold(
+            scope,
+            jids,
+            all_devices,
+            outstanding,
+            probe_seq,
+            group,
+        ))
+        .await
+    }
+
+    /// Cold miss loop for `get_user_devices_cached_first`, behind one
+    /// boxed future so its state stays out of caller frames (send and
+    /// receive futures embed this resolver). Runs only after the warm
+    /// registry hit has already returned.
+    async fn get_user_devices_cold(
+        &self,
+        mut scope: ColdFetchScope,
+        jids: Vec<Jid>,
+        mut all_devices: Vec<Jid>,
+        outstanding: Vec<Jid>,
+        mut probe_seq: u64,
+        group: bool,
+    ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
         let mut pending = outstanding;
         let mut unresolved: Vec<Jid> = Vec::new();
         // Members the guarded confirmed-absence verdict already settled.
@@ -1390,7 +1476,6 @@ impl Client {
         // read outside those guards, and stay separate from `unresolved`,
         // whose members still need the fallback identity check.
         let mut confirmed_absent: Vec<Jid> = Vec::new();
-        let mut scope = scope;
         let mut claimed_any = false;
         let mut scope_refreshes = 0u32;
         loop {
@@ -1427,7 +1512,7 @@ impl Client {
             if group
                 && self.has_remembered_group_miss()
                 && self
-                    .group_absent_confirmed(&pending, scope.generation)
+                    .group_absent_confirmed(&pending, scope.generation, &scope.shutdown)
                     .await
             {
                 if !scope.is_current(self) {
@@ -1446,12 +1531,14 @@ impl Client {
                 scope = fresh;
                 probe_seq = self
                     .reread_cold_input(
+                        &scope,
+                        &jids,
                         &mut all_devices,
                         &mut pending,
                         &mut unresolved,
                         &mut confirmed_absent,
                     )
-                    .await;
+                    .await?;
                 if !scope.is_current(self) {
                     return Err(not_connected_error());
                 }
@@ -1490,9 +1577,11 @@ impl Client {
             // one bounded recheck, never a loop.
             let mut trimmed: Vec<Jid> = Vec::new();
             if stale_gap {
-                let (devices, still_missing) = self
-                    .get_devices_from_registry_batch(uncovered.to_vec())
-                    .await;
+                let (devices, still_missing) = race_scope_shutdown(
+                    &scope,
+                    self.get_devices_from_registry_batch(uncovered.to_vec()),
+                )
+                .await?;
                 if !scope.is_current(self) {
                     return Err(not_connected_error());
                 }
@@ -1504,6 +1593,7 @@ impl Client {
                 all_devices.extend(devices);
                 trimmed = still_missing;
             }
+            let lease_share = lease.clone();
             let led: std::borrow::Cow<[Jid]> = if stale_gap {
                 std::borrow::Cow::Owned(trimmed)
             } else {
@@ -1512,19 +1602,35 @@ impl Client {
             let fetched = if stale_gap && led.is_empty() {
                 Ok(Vec::new())
             } else {
-                async {
+                let fetch_fut = Box::pin(async {
                     if group {
                         // Keep the group-only sync out of the future carried by DM device lookups.
                         Box::pin(self.fetch_group_user_devices(
                             &led,
                             crate::cache::Freshness::CachePreferred,
+                            lease_share.clone(),
                         ))
                         .await
                     } else {
-                        self.fetch_user_devices(led.clone().into_owned()).await
+                        self.fetch_user_devices(
+                            std::sync::Arc::from(led.clone().into_owned()),
+                            lease_share,
+                        )
+                        .await
+                    }
+                });
+                let shutdown_fut = wacore::runtime::wait_for_shutdown(&scope.shutdown);
+                futures::pin_mut!(shutdown_fut);
+                match futures::future::select(fetch_fut, shutdown_fut).await {
+                    futures::future::Either::Left((fetched, _shutdown)) => fetched,
+                    futures::future::Either::Right(((), _remaining_fetch)) => {
+                        // Shutdown won. The lookup future drops here. An
+                        // admitted publication worker holds a lease share
+                        // and settles detached; the flight retires only
+                        // when that share drops with it.
+                        return Err(not_connected_error());
                     }
                 }
-                .await
             };
             // Record a server refusal for joiners before the lease drops, so
             // they return it instead of each re-sending the refused request.
@@ -1532,7 +1638,7 @@ impl Client {
             // on our uncovered users never wait for flights we merely joined.
             if let Err(error) = &fetched
                 && let Some(lease) = &lease
-                && let Some(refusal) = server_refusal(error, &led)
+                && let Some(refusal) = server_refusal(error)
             {
                 *lease
                     .flight
@@ -1573,7 +1679,9 @@ impl Client {
         if !wait_device_list_flights(wait, &scope.shutdown).await || !scope.is_current(self) {
             return Err(not_connected_error());
         }
-        let (still_missing, seq) = self.absorb_covered_devices(all_devices, covered).await;
+        let (still_missing, seq) = self
+            .absorb_covered_devices(scope, all_devices, covered)
+            .await?;
         if !scope.is_current(self) {
             return Err(not_connected_error());
         }
@@ -1632,51 +1740,40 @@ impl Client {
             return Err(not_connected_error());
         }
         let fresh = ColdFetchScope::capture(self);
-        if fresh.shutdown.is_fired() {
+        // Recheck the original signal after capture: cleanup can fire
+        // it and install the fresh one while capture is subscribing, in
+        // which case the fresh pair looks live but this operation's
+        // connection already retired underneath it.
+        if scope.shutdown.is_fired() || fresh.shutdown.is_fired() {
             return Err(not_connected_error());
         }
         Ok(Some(fresh))
     }
 
     /// Restart the cold operation's view after a pre-claim scope move:
-    /// re-probe the full original input and re-partition from scratch.
-    /// The original input is rebuilt from the running result (bare forms
-    /// of resolved rows) plus every still-unaccounted user, so the warm
-    /// path needs no retained copy of the caller's list. Nothing has been
-    /// claimed or hand-merged yet on this path, so replacing the running
-    /// result wholesale cannot duplicate devices.
+    /// re-probe the preserved normalized subjects and re-partition from
+    /// scratch. Subjects are never inferred back from returned devices,
+    /// whose forms can lose the input's hosted namespace. Nothing has
+    /// been claimed or hand-merged on this path, so replacing the
+    /// running result wholesale cannot duplicate devices.
     async fn reread_cold_input(
         &self,
+        scope: &ColdFetchScope,
+        subjects: &[Jid],
         all_devices: &mut Vec<Jid>,
         pending: &mut Vec<Jid>,
         unresolved: &mut Vec<Jid>,
         confirmed_absent: &mut Vec<Jid>,
-    ) -> u64 {
-        let mut original: Vec<Jid> = Vec::new();
-        let mut seen: std::collections::HashSet<Jid> = std::collections::HashSet::new();
-        for device in all_devices.iter() {
-            let bare = device.to_non_ad();
-            if seen.insert(bare.clone()) {
-                original.push(bare);
-            }
-        }
-        for user in pending
-            .iter()
-            .chain(unresolved.iter())
-            .chain(confirmed_absent.iter())
-        {
-            if seen.insert(user.clone()) {
-                original.push(user.clone());
-            }
-        }
+    ) -> Result<u64, DeviceSyncError> {
         let probe_seq = self.device_topology.current();
-        let (devices, mut still_missing) = self.get_devices_from_registry_batch(original).await;
+        let (devices, mut still_missing) =
+            race_scope_shutdown(scope, self.get_devices_from_registry_batch_ref(subjects)).await?;
         wacore::types::jid::sort_dedup_by_user(&mut still_missing);
         *all_devices = devices;
         *pending = still_missing;
         unresolved.clear();
         confirmed_absent.clear();
-        probe_seq
+        Ok(probe_seq)
     }
 
     /// Merge this caller's own fetch into the running result, carrying the
@@ -1710,15 +1807,17 @@ impl Client {
     /// sampled before this probe for the next claim's stale-gap check.
     async fn absorb_covered_devices(
         &self,
+        scope: &ColdFetchScope,
         all_devices: &mut Vec<Jid>,
         covered: Vec<Jid>,
-    ) -> (Vec<Jid>, u64) {
+    ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
         let probe_seq = self.device_topology.current();
-        let (devices, still_missing) = self.get_devices_from_registry_batch(covered).await;
+        let (devices, still_missing) =
+            race_scope_shutdown(scope, self.get_devices_from_registry_batch(covered)).await?;
         self.remove_superseded_cached_devices(all_devices, &devices)
             .await;
         all_devices.extend(devices);
-        (still_missing, probe_seq)
+        Ok((still_missing, probe_seq))
     }
 
     pub(crate) async fn refresh_user_devices(
@@ -1730,7 +1829,7 @@ impl Client {
             jid.device = 0;
         }
         wacore::types::jid::sort_dedup_by_user(&mut jids);
-        self.fetch_user_devices_with_freshness(jids, crate::cache::Freshness::Refresh)
+        self.fetch_user_devices_with_freshness(jids.into(), crate::cache::Freshness::Refresh, None)
             .await
     }
 
@@ -1743,7 +1842,7 @@ impl Client {
         let mut users: Vec<_> = jids.iter().map(Jid::to_non_ad).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
         let mut devices = self
-            .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh)
+            .fetch_group_user_devices(&users, crate::cache::Freshness::Refresh, None)
             .await?;
         let candidates = Self::group_primary_fallback_candidates(&jids, &devices);
         let fallbacks = self.group_primary_fallback_devices(candidates).await;
@@ -1755,6 +1854,7 @@ impl Client {
         &self,
         jids: &[Jid],
         freshness: crate::cache::Freshness,
+        lease: Option<FlightLeaseShare>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         if jids.is_empty() {
             return Ok(Vec::new());
@@ -1767,13 +1867,19 @@ impl Client {
         for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-            let response = self
+            let attempt: std::sync::Arc<[Jid]> =
+                pending.take().unwrap_or_else(|| jids.to_vec()).into();
+            let response = match self
                 .execute_streaming(DeviceListSpec::new(
-                    pending.take().unwrap_or_else(|| jids.to_vec()),
+                    attempt.to_vec(),
                     self.generate_request_id(),
                 ))
-                .await?;
-            self.recover_group_adv_identities(&response, &mut recovery_budget)
+                .await
+            {
+                Ok(response) => response,
+                Err(error) => return Err(wrap_server_refusal(error.into(), &attempt)),
+            };
+            self.recover_group_adv_identities(&response, &mut recovery_budget, lease.clone())
                 .await;
             if let Some(devices) = self
                 .try_process_group_device_list_response_in_epoch(
@@ -1782,6 +1888,7 @@ impl Client {
                     generation,
                     authentication_epoch,
                     freshness,
+                    lease.clone(),
                 )
                 .await?
             {
@@ -1807,6 +1914,7 @@ impl Client {
         &self,
         response: &DeviceListResponse,
         budget: &mut GroupAdvRecoveryBudget,
+        lease: Option<FlightLeaseShare>,
     ) {
         for list in &response.device_lists {
             if list.devices.iter().any(|device| device.is_hosted) {
@@ -1843,8 +1951,9 @@ impl Client {
                 continue;
             }
             if let Err(error) = Box::pin(self.fetch_user_devices_with_freshness(
-                vec![list.user.clone()],
+                std::sync::Arc::from(vec![list.user.clone()]),
                 crate::cache::Freshness::Refresh,
+                lease.clone(),
             ))
             .await
             {
@@ -1875,6 +1984,7 @@ impl Client {
             topology_generation,
             self.signal_cache.identity_continuity.primary_snapshot(),
             crate::cache::Freshness::CachePreferred,
+            None,
         )
         .await
     }
@@ -1886,6 +1996,7 @@ impl Client {
         topology_generation: u64,
         authentication_epoch: Option<u64>,
         freshness: crate::cache::Freshness,
+        lease: Option<FlightLeaseShare>,
     ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
         let mode = match freshness {
             crate::cache::Freshness::CachePreferred => DeviceListApplyMode::GroupRefresh,
@@ -1897,12 +2008,17 @@ impl Client {
             Some(topology_generation),
             Some(users),
             authentication_epoch,
+            lease,
         )
         .await
     }
 
-    async fn fetch_user_devices(&self, jids: Vec<Jid>) -> Result<Vec<Jid>, DeviceSyncError> {
-        self.fetch_user_devices_with_freshness(jids, crate::cache::Freshness::CachePreferred)
+    async fn fetch_user_devices(
+        &self,
+        jids: std::sync::Arc<[Jid]>,
+        lease: Option<FlightLeaseShare>,
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
+        self.fetch_user_devices_with_freshness(jids, crate::cache::Freshness::CachePreferred, lease)
             .await
     }
 
@@ -1910,12 +2026,16 @@ impl Client {
     #[inline(never)]
     fn fetch_user_devices_with_freshness(
         &self,
-        jids: Vec<Jid>,
+        jids: std::sync::Arc<[Jid]>,
         freshness: crate::cache::Freshness,
+        lease: Option<FlightLeaseShare>,
     ) -> wacore::runtime::BoxFuture<'_, Result<Vec<Jid>, DeviceSyncError>> {
         // Cache misses and explicit refreshes reuse one retry/recovery body.
         Box::pin(async move {
-            match self.fetch_user_devices_once(jids, freshness).await {
+            match self
+                .fetch_user_devices_once(jids, freshness, lease.clone())
+                .await
+            {
                 Ok(devices) => Ok(devices),
                 Err(error) => {
                     let failure = error.into_adv_error()?;
@@ -1925,25 +2045,29 @@ impl Client {
                     // devices/raw_id and clean up removed devices and identity resets.
                     let refreshed = self
                         .fetch_user_devices_once(
-                            vec![user.clone()],
+                            std::sync::Arc::from(vec![user.clone()]),
                             crate::cache::Freshness::Refresh,
+                            lease.clone(),
                         )
                         .await;
                     let refreshed = match refreshed {
                         Ok(devices) => devices,
-                        Err(error) => self.recover_ordinary_adv_identity(error).await?,
+                        Err(error) => {
+                            self.recover_ordinary_adv_identity(error, lease.clone())
+                                .await?
+                        }
                     };
                     if failure.response.device_lists.len() == 1 {
                         return Ok(refreshed);
                     }
-                    let response_users = failure
+                    let response_users: Vec<Jid> = failure
                         .response
                         .device_lists
                         .into_iter()
                         .map(|list| list.user)
                         .collect();
                     let mut devices = self
-                        .fetch_user_devices_once(response_users, freshness)
+                        .fetch_user_devices_once(response_users.into(), freshness, lease.clone())
                         .await?;
                     if !self.device_list_contains_user(&devices, &user).await {
                         // Partial replies may omit an unchanged user. Read its
@@ -1971,6 +2095,7 @@ impl Client {
     fn recover_ordinary_adv_identity(
         &self,
         error: DeviceSyncError,
+        lease: Option<FlightLeaseShare>,
     ) -> wacore::runtime::BoxFuture<'_, Result<Vec<Jid>, DeviceSyncError>> {
         // Group and individual refreshes share the full authenticated recovery
         // state machine, including its network request and owned publication.
@@ -2031,6 +2156,7 @@ impl Client {
                     DeviceListAuthentication {
                         prepared: Vec::new(),
                         primary_epoch: failure.authentication_epoch,
+                        lease,
                     },
                     Some(recovered),
                 )
@@ -2207,26 +2333,36 @@ impl Client {
     #[inline(never)]
     fn fetch_user_devices_once(
         &self,
-        mut jids: Vec<Jid>,
+        mut subjects: std::sync::Arc<[Jid]>,
         freshness: crate::cache::Freshness,
+        lease: Option<FlightLeaseShare>,
     ) -> wacore::runtime::BoxFuture<'_, Result<Vec<Jid>, DeviceSyncError>> {
         // Initial lookup, targeted refresh and batch rebuild all poll the same
         // query/application implementation instead of embedding three copies.
+        // Subjects ride in an Arc so a refusal can name them without a
+        // success-path copy; the spec still takes its own Vec.
         Box::pin(async move {
-            if jids.is_empty() {
+            if subjects.is_empty() {
                 return Ok(Vec::new());
             }
             if freshness == crate::cache::Freshness::CachePreferred {
                 let sid = self.generate_request_id();
                 let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = self
-                    .execute_streaming(DeviceListSpec::new(jids, sid))
-                    .await?;
+                let response = match self
+                    .execute_streaming(DeviceListSpec::new(subjects.to_vec(), sid))
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return Err(wrap_server_refusal(error.into(), &subjects));
+                    }
+                };
                 return self
                     .process_device_list_response_in_epoch(
                         &response,
                         freshness,
                         authentication_epoch,
+                        lease.clone(),
                     )
                     .await;
             }
@@ -2235,9 +2371,17 @@ impl Client {
                 let topology_generation = self.device_topology.current();
                 let sid = self.generate_request_id();
                 let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = self
-                    .execute_streaming(DeviceListSpec::new(jids, sid).require_complete_response())
-                    .await?;
+                let response = match self
+                    .execute_streaming(
+                        DeviceListSpec::new(subjects.to_vec(), sid).require_complete_response(),
+                    )
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(error) => {
+                        return Err(wrap_server_refusal(error.into(), &subjects));
+                    }
+                };
 
                 if let Some(devices) = self
                     .try_process_refreshed_device_list_response_in_epoch(
@@ -2245,6 +2389,7 @@ impl Client {
                         freshness,
                         topology_generation,
                         authentication_epoch,
+                        lease.clone(),
                     )
                     .await?
                 {
@@ -2258,11 +2403,12 @@ impl Client {
                 // The complete response contains every requested identity. Move its
                 // canonical JIDs into the next attempt only on this rare race path;
                 // the ordinary refresh performs no duplicate query-vector clone.
-                jids = response
+                subjects = response
                     .device_lists
                     .into_iter()
                     .map(|user| user.user)
-                    .collect();
+                    .collect::<Vec<Jid>>()
+                    .into();
             }
 
             unreachable!("bounded device refresh loop always returns")
@@ -2328,6 +2474,7 @@ impl Client {
             response,
             freshness,
             self.signal_cache.identity_continuity.primary_snapshot(),
+            None,
         )
         .await
     }
@@ -2337,6 +2484,7 @@ impl Client {
         response: &DeviceListResponse,
         freshness: crate::cache::Freshness,
         authentication_epoch: Option<u64>,
+        lease: Option<FlightLeaseShare>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         self.apply_device_list_response_in_epoch(
             response,
@@ -2344,6 +2492,7 @@ impl Client {
             None,
             None,
             authentication_epoch,
+            lease,
         )
         .await
         .and_then(|devices| devices.ok_or_else(|| DeviceSyncErrorKind::StaleDeviceResponse.into()))
@@ -2362,6 +2511,7 @@ impl Client {
             freshness,
             topology_generation,
             self.signal_cache.identity_continuity.primary_snapshot(),
+            None,
         )
         .await
     }
@@ -2372,6 +2522,7 @@ impl Client {
         freshness: crate::cache::Freshness,
         topology_generation: u64,
         authentication_epoch: Option<u64>,
+        lease: Option<FlightLeaseShare>,
     ) -> Result<Option<Vec<Jid>>, DeviceSyncError> {
         self.apply_device_list_response_in_epoch(
             response,
@@ -2379,6 +2530,7 @@ impl Client {
             Some(topology_generation),
             None,
             authentication_epoch,
+            lease,
         )
         .await
     }
@@ -2401,11 +2553,13 @@ impl Client {
             topology_generation,
             group_users,
             self.signal_cache.identity_continuity.primary_snapshot(),
+            None,
         )
     }
 
     /// The token belongs to the request, including when continuity was unavailable.
     #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
     fn apply_device_list_response_in_epoch<'a>(
         &'a self,
         response: &'a DeviceListResponse,
@@ -2413,6 +2567,7 @@ impl Client {
         topology_generation: Option<u64>,
         group_users: Option<&'a [Jid]>,
         authentication_epoch: Option<u64>,
+        lease: Option<FlightLeaseShare>,
     ) -> wacore::runtime::BoxFuture<'a, Result<Option<Vec<Jid>>, DeviceSyncError>> {
         // Share admission and hosted-worker dispatch across strict, cached and
         // group response callers, just as the guarded publication body is shared.
@@ -2420,6 +2575,7 @@ impl Client {
             let prepared = DeviceListAuthentication {
                 prepared: self.prepare_device_list_identities(response, mode).await?,
                 primary_epoch: authentication_epoch,
+                lease,
             };
             let client = self.self_weak.get().and_then(|weak| weak.upgrade()).ok_or(
                 DeviceSyncErrorKind::ClientOwnershipUnavailable("device sync"),
@@ -2518,6 +2674,10 @@ impl Client {
             let (mut send, receive) = futures::channel::oneshot::channel();
             let runtime = self.runtime.clone();
             runtime.spawn_detached(Box::pin(async move {
+                // Holding the leader's lease share keeps its flight
+                // registered until this worker settles, even if the
+                // leader already returned on shutdown.
+                let _lease_hold = prepared.lease.clone();
                 let started = std::sync::atomic::AtomicBool::new(false);
                 let result = {
                     // This branch has neither hosted lists nor a recovered
@@ -2580,6 +2740,10 @@ impl Client {
             let (send, receive) = futures::channel::oneshot::channel();
             let runtime = self.runtime.clone();
             runtime.spawn_detached(Box::pin(async move {
+                // Holding the leader's lease share keeps its flight
+                // registered until this worker settles, even if the
+                // leader already returned on shutdown.
+                let _lease_hold = prepared.lease.clone();
                 let reactions = AdvIdentityReactions::default();
                 let result = async {
                     for attempt in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
@@ -4625,6 +4789,7 @@ impl Client {
                 &response,
                 crate::cache::Freshness::CachePreferred,
                 authentication_epoch,
+                None,
             )
             .await?;
         log::info!(
@@ -5076,7 +5241,11 @@ mod tests {
                     let user = user.clone();
                     tokio::spawn(async move {
                         client
-                            .fetch_user_devices_with_freshness(vec![user], freshness)
+                            .fetch_user_devices_with_freshness(
+                                std::sync::Arc::from(vec![user]),
+                                freshness,
+                                None,
+                            )
                             .await
                     })
                 };
@@ -5859,7 +6028,7 @@ mod tests {
             let operation = {
                 let client = client.clone();
                 let users = users.to_vec();
-                tokio::spawn(async move { client.fetch_user_devices(users).await })
+                tokio::spawn(async move { client.fetch_user_devices(users.into(), None).await })
             };
             let mut frame = 0;
             let mut targeted_attempts = 0;
@@ -6192,7 +6361,11 @@ mod tests {
                 let user = user.clone();
                 tokio::spawn(async move {
                     client
-                        .fetch_user_devices_with_freshness(vec![user], freshness)
+                        .fetch_user_devices_with_freshness(
+                            std::sync::Arc::from(vec![user]),
+                            freshness,
+                            None,
+                        )
                         .await
                 })
             };

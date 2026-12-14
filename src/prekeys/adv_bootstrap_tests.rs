@@ -2508,3 +2508,32 @@ async fn batch_persist_skips_a_rotated_member_without_holding_the_rest() {
     );
     client.signal_shutdown_sync();
 }
+
+#[tokio::test]
+async fn group_identity_miss_fails_closed_after_topology_log_overflow() {
+    let (client, transport) = create_iq_test_client().await;
+    let primary = Jid::lid("100000000000440");
+    refuse_group_lookup(&client, &transport, &primary, None).await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(
+        client
+            .group_identity_missing(&primary, generation, false)
+            .await,
+        "fresh verdict is reusable before overflow"
+    );
+    let guard = client.device_topology.lock_registry().await;
+    for index in 0..(crate::client::device_topology::TOPOLOGY_LOG_CAPACITY + 64) {
+        let user = format!("1999{index:05}");
+        client
+            .device_topology
+            .record_registry(&guard, [user.as_str()]);
+    }
+    drop(guard);
+    assert!(
+        !client
+            .group_identity_missing(&primary, generation, false)
+            .await,
+        "overflowed topology log must fail closed for the old snapshot"
+    );
+    client.signal_shutdown_sync();
+}

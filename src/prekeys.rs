@@ -959,7 +959,12 @@ impl Client {
     /// fetch, which preserves their fallback filtering. Any member
     /// that still needs a query, or any doubt, returns false. The
     /// sampled generation is rechecked live at the end.
-    pub(crate) async fn group_absent_confirmed(&self, users: &[Jid], generation: u64) -> bool {
+    pub(crate) async fn group_absent_confirmed(
+        &self,
+        users: &[Jid],
+        generation: u64,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
         if users.iter().any(|user| {
             !matches!(
                 user.server,
@@ -983,7 +988,14 @@ impl Client {
                 return false;
             }
         }
-        let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
+        // Race the guard acquisition itself against the caller's captured
+        // shutdown. Subscribing afresh at the end would miss a shutdown
+        // that fired while this check was parked on a session lock.
+        let guards = futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(shutdown).fuse() => return false,
+            guards = self.device_list_identity_guards(users).fuse() => guards,
+        };
+        let Ok((_sessions, _mapping)) = guards else {
             return false;
         };
         for user in users {
@@ -999,12 +1011,7 @@ impl Client {
                 return false;
             }
         }
-        ensure_adv_bootstrap_scope(
-            &self.connection_generation,
-            generation,
-            &self.connection_shutdown_signal(),
-        )
-        .is_ok()
+        ensure_adv_bootstrap_scope(&self.connection_generation, generation, shutdown).is_ok()
     }
 
     fn remember_group_identity_miss(&self, primary: &Jid, miss: GroupIdentityMiss) {
@@ -1026,28 +1033,64 @@ impl Client {
             });
     }
 
-    /// Drop a remembered verdict without allocating the cache for a
-    /// contact that was never refused.
+    /// Drop any remembered verdict for this contact. Synchronous and
+    /// allocation-free when cold discovery was never attached, so
+    /// guarded writers that already hold the registry lock can call it
+    /// inline; their own registry recording is the topology touch.
     pub(crate) fn forget_group_identity_miss(&self, primary: &Jid) {
         if let Some(cache) = self
             .adv_bootstrap_if_initialized()
             .and_then(|registry| registry.group_misses.get())
         {
-            cache.with(|entries| entries.remove(primary));
+            cache.with(|entries| {
+                entries.remove(primary);
+            });
         }
     }
 
-    /// Drop the verdicts for a primary and its known alias, for writers
-    /// that learned something new about the account out of band.
-    pub(crate) async fn forget_group_identity_miss_for(&self, primary: &Jid) {
-        if !self.has_remembered_group_miss() {
-            return;
-        }
+    /// Forget a primary, its known alias, and an already-known counterpart
+    /// (with its alias), deduplicated. Aliases resolve before the guard;
+    /// removals and the single topology touch then happen synchronously
+    /// under it, so cancellation cannot split them. The touch stales
+    /// in-flight miss snapshots for these contacts even when no verdict
+    /// or registry record existed yet, and log overflow fails closed
+    /// the same way. No per-contact state is retained.
+    pub(crate) async fn forget_group_identity_misses_for(
+        &self,
+        primary: &Jid,
+        known_alias: Option<&Jid>,
+    ) {
         let primary = primary.to_non_ad();
-        self.forget_group_identity_miss(&primary);
-        if let Some(alias) = self.device_list_identity_alias(&primary).await {
-            self.forget_group_identity_miss(&alias);
+        let alias = self.device_list_identity_alias(&primary).await;
+        let known_alias = known_alias.map(|known| known.to_non_ad());
+        let known_resolved = match &known_alias {
+            Some(known) if *known != primary && Some(known) != alias.as_ref() => {
+                self.device_list_identity_alias(known).await
+            }
+            _ => None,
+        };
+        let mut subjects: [Option<Jid>; 4] = [Some(primary), alias, known_alias, known_resolved];
+        for index in 1..subjects.len() {
+            if let Some(candidate) = &subjects[index]
+                && subjects[..index]
+                    .iter()
+                    .flatten()
+                    .any(|seen| seen == candidate)
+            {
+                subjects[index] = None;
+            }
         }
+        let guard = self.device_topology.lock_registry().await;
+        for subject in subjects.iter().flatten() {
+            self.forget_group_identity_miss(subject);
+        }
+        self.device_topology.record_registry(
+            &guard,
+            subjects
+                .iter()
+                .flatten()
+                .map(|subject| subject.user.as_str()),
+        );
     }
 
     /// Read a fresh, signed primary key without publishing a trust change.
