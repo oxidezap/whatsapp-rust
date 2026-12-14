@@ -3340,6 +3340,102 @@ async fn add_recovery_absent_blob_keeps_warm_roster_suppressed_until_checked_evi
 }
 
 #[tokio::test]
+async fn shared_custom_store_rejection_suppresses_sibling_client() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    const SHARED_GROUP: &str = "120363000000000994@g.us";
+    let failing = Arc::new(AtomicBool::new(true));
+    let store = Arc::new(FailingDeleteGroupCacheStore {
+        entries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        failing: failing.clone(),
+    });
+    async fn make_client(
+        backend: Arc<dyn wacore::store::traits::Backend>,
+        store: Arc<FailingDeleteGroupCacheStore>,
+    ) -> (
+        Arc<crate::Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let config = crate::cache_config::CacheConfig::default()
+            .with_cache_stores(crate::cache_config::CacheStores::default().with_group_cache(store));
+        crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            backend,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await
+    }
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client_a, transport_a) = make_client(backend.clone(), store.clone()).await;
+    let (client_b, _transport_b) = make_client(backend, store).await;
+    let group: Jid = SHARED_GROUP.parse().unwrap();
+    client_a
+        .get_group_cache()
+        .insert(
+            group.clone(),
+            Arc::new(GroupRoutingInfo::new(
+                vec![Jid::lid("100000000000101"), Jid::lid("100000000000102")],
+                AddressingMode::Lid,
+            )),
+        )
+        .await;
+    assert!(
+        client_b.get_group_cache().get(&group).await.is_some(),
+        "both wrappers serve the same bytes from the shared custom store"
+    );
+
+    // Client A's contradictory PN Add fails its cache eviction and marks
+    // the roster rejected in the shared store.
+    client_a
+        .process_node(Arc::new(participant_action_notification(
+            SHARED_GROUP,
+            "pn-add-shared-store",
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+    drain_ack_witness(&client_a, &transport_a).await;
+    assert_eq!(wire_ack_ids(&transport_a), ["witness-ack"]);
+
+    assert!(
+        client_b.get_group_cache().get(&group).await.is_some(),
+        "the rejected bytes are still physically served by the shared store"
+    );
+    assert!(
+        client_b
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "client B must suppress the roster client A rejected in the shared store"
+    );
+    assert!(
+        client_a
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "client A suppresses its own rejected roster"
+    );
+
+    failing.store(false, Ordering::Relaxed);
+    client_b
+        .lock_group_metadata(&group)
+        .await
+        .invalidate()
+        .await;
+    assert!(
+        client_a.get_group_cache().get(&group).await.is_none(),
+        "the healed checked eviction from B removes the shared entry for A too"
+    );
+}
+
+#[tokio::test]
 async fn publish_cache_set_failure_keeps_superseded_warm_roster_suppressed() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use wacore::client::context::GroupRoutingInfo;

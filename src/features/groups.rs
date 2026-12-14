@@ -1710,8 +1710,7 @@ impl GroupMetadataGuard<'_> {
             // eviction still suppresses the warm entry on every read path;
             // the next successful publish overwrites the blob and clears
             // the mark.
-            recovery_state::blob_remember(self.client, self.jid);
-            recovery_state::warm_rejected_remember(self.client, self.jid);
+            self.reject_marks();
             self.evict_current().await;
             return;
         }
@@ -1730,21 +1729,13 @@ impl GroupMetadataGuard<'_> {
     /// leaves no durable duty: the caller must not overwrite the rejected
     /// blob, which is then the only surviving evidence.
     async fn preserve_retirement_on_replacement(&self, new_mode: AddressingMode) -> bool {
-        let backend = self.client.persistence_manager.backend();
-        let blob = match backend.get_group_metadata(&self.jid.to_string()).await {
+        // A failed read cannot prove the blob is absent, so it must not
+        // fall through and overwrite what may be the only surviving
+        // evidence of an unfinished retirement.
+        let blob = match self.read_group_metadata_logged("before publish").await {
             Ok(Some(blob)) => blob,
             Ok(None) => return true,
-            Err(error) => {
-                // A failed read cannot prove the blob is absent, so it must
-                // not fall through and overwrite what may be the only
-                // surviving evidence of an unfinished retirement.
-                log::warn!(
-                    "Failed to read group metadata before publish for {}: {}",
-                    self.jid.observe(),
-                    store_failure_reason(&error)
-                );
-                return false;
-            }
+            Err(_) => return false,
         };
         let rejected = match serde_json::from_slice::<GroupRoutingInfo>(&blob) {
             Ok(old) => old.addressing_mode != new_mode,
@@ -1759,19 +1750,8 @@ impl GroupMetadataGuard<'_> {
         // servable. The publish that follows clears the blob mark on a
         // durable write and the warm mark only once the cache replacement
         // is confirmed.
-        recovery_state::blob_remember(self.client, self.jid);
-        recovery_state::warm_rejected_remember(self.client, self.jid);
-        match self.record_retirement_intent().await {
-            Ok(_) => true,
-            Err(error) => {
-                log::warn!(
-                    "Failed to record group retirement intent for {}: {}",
-                    self.jid.observe(),
-                    store_failure_reason(&error)
-                );
-                false
-            }
-        }
+        self.reject_marks();
+        self.record_retirement_intent_logged().await.is_ok()
     }
 
     fn serialize(info: &GroupRoutingInfo, jid: &Jid) -> Result<Vec<u8>, GroupMetadataStoreError> {
@@ -1809,6 +1789,32 @@ impl GroupMetadataGuard<'_> {
     /// behind a newer roster. The next durable replacement clears the mark.
     fn mark_blob_unusable(&self) {
         recovery_state::blob_remember(self.client, self.jid);
+    }
+
+    /// Suppress both the persisted blob and the warm entry: used wherever
+    /// recovery rejects the current snapshot. Blob-only marking stays with
+    /// `mark_blob_unusable` for failed writes behind a newer warm roster.
+    fn reject_marks(&self) {
+        recovery_state::blob_remember(self.client, self.jid);
+        recovery_state::warm_rejected_remember(self.client, self.jid);
+    }
+
+    async fn read_group_metadata_logged(
+        &self,
+        context: &str,
+    ) -> Result<Option<Vec<u8>>, wacore::store::error::StoreError> {
+        let backend = self.client.persistence_manager.backend();
+        match backend.get_group_metadata(&self.jid.to_string()).await {
+            Ok(blob) => Ok(blob),
+            Err(error) => {
+                log::warn!(
+                    "Failed to read group metadata {context} for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
+                );
+                Err(error)
+            }
+        }
     }
 
     /// Persist or publish a patched loaded snapshot by origin. Warm
@@ -2015,6 +2021,25 @@ impl GroupMetadataGuard<'_> {
         }
     }
 
+    /// Record the retirement intent, logging a failure once for every
+    /// caller. Each caller arms the local duty before calling and decides
+    /// what a failure means for its own operation.
+    async fn record_retirement_intent_logged(
+        &self,
+    ) -> Result<Option<[u8; 16]>, wacore::store::error::StoreError> {
+        match self.record_retirement_intent().await {
+            Ok(token) => Ok(token),
+            Err(error) => {
+                log::warn!(
+                    "Failed to record group retirement intent for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
+                );
+                Err(error)
+            }
+        }
+    }
+
     /// Record the retirement duty locally and durably, rotate through the
     /// shared state reset, and clear both duties only when durable key
     /// deletion, tracking reset, and intent clearing all succeed.
@@ -2033,7 +2058,7 @@ impl GroupMetadataGuard<'_> {
         let mut intent_error = None;
         let durable_token = match pre_recorded {
             Some(token) => Some(token),
-            None => match self.record_retirement_intent().await {
+            None => match self.record_retirement_intent_logged().await {
                 Ok(token) => token,
                 Err(error) => {
                     // The local duty is already armed. Retire through the
@@ -2041,11 +2066,6 @@ impl GroupMetadataGuard<'_> {
                     // never leave the old chain in use, but keep the
                     // error: the caller must withhold the ACK until a
                     // redelivery records the intent durably.
-                    log::warn!(
-                        "Failed to record group retirement intent for {}: {}",
-                        self.jid.observe(),
-                        store_failure_reason(&error)
-                    );
                     intent_error = Some(error);
                     None
                 }
@@ -2131,36 +2151,20 @@ impl GroupMetadataGuard<'_> {
                 return Err(GroupMetadataStoreError::StaleScope);
             }
             recovery_state::rotation_remember(self.client, self.jid);
-            recovery_state::blob_remember(self.client, self.jid);
-            recovery_state::warm_rejected_remember(self.client, self.jid);
+            self.reject_marks();
             // Evict before the intent write await, so a blocked or
             // cancelled put can never leave the rejected warm roster
             // servable. The blob stays as durable evidence either way.
             if let Err(error) = self.client.get_group_cache().try_invalidate(self.jid).await {
-                log::warn!(
-                    "Failed to evict group metadata cache for {}: {}",
-                    self.jid.observe(),
-                    cache_failure_reason(&error)
-                );
+                self.warn_cache_evict_failed(&error);
                 return Ok(PatchableSnapshot::RecoveryFailed { token: None });
             }
             // Checked eviction succeeded, so no warm entry remains for the
             // warm mark to suppress during the intent write.
             recovery_state::warm_rejected_forget(self.client, self.jid);
-            let token = match self.record_retirement_intent().await {
-                Ok(token) => token,
-                Err(error) => {
-                    // The local duty and blob mark are already armed.
-                    // Defer anyway so a failed intent write can never
-                    // leave the rejected snapshot in service.
-                    log::warn!(
-                        "Failed to record group retirement intent for {}: {}",
-                        self.jid.observe(),
-                        store_failure_reason(&error)
-                    );
-                    None
-                }
-            };
+            // On failure the local duty and blob mark are already armed, so
+            // deferring still cannot leave the rejected snapshot in service.
+            let token = self.record_retirement_intent_logged().await.ok().flatten();
             return Ok(PatchableSnapshot::RecoveryRequired { token });
         }
         // Add/Promote do not retire the own key themselves, but deleting
@@ -2179,10 +2183,11 @@ impl GroupMetadataGuard<'_> {
         // An absent blob clears only the premature blob mark below; the
         // warm mark stays until a checked eviction confirms the entry is
         // gone, since an absent blob does not prove the warm entry absent.
-        recovery_state::blob_remember(self.client, self.jid);
-        recovery_state::warm_rejected_remember(self.client, self.jid);
-        let backend = self.client.persistence_manager.backend();
-        match backend.get_group_metadata(&self.jid.to_string()).await {
+        self.reject_marks();
+        match self
+            .read_group_metadata_logged("before recovery delete")
+            .await
+        {
             Ok(None) => {
                 recovery_state::blob_forget(self.client, self.jid);
             }
@@ -2193,23 +2198,11 @@ impl GroupMetadataGuard<'_> {
                 // rejected warm roster servable; the mark suppresses it
                 // even if the eviction itself fails.
                 self.evict_current().await;
-                if let Err(error) = self.record_retirement_intent().await {
-                    log::warn!(
-                        "Failed to record group retirement intent for {}: {}",
-                        self.jid.observe(),
-                        store_failure_reason(&error)
-                    );
+                if self.record_retirement_intent_logged().await.is_err() {
                     return Ok(PatchableSnapshot::RecoveryFailed { token: None });
                 }
             }
-            Err(error) => {
-                log::warn!(
-                    "Failed to read group metadata before recovery delete for {}: {}",
-                    self.jid.observe(),
-                    store_failure_reason(&error)
-                );
-                recovery_state::blob_remember(self.client, self.jid);
-                recovery_state::warm_rejected_remember(self.client, self.jid);
+            Err(_) => {
                 self.evict_current().await;
                 return Ok(PatchableSnapshot::RecoveryFailed { token: None });
             }
@@ -2325,13 +2318,8 @@ impl GroupMetadataGuard<'_> {
                 // nothing durable behind it. Mark instead and stop: the
                 // blob stays until a later confirmed delete or publish,
                 // and every read path suppresses the marked warm entry.
-                log::warn!(
-                    "Failed to evict group metadata cache for {}: {}",
-                    self.jid.observe(),
-                    cache_failure_reason(&error)
-                );
-                recovery_state::blob_remember(self.client, self.jid);
-                recovery_state::warm_rejected_remember(self.client, self.jid);
+                self.warn_cache_evict_failed(&error);
+                self.reject_marks();
                 return Err(GroupMetadataStoreError::Store(
                     wacore::store::error::StoreError::Io(std::io::Error::other(
                         "group cache eviction failed",
@@ -2372,11 +2360,7 @@ impl GroupMetadataGuard<'_> {
                             ))
                         }
                         Err(error) => {
-                            log::warn!(
-                                "Failed to confirm group metadata deletion for {}: {}",
-                                self.jid.observe(),
-                                store_failure_reason(&error)
-                            );
+                            self.warn_blob_delete_failed("confirm deletion of", &error);
                             recovery_state::blob_remember(self.client, self.jid);
                             Err(error.into())
                         }
@@ -2387,11 +2371,7 @@ impl GroupMetadataGuard<'_> {
                 }
             }
             Err(error) => {
-                log::warn!(
-                    "Failed to invalidate persisted group metadata for {}: {}",
-                    self.jid.observe(),
-                    store_failure_reason(&error)
-                );
+                self.warn_blob_delete_failed("invalidate persisted", &error);
                 recovery_state::blob_remember(self.client, self.jid);
                 Err(error.into())
             }
@@ -2406,6 +2386,22 @@ impl GroupMetadataGuard<'_> {
     /// flight, and a cache-preferred read does not take the lane.
     pub(crate) async fn evict_current(&self) {
         self.client.get_group_cache().invalidate(self.jid).await;
+    }
+
+    fn warn_blob_delete_failed(&self, context: &str, error: &wacore::store::error::StoreError) {
+        log::warn!(
+            "Failed to {context} group metadata for {}: {}",
+            self.jid.observe(),
+            store_failure_reason(error)
+        );
+    }
+
+    fn warn_cache_evict_failed(&self, error: &wacore::store::cache::CacheError) {
+        log::warn!(
+            "Failed to evict group metadata cache for {}: {}",
+            self.jid.observe(),
+            cache_failure_reason(error)
+        );
     }
 
     /// Evict, then publish with no further scope admission check. Callers
@@ -2437,9 +2433,10 @@ impl GroupMetadataGuard<'_> {
 /// fails. Another client in the same process sharing the group only pays one
 /// unconditional query.
 ///
-/// Warm rejection is the exception: it is keyed by group-cache instance
-/// inside the module, because an eviction or replacement only ever affects
-/// the cache it ran on, never a sibling client's warm entry.
+/// Warm rejection is the exception: it is keyed by the storage behind the
+/// group cache inside the module, because an eviction or replacement only
+/// ever affects the storage it ran on — one client's in-process cache, or
+/// the custom store several wrappers share.
 mod recovery_state {
     use crate::client::Client;
     use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -2451,27 +2448,64 @@ mod recovery_state {
     type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
     type Entries = Vec<(BackendWeak, Jid, u8)>;
 
-    /// Warm rejection is scoped to one group-cache instance, not to the
-    /// backend: clients sharing a backend have separate warm caches, so
-    /// one client's checked eviction or replacement must not drop another
-    /// client's suppression while it still retains the rejected roster.
+    /// Warm rejection is scoped to the storage behind a group cache, not
+    /// to the backend and not merely to the wrapper instance: clients
+    /// sharing a backend have separate in-process caches, so one client's
+    /// checked eviction must not drop another's suppression — but wrappers
+    /// over one shared custom store serve the very same bytes, so they
+    /// must share suppression too.
     /// Kept distinct from `BLOB_SURVIVED` for the same reason: a failed
     /// patch write marks the blob, but there the warm entry is the newer
     /// patched roster and must stay servable.
     type CacheWeak =
         Weak<crate::cache_store::TypedCache<Jid, Arc<wacore::client::context::GroupRoutingInfo>>>;
-    type WarmEntries = Vec<(CacheWeak, Jid)>;
+
+    #[derive(Clone)]
+    enum WarmKey {
+        /// Wrappers over this store+namespace share entries (and therefore
+        /// share warm rejection). The weak keeps the identity honest:
+        /// allocation identity decides matches and dead stores prune.
+        Custom(Weak<dyn crate::cache_store::CacheStore>, &'static str),
+        /// In-process caches are never shared, so the wrapper instance
+        /// itself is the storage identity.
+        Local(CacheWeak),
+    }
+
+    impl WarmKey {
+        fn matches(&self, other: &WarmKey) -> bool {
+            match (self, other) {
+                (WarmKey::Custom(store_a, ns_a), WarmKey::Custom(store_b, ns_b)) => {
+                    ns_a == ns_b && store_a.ptr_eq(store_b)
+                }
+                (WarmKey::Local(cache_a), WarmKey::Local(cache_b)) => cache_a.ptr_eq(cache_b),
+                _ => false,
+            }
+        }
+
+        fn alive(&self) -> bool {
+            match self {
+                WarmKey::Custom(store, _) => store.strong_count() > 0,
+                WarmKey::Local(cache) => cache.strong_count() > 0,
+            }
+        }
+    }
+
+    type WarmEntries = Vec<(WarmKey, Jid)>;
 
     static WARM_STATE: Mutex<Option<WarmEntries>> = Mutex::new(None);
 
-    fn cache_weak(client: &Client) -> CacheWeak {
-        Arc::downgrade(client.get_group_cache())
+    fn warm_key(client: &Client) -> WarmKey {
+        let cache = client.get_group_cache();
+        match cache.custom_store_identity() {
+            Some((store, namespace)) => WarmKey::Custom(store, namespace),
+            None => WarmKey::Local(Arc::downgrade(cache)),
+        }
     }
 
     fn warm_with<R>(f: impl FnOnce(&mut Option<WarmEntries>) -> R) -> R {
         let mut guard = WARM_STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entries) = guard.as_mut() {
-            entries.retain(|(cache, _)| cache.strong_count() > 0);
+            entries.retain(|(key, _)| key.alive());
             if entries.is_empty() {
                 *guard = None;
             }
@@ -2511,45 +2545,49 @@ mod recovery_state {
         })
     }
 
-    fn set_flag(client: &Client, jid: &Jid, flag: u8) {
+    #[derive(Clone, Copy)]
+    enum FlagOp {
+        Set,
+        Clear,
+        Has,
+    }
+
+    fn flag_op(client: &Client, jid: &Jid, flag: u8, op: FlagOp) -> bool {
         with(|state| {
             let backend = backend(client);
-            let entries = state.get_or_insert_default();
-            match position(entries, &backend, jid) {
-                Some(index) => entries[index].2 |= flag,
-                None => entries.push((backend, jid.clone(), flag)),
-            }
-        });
-    }
-
-    fn clear_flag(client: &Client, jid: &Jid, flag: u8) {
-        with(|state| {
-            if let Some(entries) = state {
-                let backend = backend(client);
-                if let Some(index) = position(entries, &backend, jid) {
-                    entries[index].2 &= !flag;
-                    if entries[index].2 == 0 {
-                        entries.remove(index);
+            match op {
+                FlagOp::Has => state.as_ref().is_some_and(|entries| {
+                    position(entries, &backend, jid)
+                        .is_some_and(|index| entries[index].2 & flag != 0)
+                }),
+                FlagOp::Set => {
+                    let entries = state.get_or_insert_default();
+                    match position(entries, &backend, jid) {
+                        Some(index) => entries[index].2 |= flag,
+                        None => entries.push((backend, jid.clone(), flag)),
                     }
+                    true
                 }
-                if entries.is_empty() {
-                    *state = None;
+                FlagOp::Clear => {
+                    if let Some(entries) = state {
+                        if let Some(index) = position(entries, &backend, jid) {
+                            entries[index].2 &= !flag;
+                            if entries[index].2 == 0 {
+                                entries.remove(index);
+                            }
+                        }
+                        if entries.is_empty() {
+                            *state = None;
+                        }
+                    }
+                    true
                 }
             }
-        });
-    }
-
-    fn has_flag(client: &Client, jid: &Jid, flag: u8) -> bool {
-        with(|state| {
-            state.as_ref().is_some_and(|entries| {
-                let backend = backend(client);
-                position(entries, &backend, jid).is_some_and(|index| entries[index].2 & flag != 0)
-            })
         })
     }
 
     pub(super) fn blob_remember(client: &Client, jid: &Jid) {
-        set_flag(client, jid, BLOB_SURVIVED);
+        flag_op(client, jid, BLOB_SURVIVED, FlagOp::Set);
     }
 
     /// Clears only the blob mark. A durable write proves the persisted
@@ -2557,61 +2595,74 @@ mod recovery_state {
     /// mark survives until a checked cache replacement or eviction
     /// confirms it (`warm_rejected_forget`).
     pub(super) fn blob_forget(client: &Client, jid: &Jid) {
-        clear_flag(client, jid, BLOB_SURVIVED);
+        flag_op(client, jid, BLOB_SURVIVED, FlagOp::Clear);
     }
 
     pub(super) fn blob_contains(client: &Client, jid: &Jid) -> bool {
-        has_flag(client, jid, BLOB_SURVIVED)
+        flag_op(client, jid, BLOB_SURVIVED, FlagOp::Has)
     }
 
-    pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
-        warm_with(|state| {
-            let entries = state.get_or_insert_default();
-            let cache = cache_weak(client);
-            if !entries
-                .iter()
-                .any(|(entry_cache, entry_jid)| entry_cache.ptr_eq(&cache) && entry_jid == jid)
-            {
-                entries.push((cache, jid.clone()));
-            }
-        });
+    #[derive(Clone, Copy)]
+    enum WarmOp {
+        Remember,
+        Forget,
+        Contains,
     }
 
-    pub(super) fn warm_rejected_forget(client: &Client, jid: &Jid) {
-        warm_with(|state| {
-            if let Some(entries) = state {
-                let cache = cache_weak(client);
-                entries.retain(|(entry_cache, entry_jid)| {
-                    !(entry_cache.ptr_eq(&cache) && entry_jid == jid)
-                });
-                if entries.is_empty() {
-                    *state = None;
+    fn warm_op(client: &Client, jid: &Jid, op: WarmOp) -> bool {
+        let key = warm_key(client);
+        warm_with(|state| match op {
+            WarmOp::Remember => {
+                let entries = state.get_or_insert_default();
+                if !entries
+                    .iter()
+                    .any(|(entry_key, entry_jid)| entry_key.matches(&key) && entry_jid == jid)
+                {
+                    entries.push((key, jid.clone()));
                 }
+                true
             }
-        });
-    }
-
-    pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
-        let cache = cache_weak(client);
-        warm_with(|state| {
-            state.as_ref().is_some_and(|entries| {
+            WarmOp::Forget => {
+                if let Some(entries) = state {
+                    entries.retain(|(entry_key, entry_jid)| {
+                        !(entry_key.matches(&key) && entry_jid == jid)
+                    });
+                    if entries.is_empty() {
+                        *state = None;
+                    }
+                }
+                true
+            }
+            WarmOp::Contains => state.as_ref().is_some_and(|entries| {
                 entries
                     .iter()
-                    .any(|(entry_cache, entry_jid)| entry_cache.ptr_eq(&cache) && entry_jid == jid)
-            })
+                    .any(|(entry_key, entry_jid)| entry_key.matches(&key) && entry_jid == jid)
+            }),
         })
     }
 
+    pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
+        warm_op(client, jid, WarmOp::Remember);
+    }
+
+    pub(super) fn warm_rejected_forget(client: &Client, jid: &Jid) {
+        warm_op(client, jid, WarmOp::Forget);
+    }
+
+    pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
+        warm_op(client, jid, WarmOp::Contains)
+    }
+
     pub(super) fn rotation_remember(client: &Client, jid: &Jid) {
-        set_flag(client, jid, ROTATION_OWED);
+        flag_op(client, jid, ROTATION_OWED, FlagOp::Set);
     }
 
     pub(super) fn rotation_forget(client: &Client, jid: &Jid) {
-        clear_flag(client, jid, ROTATION_OWED);
+        flag_op(client, jid, ROTATION_OWED, FlagOp::Clear);
     }
 
     pub(super) fn rotation_contains(client: &Client, jid: &Jid) -> bool {
-        has_flag(client, jid, ROTATION_OWED)
+        flag_op(client, jid, ROTATION_OWED, FlagOp::Has)
     }
 }
 

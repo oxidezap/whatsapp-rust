@@ -1,6 +1,7 @@
 use crate::client::Client;
 use crate::features::{
-    GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason, sender_key_failure_reason,
+    GroupMetadataGuard, GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason,
+    sender_key_failure_reason,
 };
 use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
@@ -745,6 +746,37 @@ async fn wait_for_any_sync_release(
     }
 }
 
+/// Take the group-metadata lane and load the patchable snapshot for a
+/// participant action. `None` means the scope retired or the load failed;
+/// the caller withholds the ACK either way.
+async fn lock_and_load_patchable<'a>(
+    client: &'a Arc<Client>,
+    scope: crate::client::NotificationScope<'a>,
+    group_jid: &'a wacore_binary::Jid,
+    explicit_mode: Option<AddressingMode>,
+    participants: &[GroupParticipantInfo],
+    owe_rotation: bool,
+) -> Option<(GroupMetadataGuard<'a>, PatchableSnapshot)> {
+    let metadata = scope
+        .run(client, client.lock_group_metadata(group_jid))
+        .await?;
+    let snapshot = match metadata
+        .patchable_snapshot_scoped(scope, explicit_mode, participants, owe_rotation)
+        .await
+    {
+        Ok(snapshot) => snapshot,
+        Err(GroupMetadataStoreError::StaleScope) => {
+            debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", group_jid.observe());
+            return None;
+        }
+        Err(err) => {
+            warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", group_jid.observe(), publish_failure_reason(&err));
+            return None;
+        }
+    };
+    Some((metadata, snapshot))
+}
+
 /// Handle w:gp2 group notifications.
 ///
 /// Parses all child actions (participant changes, setting changes, metadata updates)
@@ -825,25 +857,17 @@ pub(crate) async fn handle_group_notification(
         match &action {
             GroupNotificationAction::Add { participants, .. }
             | GroupNotificationAction::Promote { participants, .. } => {
-                let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
-                    .await
+                let Some((metadata, snapshot)) = lock_and_load_patchable(
+                    client,
+                    scope,
+                    &notification.group_jid,
+                    explicit_addressing_mode,
+                    participants,
+                    false,
+                )
+                .await
                 else {
                     return false;
-                };
-                let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants, false)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(GroupMetadataStoreError::StaleScope) => {
-                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
-                        return false;
-                    }
-                    Err(err) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
-                        return false;
-                    }
                 };
                 let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 match snapshot {
@@ -884,25 +908,17 @@ pub(crate) async fn handle_group_notification(
             }
             GroupNotificationAction::Remove { participants, .. } => {
                 let users: Vec<&str> = participants.iter().map(|p| p.jid.user.as_str()).collect();
-                let Some(metadata) = scope
-                    .run(client, client.lock_group_metadata(&notification.group_jid))
-                    .await
+                let Some((metadata, snapshot)) = lock_and_load_patchable(
+                    client,
+                    scope,
+                    &notification.group_jid,
+                    explicit_addressing_mode,
+                    participants,
+                    true,
+                )
+                .await
                 else {
                     return false;
-                };
-                let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants, true)
-                    .await
-                {
-                    Ok(snapshot) => snapshot,
-                    Err(GroupMetadataStoreError::StaleScope) => {
-                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
-                        return false;
-                    }
-                    Err(err) => {
-                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
-                        return false;
-                    }
                 };
                 // A recovery delete that started finishes under the lane. Retire
                 // the key before the scope recheck, because the redelivery will

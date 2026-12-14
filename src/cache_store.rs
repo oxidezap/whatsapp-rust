@@ -8,7 +8,7 @@
 use std::borrow::Borrow;
 use std::fmt::Display;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::cache::Cache;
@@ -59,6 +59,20 @@ where
         match &self.inner {
             Inner::Local(cache) => Some(cache),
             Inner::Custom { .. } => None,
+        }
+    }
+
+    /// Identity of the shared custom storage behind this wrapper, when it
+    /// has one: several wrappers over the same store and namespace read and
+    /// write the same entries, so state scoped to the stored bytes must key
+    /// on this rather than on the wrapper instance. `None` for in-process
+    /// caches, which are never shared.
+    pub(crate) fn custom_store_identity(&self) -> Option<(Weak<dyn CacheStore>, &'static str)> {
+        match &self.inner {
+            Inner::Custom {
+                store, namespace, ..
+            } => Some((Arc::downgrade(store), namespace)),
+            Inner::Local(_) => None,
         }
     }
 

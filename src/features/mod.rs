@@ -19,7 +19,7 @@ pub(crate) use groups::GroupHistorySendContext;
 #[cfg(test)]
 pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
-    GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
+    GroupMetadataGuard, GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
     group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
     sender_key_failure_reason,
 };
