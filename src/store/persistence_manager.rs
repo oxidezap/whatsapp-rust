@@ -86,6 +86,15 @@ pub struct PersistenceManager {
     backend: BackendLease,
 }
 
+/// Account-sync refresh lead state inside a scope.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum SyncState {
+    #[default]
+    Idle,
+    Running,
+    Trailing,
+}
+
 /// Ordering state for one publication scope, boxed in the slot only
 /// while tickets reference it.
 struct ReadReceiptsPrefState {
@@ -98,8 +107,12 @@ struct ReadReceiptsPrefState {
     lid: Option<wacore_binary::Jid>,
     next_ticket: u64,
     last_applied_set_ticket: u64,
+    last_applied_fetch_ticket: u64,
     pending_sets: u64,
     live_tickets: u64,
+    sync: SyncState,
+    socket: Option<std::sync::Weak<crate::socket::NoiseSocket>>,
+    shutdown: Option<ShutdownSignal>,
     /// Serializes readreceipts setters from rank assignment until
     /// their IQ is submitted, so ticket order is wire order.
     send_gate: Arc<Mutex<()>>,
@@ -140,7 +153,10 @@ impl ReadReceiptsPrefSlot {
 
     fn prune(&mut self) {
         self.scopes.retain(|state| {
-            state.live_tickets > 0 || state.pending_sets > 0 || state.retry_watch_scheduled
+            state.live_tickets > 0
+                || state.pending_sets > 0
+                || state.retry_watch_scheduled
+                || state.sync != SyncState::Idle
         });
         if self.scopes.is_empty() {
             self.scopes.shrink_to_fit();
@@ -162,13 +178,103 @@ fn prune_pref_slot(slot: &mut Option<Box<ReadReceiptsPrefSlot>>) {
 /// with a known one, so learning a LID mid-flight keeps the scope. A
 /// known identifier becoming unknown or different conflicts.
 pub(crate) fn pref_identity_compatible(
-    scope_pn: &Option<wacore_binary::Jid>,
-    scope_lid: &Option<wacore_binary::Jid>,
-    device_pn: &Option<wacore_binary::Jid>,
-    device_lid: &Option<wacore_binary::Jid>,
+    scope_pn: Option<&wacore_binary::Jid>,
+    scope_lid: Option<&wacore_binary::Jid>,
+    device_pn: Option<&wacore_binary::Jid>,
+    device_lid: Option<&wacore_binary::Jid>,
 ) -> bool {
     (scope_pn.is_none() || (device_pn.is_some() && scope_pn == device_pn))
         && (scope_lid.is_none() || (device_lid.is_some() && scope_lid == device_lid))
+}
+
+enum PrefAdmission {
+    Joined(usize),
+    Stale,
+    Fresh,
+}
+
+fn pref_socket_matches(
+    scope_socket: &Option<std::sync::Weak<crate::socket::NoiseSocket>>,
+    bound_socket: Option<&std::sync::Weak<crate::socket::NoiseSocket>>,
+) -> bool {
+    match (scope_socket, bound_socket) {
+        (None, _) => true,
+        (Some(_), None) => true,
+        (Some(scope), Some(bound)) => scope.ptr_eq(bound),
+    }
+}
+
+fn pref_admission(
+    slot: &ReadReceiptsPrefSlot,
+    generation: u64,
+    owner: &Arc<AtomicU64>,
+    snapshot: &Device,
+    socket: Option<&std::sync::Weak<crate::socket::NoiseSocket>>,
+) -> PrefAdmission {
+    if let Some(index) = slot.scopes.iter().position(|state| {
+        !state.superseded
+            && Arc::ptr_eq(&state.owner, owner)
+            && state.generation == generation
+            && pref_identity_compatible(
+                state.pn.as_ref(),
+                state.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            )
+            && pref_socket_matches(&state.socket, socket)
+            && state
+                .shutdown
+                .as_ref()
+                .is_none_or(|signal| !signal.is_fired())
+    }) {
+        return PrefAdmission::Joined(index);
+    }
+    if slot
+        .scopes
+        .iter()
+        .any(|state| Arc::ptr_eq(&state.owner, owner) && state.generation > generation)
+    {
+        return PrefAdmission::Stale;
+    }
+    PrefAdmission::Fresh
+}
+
+fn pref_create_scope<'a>(
+    slot: &'a mut ReadReceiptsPrefSlot,
+    generation: u64,
+    owner: &Arc<AtomicU64>,
+    snapshot: &Device,
+    socket: Option<std::sync::Weak<crate::socket::NoiseSocket>>,
+    shutdown: Option<ShutdownSignal>,
+) -> &'a mut ReadReceiptsPrefState {
+    for state in slot.scopes.iter_mut() {
+        if Arc::ptr_eq(&state.owner, owner) && state.generation <= generation && !state.superseded {
+            state.superseded = true;
+            state.settle_event.notify(usize::MAX);
+        }
+    }
+    let token = slot.fresh_token();
+    slot.scopes.push(ReadReceiptsPrefState {
+        token,
+        owner: Arc::clone(owner),
+        generation,
+        pn: snapshot.pn.clone(),
+        lid: snapshot.lid.clone(),
+        next_ticket: 0,
+        last_applied_set_ticket: 0,
+        last_applied_fetch_ticket: 0,
+        pending_sets: 0,
+        live_tickets: 1,
+        send_gate: Arc::new(Mutex::new(())),
+        settle_event: Arc::new(Event::new()),
+        retry_watch_scheduled: false,
+        retry_episode: 0,
+        sync: SyncState::Idle,
+        socket,
+        shutdown,
+        superseded: false,
+    });
+    slot.scopes.last_mut().expect("scope just pushed")
 }
 
 /// What a publication attempt decided.
@@ -218,6 +324,15 @@ pub(crate) struct ReadReceiptsPrefTicket {
 impl ReadReceiptsPrefTicket {
     fn is_set(&self) -> bool {
         self.is_set
+    }
+
+    pub(crate) fn identity_compatible(&self, snapshot: &Device) -> bool {
+        pref_identity_compatible(
+            self.pn.as_ref(),
+            self.lid.as_ref(),
+            snapshot.pn.as_ref(),
+            snapshot.lid.as_ref(),
+        )
     }
 }
 
@@ -944,85 +1059,40 @@ impl PersistenceManager {
         let slot = slot.get_or_insert_with(|| Box::new(ReadReceiptsPrefSlot::default()));
         let shared_now = slot.shared_applied_sets;
 
-        enum Admission {
-            Joined(usize),
-            Stale,
-            Fresh,
-        }
-        let admission =
-            match slot.scopes.iter().position(|state| {
-                !state.superseded
-                    && Arc::ptr_eq(&state.owner, owner)
-                    && state.generation == generation
-                    && pref_identity_compatible(&state.pn, &state.lid, &snapshot.pn, &snapshot.lid)
-            }) {
-                Some(index) => Admission::Joined(index),
-                None => {
-                    if slot.scopes.iter().any(|state| {
-                        Arc::ptr_eq(&state.owner, owner) && state.generation > generation
-                    }) {
-                        Admission::Stale
+        let (token, ticket_no, applied_at_start, gate) =
+            match pref_admission(slot, generation, owner, &snapshot, None) {
+                PrefAdmission::Joined(index) => {
+                    let state = &mut slot.scopes[index];
+                    state.live_tickets += 1;
+                    if is_set {
+                        state.pending_sets += 1;
+                        (state.token, 0, 0, Some(Arc::clone(&state.send_gate)))
                     } else {
-                        Admission::Fresh
+                        state.next_ticket += 1;
+                        (state.token, state.next_ticket, shared_now, None)
                     }
+                }
+                PrefAdmission::Stale => (0, 0, 0, None),
+                PrefAdmission::Fresh => {
+                    let state = pref_create_scope(slot, generation, owner, &snapshot, None, None);
+                    let gate = if is_set {
+                        state.pending_sets = 1;
+                        Some(Arc::clone(&state.send_gate))
+                    } else {
+                        state.next_ticket = 1;
+                        None
+                    };
+                    let ticket_no = state.next_ticket;
+                    let token = state.token;
+                    (token, ticket_no, shared_now, gate)
                 }
             };
-
-        let (token, applied_at_start, gate) = match admission {
-            Admission::Joined(index) => {
-                let state = &mut slot.scopes[index];
-                state.live_tickets += 1;
-                if is_set {
-                    state.pending_sets += 1;
-                    (state.token, 0, Some(Arc::clone(&state.send_gate)))
-                } else {
-                    (state.token, shared_now, None)
-                }
-            }
-            Admission::Stale => (0, 0, None),
-            Admission::Fresh => {
-                for state in slot.scopes.iter_mut() {
-                    if Arc::ptr_eq(&state.owner, owner)
-                        && state.generation <= generation
-                        && !state.superseded
-                    {
-                        state.superseded = true;
-                        state.settle_event.notify(usize::MAX);
-                    }
-                }
-                let token = slot.fresh_token();
-                let mut state = ReadReceiptsPrefState {
-                    token,
-                    owner: Arc::clone(owner),
-                    generation,
-                    pn: snapshot.pn.clone(),
-                    lid: snapshot.lid.clone(),
-                    next_ticket: 0,
-                    last_applied_set_ticket: 0,
-                    pending_sets: 0,
-                    live_tickets: 1,
-                    send_gate: Arc::new(Mutex::new(())),
-                    settle_event: Arc::new(Event::new()),
-                    retry_watch_scheduled: false,
-                    retry_episode: 0,
-                    superseded: false,
-                };
-                let gate = if is_set {
-                    state.pending_sets = 1;
-                    Some(Arc::clone(&state.send_gate))
-                } else {
-                    None
-                };
-                slot.scopes.push(state);
-                (token, shared_now, gate)
-            }
-        };
 
         (
             ReadReceiptsPrefTicket {
                 manager: Arc::clone(self),
                 token,
-                ticket: 0,
+                ticket: ticket_no,
                 is_set,
                 generation,
                 pn: snapshot.pn.clone(),
@@ -1031,6 +1101,182 @@ impl PersistenceManager {
             },
             gate,
         )
+    }
+
+    /// Claim the account-sync refresh lead for this scope. A second
+    /// claim while in flight records one trailing refresh instead of
+    /// starting a parallel fetch.
+    pub(crate) fn claim_account_sync_refresh(
+        self: &Arc<Self>,
+        generation: u64,
+        owner: &Arc<AtomicU64>,
+        bound: &crate::client::OwnedBoundConnection,
+        expected_pn: &Option<wacore_binary::Jid>,
+        expected_lid: &Option<wacore_binary::Jid>,
+        validate: impl FnOnce() -> bool,
+    ) -> Option<(ReadReceiptsPrefTicket, u64)> {
+        if bound.shutdown.is_fired() {
+            return None;
+        }
+        let socket = &bound.socket;
+        let shutdown = &bound.shutdown;
+        let mut slot = self
+            .read_receipts_pref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = self.get_device_snapshot();
+        // Validate the caller's captured connection and identity
+        // against the live device before pruning, joining, or
+        // superseding anything. A stale handler that resumes late
+        // cannot displace a live leader on a successor connection.
+        if !validate()
+            || !pref_identity_compatible(
+                expected_pn.as_ref(),
+                expected_lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            )
+        {
+            return None;
+        }
+        prune_pref_slot(&mut slot);
+        let slot = slot.get_or_insert_with(|| Box::new(ReadReceiptsPrefSlot::default()));
+        let shared_now = slot.shared_applied_sets;
+
+        let (ticket, token) = match pref_admission(slot, generation, owner, &snapshot, Some(socket))
+        {
+            PrefAdmission::Joined(index) => {
+                let state = &mut slot.scopes[index];
+                if state.socket.is_none() {
+                    state.socket = Some(socket.clone());
+                }
+                if state.shutdown.is_none() {
+                    state.shutdown = Some(shutdown.clone());
+                }
+                match state.sync {
+                    SyncState::Idle => {
+                        state.sync = SyncState::Running;
+                        state.live_tickets += 1;
+                        state.next_ticket += 1;
+                        (
+                            self.pref_fetch_ticket(state, &snapshot, shared_now),
+                            state.token,
+                        )
+                    }
+                    SyncState::Running => {
+                        state.sync = SyncState::Trailing;
+                        return None;
+                    }
+                    SyncState::Trailing => return None,
+                }
+            }
+            PrefAdmission::Stale => return None,
+            PrefAdmission::Fresh => {
+                let state = pref_create_scope(
+                    slot,
+                    generation,
+                    owner,
+                    &snapshot,
+                    Some(socket.clone()),
+                    Some(shutdown.clone()),
+                );
+                state.sync = SyncState::Running;
+                state.next_ticket = 1;
+                let ticket = self.pref_fetch_ticket(state, &snapshot, shared_now);
+                let token = state.token;
+                (ticket, token)
+            }
+        };
+        Some((ticket, token))
+    }
+
+    /// Claim the trailing refresh queued during the previous fetch, or
+    /// release the lead when nothing is queued. Every terminal path
+    /// clears this scope's lead state, superseded or not, so pruning
+    /// can release it once its tickets drain.
+    pub(crate) fn next_account_sync_refresh(
+        self: &Arc<Self>,
+        token: u64,
+        generation: &AtomicU64,
+        socket: &std::sync::Weak<crate::socket::NoiseSocket>,
+        shutdown: &ShutdownSignal,
+    ) -> Option<ReadReceiptsPrefTicket> {
+        let mut slot = self
+            .read_receipts_pref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snapshot = self.get_device_snapshot();
+        let shared_now = slot.as_ref().map_or(0, |inner| inner.shared_applied_sets);
+        let ticket = match slot
+            .as_mut()
+            .and_then(|inner| inner.scopes.iter_mut().find(|state| state.token == token))
+        {
+            Some(state) => {
+                let retired = state.superseded
+                    || shutdown.is_fired()
+                    || state
+                        .shutdown
+                        .as_ref()
+                        .is_some_and(|signal| signal.is_fired())
+                    || generation.load(Ordering::Acquire) != state.generation
+                    || !pref_identity_compatible(
+                        state.pn.as_ref(),
+                        state.lid.as_ref(),
+                        snapshot.pn.as_ref(),
+                        snapshot.lid.as_ref(),
+                    )
+                    || !pref_socket_matches(&state.socket, Some(socket));
+                if retired {
+                    state.sync = SyncState::Idle;
+                    None
+                } else if state.sync == SyncState::Trailing {
+                    state.sync = SyncState::Running;
+                    state.live_tickets += 1;
+                    state.next_ticket += 1;
+                    Some(self.pref_fetch_ticket(state, &snapshot, shared_now))
+                } else {
+                    state.sync = SyncState::Idle;
+                    None
+                }
+            }
+            None => None,
+        };
+        prune_pref_slot(&mut slot);
+        ticket
+    }
+
+    /// Abandon a refresh lead whose task is gone. Clears the claim so
+    /// the next notification can lead again.
+    pub(crate) fn abandon_account_sync_refresh(&self, token: u64) {
+        let mut slot = self
+            .read_receipts_pref
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(state) = slot
+            .as_mut()
+            .and_then(|inner| inner.scopes.iter_mut().find(|state| state.token == token))
+        {
+            state.sync = SyncState::Idle;
+        }
+        prune_pref_slot(&mut slot);
+    }
+
+    fn pref_fetch_ticket(
+        self: &Arc<Self>,
+        state: &ReadReceiptsPrefState,
+        snapshot: &Device,
+        shared_now: u64,
+    ) -> ReadReceiptsPrefTicket {
+        ReadReceiptsPrefTicket {
+            manager: Arc::clone(self),
+            token: state.token,
+            ticket: state.next_ticket,
+            is_set: false,
+            generation: state.generation,
+            pn: snapshot.pn.clone(),
+            lid: snapshot.lid.clone(),
+            applied_at_start: shared_now,
+        }
     }
 
     /// Assign the send rank after the gate is held. Revalidates the
@@ -1056,7 +1302,12 @@ impl PersistenceManager {
         };
         if state.superseded
             || generation.load(Ordering::Acquire) != ticket.generation
-            || !pref_identity_compatible(&ticket.pn, &ticket.lid, &snapshot.pn, &snapshot.lid)
+            || !pref_identity_compatible(
+                ticket.pn.as_ref(),
+                ticket.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            )
         {
             return false;
         }
@@ -1073,7 +1324,7 @@ impl PersistenceManager {
         token: u64,
         stamp: u64,
         generation: &AtomicU64,
-        identity: &(Option<wacore_binary::Jid>, Option<wacore_binary::Jid>),
+        identity: &(Option<&wacore_binary::Jid>, Option<&wacore_binary::Jid>),
     ) -> ReadReceiptsRetryDecision {
         let mut slot = self
             .read_receipts_pref
@@ -1085,11 +1336,20 @@ impl PersistenceManager {
             inner.scopes.iter().any(|other| {
                 !other.superseded
                     && other.pending_sets > 0
-                    && pref_identity_compatible(&other.pn, &other.lid, &snapshot.pn, &snapshot.lid)
+                    && pref_identity_compatible(
+                        other.pn.as_ref(),
+                        other.lid.as_ref(),
+                        snapshot.pn.as_ref(),
+                        snapshot.lid.as_ref(),
+                    )
             })
         });
-        let identity_ok =
-            pref_identity_compatible(&identity.0, &identity.1, &snapshot.pn, &snapshot.lid);
+        let identity_ok = pref_identity_compatible(
+            identity.0,
+            identity.1,
+            snapshot.pn.as_ref(),
+            snapshot.lid.as_ref(),
+        );
         let decision = match slot
             .as_mut()
             .and_then(|inner| inner.scopes.iter_mut().find(|state| state.token == token))
@@ -1245,6 +1505,7 @@ impl PersistenceManager {
         ticket: ReadReceiptsPrefTicket,
         generation: &AtomicU64,
         value: bool,
+        bound: Option<&crate::client::BoundConnection<'_>>,
     ) -> (ReadReceiptsPublishOutcome, bool) {
         let was_set = ticket.is_set();
         let (changed, outcome) = {
@@ -1260,7 +1521,12 @@ impl PersistenceManager {
                 inner.scopes.iter().any(|state| {
                     !state.superseded
                         && state.pending_sets > 0
-                        && pref_identity_compatible(&state.pn, &state.lid, &device.pn, &device.lid)
+                        && pref_identity_compatible(
+                            state.pn.as_ref(),
+                            state.lid.as_ref(),
+                            device.pn.as_ref(),
+                            device.lid.as_ref(),
+                        )
                 })
             });
             let mut outcome = ReadReceiptsPublishOutcome::Suppressed;
@@ -1272,17 +1538,20 @@ impl PersistenceManager {
                 {
                     Some(state)
                         if !state.superseded
+                            && bound.is_none_or(|bound| bound.ensure_current().is_ok())
                             && generation.load(Ordering::Acquire) == state.generation
                             && pref_identity_compatible(
-                                &ticket.pn,
-                                &ticket.lid,
-                                &device.pn,
-                                &device.lid,
+                                ticket.pn.as_ref(),
+                                ticket.lid.as_ref(),
+                                device.pn.as_ref(),
+                                device.lid.as_ref(),
                             ) =>
                     {
                         let decision = if ticket.is_set() {
                             ticket.ticket != 0 && ticket.ticket > state.last_applied_set_ticket
-                        } else if shared_before != ticket.applied_at_start && value != gate {
+                        } else if ticket.ticket <= state.last_applied_fetch_ticket
+                            || (shared_before != ticket.applied_at_start && value != gate)
+                        {
                             false
                         } else if any_pending && !value && gate {
                             if !state.retry_watch_scheduled {
@@ -1307,6 +1576,8 @@ impl PersistenceManager {
                                 state.last_applied_set_ticket = ticket.ticket;
                                 inner.shared_applied_sets =
                                     inner.shared_applied_sets.wrapping_add(1);
+                            } else {
+                                state.last_applied_fetch_ticket = ticket.ticket;
                             }
                         }
                         decision
@@ -1695,7 +1966,7 @@ mod tests {
         let ticket = manager.begin_read_receipts_fetch(0, &generation);
 
         let device_guard = manager.device.write().await;
-        let mut publish = Box::pin(manager.publish_read_receipts(ticket, &generation, true));
+        let mut publish = Box::pin(manager.publish_read_receipts(ticket, &generation, true, None));
         assert!(futures::poll!(publish.as_mut()).is_pending());
 
         generation.store(1, Ordering::SeqCst);
@@ -2365,7 +2636,7 @@ mod tests {
 
         let ticket_b = pm.begin_read_receipts_fetch(0, &generation_b);
         let (outcome, _drive) = pm
-            .publish_read_receipts(ticket_b, &generation_b, false)
+            .publish_read_receipts(ticket_b, &generation_b, false, None)
             .await;
         let ReadReceiptsPublishOutcome::SuppressedPendingOpen {
             token,
@@ -2382,21 +2653,25 @@ mod tests {
             Some("100000000000099")
         );
 
-        let decision = pm.read_receipts_retry_decision(token, stamp, &generation_b, &(pn, lid));
+        let decision = pm.read_receipts_retry_decision(
+            token,
+            stamp,
+            &generation_b,
+            &(pn.as_ref(), lid.as_ref()),
+        );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Wait(_)),
             "the decision must wait while A's set is pending"
         );
 
         drop(ticket_a);
+        let expected_pn: wacore_binary::Jid = "12025550199@s.whatsapp.net".parse().unwrap();
+        let expected_lid: wacore_binary::Jid = "100000000000099@lid".parse().unwrap();
         let decision = pm.read_receipts_retry_decision(
             token,
             stamp,
             &generation_b,
-            &(
-                Some("12025550199@s.whatsapp.net".parse().unwrap()),
-                Some("100000000000099@lid".parse().unwrap()),
-            ),
+            &(Some(&expected_pn), Some(&expected_lid)),
         );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Due(_)),
@@ -2430,7 +2705,7 @@ mod tests {
         ) -> (u64, u64, u64) {
             let ticket_b = pm.begin_read_receipts_fetch(0, generation_b);
             let (outcome, _drive) = pm
-                .publish_read_receipts(ticket_b, generation_b, false)
+                .publish_read_receipts(ticket_b, generation_b, false, None)
                 .await;
             match outcome {
                 ReadReceiptsPublishOutcome::SuppressedPendingOpen {
@@ -2448,11 +2723,12 @@ mod tests {
         let (token2, stamp2, episode2) = suppress(&pm, &generation_b).await;
 
         pm.clear_read_receipts_retry(token, episode1);
+        let expected_pn: wacore_binary::Jid = "12025550199@s.whatsapp.net".parse().unwrap();
         let decision = pm.read_receipts_retry_decision(
             token2,
             stamp2,
             &generation_b,
-            &(Some("12025550199@s.whatsapp.net".parse().unwrap()), None),
+            &(Some(&expected_pn), None),
         );
         assert!(
             matches!(decision, ReadReceiptsRetryDecision::Wait(_)),
@@ -2497,6 +2773,65 @@ mod tests {
         assert!(!pm.finish_read_receipts_save_drive(false));
     }
 
+    /// An earlier leader finishing after its scope was superseded
+    /// clears only its own claim state. Repeated cycles release every
+    /// scope instead of retaining the dead one forever.
+    #[tokio::test]
+    async fn account_sync_claim_cycles_release_all_scopes() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+        let socket = std::sync::Weak::<crate::socket::NoiseSocket>::new();
+        let shutdown = wacore::runtime::ShutdownNotifier::new().subscribe();
+        let bound = crate::client::OwnedBoundConnection {
+            generation: 0,
+            socket: socket.clone(),
+            shutdown: shutdown.clone(),
+        };
+
+        for cycle in 0..2 {
+            let base_gen = cycle * 2;
+            generation.store(base_gen, Ordering::SeqCst);
+            let (ticket_a, token_a) = pm
+                .claim_account_sync_refresh(base_gen, &generation, &bound, &None, &None, || true)
+                .expect("first claim leads");
+            assert!(
+                pm.claim_account_sync_refresh(base_gen, &generation, &bound, &None, &None, || true)
+                    .is_none(),
+                "second claim queues the trailing refresh"
+            );
+
+            generation.store(base_gen + 1, Ordering::SeqCst);
+            let (ticket_b, _token_b) = pm
+                .claim_account_sync_refresh(base_gen + 1, &generation, &bound, &None, &None, || {
+                    true
+                })
+                .expect("new generation leads its own scope");
+
+            generation.store(base_gen, Ordering::SeqCst);
+            assert!(
+                pm.next_account_sync_refresh(token_a, &generation, &socket, &shutdown)
+                    .is_none(),
+                "the superseded leader gets no trailing ticket"
+            );
+
+            generation.store(base_gen + 1, Ordering::SeqCst);
+            assert!(
+                pm.next_account_sync_refresh(_token_b, &generation, &socket, &shutdown)
+                    .is_none(),
+                "the replacement leader ends its claim"
+            );
+
+            drop(ticket_a);
+            drop(ticket_b);
+            assert_eq!(
+                pm.read_receipts_live_scope_count(),
+                0,
+                "cycle {cycle} releases every scope"
+            );
+        }
+    }
+
     /// A changed publication applies in memory and leaves the save
     /// write-behind. A same-value retry drives a failed or pending save
     /// without rebuilding the snapshot, and a clean retry writes nothing.
@@ -2511,7 +2846,9 @@ mod tests {
 
         let mut ticket = pm.begin_read_receipts_set(0, &generation).0;
         assert!(pm.assign_read_receipts_set_rank(&mut ticket, &generation));
-        let (_outcome, drive) = pm.publish_read_receipts(ticket, &generation, true).await;
+        let (_outcome, drive) = pm
+            .publish_read_receipts(ticket, &generation, true, None)
+            .await;
         assert!(drive, "a changed publication asks for a save drive");
         assert!(pm.get_device_snapshot().read_receipts_disabled);
         assert!(
@@ -2543,7 +2880,9 @@ mod tests {
         let before_retry = pm.get_device_snapshot();
         let mut ticket = pm.begin_read_receipts_set(0, &generation).0;
         assert!(pm.assign_read_receipts_set_rank(&mut ticket, &generation));
-        let (_outcome, drive) = pm.publish_read_receipts(ticket, &generation, true).await;
+        let (_outcome, drive) = pm
+            .publish_read_receipts(ticket, &generation, true, None)
+            .await;
         assert!(drive, "the same-value retry asks for another drive");
         assert!(Arc::ptr_eq(&before_retry, &pm.get_device_snapshot()));
         pm.flush().await.unwrap();
@@ -2560,7 +2899,9 @@ mod tests {
 
         let mut ticket = pm.begin_read_receipts_set(0, &generation).0;
         assert!(pm.assign_read_receipts_set_rank(&mut ticket, &generation));
-        let (_outcome, drive) = pm.publish_read_receipts(ticket, &generation, true).await;
+        let (_outcome, drive) = pm
+            .publish_read_receipts(ticket, &generation, true, None)
+            .await;
         assert!(!drive, "a clean no-op asks for no save work");
         assert!(Arc::ptr_eq(&before_retry, &pm.get_device_snapshot()));
 

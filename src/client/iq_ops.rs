@@ -17,6 +17,16 @@ fn privacy_read_receipts_disabled(
     }
 }
 
+struct ReadReceiptsRetryEpisode {
+    token: u64,
+    stamp: u64,
+    generation: u64,
+    episode: u64,
+    pn: Option<Jid>,
+    lid: Option<Jid>,
+    bound: Option<OwnedBoundConnection>,
+}
+
 impl Client {
     pub async fn set_passive(&self, passive: bool) -> Result<(), crate::request::IqError> {
         use wacore::iq::passive::PassiveModeSpec;
@@ -158,34 +168,57 @@ impl Client {
             .await
     }
 
+    /// Scoped privacy fetch for work bound to one connection. The
+    /// scope checks generation, socket, and shutdown before enqueue,
+    /// so a retired connection sends nothing.
+    async fn fetch_privacy_settings_bound(
+        &self,
+        bound: &OwnedBoundConnection,
+    ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {
+        use wacore::iq::privacy::PrivacySettingsSpec;
+        use wacore::iq::spec::IqSpec;
+
+        let scope = bound.bind(self);
+        let node = self
+            .send_iq_in_scope(PrivacySettingsSpec::new().build_iq(), &scope)
+            .await?;
+        PrivacySettingsSpec::new()
+            .parse_response(node.get())
+            .map_err(|e| crate::request::IqError::ParseError(Box::new(e)))
+    }
+
     /// Fetch settings and publish them under an already-admitted ticket.
     async fn fetch_and_publish_read_receipts(
         self: &Arc<Self>,
         ticket: crate::store::persistence_manager::ReadReceiptsPrefTicket,
         generation: u64,
-        expected_identity: Option<&(Option<Jid>, Option<Jid>)>,
+        bound: Option<&OwnedBoundConnection>,
     ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {
         use crate::store::persistence_manager::ReadReceiptsPublishOutcome;
 
         if self.connection_generation.load(Ordering::Acquire) != generation {
             return Err(crate::request::IqError::NotConnected);
         }
-        if let Some((pn, lid)) = expected_identity {
+        {
             let snapshot = self.persistence_manager.get_device_snapshot();
-            if !crate::store::persistence_manager::pref_identity_compatible(
-                pn,
-                lid,
-                &snapshot.pn,
-                &snapshot.lid,
-            ) {
+            if !ticket.identity_compatible(&snapshot) {
                 return Err(crate::request::IqError::NotConnected);
             }
         }
-        let settings = self.fetch_privacy_settings().await?;
+        let settings = match bound {
+            Some(bound) => self.fetch_privacy_settings_bound(bound).await?,
+            None => self.fetch_privacy_settings().await?,
+        };
         if let Some(disabled) = privacy_read_receipts_disabled(&settings) {
+            let bound_scope = bound.map(|bound| bound.bind(self));
             let (outcome, drive_save) = self
                 .persistence_manager
-                .publish_read_receipts(ticket, &self.connection_generation, disabled)
+                .publish_read_receipts(
+                    ticket,
+                    &self.connection_generation,
+                    disabled,
+                    bound_scope.as_ref(),
+                )
                 .await;
             if drive_save {
                 self.drive_read_receipts_save();
@@ -199,7 +232,15 @@ impl Client {
                 lid,
             } = outcome
             {
-                self.spawn_read_receipts_retry(token, stamp, generation, episode, pn, lid);
+                self.spawn_read_receipts_retry(ReadReceiptsRetryEpisode {
+                    token,
+                    stamp,
+                    generation,
+                    episode,
+                    pn,
+                    lid,
+                    bound: bound.cloned(),
+                });
             }
         }
         Ok(settings)
@@ -262,20 +303,87 @@ impl Client {
         }));
     }
 
+    /// Schedule a coalesced background privacy refresh for an
+    /// account_sync `<privacy>` notification bound to the connection
+    /// that delivered it. Claims the lead or records one trailing
+    /// refresh under the manager slot lock. The leader fetches and
+    /// publishes off the dispatch lane through the scoped send, then
+    /// claims the trailing ticket if a later notification queued one.
+    pub(crate) fn schedule_account_sync_refresh(
+        self: &Arc<Self>,
+        bound: OwnedBoundConnection,
+        snapshot: Arc<crate::store::Device>,
+    ) {
+        struct RefreshGuard {
+            pm: Arc<PersistenceManager>,
+            token: u64,
+            armed: bool,
+        }
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pm.abandon_account_sync_refresh(self.token);
+                }
+            }
+        }
+
+        let generation = bound.generation;
+        let Some((ticket, token)) = self.persistence_manager.claim_account_sync_refresh(
+            generation,
+            &self.connection_generation,
+            &bound,
+            &snapshot.pn,
+            &snapshot.lid,
+            || bound.bind(self).ensure_current().is_ok(),
+        ) else {
+            return;
+        };
+        // Admission validated the captured identity under the slot
+        // lock. The leader rechecks each ticket's own identity before
+        // sending, so the stale snapshot is not pinned for the loop.
+        drop(snapshot);
+        let guard = RefreshGuard {
+            pm: self.persistence_manager.clone(),
+            token,
+            armed: true,
+        };
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            let mut guard = guard;
+            let mut ticket = ticket;
+            loop {
+                let _ = client
+                    .fetch_and_publish_read_receipts(ticket, generation, Some(&bound))
+                    .await;
+                match client.persistence_manager.next_account_sync_refresh(
+                    token,
+                    &client.connection_generation,
+                    &bound.socket,
+                    &bound.shutdown,
+                ) {
+                    Some(next) => ticket = next,
+                    None => break,
+                }
+            }
+            guard.armed = false;
+        }));
+    }
+
     /// One bounded retry per suppressed-opening episode. Waits for the
     /// pending sets to settle without holding the client, then runs
     /// the ticket reserved at the decision under the original scope
     /// generation and identity. Stops when the scope retires or a
     /// confirmed set intervenes.
-    fn spawn_read_receipts_retry(
-        self: &Arc<Self>,
-        token: u64,
-        stamp: u64,
-        scope_generation: u64,
-        episode: u64,
-        pn: Option<Jid>,
-        lid: Option<Jid>,
-    ) {
+    fn spawn_read_receipts_retry(self: &Arc<Self>, episode: ReadReceiptsRetryEpisode) {
+        let ReadReceiptsRetryEpisode {
+            token,
+            stamp,
+            generation: scope_generation,
+            episode,
+            pn,
+            lid,
+            bound,
+        } = episode;
         use crate::store::persistence_manager::ReadReceiptsRetryDecision;
 
         struct RetryGuard {
@@ -311,11 +419,12 @@ impl Client {
                 let Some(client) = weak.upgrade() else {
                     return;
                 };
+                let identity_refs = (identity.0.as_ref(), identity.1.as_ref());
                 match guard.pm.read_receipts_retry_decision(
                     token,
                     stamp,
                     &client.connection_generation,
-                    &identity,
+                    &identity_refs,
                 ) {
                     ReadReceiptsRetryDecision::Due(ticket) => {
                         guard.disarm();
@@ -323,7 +432,7 @@ impl Client {
                             .fetch_and_publish_read_receipts(
                                 ticket,
                                 scope_generation,
-                                Some(&identity),
+                                bound.as_ref(),
                             )
                             .await;
                         return;
@@ -431,7 +540,7 @@ impl Client {
         if let (Some(ticket), Some(disabled)) = (ticket, disabled) {
             let (_outcome, drive_save) = self
                 .persistence_manager
-                .publish_read_receipts(ticket, &self.connection_generation, disabled)
+                .publish_read_receipts(ticket, &self.connection_generation, disabled, None)
                 .await;
             if drive_save {
                 self.drive_read_receipts_save();
