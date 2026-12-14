@@ -225,17 +225,6 @@ fn device_requires_cleanup(
             }))
 }
 
-fn same_device_record(
-    left: &wacore::store::traits::DeviceListRecord,
-    right: &wacore::store::traits::DeviceListRecord,
-) -> bool {
-    left.user == right.user
-        && left.devices == right.devices
-        && left.timestamp == right.timestamp
-        && left.phash == right.phash
-        && left.raw_id == right.raw_id
-}
-
 fn projection_requires_maintenance(
     previous: Option<&wacore::store::traits::DeviceListRecord>,
     current: &[wacore::store::traits::DeviceInfo],
@@ -302,6 +291,13 @@ impl DeviceSyncError {
 
     fn is_ownership_busy(&self) -> bool {
         matches!(self.kind(), DeviceSyncErrorKind::OwnershipBusy(_))
+    }
+
+    fn ownership_busy_generation(&self) -> Option<u64> {
+        match self.kind() {
+            DeviceSyncErrorKind::OwnershipBusy(busy) => Some(busy.generation),
+            _ => None,
+        }
     }
 
     fn is_eviction_alias_changed(&self) -> bool {
@@ -661,7 +657,9 @@ pub(crate) struct DeviceListMaintenanceRequired;
 
 #[derive(Debug, thiserror::Error)]
 #[error("device ownership is busy during ADV publication")]
-pub(crate) struct DeviceListOwnershipBusy;
+pub(crate) struct DeviceListOwnershipBusy {
+    generation: u64,
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("account alias changed during ADV cache eviction")]
@@ -1562,7 +1560,7 @@ impl Client {
     #[inline(never)]
     fn fetch_user_devices_once(
         &self,
-        mut jids: Vec<Jid>,
+        jids: Vec<Jid>,
         freshness: crate::cache::Freshness,
     ) -> wacore::runtime::BoxFuture<'_, Result<Vec<Jid>, DeviceSyncError>> {
         // Initial lookup, targeted refresh and batch rebuild all poll the same
@@ -1571,55 +1569,104 @@ impl Client {
             if jids.is_empty() {
                 return Ok(Vec::new());
             }
-            if freshness == crate::cache::Freshness::CachePreferred {
-                let sid = self.generate_request_id();
-                let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = self
-                    .execute_streaming(DeviceListSpec::new(jids, sid))
-                    .await?;
-                return self
-                    .process_device_list_response_in_epoch(
-                        &response,
-                        freshness,
-                        authentication_epoch,
-                    )
-                    .await;
-            }
-
+            // One bounded loop for both freshness modes. The
+            // generation is sampled before the IQ and checked again
+            // under the Map and Registry guards inside the apply
+            // machinery, so a commit landing at any point while this
+            // worker waits cannot be overwritten by the stale reply.
+            // A touched response refetches boundedly, unless its
+            // primary identity retired in the meantime, which stays
+            // terminal through the normal apply path. CachePreferred
+            // replies stay partial and keep the original requested
+            // set across retries. Strict replies require completeness
+            // and retry with the responding identities.
+            let complete = freshness == crate::cache::Freshness::Refresh;
+            let requested_ids: Vec<(wacore_binary::CompactString, wacore_binary::Server)> =
+                if complete {
+                    Vec::new()
+                } else {
+                    jids.iter()
+                        .map(|jid| (jid.user.clone(), jid.server))
+                        .collect()
+                };
+            let mut attempt_jids = jids;
             for attempt in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
                 let topology_generation = self.device_topology.current();
                 let sid = self.generate_request_id();
                 let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = self
-                    .execute_streaming(DeviceListSpec::new(jids, sid).require_complete_response())
-                    .await?;
-
-                if let Some(devices) = self
+                let response = if complete {
+                    self.execute_streaming(
+                        DeviceListSpec::new(std::mem::take(&mut attempt_jids), sid)
+                            .require_complete_response(),
+                    )
+                    .await?
+                } else {
+                    self.execute_streaming(DeviceListSpec::new(
+                        std::mem::take(&mut attempt_jids),
+                        sid,
+                    ))
+                    .await?
+                };
+                let processed = self
                     .try_process_refreshed_device_list_response_in_epoch(
                         &response,
                         freshness,
                         topology_generation,
                         authentication_epoch,
                     )
-                    .await?
-                {
+                    .await;
+                if let Some(devices) = processed? {
                     return Ok(devices);
                 }
-
+                if !complete {
+                    let mut epoch_users: Vec<String> = Vec::new();
+                    for list in &response.device_lists {
+                        epoch_users.push(list.user.user.to_string());
+                        if let Some(phone) = self
+                            .lid_pn_cache
+                            .get_phone_number_compact(&list.user.user)
+                            .await
+                        {
+                            epoch_users.push(phone.to_string());
+                        }
+                        if let Some(lid) = self.lid_pn_cache.get_current_lid(&list.user.user).await
+                        {
+                            epoch_users.push(lid.to_string());
+                        }
+                    }
+                    if !self.signal_cache.identity_continuity.unchanged_primary_for(
+                        authentication_epoch,
+                        epoch_users.iter().map(String::as_str),
+                    ) {
+                        return self
+                            .process_device_list_response_in_epoch(
+                                &response,
+                                freshness,
+                                authentication_epoch,
+                            )
+                            .await;
+                    }
+                }
                 if attempt + 1 == DEVICE_REFRESH_MAX_ATTEMPTS {
                     return Err(DeviceSyncErrorKind::AuthoritativeRefreshConflict.into());
                 }
-
-                // The complete response contains every requested identity. Move its
-                // canonical JIDs into the next attempt only on this rare race path;
-                // the ordinary refresh performs no duplicate query-vector clone.
-                jids = response
-                    .device_lists
-                    .into_iter()
-                    .map(|user| user.user)
-                    .collect();
+                attempt_jids = if complete {
+                    response
+                        .device_lists
+                        .into_iter()
+                        .map(|user| user.user)
+                        .collect()
+                } else {
+                    requested_ids
+                        .iter()
+                        .map(|(user, server)| Jid {
+                            user: user.clone(),
+                            server: *server,
+                            ..Default::default()
+                        })
+                        .collect()
+                };
             }
-
             unreachable!("bounded device refresh loop always returns")
         })
     }
@@ -1937,9 +1984,10 @@ impl Client {
             runtime.spawn_detached(Box::pin(async move {
                 let reactions = AdvIdentityReactions::default();
                 let result = async {
+                    let mut topology_generation = topology_generation;
                     for attempt in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
-                        let result = async {
-                            self.apply_device_list_response_inner(
+                        let result = self
+                            .apply_device_list_response_inner(
                                 &response,
                                 mode,
                                 topology_generation,
@@ -1953,12 +2001,25 @@ impl Client {
                                 },
                                 None,
                             )
-                            .await
-                        }
-                        .await;
-                        if matches!(&result, Err(error) if error.is_ownership_busy())
+                            .await;
+                        if let Err(error) = &result
+                            && error.is_ownership_busy()
                             && attempt + 1 < DEVICE_REFRESH_MAX_ATTEMPTS
                         {
+                            // The busy error carries the topology
+                            // generation sampled under this attempt's
+                            // guards, so its own eviction and learn
+                            // records fall at or below it. Resuming
+                            // CachePreferred from it keeps the retry
+                            // from rejecting itself, while later records
+                            // still reject as concurrent. Strict modes
+                            // keep the original generation and let their
+                            // caller refetch instead.
+                            if mode == DeviceListApplyMode::CachePreferred
+                                && let Some(generation) = error.ownership_busy_generation()
+                            {
+                                topology_generation = Some(generation);
+                            }
                             // The complete attempt, including maintenance and
                             // topology guards, has returned. Never wait for a
                             // host modifier while retaining its mapping locks.
@@ -2166,11 +2227,11 @@ impl Client {
                             }
                         }
                     }
-                } else if !self
-                    .device_topology
-                    .unchanged_for(generation, &device_response_users(response))
-                {
-                    return Ok(None);
+                } else if self.device_topology.current() != generation {
+                    let members = device_response_users(response);
+                    if !self.device_topology.unchanged_for(generation, &members) {
+                        return Ok(None);
+                    }
                 }
             }
             let identities = if let Some(prepared) = filtered_prepared.as_deref() {
@@ -2283,6 +2344,7 @@ impl Client {
                 let maintenance_generation = maintenance
                     .ok_or(DeviceListMaintenanceRequired)?
                     .generation();
+                let eviction_members = device_response_users(response);
                 let mut aliases = Vec::with_capacity(users.len());
                 for user in &users {
                     aliases.push(self.device_list_identity_alias(user).await);
@@ -2315,7 +2377,7 @@ impl Client {
                     let eviction_guard = self.device_topology.lock_registry().await;
                     let unchanged_during_eviction = self
                         .device_topology
-                        .unchanged_for(generation, &device_response_users(response));
+                        .unchanged_for(generation, &eviction_members);
                     // Record completion even on deletion or maintenance failure.
                     // A memo created during the unlocked callback must recompute.
                     self.device_topology
@@ -2340,7 +2402,7 @@ impl Client {
                         && unchanged_during_eviction
                         && self
                             .device_topology
-                            .unchanged_for(generation, &device_response_users(response));
+                            .unchanged_for(generation, &eviction_members);
                     for (user, alias) in users.iter().zip(&aliases) {
                         unchanged &= self.device_list_identity_alias(user).await == *alias;
                     }
@@ -2611,12 +2673,14 @@ impl Client {
             .iter()
             .map(|list| &list.user)
             .collect();
-        let projection_records_vec = self
+        let mut projection_records_vec = self
             .load_device_records_batch_projected_checked(
                 &projection_users,
                 &proposed,
                 registry_guard,
             )
+            .await?;
+        self.select_durable_records(&mut projection_records_vec)
             .await?;
         let supports_types = self
             .persistence_manager
@@ -2842,13 +2906,14 @@ impl Client {
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
                 }
-                let records = self
+                let mut records = self
                     .load_device_records_batch_projected_checked(
                         &projection_users,
                         &proposed,
                         registry_guard,
                     )
                     .await?;
+                self.select_durable_records(&mut records).await?;
                 let replan_stored_types = self.stored_account_types_for_records(&records).await?;
                 for (position, ((list, proof), previous)) in response
                     .device_lists
@@ -3563,70 +3628,16 @@ impl Client {
             std::collections::HashSet::new();
         let mut fallback_selected_user: std::collections::HashMap<usize, std::sync::Arc<str>> =
             std::collections::HashMap::new();
-        if supports_types {
-            let keys: Vec<&str> = existing_records
-                .iter()
-                .flatten()
-                .map(|record| record.user.as_ref())
-                .collect();
-            if !keys.is_empty() {
-                let backend_records = type_backend.get_devices_batch(&keys).await?;
-                let by_user: std::collections::HashMap<
-                    &str,
-                    &wacore::store::traits::DeviceListRecord,
-                > = backend_records
-                    .iter()
-                    .map(|record| (record.user.as_ref(), record))
-                    .collect();
-                // A warm cache row can name a key whose durable row is
-                // gone while the other alias row survived a failed
-                // flip. Resolve those positions against one more
-                // batched alias read, never a per-row round trip.
-                let mut missing: Vec<(usize, crate::client::UserLookupKeys)> = Vec::new();
-                for (position, slot) in existing_records.iter().enumerate() {
-                    if let Some(existing) = slot
-                        && !by_user.contains_key(existing.user.as_ref())
-                    {
-                        missing.push((position, self.resolve_lookup_keys(&existing.user).await));
-                    }
-                }
-                let alias_records = if missing.is_empty() {
-                    Vec::new()
-                } else {
-                    let alias_keys: Vec<&str> = missing
-                        .iter()
-                        .flat_map(|(_, lookup)| lookup.all_keys())
-                        .collect();
-                    type_backend.get_devices_batch(&alias_keys).await?
-                };
-                let by_alias: std::collections::HashMap<
-                    &str,
-                    &wacore::store::traits::DeviceListRecord,
-                > = alias_records
-                    .iter()
-                    .map(|record| (record.user.as_ref(), record))
-                    .collect();
-                let mut missing_iter = missing.iter().peekable();
+        if supports_types && existing_records.iter().any(Option::is_some) {
+            {
+                let record_refs: Vec<Option<&wacore::store::traits::DeviceListRecord>> =
+                    existing_records.iter().map(Option::as_ref).collect();
+                let selection = self.select_durable_rows(&record_refs, false).await?;
                 for (position, slot) in existing_records.iter_mut().enumerate() {
-                    while matches!(missing_iter.peek(), Some((missing_position, _)) if *missing_position < position)
-                    {
-                        missing_iter.next();
-                    }
-                    let alias_lookup = match missing_iter.peek() {
-                        Some((missing_position, _)) if *missing_position == position => {
-                            missing_iter.next().map(|(_, lookup)| lookup)
-                        }
-                        _ => None,
-                    };
                     let Some(existing) = slot.as_ref() else {
                         continue;
                     };
-                    let selected = by_user.get(existing.user.as_ref()).copied().or_else(|| {
-                        alias_lookup.and_then(|lookup| {
-                            lookup.all_keys().find_map(|key| by_alias.get(key).copied())
-                        })
-                    });
-                    let Some(backend_record) = selected else {
+                    let Some(backend_record) = selection.get(position) else {
                         continue;
                     };
                     // A missing backend row keeps the loaded record
@@ -3639,10 +3650,10 @@ impl Client {
                     if backend_record.user.as_ref() != users[position].user.as_str() {
                         backend_selected_positions.insert(position);
                     }
-                    if !same_device_record(existing, backend_record) {
+                    if !crate::client::same_device_record(existing, backend_record) {
                         let union = crate::client::union_cleanup_record(backend_record, existing);
                         cleanup_by_position.insert(position, (union, existing.devices.to_vec()));
-                        *slot = Some((*backend_record).clone());
+                        *slot = Some(backend_record.clone());
                     }
                 }
             }
@@ -3900,7 +3911,13 @@ impl Client {
                 && existing_record.is_some()
                 && match incoming_wire {
                     Some(wire) => wacore::adv::usync_adv_account_type_changed(stored_type, wire),
-                    None => base_type == Some(waproto::whatsapp::ADVEncryptionType::HOSTED),
+                    // An empty unsigned row carries no downgrade
+                    // evidence. Only a valid primary-only reply
+                    // flips HOSTED to E2EE.
+                    None => {
+                        base_type == Some(waproto::whatsapp::ADVEncryptionType::HOSTED)
+                            && user_list.devices.iter().any(|device| device.device == 0)
+                    }
                 };
             let mut account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Preserve;
             if supports_types {
@@ -4405,10 +4422,10 @@ impl Client {
             // failed try must return through every topology guard before the
             // worker can await ownership. Staging and registry cache callbacks
             // stay outside this identity-write fence, as before.
-            let ownership = self
-                .persistence_manager
-                .try_lock_device_ownership()
-                .ok_or(DeviceListOwnershipBusy)?;
+            let ownership_try = self.persistence_manager.try_lock_device_ownership();
+            let ownership = ownership_try.ok_or_else(|| DeviceListOwnershipBusy {
+                generation: self.device_topology.current(),
+            })?;
             let proof = DeviceListOwnershipProof::new(&ownership);
             let reactions = context
                 .reactions
@@ -8692,6 +8709,1292 @@ mod tests {
             .unwrap();
         assert_divergent_companions(&client, &seed, group, false, "same-type duplicate").await;
         assert_divergent_roster(&client, &user, &[0, 7]).await;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn add_holds_mapping_through_cleanup_against_concurrent_remap() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let enabled = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = async_channel::unbounded();
+        let (gate_tx, gate_rx) = async_channel::unbounded();
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.gate_method = "delete_sender_key_device_rows";
+        probe.gate_enabled = Some(enabled.clone());
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(gate_rx);
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let pn = Jid::pn("12025550191");
+        let lid = Jid::lid("100000000000191");
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        let row = |user: &str, ts, companion: u16| DeviceListRecord {
+            user: user.into(),
+            devices: [
+                DeviceInfo::new(0, None),
+                DeviceInfo::new(companion, Some(u32::from(companion))),
+            ]
+            .into(),
+            timestamp: ts,
+            phash: None,
+            raw_id: Some(1),
+        };
+        backend
+            .update_device_list_with_account_type(
+                row(&pn.user, 200, 7),
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        backend
+            .update_device_list_with_account_type(
+                row(&lid.user, 100, 8),
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        let session_pn7 = seed_fresh_session(&client, &pn.with_device(7)).await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+        enabled.store(true, Ordering::SeqCst);
+        let patch_client = client.clone();
+        let patch_pn = pn.clone();
+        let patch = tokio::spawn(async move {
+            patch_client
+                .patch_device_add(&patch_pn.user, &elem, Some(&info))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let remap_done = Arc::new(AtomicBool::new(false));
+        let remap_client = client.clone();
+        let remap_flag = remap_done.clone();
+        let remap_pn = pn.clone();
+        let remap_lid = lid.clone();
+        let remap = tokio::spawn(async move {
+            remap_client
+                .add_lid_pn_mapping(
+                    &remap_lid.user,
+                    &remap_pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            remap_flag.store(true, Ordering::SeqCst);
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            client
+                .lid_pn_cache
+                .get_current_lid(&pn.user)
+                .await
+                .is_none(),
+            "the mapping must stay unpublished while cleanup holds it"
+        );
+        assert!(!remap_done.load(Ordering::SeqCst));
+
+        gate_tx.send(()).await.unwrap();
+        assert!(patch.await.unwrap());
+        remap.await.unwrap();
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "the remap migration must carry the new type to LID"
+        );
+        assert!(backend.get_devices(&pn.user).await.unwrap().is_none());
+        assert!(
+            !has_session(&client, &session_pn7).await,
+            "PN companions retire under the stabilized mapping"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn add_replay_after_postcommit_failure_deletes_stale_pn() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing_after = Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_after_method = Some("update_device_list_with_account_type");
+        probe.fail_after_enabled = Some(failing_after.clone());
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let pn = Jid::pn("12025550192");
+        let lid = Jid::lid("100000000000192");
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+        failing_after.store(true, Ordering::SeqCst);
+        assert!(
+            !client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the uncertain post-commit failure withholds acknowledgement"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "setup: the flip committed before the reported failure"
+        );
+        assert!(backend.get_devices(&pn.user).await.unwrap().is_some());
+
+        failing_after.store(false, Ordering::SeqCst);
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the replay must converge"
+        );
+        assert!(
+            backend.get_devices(&pn.user).await.unwrap().is_none(),
+            "the replay must finish the owed PN deletion"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_reply_refetches_after_concurrent_type_commit() {
+        use crate::test_utils::{answer_iq, decode_sent_iq};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        // Same-account stale reply.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user = Jid::pn("12025550193");
+            let group = "120363000000000193@g.us";
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &user, group).await;
+
+            let fetch_client = client.clone();
+            let fetch_user = user.clone();
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_client.fetch_user_devices(vec![fetch_user]).await },
+                );
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            client
+                .process_device_list_response(
+                    &divergent_usync_response(&user, Type::HOSTED, 1, &[0, 7]),
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&user, Type::HOSTED, &[0, 7]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            let backend = client.persistence_manager.backend();
+            assert_eq!(
+                backend.get_device_account_type(&user.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the stale E2EE reply must not overwrite the newer HOSTED type"
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Alias case: fetch by PN, commit HOSTED under LID, stale PN reply.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let pn = Jid::pn("12025550194");
+            let lid = Jid::lid("100000000000194");
+            let group = "120363000000000194@g.us";
+            client
+                .add_lid_pn_mapping(
+                    &lid.user,
+                    &pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &pn, group).await;
+
+            let fetch_client = client.clone();
+            let fetch_pn = pn.clone();
+            let fetch =
+                tokio::spawn(async move { fetch_client.fetch_user_devices(vec![fetch_pn]).await });
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            client
+                .process_device_list_response(
+                    &divergent_usync_response(&lid, Type::HOSTED, 1, &[0, 7]),
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&pn, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&pn, Type::HOSTED, &[0, 7]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            let backend = client.persistence_manager.backend();
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "alias stale reply must not overwrite"
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Unrelated concurrent update applies without a refetch.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user_a = Jid::pn("12025550195");
+            let user_b = Jid::pn("12025550196");
+            let group_a = "120363000000000195@g.us";
+            let group_b = "120363000000000196@g.us";
+            let _session_a = seed_prior_e2ee_unknown_device(&client, &user_a, group_a).await;
+            let _session_b = seed_prior_e2ee_unknown_device(&client, &user_b, group_b).await;
+
+            let fetch_client = client.clone();
+            let fetch_user_b = user_b.clone();
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_client.fetch_user_devices(vec![fetch_user_b]).await },
+                );
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            client
+                .process_device_list_response(
+                    &divergent_usync_response(&user_a, Type::HOSTED, 1, &[0, 7]),
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user_b, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            assert_eq!(
+                transport.sent().len(),
+                1,
+                "an unrelated concurrent update must not force a refetch"
+            );
+            let backend = client.persistence_manager.backend();
+            assert_eq!(
+                backend.get_device_account_type(&user_b.user).await.unwrap(),
+                Some(Type::E2EE)
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn staged_type_only_projection_uses_durable_index() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let user = Jid::pn("12025550197");
+        let lid = "100000000000197";
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+        let divergent_cache = || DeviceListRecord {
+            user: user.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+            timestamp: 200,
+            phash: None,
+            raw_id: Some(1),
+        };
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                user.user.clone().into(),
+                std::sync::Arc::new(divergent_cache()),
+            )
+            .await;
+        let signed_custom = |valid: &[u32]| {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(1_700_000_000);
+            details.current_index = Some(7);
+            details.valid_indexes = valid.to_vec();
+            details.account_type = Some(Type::E2EE);
+            crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(
+                &details,
+            ))
+        };
+        let response_for = |valid: &[u32]| DeviceListResponse {
+            device_lists: vec![wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(7, None)],
+                phash: None,
+                key_index_bytes: Some(signed_custom(valid)),
+            }],
+            lid_mappings: vec![wacore::usync::UsyncLidMapping {
+                phone_number: user.user.clone(),
+                lid: lid.into(),
+            }],
+        };
+        let fetched = client
+            .process_device_list_response(&response_for(&[1]), Freshness::Refresh)
+            .await
+            .expect("staging must project with the durable index");
+        assert!(fetched.iter().any(|jid| jid.device == 7), "{fetched:?}");
+        let record = backend.get_devices(lid).await.unwrap().unwrap();
+        assert_eq!(
+            record
+                .devices
+                .iter()
+                .find(|device| device.device_id() == 7)
+                .unwrap()
+                .key_index(),
+            Some(1)
+        );
+
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                user.user.clone().into(),
+                std::sync::Arc::new(divergent_cache()),
+            )
+            .await;
+        assert!(
+            client
+                .process_device_list_response(&response_for(&[2]), Freshness::Refresh)
+                .await
+                .is_err(),
+            "when the durable index fails validation both passes reject"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn empty_unsigned_row_preserves_hosted_roster() {
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let user = Jid::pn("12025550198");
+        let group = "120363000000000198@g.us";
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .process_device_list_response(
+                &divergent_usync_response(&user, Type::HOSTED, 1, &[0, 7]),
+                Freshness::Refresh,
+            )
+            .await
+            .unwrap();
+        let seed = seed_divergent_companions(&client, &user, group).await;
+
+        let empty_unsigned = DeviceListResponse {
+            device_lists: vec![wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: Vec::new(),
+                phash: None,
+                key_index_bytes: None,
+            }],
+            lid_mappings: Vec::new(),
+        };
+        client
+            .process_device_list_response(&empty_unsigned, Freshness::CachePreferred)
+            .await
+            .unwrap();
+        let backend = client.persistence_manager.backend();
+        assert_eq!(
+            backend.get_device_account_type(&user.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "an empty unsigned row must preserve the HOSTED type"
+        );
+        assert_divergent_companions(&client, &seed, group, false, "empty unsigned").await;
+        assert_divergent_roster(&client, &user, &[0, 7]).await;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn typed_backend_without_enumeration_fails_transition_explicitly() {
+        use crate::store::release::tests::ProbeBackend;
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.force_no_signal_enumeration = true;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+        let user = Jid::pn("12025550199");
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .process_device_list_response(
+                &divergent_usync_response(&user, Type::E2EE, 1, &[0, 7]),
+                Freshness::Refresh,
+            )
+            .await
+            .unwrap();
+        let session7 = seed_fresh_session(&client, &user.with_device(7)).await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+
+        let failed = client
+            .process_device_list_response(
+                &divergent_usync_response(&user, Type::HOSTED, 1, &[0, 7]),
+                Freshness::Refresh,
+            )
+            .await;
+        let error = failed.expect_err("typed storage without enumeration must fail closed");
+        let mut text = String::new();
+        let mut source: Option<&(dyn std::error::Error + 'static)> =
+            Some(&error as &(dyn std::error::Error + 'static));
+        while let Some(current) = source {
+            text.push_str(&current.to_string());
+            text.push(':');
+            source = current.source();
+        }
+        assert!(
+            text.contains("requires signal address enumeration"),
+            "the failure must name the missing capability: {text}"
+        );
+        let backend = client.persistence_manager.backend();
+        assert_eq!(
+            backend.get_device_account_type(&user.user).await.unwrap(),
+            Some(Type::E2EE),
+            "the old type remains when cleanup cannot be proven"
+        );
+        assert!(has_session(&client, &session7).await);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn add_flip_delete_failure_withholds_ack_and_replay_converges() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing_delete = std::sync::Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("delete_devices", failing_delete.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+        let pn = Jid::pn("12025550200");
+        let lid = Jid::lid("100000000000200");
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 100,
+            signed_bytes: Some(signed_divergent_key_index(Type::HOSTED, 1, &[7])),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(7),
+            key_index: Some(7),
+            lid: None,
+        };
+        failing_delete.store(true, Ordering::SeqCst);
+        assert!(
+            !client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "a failed flip deletion must withhold acknowledgement"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&lid.user).await.unwrap(),
+            Some(Type::HOSTED),
+            "setup: the flip write committed before the failed delete"
+        );
+        assert!(backend.get_devices(&pn.user).await.unwrap().is_some());
+
+        failing_delete.store(false, Ordering::SeqCst);
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the replay must converge"
+        );
+        assert!(backend.get_devices(&pn.user).await.unwrap().is_none());
+        assert!(backend.get_devices(&lid.user).await.unwrap().is_some());
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_reply_committed_while_worker_waits_same_account() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        // Same-account: the newer typed commit lands after the reply
+        // arrives but while the apply worker waits on the session
+        // lock. The stale reply must not overwrite it.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user = Jid::pn("12025550210");
+            let group = "120363000000000210@g.us";
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &user, group).await;
+
+            let lock = client
+                .session_lock_for(user.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_user = user.clone();
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_client.fetch_user_devices(vec![fetch_user]).await },
+                );
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            assert!(!fetch.is_finished());
+            let backend = client.persistence_manager.backend();
+            let registry_guard = client.device_topology.lock_registry().await;
+            client
+                .update_device_list_guarded_with_account_type_checked(
+                    DeviceListRecord {
+                        user: user.user.clone().into(),
+                        devices: [
+                            DeviceInfo::new(0, None),
+                            DeviceInfo::new(7, Some(7)),
+                            DeviceInfo::new(9, Some(9)),
+                        ]
+                        .into(),
+                        timestamp: 200,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::HOSTED),
+                    &registry_guard,
+                )
+                .await
+                .unwrap();
+            drop(registry_guard);
+            drop(session_guard);
+
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&user, Type::HOSTED, &[0, 7, 9]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            assert_eq!(
+                backend.get_device_account_type(&user.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the stale reply must not overwrite the concurrent commit"
+            );
+            let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0, 7, 9]
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_alias_reply_committed_while_worker_waits_refetches() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        // Alias acquired during flight, then a typed commit under it.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let pn = Jid::pn("12025550211");
+            let lid = Jid::lid("100000000000211");
+            let group = "120363000000000211@g.us";
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &pn, group).await;
+
+            let lock = client
+                .session_lock_for(pn.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_pn = pn.clone();
+            let fetch =
+                tokio::spawn(async move { fetch_client.fetch_user_devices(vec![fetch_pn]).await });
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&pn, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            // Publish the mapping through a spawned learn. Its
+            // migration awaits the held session lock, so witness the
+            // durable mapping row instead of awaiting the learn here.
+            let learn_client = client.clone();
+            let learn_pn = pn.clone();
+            let learn_lid = lid.clone();
+            let learn = tokio::spawn(async move {
+                learn_client
+                    .add_lid_pn_mapping(
+                        &learn_lid.user,
+                        &learn_pn.user,
+                        crate::lid_pn_cache::LearningSource::Usync,
+                    )
+                    .await
+                    .unwrap();
+            });
+            let backend = client.persistence_manager.backend();
+            for _ in 0..500 {
+                if backend.get_lid_mapping(&lid.user).await.unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                backend.get_lid_mapping(&lid.user).await.unwrap().is_some(),
+                "the alias must publish while cleanup waits"
+            );
+            let registry_guard = client.device_topology.lock_registry().await;
+            client
+                .update_device_list_guarded_with_account_type_checked(
+                    DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [
+                            DeviceInfo::new(0, None),
+                            DeviceInfo::new(7, Some(7)),
+                            DeviceInfo::new(9, Some(9)),
+                        ]
+                        .into(),
+                        timestamp: 200,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::HOSTED),
+                    &registry_guard,
+                )
+                .await
+                .unwrap();
+            drop(registry_guard);
+            drop(session_guard);
+
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&pn, Type::HOSTED, &[0, 7, 9]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            learn.await.unwrap();
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "alias stale reply must not overwrite"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_same_type_reply_committed_while_worker_waits_refetches() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        // Same-type advance: the newer roster carries the same E2EE
+        // type as the stale reply, so the account type alone cannot
+        // tell them apart. The stale reply must still lose.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user = Jid::pn("12025550214");
+            let group = "120363000000000214@g.us";
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &user, group).await;
+
+            let lock = client
+                .session_lock_for(user.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_user = user.clone();
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_client.fetch_user_devices(vec![fetch_user]).await },
+                );
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            assert!(!fetch.is_finished());
+            let backend = client.persistence_manager.backend();
+            let registry_guard = client.device_topology.lock_registry().await;
+            client
+                .update_device_list_guarded_with_account_type_checked(
+                    DeviceListRecord {
+                        user: user.user.clone().into(),
+                        devices: [
+                            DeviceInfo::new(0, None),
+                            DeviceInfo::new(7, Some(7)),
+                            DeviceInfo::new(9, Some(9)),
+                        ]
+                        .into(),
+                        timestamp: 200,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::E2EE),
+                    &registry_guard,
+                )
+                .await
+                .unwrap();
+            drop(registry_guard);
+            drop(session_guard);
+
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7, 9]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            assert_eq!(
+                backend.get_device_account_type(&user.user).await.unwrap(),
+                Some(Type::E2EE),
+                "the stale same-type reply must not overwrite the concurrent commit"
+            );
+            let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0, 7, 9]
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_same_type_alias_reply_while_worker_waits_refetches() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        // Alias acquired during flight, then a same-type commit under
+        // it. The stale PN reply carries no type change either, so
+        // only the topology record can reject it.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let pn = Jid::pn("12025550215");
+            let lid = Jid::lid("100000000000215");
+            let group = "120363000000000215@g.us";
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &pn, group).await;
+
+            let lock = client
+                .session_lock_for(pn.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_pn = pn.clone();
+            let fetch =
+                tokio::spawn(async move { fetch_client.fetch_user_devices(vec![fetch_pn]).await });
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&pn, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            let learn_client = client.clone();
+            let learn_pn = pn.clone();
+            let learn_lid = lid.clone();
+            let learn = tokio::spawn(async move {
+                learn_client
+                    .add_lid_pn_mapping(
+                        &learn_lid.user,
+                        &learn_pn.user,
+                        crate::lid_pn_cache::LearningSource::Usync,
+                    )
+                    .await
+                    .unwrap();
+            });
+            let backend = client.persistence_manager.backend();
+            for _ in 0..500 {
+                if backend.get_lid_mapping(&lid.user).await.unwrap().is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(
+                backend.get_lid_mapping(&lid.user).await.unwrap().is_some(),
+                "the alias must publish while cleanup waits"
+            );
+            let registry_guard = client.device_topology.lock_registry().await;
+            client
+                .update_device_list_guarded_with_account_type_checked(
+                    DeviceListRecord {
+                        user: lid.user.clone().into(),
+                        devices: [
+                            DeviceInfo::new(0, None),
+                            DeviceInfo::new(7, Some(7)),
+                            DeviceInfo::new(9, Some(9)),
+                        ]
+                        .into(),
+                        timestamp: 200,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::E2EE),
+                    &registry_guard,
+                )
+                .await
+                .unwrap();
+            drop(registry_guard);
+            drop(session_guard);
+
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&pn, Type::E2EE, &[0, 7, 9]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            learn.await.unwrap();
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::E2EE),
+                "alias stale same-type reply must not overwrite"
+            );
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0, 7, 9]
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_stale_reply_after_topology_history_loss_refetches() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        // Lost journal history must fail closed. Overflow evicts the
+        // entries past the pre-IQ stamp and a global record clears
+        // them, so neither can prove the reply still current. Both
+        // blocks expect a refetch instead of applying the stale reply.
+        for (user_text, group, overflow) in [
+            ("12025550216", "120363000000000216@g.us", true),
+            ("12025550217", "120363000000000217@g.us", false),
+        ] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user = Jid::pn(user_text);
+            let _session7 = seed_prior_e2ee_unknown_device(&client, &user, group).await;
+
+            let lock = client
+                .session_lock_for(user.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_user = user.clone();
+            let fetch =
+                tokio::spawn(
+                    async move { fetch_client.fetch_user_devices(vec![fetch_user]).await },
+                );
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            assert!(!fetch.is_finished());
+            if overflow {
+                for i in 0..crate::client::device_topology::TOPOLOGY_LOG_CAPACITY + 16 {
+                    let flooded = format!("overflow-{i}");
+                    client.device_topology.record([flooded.as_str()]);
+                }
+            } else {
+                client.device_topology.record_global();
+            }
+            drop(session_guard);
+
+            let resent = decode_sent_iq(&transport, 1).await;
+            let id2 = resent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id2,
+                &unknown_device_wire_response(&user, Type::E2EE, &[0, 7, 9]),
+            )
+            .await;
+            fetch.await.unwrap().unwrap();
+            let backend = client.persistence_manager.backend();
+            let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0, 7, 9],
+                "lost history must refetch, not apply the stale reply (overflow={overflow})"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_partial_reply_committed_while_worker_waits_applies() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, wait_for_lock_waiter};
+        use std::sync::Arc;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        // Partial omission: B changes while the worker waits, the
+        // reply names only A. A applies, B keeps its committed roster.
+        {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let user_a = Jid::pn("12025550212");
+            let user_b = Jid::pn("12025550213");
+            let group_a = "120363000000000212@g.us";
+            let group_b = "120363000000000213@g.us";
+            let _session_a = seed_prior_e2ee_unknown_device(&client, &user_a, group_a).await;
+            let _session_b = seed_prior_e2ee_unknown_device(&client, &user_b, group_b).await;
+
+            let lock = client
+                .session_lock_for(user_a.to_protocol_address().as_str())
+                .await;
+            let session_guard = lock.lock().await;
+            let baseline = Arc::strong_count(&lock);
+            let fetch_client = client.clone();
+            let fetch_targets = vec![user_a.clone(), user_b.clone()];
+            let fetch =
+                tokio::spawn(async move { fetch_client.fetch_user_devices(fetch_targets).await });
+            let sent = decode_sent_iq(&transport, 0).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .unwrap()
+                .into_owned();
+            answer_iq(
+                &client,
+                &id,
+                &unknown_device_wire_response(&user_a, Type::E2EE, &[0, 7]),
+            )
+            .await;
+            wait_for_lock_waiter(&lock, baseline).await;
+            let backend = client.persistence_manager.backend();
+            let registry_guard = client.device_topology.lock_registry().await;
+            client
+                .update_device_list_guarded_with_account_type_checked(
+                    DeviceListRecord {
+                        user: user_b.user.clone().into(),
+                        devices: [
+                            DeviceInfo::new(0, None),
+                            DeviceInfo::new(7, Some(7)),
+                            DeviceInfo::new(9, Some(9)),
+                        ]
+                        .into(),
+                        timestamp: 200,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(Type::HOSTED),
+                    &registry_guard,
+                )
+                .await
+                .unwrap();
+            drop(registry_guard);
+            drop(session_guard);
+            fetch.await.unwrap().unwrap();
+            assert_eq!(transport.sent().len(), 1, "partial reply needs no refetch");
+            assert_eq!(
+                backend.get_device_account_type(&user_b.user).await.unwrap(),
+                Some(Type::HOSTED)
+            );
+            let record_b = backend.get_devices(&user_b.user).await.unwrap().unwrap();
+            assert_eq!(
+                record_b
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0, 7, 9]
+            );
+            assert_eq!(
+                backend.get_device_account_type(&user_a.user).await.unwrap(),
+                Some(Type::E2EE)
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_preferred_partial_reply_preserves_changed_other_account() {
+        use crate::test_utils::{answer_iq, decode_sent_iq};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let user_a = Jid::pn("12025550201");
+        let user_b = Jid::pn("12025550202");
+        let group_a = "120363000000000201@g.us";
+        let group_b = "120363000000000202@g.us";
+        let _session_a = seed_prior_e2ee_unknown_device(&client, &user_a, group_a).await;
+        let _session_b = seed_prior_e2ee_unknown_device(&client, &user_b, group_b).await;
+
+        let fetch_client = client.clone();
+        let fetch_targets = vec![user_a.clone(), user_b.clone()];
+        let fetch =
+            tokio::spawn(async move { fetch_client.fetch_user_devices(fetch_targets).await });
+        let sent = decode_sent_iq(&transport, 0).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        client
+            .process_device_list_response(
+                &divergent_usync_response(&user_b, Type::HOSTED, 1, &[0, 7, 9]),
+                Freshness::Refresh,
+            )
+            .await
+            .unwrap();
+        // Partial first reply naming only A, still at the old type.
+        // B changed during the flight but is not in this reply, so
+        // the partial applies without a refetch and B keeps the
+        // roster its concurrent commit already published.
+        answer_iq(
+            &client,
+            &id,
+            &unknown_device_wire_response(&user_a, Type::E2EE, &[0, 7]),
+        )
+        .await;
+        fetch.await.unwrap().unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "no refetch for an omitted account"
+        );
+
+        let backend = client.persistence_manager.backend();
+        assert_eq!(
+            backend.get_device_account_type(&user_b.user).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        let record_b = backend.get_devices(&user_b.user).await.unwrap().unwrap();
+        assert_eq!(
+            record_b
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>()
+                .as_slice(),
+            [0, 7, 9],
+            "the changed account B roster must apply on retry"
+        );
+        assert_eq!(
+            backend.get_device_account_type(&user_a.user).await.unwrap(),
+            Some(Type::E2EE)
+        );
         client.signal_shutdown_sync();
     }
 

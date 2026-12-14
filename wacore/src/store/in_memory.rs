@@ -1859,9 +1859,22 @@ impl ProtocolStore for InMemoryBackend {
         true
     }
 
+    fn supports_signal_address_enumeration(&self) -> bool {
+        true
+    }
+
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        self.update_device_list_with_account_type(record, DeviceAccountTypeUpdate::Preserve)
-            .await
+        let mut state = self.state.lock().await;
+        Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        Ok(())
+    }
+
+    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        for record in records {
+            Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        }
+        Ok(())
     }
 
     async fn get_devices(&self, user: &str) -> Result<Option<DeviceListRecord>> {

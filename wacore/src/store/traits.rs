@@ -1402,7 +1402,23 @@ pub trait ProtocolStore: Send + Sync {
     /// an unknown read. Without the gate, a non-persisting backend
     /// would report unknown forever and a missing-to-HOSTED check
     /// could fire on every sync for the same user.
+    ///
+    /// Opting into typed storage also requires orphan enumeration:
+    /// type transitions recover companion state through
+    /// [`Self::get_signal_addresses_for_user`], and an opted-in
+    /// backend that cannot enumerate fails those transitions closed
+    /// instead of publishing over unretired state. Override
+    /// [`Self::supports_signal_address_enumeration`] only when the
+    /// enumeration method below is implemented.
     fn supports_device_account_types(&self) -> bool {
+        false
+    }
+
+    /// Whether [`Self::get_signal_addresses_for_user`] is implemented
+    /// by this backend. Backends that opt into typed device storage
+    /// must return `true` here so type-transition cleanup can prove
+    /// it enumerated orphan companion state.
+    fn supports_signal_address_enumeration(&self) -> bool {
         false
     }
 

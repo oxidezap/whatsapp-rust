@@ -13,7 +13,7 @@ pub use wacore::types::{LearningSource, LidPnEntry};
 #[doc(hidden)]
 pub use implementation::{LidPnCache, LidPnMemory};
 
-pub(crate) use implementation::PersistedPairState;
+pub(crate) use implementation::{PersistedPairState, WarmPending};
 
 #[cfg(not(feature = "bench-harness"))]
 pub(crate) use implementation::LidPnCache;

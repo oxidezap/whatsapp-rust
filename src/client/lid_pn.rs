@@ -209,8 +209,43 @@ impl Client {
             return Ok(());
         }
 
+        // Reconcile durable registry evidence before the warm-up
+        // installs persisted markers, in bounded borrowed chunks. A
+        // failed read leaves every restored pair registry-pending
+        // rather than falsely complete, so a later learn retries.
+        let mut unmoved: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+        let mut read_failed = false;
+        for chunk in entries.chunks(256) {
+            let pn_keys: Vec<&str> = chunk
+                .iter()
+                .map(|entry| entry.phone_number.as_str())
+                .collect();
+            match backend.get_devices_batch(&pn_keys).await {
+                Ok(rows) => {
+                    for row in rows {
+                        unmoved.insert(row.user.clone());
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "warm-up registry reconciliation read failed: {}",
+                        crate::client::device_registry::store_error_classification(&error)
+                    );
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+
         self.lid_pn_cache
-            .warm_up(entries.into_iter().map(mapping_to_entry))
+            .warm_up_reconciling(
+                entries.into_iter().map(mapping_to_entry),
+                if read_failed {
+                    crate::lid_pn_cache::WarmPending::All
+                } else {
+                    crate::lid_pn_cache::WarmPending::Phones(&unmoved)
+                },
+            )
             .await;
         Ok(())
     }
@@ -685,7 +720,13 @@ impl Client {
         // observations retain their no-I/O skip for already-persisted pairs.
         if mode.repair_existing_tokens {
             for (lid, phone) in &mappings {
-                if self.lid_pn_cache.can_skip_relearn(phone, lid).await {
+                // A registry-pending pair is not skippable, but its
+                // explicit relearn still owes token repair alongside
+                // the registry-only retry.
+                let repair = self.lid_pn_cache.can_skip_relearn(phone, lid).await
+                    || self.lid_pn_cache.persisted_pair_state(phone, lid).await
+                        == crate::lid_pn_cache::PersistedPairState::RegistryPending;
+                if repair {
                     token_repairs.push((phone.clone(), lid.clone()));
                 }
             }
@@ -2785,6 +2826,200 @@ mod tests {
             Some(Type::HOSTED)
         );
         client.signal_shutdown_sync();
+    }
+
+    /// An explicit same-pair relearn after simultaneous registry and
+    /// token failures finishes both moves without repeating the
+    /// completed session migration.
+    #[tokio::test]
+    async fn test_explicit_relearn_repairs_token_when_registry_pending() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing_registry = Arc::new(AtomicBool::new(true));
+        let failing_token = Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_device_account_type", failing_registry.clone()));
+        probe.fail_before_method_second = Some(("store_received_tc_token", failing_token.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000090";
+        let lid = "200000000000090";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        backend
+            .store_received_tc_token(phone, b"tok-secret", 100)
+            .await
+            .unwrap();
+
+        failing_token.store(true, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_some());
+        assert!(backend.get_tc_token(lid).await.unwrap().is_none());
+
+        failing_registry.store(false, Ordering::SeqCst);
+        failing_token.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        let token = backend
+            .get_tc_token(lid)
+            .await
+            .unwrap()
+            .expect("the explicit relearn must repair the token");
+        assert_eq!(token.token, b"tok-secret");
+        client.signal_shutdown_sync();
+    }
+
+    /// After restart, a persisted mapping beside an unmoved PN roster
+    /// reconciles to registry-pending instead of complete.
+    #[tokio::test]
+    async fn test_warm_up_reconciles_unmoved_pn_roster() {
+        use crate::lid_pn_cache::PersistedPairState;
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let raw_backend = probe.backend.clone();
+        probe.fail_before_method = Some(("get_device_account_type", failing.clone()));
+        let (client1, _transport1) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000091";
+        let lid = "200000000000091";
+        let backend1 = client1.persistence_manager.backend();
+        backend1
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        client1
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        client1.signal_shutdown_sync();
+
+        let (client2, _transport2) =
+            crate::test_utils::create_iq_test_client_with_backend(raw_backend.clone()).await;
+        // Startup warming runs detached; drive it to completion here
+        // so the restarted state is deterministic.
+        client2.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "warm-up must reconcile the unmoved PN roster as pending"
+        );
+        client2
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        let backend2 = client2.persistence_manager.backend();
+        assert!(backend2.get_devices(lid).await.unwrap().is_some());
+        assert!(backend2.get_devices(phone).await.unwrap().is_none());
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        client2.signal_shutdown_sync();
+
+        // Clean control: a fully moved pair warms as complete.
+        let (client3, _transport3) =
+            crate::test_utils::create_iq_test_client_with_backend(raw_backend.clone()).await;
+        client3.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client3.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        assert!(client3.lid_pn_cache.can_skip_relearn(phone, lid).await);
+        client3.signal_shutdown_sync();
+    }
+
+    /// A transient roster-read failure during warm-up must not
+    /// recreate false completion: the pair stays retryable and a
+    /// same-pair learn after recovery finishes the move.
+    #[tokio::test]
+    async fn test_warm_up_read_failure_keeps_pair_retryable() {
+        use crate::lid_pn_cache::PersistedPairState;
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let (probe, _dropped) = ProbeBackend::new();
+        let raw_backend = probe.backend.clone();
+        let (client1, _transport1) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000092";
+        let lid = "200000000000092";
+        let backend1 = client1.persistence_manager.backend();
+        backend1
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                wacore::store::traits::DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        client1
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        client1.signal_shutdown_sync();
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe2, _dropped2) = ProbeBackend::new();
+        probe2.backend = raw_backend.clone();
+        probe2.fail_before_method = Some(("get_devices_batch", failing.clone()));
+        let (client2, _transport2) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe2)).await;
+        client2.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "a failed reconciliation read must not look complete"
+        );
+        failing.store(false, Ordering::SeqCst);
+        client2
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        let backend2 = client2.persistence_manager.backend();
+        assert!(backend2.get_devices(lid).await.unwrap().is_some());
+        client2.signal_shutdown_sync();
     }
 
     /// A stale source (`MigrationSyncOld`) writes, but with `created_at = 0`,

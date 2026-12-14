@@ -535,11 +535,11 @@ impl QueryId for UpsertDeviceRegistryQuery {
 ///
 /// Invariant parameter count and types ensure that optional fields
 /// (`phash`, `raw_id`, `adv_account_type`) generate the exact same SQL
-/// placeholder sequence whether `Some` or `None`. A `None`
-/// `adv_account_type` preserves the stored value on conflict through
-/// COALESCE and stores NULL for a new row.
+/// placeholder sequence whether `Some` or `None`. The account type is
+/// assigned directly from the excluded row, so `Store` writes its
+/// value and `Clear` writes NULL in the same statement.
 #[derive(Debug)]
-pub struct UpsertDeviceRegistry<'a> {
+pub struct UpsertDeviceRegistryTyped<'a> {
     pub user_id: &'a str,
     pub devices_json: &'a str,
     pub timestamp: i32,
@@ -550,14 +550,14 @@ pub struct UpsertDeviceRegistry<'a> {
     pub adv_account_type: Option<i32>,
 }
 
-impl<'a> QueryId for UpsertDeviceRegistry<'a> {
+impl<'a> QueryId for UpsertDeviceRegistryTyped<'a> {
     type QueryId = UpsertDeviceRegistryQuery;
     const HAS_STATIC_QUERY_ID: bool = true;
 }
 
-impl<Conn> RunQueryDsl<Conn> for UpsertDeviceRegistry<'_> {}
+impl<Conn> RunQueryDsl<Conn> for UpsertDeviceRegistryTyped<'_> {}
 
-impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistry<'a> {
+impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryTyped<'a> {
     fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
         out.push_sql(
             "INSERT INTO \"device_registry\" (\
@@ -586,7 +586,69 @@ impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistry<'a> {
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
              \"raw_id\" = excluded.\"raw_id\", \
-             \"adv_account_type\" = COALESCE(excluded.\"adv_account_type\", \"device_registry\".\"adv_account_type\")",
+             \"adv_account_type\" = excluded.\"adv_account_type\"",
+        );
+        Ok(())
+    }
+}
+
+/// Static query identifier for `UpsertDeviceRegistryPreserve`.
+#[derive(Debug, Clone, Copy)]
+pub struct UpsertDeviceRegistryPreserveQuery;
+
+impl QueryId for UpsertDeviceRegistryPreserveQuery {
+    type QueryId = Self;
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+/// Preserve-shape UPSERT: the original seven-bind statement with no
+/// account-type column anywhere, so SQLite prepares exactly the
+/// pre-typing SQL and the stored value survives by omission.
+#[derive(Debug)]
+pub struct UpsertDeviceRegistryPreserve<'a> {
+    pub user_id: &'a str,
+    pub devices_json: &'a str,
+    pub timestamp: i32,
+    pub phash: Option<&'a str>,
+    pub device_id: i32,
+    pub updated_at: i32,
+    pub raw_id: Option<i32>,
+}
+
+impl<'a> QueryId for UpsertDeviceRegistryPreserve<'a> {
+    type QueryId = UpsertDeviceRegistryPreserveQuery;
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl<Conn> RunQueryDsl<Conn> for UpsertDeviceRegistryPreserve<'_> {}
+
+impl<'a> QueryFragment<Sqlite> for UpsertDeviceRegistryPreserve<'a> {
+    fn walk_ast<'b>(&'b self, mut out: AstPass<'_, 'b, Sqlite>) -> QueryResult<()> {
+        out.push_sql(
+            "INSERT INTO \"device_registry\" (\
+             \"user_id\", \"devices_json\", \"timestamp\", \"phash\", \"device_id\", \"updated_at\", \"raw_id\"\
+             ) VALUES (",
+        );
+        out.push_bind_param::<Text, _>(&self.user_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Text, _>(&self.devices_json)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.timestamp)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Text>, _>(&self.phash)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.device_id)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Integer, _>(&self.updated_at)?;
+        out.push_sql(", ");
+        out.push_bind_param::<Nullable<Integer>, _>(&self.raw_id)?;
+        out.push_sql(
+            ") ON CONFLICT (\"user_id\", \"device_id\") DO UPDATE SET \
+             \"devices_json\" = excluded.\"devices_json\", \
+             \"timestamp\" = excluded.\"timestamp\", \
+             \"phash\" = excluded.\"phash\", \
+             \"updated_at\" = excluded.\"updated_at\", \
+             \"raw_id\" = excluded.\"raw_id\"",
         );
         Ok(())
     }
@@ -983,7 +1045,7 @@ mod tests {
 
     #[test]
     fn test_upsert_device_registry_sql_invariance_some_and_none() {
-        let q_some = UpsertDeviceRegistry {
+        let q_some = UpsertDeviceRegistryTyped {
             user_id: "user1",
             devices_json: "{}",
             timestamp: 100,
@@ -993,7 +1055,7 @@ mod tests {
             raw_id: Some(42),
             adv_account_type: Some(1),
         };
-        let q_none = UpsertDeviceRegistry {
+        let q_none = UpsertDeviceRegistryTyped {
             user_id: "user2",
             devices_json: "[]",
             timestamp: 101,
@@ -1009,6 +1071,21 @@ mod tests {
         let sql_template_some = s_some.split(" -- binds:").next().unwrap();
         let sql_template_none = s_none.split(" -- binds:").next().unwrap();
         assert_eq!(sql_template_some, sql_template_none);
+        let preserve = UpsertDeviceRegistryPreserve {
+            user_id: "user9",
+            devices_json: "{}",
+            timestamp: 102,
+            phash: None,
+            device_id: 2,
+            updated_at: 202,
+            raw_id: None,
+        };
+        let preserve_sql = diesel::debug_query::<Sqlite, _>(&preserve).to_string();
+        let preserve_template = preserve_sql.split(" -- binds:").next().unwrap();
+        assert!(
+            !preserve_template.contains("adv_account_type"),
+            "preserve shape carries no account-type column: {preserve_template}"
+        );
         assert_eq!(
             sql_template_some,
             "INSERT INTO \"device_registry\" (\
@@ -1020,7 +1097,7 @@ mod tests {
              \"phash\" = excluded.\"phash\", \
              \"updated_at\" = excluded.\"updated_at\", \
              \"raw_id\" = excluded.\"raw_id\", \
-             \"adv_account_type\" = COALESCE(excluded.\"adv_account_type\", \"device_registry\".\"adv_account_type\")"
+             \"adv_account_type\" = excluded.\"adv_account_type\""
         );
     }
 
@@ -1031,7 +1108,8 @@ mod tests {
             TypeId::of::<<UpsertSession as QueryId>::QueryId>(),
             TypeId::of::<<UpsertIdentity as QueryId>::QueryId>(),
             TypeId::of::<<UpsertSenderKey as QueryId>::QueryId>(),
-            TypeId::of::<<UpsertDeviceRegistry as QueryId>::QueryId>(),
+            TypeId::of::<<UpsertDeviceRegistryTyped as QueryId>::QueryId>(),
+            TypeId::of::<<UpsertDeviceRegistryPreserve as QueryId>::QueryId>(),
             TypeId::of::<<UpsertPrekey as QueryId>::QueryId>(),
             TypeId::of::<<UpsertMsgSecret as QueryId>::QueryId>(),
         ];
@@ -1044,7 +1122,7 @@ mod tests {
         const { assert!(<UpsertSession as QueryId>::HAS_STATIC_QUERY_ID) };
         const { assert!(<UpsertIdentity as QueryId>::HAS_STATIC_QUERY_ID) };
         const { assert!(<UpsertSenderKey as QueryId>::HAS_STATIC_QUERY_ID) };
-        const { assert!(<UpsertDeviceRegistry as QueryId>::HAS_STATIC_QUERY_ID) };
+        const { assert!(<UpsertDeviceRegistryTyped as QueryId>::HAS_STATIC_QUERY_ID) };
         const { assert!(<UpsertPrekey as QueryId>::HAS_STATIC_QUERY_ID) };
         const { assert!(<UpsertMsgSecret as QueryId>::HAS_STATIC_QUERY_ID) };
     }
@@ -1119,7 +1197,7 @@ mod tests {
         .expect("create table");
 
         // 1. Insert with Some(phash), Some(raw_id) and adv_account_type E2EE (0)
-        UpsertDeviceRegistry {
+        UpsertDeviceRegistryTyped {
             user_id: "user1",
             devices_json: "[1,2]",
             timestamp: 100,
@@ -1153,9 +1231,9 @@ mod tests {
         assert_eq!(row.raw_id, Some(777));
         assert_eq!(row.adv_account_type, Some(0));
 
-        // 2. Update with None for phash and raw_id. Those write NULL,
-        // while a None adv_account_type preserves the stored value.
-        UpsertDeviceRegistry {
+        // 2. Typed update with None writes NULL for every optional
+        // field, including the account type (the Clear shape).
+        UpsertDeviceRegistryTyped {
             user_id: "user1",
             devices_json: "[1,2,3]",
             timestamp: 200,
@@ -1176,10 +1254,10 @@ mod tests {
         assert_eq!(row2.devices_json, "[1,2,3]");
         assert_eq!(row2.phash, None);
         assert_eq!(row2.raw_id, None);
-        assert_eq!(row2.adv_account_type, Some(0));
+        assert_eq!(row2.adv_account_type, None);
 
-        // 3. A Some adv_account_type overwrites the preserved value.
-        UpsertDeviceRegistry {
+        // 3. A Some adv_account_type overwrites the cleared value.
+        UpsertDeviceRegistryTyped {
             user_id: "user1",
             devices_json: "[1]",
             timestamp: 300,
@@ -1200,6 +1278,28 @@ mod tests {
         assert_eq!(row3.phash.as_deref(), Some("phash_v2"));
         assert_eq!(row3.raw_id, None);
         assert_eq!(row3.adv_account_type, Some(2));
+
+        // 4. The preserve shape updates the roster and leaves the
+        // stored account type untouched by omission.
+        UpsertDeviceRegistryPreserve {
+            user_id: "user1",
+            devices_json: "[9,9]",
+            timestamp: 400,
+            phash: None,
+            device_id: 0,
+            updated_at: 4000,
+            raw_id: None,
+        }
+        .execute(&mut conn)
+        .expect("preserve update");
+
+        let row4: RegistryRow = diesel::sql_query(
+            "SELECT devices_json, phash, raw_id, adv_account_type FROM device_registry WHERE user_id = 'user1'",
+        )
+        .get_result(&mut conn)
+        .expect("read 4");
+        assert_eq!(row4.devices_json, "[9,9]");
+        assert_eq!(row4.adv_account_type, Some(2));
     }
 
     #[test]
@@ -1319,7 +1419,7 @@ mod tests {
                     }
                     .execute(&mut conn)
                     .unwrap();
-                    UpsertDeviceRegistry {
+                    UpsertDeviceRegistryTyped {
                         user_id: "fictional",
                         devices_json: "[]",
                         timestamp: i32::from(turn),

@@ -41,7 +41,12 @@ macro_rules! forward_methods {
                     self.after_gate_exits
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if self.fail_after_method == Some(stringify!($method)) {
+                if self.fail_after_method == Some(stringify!($method))
+                    && self
+                        .fail_after_enabled
+                        .as_ref()
+                        .is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
+                {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }
                 result
@@ -178,6 +183,10 @@ macro_rules! forward_domains {
             fn supports_device_account_types(&self) -> bool {
                 self.backend.supports_device_account_types()
                     && !self.force_no_device_account_types
+            }
+            fn supports_signal_address_enumeration(&self) -> bool {
+                self.backend.supports_signal_address_enumeration()
+                    && !self.force_no_signal_enumeration
             }
             forward_methods! {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;

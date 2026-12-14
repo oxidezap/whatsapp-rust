@@ -78,6 +78,14 @@ impl PersistedPairState {
     }
 }
 
+/// Registry reconciliation owed after warm-up installs markers.
+#[allow(dead_code)]
+pub(crate) enum WarmPending<'a> {
+    Empty,
+    Phones(&'a HashSet<Arc<str>>),
+    All,
+}
+
 /// Bounded persisted-cache value. The LID allocation is shared with
 /// the mapping entry, and transitions reuse it without copying.
 #[derive(Clone)]
@@ -923,7 +931,24 @@ impl LidPnCache {
     /// the cache from the database. Initial bootstrap preserves locally written
     /// LID directions and prefers live PN entries on equal timestamps. Newer PN
     /// timestamps still win. Local hashes are rebuilt from the winning entries.
+    #[cfg(any(test, feature = "bench-harness"))]
     pub async fn warm_up(&self, entries: impl IntoIterator<Item = LidPnEntry>) {
+        self.warm_up_impl(entries, WarmPending::Empty).await;
+    }
+
+    pub(crate) async fn warm_up_reconciling(
+        &self,
+        entries: impl IntoIterator<Item = LidPnEntry>,
+        pending: WarmPending<'_>,
+    ) {
+        self.warm_up_impl(entries, pending).await;
+    }
+
+    async fn warm_up_impl(
+        &self,
+        entries: impl IntoIterator<Item = LidPnEntry>,
+        pending: WarmPending<'_>,
+    ) {
         let start = wacore::time::Instant::now();
         let mut count = 0;
         let guard = self.lock_mutation().await;
@@ -985,6 +1010,18 @@ impl LidPnCache {
                         .is_some_and(|current| current.phone_number == entry.phone_number))
             {
                 self.mark_persisted(&entry.phone_number, &entry.lid).await;
+                if matches!(pending, WarmPending::All)
+                    || matches!(&pending, WarmPending::Phones(phones) if phones.contains(&entry.phone_number))
+                {
+                    self.transition_persisted_pair_state_guarded(
+                        &guard,
+                        &entry.phone_number,
+                        &entry.lid,
+                        PersistedPairState::Persisted,
+                        PersistedPairState::RegistryPending,
+                    )
+                    .await;
+                }
             }
             count += 1;
         }
