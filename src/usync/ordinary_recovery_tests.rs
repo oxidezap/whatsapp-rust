@@ -4628,9 +4628,10 @@ async fn migrated_primary_registry_failure_preserves_anchor_and_allows_retry() {
             .to_string()
             .contains("synthetic failure before commit")
     }));
-    // Existing registry semantics publish the already-verified cache row before
-    // the durable write; distinguish that from a committed backend record.
-    assert!(client.load_device_record_for_jid(&pn).await.is_some());
+    // The publish reconciles every cache position on backend failure, so
+    // the optimistic cache row is evicted again: no record is visible
+    // from cache or backend until the retry lands one.
+    assert!(client.load_device_record_for_jid(&pn).await.is_none());
     for user in [&pn, &lid] {
         assert!(
             client

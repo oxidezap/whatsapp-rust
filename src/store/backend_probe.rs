@@ -212,7 +212,12 @@ macro_rules! forward_domains {
                 Self: 'async_trait,
             {
                 Box::pin(async move {
-                    if let Some(after) = self.fail_device_lists_after {
+                    let after = self
+                        .fail_device_lists_after_limit
+                        .as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    if let Some(after) = after {
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
                                 return Err(wacore::store::error::StoreError::Io(

@@ -727,6 +727,11 @@ struct PendingIdentityReset<'a> {
 struct DeviceListPlan<'a> {
     fetched_devices: Vec<Jid>,
     device_records: Vec<wacore::store::traits::DeviceListRecord>,
+    /// Every accepted record's user (plus reset-only users), so a
+    /// cache-only publish failure can requeue the affected users for
+    /// the offline device sync even in group mode, where
+    /// `fetched_devices` carries nothing.
+    planned_users: Vec<Jid>,
     identity_updates: Vec<AdvIdentityUpdate<'a>>,
     pending_identity_resets: Vec<PendingIdentityReset<'a>>,
     pending_removals: Vec<(&'a Jid, u16)>,
@@ -3258,8 +3263,78 @@ impl Client {
         // The scope is rechecked inside the cache transaction after
         // its awaited identity loads, before anything is staged or
         // written. Unscoped callers admit unconditionally, as before.
-        let client = self;
-        let admit = move || scope.is_none_or(|scope| scope.is_live(client));
+        // Native keeps the exact closure over `&Client`. On wasm32
+        // `Client` is not `Send + Sync` (its dyn Runtime/transport/
+        // HTTP fields drop those bounds there), so the wasm closure
+        // captures decomposed scope values and the cloned live
+        // handles instead and rechecks generation, shutdown, and
+        // account-binding state at call time. The scope-to-client
+        // identity check is already discharged by the `is_live`
+        // checks above, which ran under the mapping lock moments
+        // earlier; session-state reachability and current-socket
+        // identity cannot be read without `&Client`, and every
+        // retirement path that flips either also fires the
+        // connection shutdown or advances the generation (a socket
+        // is published only under a fresh shutdown with the
+        // authenticated generation reset), both checked here.
+        #[cfg(not(target_arch = "wasm32"))]
+        let admit = {
+            let client = self;
+            move || scope.is_none_or(|scope| scope.is_live(client))
+        };
+        #[cfg(target_arch = "wasm32")]
+        let admit = {
+            // `&DeviceRefreshScope` itself cannot cross the bound on
+            // wasm32: it carries `Weak<Client>` and `Weak<NoiseSocket>`,
+            // and neither `Client` nor `NoiseSocket` is `Send + Sync`
+            // there. Decompose the scope into owned values first. The
+            // socket contributes only whether it was still alive at
+            // decomposition: its currency at call time cannot be
+            // rechecked without a `NoiseSocket`-typed handle, and a
+            // replacement socket is published only alongside a fresh
+            // shutdown and a generation advance, both checked below.
+            let scoped = scope.map(|scope| {
+                (
+                    scope.generation,
+                    scope.shutdown.clone(),
+                    scope.socket.upgrade().is_some(),
+                    scope.account.clone(),
+                    scope.epoch,
+                    scope.account_revision,
+                )
+            });
+            let connection_generation = self.connection_generation.clone();
+            let authenticated_generation = &self.authenticated_generation;
+            let persistence_manager = self.persistence_manager.clone();
+            let pending_device_sync = &self.pending_device_sync;
+            move || {
+                let Some((generation, shutdown, socket_alive, account, epoch, account_revision)) =
+                    &scoped
+                else {
+                    return true;
+                };
+                if !socket_alive
+                    || shutdown.is_fired()
+                    || connection_generation.load(std::sync::atomic::Ordering::SeqCst)
+                        != *generation
+                    || authenticated_generation.load(std::sync::atomic::Ordering::SeqCst)
+                        != *generation
+                {
+                    return false;
+                }
+                let (snapshot, revision) =
+                    persistence_manager.get_device_snapshot_and_account_revision();
+                revision == *account_revision
+                    && crate::store::persistence_manager::effective_paired_identity(
+                        snapshot.pn.as_ref(),
+                        snapshot.lid.as_ref(),
+                    )
+                    .map(|jid| jid.to_non_ad())
+                    .as_ref()
+                        == account.as_ref()
+                    && pending_device_sync.binding_current(*epoch)
+            }
+        };
         Ok(self
             .signal_cache
             .persist_identity_and_alias_in_epoch_guarded(
@@ -3649,6 +3724,7 @@ impl Client {
         let mut pending_identity_resets = Vec::new();
         let mut identity_updates = Vec::new();
         let mut pending_removals = Vec::new();
+        let mut planned_users = Vec::new();
         let mut retained_ids = std::collections::HashSet::new();
 
         // The existing records for the whole response in one alias-aware
@@ -3905,6 +3981,7 @@ impl Client {
                     continue;
                 }
                 if let Some(previous) = pending_identity_reset {
+                    planned_users.push(user_list.user.to_non_ad());
                     pending_identity_resets.push(PendingIdentityReset {
                         user: &user_list.user,
                         previous,
@@ -3971,6 +4048,7 @@ impl Client {
                 }
             }
 
+            planned_users.push(user_list.user.to_non_ad());
             device_records.push(wacore::store::traits::DeviceListRecord {
                 user: std::sync::Arc::from(user_list.user.user.as_str()),
                 devices: devices.into_boxed_slice(),
@@ -4019,6 +4097,7 @@ impl Client {
         Ok(DeviceListPlan {
             fetched_devices,
             device_records,
+            planned_users,
             identity_updates,
             pending_identity_resets,
             pending_removals,
@@ -4037,6 +4116,7 @@ impl Client {
         let DeviceListPlan {
             fetched_devices,
             device_records,
+            planned_users,
             identity_updates,
             pending_identity_resets,
             pending_removals,
@@ -4090,12 +4170,36 @@ impl Client {
         if let Some(maintenance) = maintenance {
             maintenance.ensure_current()?;
         }
+        // Extract the planned rosters before the records move into
+        // the publish call. On a backend error the batch may have
+        // committed a prefix (the default trait impl loops per row;
+        // SQLite is transactional), and this map is the only record
+        // of what each user's new roster was supposed to be.
+        let mut planned_rosters: std::collections::HashMap<String, std::collections::HashSet<u16>> =
+            std::collections::HashMap::new();
+        for record in &device_records {
+            planned_rosters.insert(
+                record.user.to_string(),
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect(),
+            );
+        }
         // A cache insert failure after the durable ACK is deferred,
-        // not fatal yet: the cleanup loops below are owed by the
-        // durable commit and must run before the failure is reported
-        // for retry. A real backend failure stops here with the
-        // previous sessions and sender-key state untouched.
+        // not fatal yet: the cleanup below is owed by the durable
+        // commit and must run before the failure is reported for
+        // retry. A backend failure is different: the batch may have
+        // committed a prefix, so first determine per cleanup user
+        // whether their planned roster is the durable row, run the
+        // cleanup only for those users, and keep the original error.
+        // Uncommitted users keep their previous sessions and, because
+        // the publish reconciled every cache position on backend
+        // error, a retry replans their removals from the old roster.
         let mut deferred_cache_error = None;
+        let mut backend_error = None;
+        let mut committed_users: Option<std::collections::HashSet<Jid>> = None;
         match self
             .update_device_lists_guarded_scoped(device_records, guard, context.refresh_scope)
             .await
@@ -4106,9 +4210,135 @@ impl Client {
                     error,
                 ),
             ) => deferred_cache_error = Some(error),
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                backend_error = Some(error);
+                let mut cleanup_users: Vec<Jid> = Vec::new();
+                for (user, _) in &pending_removals {
+                    let user = user.to_non_ad();
+                    if !cleanup_users.contains(&user) {
+                        cleanup_users.push(user);
+                    }
+                }
+                for reset in &pending_identity_resets {
+                    let user = reset.user.to_non_ad();
+                    if !cleanup_users.contains(&user) {
+                        cleanup_users.push(user);
+                    }
+                }
+                let mut committed = std::collections::HashSet::new();
+                let backend = self.persistence_manager.backend();
+                for user in &cleanup_users {
+                    let lookup_keys = self.device_registry_lookup_keys(&user.user).await;
+                    let Some(planned) =
+                        lookup_keys.iter().find_map(|key| planned_rosters.get(key))
+                    else {
+                        continue;
+                    };
+                    for key in &lookup_keys {
+                        match backend.get_devices(key).await {
+                            Ok(Some(row)) => {
+                                if row
+                                    .devices
+                                    .iter()
+                                    .map(|device| device.device_id())
+                                    .collect::<std::collections::HashSet<u16>>()
+                                    == *planned
+                                {
+                                    committed.insert(user.clone());
+                                }
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(read_error) => {
+                                warn!(
+                                    "Failed to read the durable device roster for {} after a \
+                                     backend publish failure: {read_error}; treating it as \
+                                     uncommitted",
+                                    user.observe()
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                committed_users = Some(committed);
+            }
         }
+        let cleanup_result = self
+            .run_device_list_cleanup(
+                pending_removals,
+                pending_identity_resets,
+                maintenance,
+                guard,
+                committed_users.as_ref(),
+            )
+            .await;
+        if let Some(error) = backend_error {
+            if let Err(cleanup_error) = cleanup_result {
+                warn!(
+                    "Device-list cleanup for committed users failed after a backend publish \
+                     failure; keeping the original backend error: {cleanup_error:?}"
+                );
+            }
+            return Err(error.into());
+        }
+        cleanup_result?;
+
+        if let Some(error) = deferred_cache_error {
+            if context.refresh_scope.is_none() {
+                // Unscoped resolution: the durable write and the
+                // cleanup above succeeded, so only cache repopulation
+                // is still owed. Failing here would block a live send
+                // (for example a history send) on a cache-only fault;
+                // requeue the planned users for the offline device
+                // sync instead, which repopulates the cache on the
+                // next flush. Scoped callers keep the error so their
+                // ACK stays withheld for a scoped retry, and backend
+                // or cleanup failures above still propagate for
+                // everyone.
+                warn!(
+                    "Device registry cache write failed after the durable commit for {} \
+                     planned user(s); requeueing them for the offline device sync instead \
+                     of failing the send: {error}",
+                    planned_users.len()
+                );
+                let (account, revision) = self.device_sync_account_and_revision();
+                let mut queued = std::collections::HashSet::new();
+                for user in &planned_users {
+                    if queued.insert(user.clone()) {
+                        self.pending_device_sync.add_offline(
+                            user,
+                            account.as_ref(),
+                            revision,
+                            || self.device_sync_account_and_revision(),
+                        );
+                    }
+                }
+                return Ok(fetched_devices);
+            }
+            return Err(error.into());
+        }
+
+        Ok(fetched_devices)
+    }
+
+    /// Run the removal and identity-reset cleanup owed by a durable
+    /// publish. On a backend-error partial commit, `committed_users`
+    /// limits the work to users whose planned roster actually landed;
+    /// for every other user the previous sessions and sender-key rows
+    /// stay in place for the retry to clean up.
+    async fn run_device_list_cleanup<'a>(
+        &self,
+        pending_removals: Vec<(&'a Jid, u16)>,
+        pending_identity_resets: Vec<PendingIdentityReset<'a>>,
+        maintenance: Option<&SignalMaintenance<'_>>,
+        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+        committed_users: Option<&std::collections::HashSet<Jid>>,
+    ) -> Result<(), DeviceSyncError> {
         for (user, device_id) in pending_removals {
+            if committed_users.is_some_and(|committed| !committed.contains(&user.to_non_ad())) {
+                continue;
+            }
             if device_id != 0 {
                 let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
                 self.delete_sessions_for_devices_unflushed(&user.user, &[device_id])
@@ -4129,6 +4359,10 @@ impl Client {
             }
         }
         for reset in pending_identity_resets {
+            if committed_users.is_some_and(|committed| !committed.contains(&reset.user.to_non_ad()))
+            {
+                continue;
+            }
             for device in &reset.previous.devices {
                 if device.device_id() != 0
                     && let Err(e) = self
@@ -4150,12 +4384,7 @@ impl Client {
                     .await;
             }
         }
-
-        if let Some(error) = deferred_cache_error {
-            return Err(error.into());
-        }
-
-        Ok(fetched_devices)
+        Ok(())
     }
 
     /// Re-sync own device list from the server. Mirrors WA Web `syncMyDeviceList`:
@@ -8865,6 +9094,233 @@ mod tests {
             !has_session(&client, &session).await,
             "the successful retry runs the removal cleanup"
         );
+        client.signal_shutdown_sync();
+    }
+
+    /// A backend batch that commits one user and fails the next must
+    /// still run the committed user's removal cleanup, must not run
+    /// the uncommitted user's cleanup, and must leave the uncommitted
+    /// user replannable: its optimistic cache publish is reconciled
+    /// away, so the retry derives the removal from the old roster and
+    /// cleans the removed device up then.
+    #[tokio::test]
+    async fn pending_device_sync_partial_backend_commit_cleans_only_committed_user() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let fail_limit = Arc::new(AtomicUsize::new(1));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_device_lists_after_limit = Some(fail_limit.clone());
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let user_a = Jid::pn("12025551046");
+        let user_b = Jid::pn("12025551047");
+        let group = "120363000000000146@g.us";
+        for user in [&user_a, &user_b] {
+            pds_seed_record_full(
+                &client,
+                user,
+                &[(0, None), (2, Some(1)), (7, Some(7))],
+                Some(1),
+            )
+            .await;
+            crate::test_utils::seed_adv_primary(&client, user).await;
+            client
+                .schedule_unknown_device_sync(user.clone(), true)
+                .await;
+        }
+        let session_a = seed_fresh_session(&client, &user_a.with_device(7)).await;
+        let session_b = seed_fresh_session(&client, &user_b.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user_a.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user_b.with_device(7)).await;
+
+        let answer = pds_wire_response(&[user_a.clone(), user_b.clone()]);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(
+            pds_record_devices(&client, &user_a).await,
+            vec![0, 2],
+            "the committed prefix landed durably"
+        );
+        assert_eq!(
+            pds_record_devices(&client, &user_b).await,
+            vec![0, 2, 7],
+            "the uncommitted user stays on the old roster"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "the backend failure keeps both users queued"
+        );
+        assert!(
+            !has_session(&client, &session_a).await,
+            "committed user cleanup ran despite the batch error"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user_a.with_device(7)).await,
+            "committed user sender-key row is gone before the retry"
+        );
+        assert!(
+            has_session(&client, &session_b).await,
+            "uncommitted user cleanup must wait for the retry"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user_b.with_device(7)).await,
+            "uncommitted user sender-key row survives for the retry"
+        );
+
+        fail_limit.store(usize::MAX, Ordering::SeqCst);
+        let answer = pds_wire_response(&[user_a.clone(), user_b.clone()]);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user_b).await, vec![0, 2]);
+        assert!(
+            !has_session(&client, &session_b).await,
+            "the retry still cleans up the uncommitted user's removed device"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user_b.with_device(7)).await,
+            "the retry still cleans up the uncommitted user's sender-key row"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A backend failure before any row commits must not leave the
+    /// optimistic cache publish behind: reads fall through to the old
+    /// durable roster, the removed-device cleanup waits, and the
+    /// retry derives the removal from that old roster again.
+    #[tokio::test]
+    async fn pending_device_sync_backend_failure_before_commit_replans_on_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("update_device_lists", failing.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let user = Jid::pn("12025551049");
+        let group = "120363000000000149@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let answer = pds_wire_response(std::slice::from_ref(&user));
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2, 7],
+            "no commit landed and no optimistic cache publish survives"
+        );
+        assert_eq!(client.pending_device_sync.len(), 1);
+        assert!(
+            has_session(&client, &session).await,
+            "uncommitted removal cleanup waits for the retry"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "uncommitted sender-key row survives for the retry"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        let answer = pds_wire_response(std::slice::from_ref(&user));
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        assert!(
+            !has_session(&client, &session).await,
+            "the retry still schedules and runs the removal cleanup"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "the retry still cleans up the sender-key row"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// An unscoped caller must not fail a live send on a cache-only
+    /// publish failure: the durable roster and the removal cleanup
+    /// land, the fetched devices come back Ok, and the user is
+    /// requeued offline so the next flush repopulates the cache.
+    #[tokio::test]
+    async fn unscoped_cache_failure_returns_devices_and_requeues_offline() {
+        use std::sync::Arc;
+        use wacore::usync::{UserDeviceList, UsyncDevice};
+
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        let user = Jid::pn("12025551048");
+        let group = "120363000000000148@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        let response = DeviceListResponse {
+            device_lists: vec![UserDeviceList {
+                user: user.clone(),
+                devices: vec![UsyncDevice::new(0, None), UsyncDevice::new(2, Some(1))],
+                phash: None,
+                key_index_bytes: Some(signed_key_index_bytes(vec![1], 1)),
+            }],
+            lid_mappings: Vec::new(),
+        };
+        let response = authenticated_response_fixture(&client, response).await;
+
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let devices = client
+            .process_device_list_response(&response, Freshness::CachePreferred)
+            .await
+            .expect("an unscoped cache-only failure must not fail the send");
+        assert!(
+            devices.contains(&user.with_device(0)) && devices.contains(&user.with_device(2)),
+            "fetched devices come back: {devices:?}"
+        );
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2],
+            "durable roster landed"
+        );
+        assert!(
+            !has_session(&client, &session).await,
+            "removed device cleanup ran before the cache failure was reported"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "removed device sender-key row is gone"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "user is requeued for offline cache repopulation"
+        );
+
+        store
+            .fail_set
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
         client.signal_shutdown_sync();
     }
 

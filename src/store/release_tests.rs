@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::traits::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::error::Result;
 
@@ -32,6 +32,10 @@ pub(crate) struct ProbeBackend {
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
     pub(crate) fail_device_lists_after: Option<usize>,
+    /// Toggleable variant of `fail_device_lists_after`: tests that
+    /// retry after a partial commit raise the limit once the first
+    /// attempt has landed its prefix.
+    pub(crate) fail_device_lists_after_limit: Option<Arc<AtomicUsize>>,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
@@ -58,6 +62,7 @@ impl ProbeBackend {
                 fail_before_method_2: None,
                 fail_after_method: None,
                 fail_device_lists_after: None,
+                fail_device_lists_after_limit: None,
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,

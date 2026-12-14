@@ -491,13 +491,18 @@ impl AdvBootstrapRegistry {
         generation: u64,
         now: wacore::time::Instant,
     ) -> Option<([u8; 32], Option<u64>)> {
-        let entry = self
-            .parked
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(primary)?;
-        (entry.expires_at > now && entry.generation == generation)
-            .then_some((entry.key, entry.epoch))
+        let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+        // A generation mismatch leaves the entry parked for its own
+        // connection: a retired bootstrap must not consume, or even
+        // remove, a key a replacement connection parked.
+        if parked
+            .get(primary)
+            .is_none_or(|entry| entry.generation != generation)
+        {
+            return None;
+        }
+        let entry = parked.remove(primary)?;
+        (entry.expires_at > now).then_some((entry.key, entry.epoch))
     }
 
     /// Whether any batch answer is waiting, so a warm refresh pays one
@@ -1166,9 +1171,15 @@ impl Client {
     /// usable: under the primary itself for a LID, under its trusted
     /// reciprocal LID alias (carried as provenance) for a phone number.
     async fn take_parked_account_identity(&self, primary: &Jid) -> Option<QueriedAccountIdentity> {
+        // Capture the generation before the alias await below. Reading
+        // the live generation at take time let a retired phone-number
+        // bootstrap consume a key parked by a replacement connection's
+        // group refresh while it waited; a changed generation now
+        // returns None without taking anything.
+        let generation = self.connection_generation.load(Ordering::Acquire);
         if primary.is_lid() {
             let (key, epoch) =
-                self.take_unchanged_parked_identity_key(&primary.to_non_ad(), None)?;
+                self.take_unchanged_parked_identity_key(&primary.to_non_ad(), None, generation)?;
             return Some(QueriedAccountIdentity {
                 key,
                 alias: None,
@@ -1176,7 +1187,11 @@ impl Client {
             });
         }
         let alias = self.trusted_lid_alias(primary).await?;
-        let (key, epoch) = self.take_unchanged_parked_identity_key(&alias, Some(primary))?;
+        if self.connection_generation.load(Ordering::Acquire) != generation {
+            return None;
+        }
+        let (key, epoch) =
+            self.take_unchanged_parked_identity_key(&alias, Some(primary), generation)?;
         Some(QueriedAccountIdentity {
             key,
             alias: Some(alias),
@@ -1195,10 +1210,11 @@ impl Client {
         &self,
         target: &Jid,
         also: Option<&Jid>,
+        generation: u64,
     ) -> Option<([u8; 32], Option<u64>)> {
         let (key, epoch) = self.adv_bootstrap().take_parked_identity_key(
             &target.to_non_ad(),
-            self.connection_generation.load(Ordering::Acquire),
+            generation,
             self.runtime.monotonic_time(),
         )?;
         let users = std::iter::once(target.user.as_str()).chain(also.map(|jid| jid.user.as_str()));
@@ -1490,10 +1506,19 @@ impl Client {
         also: Option<&Jid>,
         scope: Option<&crate::usync::DeviceRefreshScope>,
     ) -> Result<([u8; 32], Option<Option<u64>>), AdvIdentityQueryError> {
+        // A retired scope refuses before the parked key is consumed,
+        // so the entry stays parked for a live caller. A live scope
+        // (or none) keeps the parked fast path below, with no IQ.
+        let generation = scope.map_or_else(
+            || self.connection_generation.load(Ordering::Acquire),
+            |scope| scope.generation(),
+        );
         if scope.is_some_and(|scope| !scope.is_live(self)) {
             return Err(crate::request::IqError::NotConnected.into());
         }
-        if let Some((key, epoch)) = self.take_unchanged_parked_identity_key(primary, also) {
+        if let Some((key, epoch)) =
+            self.take_unchanged_parked_identity_key(primary, also, generation)
+        {
             return Ok((key, Some(epoch)));
         }
         let connection = scope.map(|scope| scope.connection_for(self));

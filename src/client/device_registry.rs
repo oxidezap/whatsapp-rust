@@ -1011,18 +1011,24 @@ impl Client {
     /// Evict every lookup alias of a row whose cache write failed.
     /// `skip_original` is set when the canonical flip cleanup already
     /// evicted the original key physically, so it is not deleted twice.
+    /// Returns whether every eviction this call attempted was confirmed
+    /// by the cache store.
     async fn evict_lookup_aliases(
         &self,
         lookup: &UserLookupKeys,
         original_user: &Arc<str>,
         skip_original: bool,
-    ) {
+    ) -> bool {
+        let mut confirmed = true;
         for key in lookup.all_keys() {
             if skip_original && key == original_user.as_ref() {
                 continue;
             }
-            let _ = self.device_registry_cache.try_evict(key).await;
+            if self.device_registry_cache.try_evict(key).await.is_err() {
+                confirmed = false;
+            }
         }
+        confirmed
     }
 
     pub(crate) async fn update_device_list_guarded(
@@ -1056,6 +1062,10 @@ impl Client {
         let backend = self.persistence_manager.backend();
         backend.update_device_list(record).await?;
 
+        // On the cache-failure flip path the original key is evicted by
+        // the cleanup below rather than by `evict_lookup_aliases`, so
+        // track whether that second eviction was confirmed.
+        let mut original_eviction_confirmed = cache_result.is_ok();
         if *canonical_key != *original_user {
             // Invalidate before + after delete so a concurrent reader that
             // resurrects the cache from the about-to-be-deleted DB row still
@@ -1078,7 +1088,11 @@ impl Client {
                 );
             }
             if cache_result.is_err() {
-                let _ = self.device_registry_cache.try_evict(&original_user).await;
+                original_eviction_confirmed = self
+                    .device_registry_cache
+                    .try_evict(&original_user)
+                    .await
+                    .is_ok();
             } else {
                 self.device_registry_cache
                     .invalidate(guard, &original_user)
@@ -1095,13 +1109,27 @@ impl Client {
             // The durable row landed but the cache write did not.
             // Evict every alias so no stale entry shadows the durable
             // row (the flip cleanup above already evicted the original
-            // key on this path), record the full alias set once, and
-            // report the failure for retry.
+            // key on this path), and record the full alias set once.
+            // When every alias eviction is confirmed, the durable row
+            // is the truth and the next read repopulates the cache, so
+            // the patch counts as persisted and remaining companions
+            // in a notification still process. Only an unconfirmed
+            // eviction reports the failure for retry.
             let flipped = *canonical_key != *original_user;
-            self.evict_lookup_aliases(&lookup, &original_user, flipped)
-                .await;
+            let evicted = self
+                .evict_lookup_aliases(&lookup, &original_user, flipped)
+                .await
+                && (!flipped || original_eviction_confirmed);
             self.device_topology
                 .record_registry(guard, lookup.all_keys());
+            if evicted {
+                warn!(
+                    "Device registry cache write failed for {} after the durable write landed; \
+                     evicted every alias so the next read repopulates from storage: {e}",
+                    wacore_binary::jid::ObservedJid::from(&original_user)
+                );
+                return Ok(());
+            }
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 e,
             )));
@@ -1162,7 +1190,8 @@ impl Client {
             let (lookup, original_user) = &lookups[*position];
             let skip_original =
                 flip_cleanup_ran && lookup.canonical_key() != original_user.as_ref();
-            self.evict_lookup_aliases(lookup, original_user, skip_original)
+            let _ = self
+                .evict_lookup_aliases(lookup, original_user, skip_original)
                 .await;
         }
         self.device_topology.record_registry(
@@ -1246,14 +1275,18 @@ impl Client {
         }
 
         let backend = self.persistence_manager.backend();
-        // Cache rows already published stay published on backend
-        // failure, matching the established cache-first semantics the
-        // rollback coverage pins. The backend may have committed a
-        // prefix before failing, so canonical-flip durable deletions
-        // must not run: reconcile the failed cache rows (evict every
-        // alias, record topology) and return the original error.
+        // The backend may have committed a prefix before failing, and
+        // this layer cannot tell which prefix landed, so canonical-flip
+        // durable deletions must not run. Reconcile every batch
+        // position, not only the cache-failed rows: an uncommitted
+        // row's optimistic cache publish would otherwise shadow the
+        // old durable roster and a retry could no longer derive its
+        // removal plan from the previous record. Evicting a committed
+        // row is safe because the next read repopulates it from the
+        // durable roster. Return the original error.
         if let Err(error) = backend.update_device_lists(prepared).await {
-            self.reconcile_failed_cache_positions(&lookups, &failed_positions, guard, false)
+            let all_positions: Vec<usize> = (0..lookups.len()).collect();
+            self.reconcile_failed_cache_positions(&lookups, &all_positions, guard, false)
                 .await;
             return Err(error);
         }
@@ -4822,7 +4855,9 @@ mod tests {
 
     /// Single-row publish whose cache write fails after the durable
     /// write lands: topology advances once, the stale cache entry is
-    /// evicted, and the durable row is what later reads see.
+    /// evicted, and the durable row is what later reads see. Because
+    /// eviction is confirmed, the publish counts as persisted and
+    /// returns Ok: the durable row is the truth from here on.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_shadow_and_records_topology_once() {
         let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
@@ -4856,7 +4891,10 @@ mod tests {
             raw_id: Some(1),
         };
         let result = client.update_device_list(record).await;
-        assert!(result.is_err(), "cache write failure surfaces");
+        assert!(
+            result.is_ok(),
+            "confirmed eviction after the durable commit counts as persisted: {result:?}"
+        );
         assert_eq!(
             client.device_topology.current(),
             before + 1,
@@ -4981,7 +5019,9 @@ mod tests {
     /// Single-row publish whose canonical cache write fails after the
     /// durable write lands: every alias entry is evicted so the stale
     /// PN row cannot shadow the new durable LID roster, and topology
-    /// advances once.
+    /// advances once. With eviction confirmed the publish returns Ok
+    /// so a device notification keeps processing its remaining
+    /// companions; with eviction itself failing it returns Err.
     #[tokio::test]
     async fn single_publish_cache_failure_evicts_alias_shadow() {
         let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
@@ -5036,7 +5076,10 @@ mod tests {
                 raw_id: Some(1),
             })
             .await;
-        assert!(result.is_err(), "cache write failure surfaces");
+        assert!(
+            result.is_ok(),
+            "confirmed alias eviction counts the durable commit as persisted: {result:?}"
+        );
         assert_eq!(
             client.device_topology.current(),
             before + 1,
@@ -5081,16 +5124,63 @@ mod tests {
             devices.contains(&pn_jid.with_device(7)) || devices.contains(&lid_jid.with_device(7)),
             "durable roster is visible by PN: {devices:?}"
         );
+
+        // Unconfirmed eviction is a durable failure again: with cache
+        // deletes failing too, the same committed publish surfaces Err
+        // even though the backend row landed.
+        store
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let before_second = client.device_topology.current();
+        let result = client
+            .update_device_list(wacore::store::traits::DeviceListRecord {
+                user: pn.into(),
+                devices: [
+                    wacore::store::traits::DeviceInfo::new(0, None),
+                    wacore::store::traits::DeviceInfo::new(9, None),
+                ]
+                .into(),
+                timestamp: 3,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await;
+        assert!(
+            result.is_err(),
+            "unconfirmed alias eviction must surface as a failure"
+        );
+        assert_eq!(
+            client.device_topology.current(),
+            before_second + 1,
+            "the durable change still records topology exactly once"
+        );
+        let durable = client
+            .persistence_manager
+            .backend()
+            .get_devices(lid)
+            .await
+            .unwrap()
+            .expect("the second durable row landed");
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0, 9]
+        );
         client.signal_shutdown_sync();
     }
 
-    /// A backend failure after part of the batch landed must still
-    /// reconcile the rows whose cache writes failed: their stale PN
-    /// and LID aliases are evicted and recorded in topology, so a
-    /// response stamped before publication cannot overwrite the
-    /// committed prefix. Covers a mixed batch, an all-failed batch,
-    /// and a batch where the committed prefix row also failed its
-    /// cache write.
+    /// A backend failure after part of the batch landed must
+    /// reconcile every batch position: the committed prefix's rows
+    /// and the uncommitted rows alike have their stale PN and LID
+    /// aliases evicted and recorded in topology, so a response
+    /// stamped before publication cannot overwrite the committed
+    /// prefix and a retry replans uncommitted users from their old
+    /// durable roster instead of the optimistic cache publish.
+    /// Covers a mixed batch, an all-failed batch, and a batch where
+    /// the committed prefix row also failed its cache write.
     #[tokio::test]
     async fn batch_publish_backend_failure_reconciles_failed_cache_positions() {
         use crate::store::release::tests::ProbeBackend;
@@ -5259,26 +5349,27 @@ mod tests {
                         .unchanged_for(stamp, &member_index(pn_a)),
                     "pre-batch stamp rejects stale work for A (fail_a_cache={fail_a_cache})"
                 );
-                if fail_a_cache {
-                    assert!(
-                        client.device_registry_cache.get(pn_a).await.is_none(),
-                        "stale A alias is evicted although the DB committed A"
-                    );
-                } else {
-                    let cached_a = client
-                        .device_registry_cache
-                        .get(pn_a)
-                        .await
-                        .expect("successful cache row stays published");
-                    assert_eq!(
-                        cached_a
-                            .devices
-                            .iter()
-                            .map(|device| device.device_id())
-                            .collect::<Vec<_>>(),
-                        vec![0, 2]
-                    );
-                }
+                // Every position is reconciled on backend failure,
+                // whether A's cache insert succeeded or not: the
+                // committed row repopulates from storage on the next
+                // read, and no optimistic publish survives.
+                assert!(
+                    client.device_registry_cache.get(pn_a).await.is_none(),
+                    "A alias is evicted on backend failure (fail_a_cache={fail_a_cache})"
+                );
+                let visible_a = client
+                    .load_device_record_for_jid(&Jid::pn(pn_a))
+                    .await
+                    .expect("committed A roster repopulates from storage");
+                assert_eq!(
+                    visible_a
+                        .devices
+                        .iter()
+                        .map(|device| device.device_id())
+                        .collect::<Vec<_>>(),
+                    vec![0, 2],
+                    "committed A roster repopulates from storage (fail_a_cache={fail_a_cache})"
+                );
             }
             client.signal_shutdown_sync();
         }
