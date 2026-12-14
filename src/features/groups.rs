@@ -1612,6 +1612,15 @@ pub(crate) enum PatchableSnapshot {
 
 impl GroupMetadataGuard<'_> {
     pub(crate) async fn current(&self) -> Option<Arc<GroupRoutingInfo>> {
+        // A warm entry can outlive a failed eviction of a rejected roster.
+        // The warm-rejected mark suppresses it here just as the blob mark
+        // suppresses the persisted snapshot; otherwise lane readers patch
+        // or serve the snapshot recovery meant to drop. A blob-only mark
+        // (a failed patch write behind a newer warm roster) does not
+        // suppress the warm entry.
+        if recovery_state::warm_rejected_contains(self.client, self.jid) {
+            return None;
+        }
         self.client.get_group_cache().get(self.jid).await
     }
 
@@ -1686,6 +1695,15 @@ impl GroupMetadataGuard<'_> {
                 "Skipping group metadata publish for {} until its retirement intent records",
                 self.jid
             );
+            // The rejected blob stays as the only durable evidence, but the
+            // old warm roster must not keep serving sends behind the fresh
+            // roster this caller already received. Mark first so a failed
+            // eviction still suppresses the warm entry on every read path;
+            // the next successful publish overwrites the blob and clears
+            // the mark.
+            recovery_state::blob_remember(self.client, self.jid);
+            recovery_state::warm_rejected_remember(self.client, self.jid);
+            self.evict_current().await;
             return;
         }
         if let Err(error) = self.publish_scoped(info, None).await {
@@ -1704,8 +1722,20 @@ impl GroupMetadataGuard<'_> {
     /// blob, which is then the only surviving evidence.
     async fn preserve_retirement_on_replacement(&self, new_mode: AddressingMode) -> bool {
         let backend = self.client.persistence_manager.backend();
-        let Ok(Some(blob)) = backend.get_group_metadata(&self.jid.to_string()).await else {
-            return true;
+        let blob = match backend.get_group_metadata(&self.jid.to_string()).await {
+            Ok(Some(blob)) => blob,
+            Ok(None) => return true,
+            Err(error) => {
+                // A failed read cannot prove the blob is absent, so it must
+                // not fall through and overwrite what may be the only
+                // surviving evidence of an unfinished retirement.
+                log::warn!(
+                    "Failed to read group metadata before publish for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
+                );
+                return false;
+            }
         };
         let rejected = match serde_json::from_slice::<GroupRoutingInfo>(&blob) {
             Ok(old) => old.addressing_mode != new_mode,
@@ -2086,6 +2116,7 @@ impl GroupMetadataGuard<'_> {
             }
             recovery_state::rotation_remember(self.client, self.jid);
             recovery_state::blob_remember(self.client, self.jid);
+            recovery_state::warm_rejected_remember(self.client, self.jid);
             // Evict before the intent write await, so a blocked or
             // cancelled put can never leave the rejected warm roster
             // servable. The blob stays as durable evidence either way.
@@ -2112,6 +2143,49 @@ impl GroupMetadataGuard<'_> {
                 }
             };
             return Ok(PatchableSnapshot::RecoveryRequired { token });
+        }
+        // Add/Promote do not retire the own key themselves, but deleting
+        // the rejected blob here must not erase the fallback evidence a
+        // later Remove redelivery depends on. Record the intent and arm
+        // the local duty before discarding a blob that is still present,
+        // exactly as a refresh publish does. If the intent cannot record
+        // (or the blob cannot be read), leave the blob intact and marked
+        // unavailable to routing so a redelivery retries the recovery.
+        if !scope.is_current(self.client) {
+            return Err(GroupMetadataStoreError::StaleScope);
+        }
+        let backend = self.client.persistence_manager.backend();
+        match backend.get_group_metadata(&self.jid.to_string()).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                recovery_state::rotation_remember(self.client, self.jid);
+                recovery_state::blob_remember(self.client, self.jid);
+                recovery_state::warm_rejected_remember(self.client, self.jid);
+                // Evict before the intent write await, as on the Remove
+                // path, so a blocked or cancelled put cannot leave the
+                // rejected warm roster servable; the mark suppresses it
+                // even if the eviction itself fails.
+                self.evict_current().await;
+                if let Err(error) = self.record_retirement_intent().await {
+                    log::warn!(
+                        "Failed to record group retirement intent for {}: {}",
+                        self.jid.observe(),
+                        store_failure_reason(&error)
+                    );
+                    return Ok(PatchableSnapshot::RecoveryFailed { token: None });
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "Failed to read group metadata before recovery delete for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
+                );
+                recovery_state::blob_remember(self.client, self.jid);
+                recovery_state::warm_rejected_remember(self.client, self.jid);
+                self.evict_current().await;
+                return Ok(PatchableSnapshot::RecoveryFailed { token: None });
+            }
         }
         match self.try_invalidate_scoped(Some(scope), true).await {
             Ok(()) => Ok(PatchableSnapshot::Invalidated),
@@ -2215,19 +2289,23 @@ impl GroupMetadataGuard<'_> {
         match self.client.get_group_cache().try_invalidate(self.jid).await {
             Ok(()) => {}
             Err(error) => {
-                if confirm_absence {
-                    log::warn!(
-                        "Failed to evict group metadata cache for {}: {}",
-                        self.jid.observe(),
-                        cache_failure_reason(&error)
-                    );
-                    recovery_state::blob_remember(self.client, self.jid);
-                    return Err(GroupMetadataStoreError::Store(
-                        wacore::store::error::StoreError::Io(std::io::Error::other(
-                            "group cache eviction failed",
-                        )),
-                    ));
-                }
+                // The warm entry is still readable, so deleting the blob
+                // and forgetting the mark would leave it servable with
+                // nothing durable behind it. Mark instead and stop: the
+                // blob stays until a later confirmed delete or publish,
+                // and every read path suppresses the marked warm entry.
+                log::warn!(
+                    "Failed to evict group metadata cache for {}: {}",
+                    self.jid.observe(),
+                    cache_failure_reason(&error)
+                );
+                recovery_state::blob_remember(self.client, self.jid);
+                recovery_state::warm_rejected_remember(self.client, self.jid);
+                return Err(GroupMetadataStoreError::Store(
+                    wacore::store::error::StoreError::Io(std::io::Error::other(
+                        "group cache eviction failed",
+                    )),
+                ));
             }
         }
         match self
@@ -2334,6 +2412,11 @@ mod recovery_state {
 
     pub(super) const BLOB_SURVIVED: u8 = 1;
     pub(super) const ROTATION_OWED: u8 = 2;
+    /// The warm entry is the rejected roster recovery meant to drop. Kept
+    /// distinct from `BLOB_SURVIVED`: a failed patch write also marks the
+    /// blob, but there the warm entry is the newer patched roster and must
+    /// stay servable.
+    pub(super) const WARM_REJECTED: u8 = 4;
 
     type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
     type Entries = Vec<(BackendWeak, Jid, u8)>;
@@ -2412,11 +2495,19 @@ mod recovery_state {
     }
 
     pub(super) fn blob_forget(client: &Client, jid: &Jid) {
-        clear_flag(client, jid, BLOB_SURVIVED);
+        clear_flag(client, jid, BLOB_SURVIVED | WARM_REJECTED);
     }
 
     pub(super) fn blob_contains(client: &Client, jid: &Jid) -> bool {
         has_flag(client, jid, BLOB_SURVIVED)
+    }
+
+    pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
+        set_flag(client, jid, WARM_REJECTED);
+    }
+
+    pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
+        has_flag(client, jid, WARM_REJECTED)
     }
 
     pub(super) fn rotation_remember(client: &Client, jid: &Jid) {
@@ -2473,6 +2564,14 @@ impl<'a> Groups<'a> {
     ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
         let cache = self.client.get_group_cache();
         let mut cached = cache.get(jid).await;
+        // A warm entry that survived a failed eviction of a rejected roster
+        // must not be served, and its phash must not feed a refresh either:
+        // fall through as a cold miss so the persisted blob stays
+        // suppressed and the server answers with a full roster. Unmarked
+        // groups keep the warm hit.
+        if cached.is_some() && recovery_state::warm_rejected_contains(self.client, jid) {
+            cached = None;
+        }
         if freshness == crate::cache::Freshness::CachePreferred
             && let Some(cached) = cached.take()
         {
@@ -5629,7 +5728,148 @@ mod tests {
         assert!(metadata.current_or_persisted().await.unwrap().is_some());
         recovery_state::blob_remember(&client, &group);
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
+        // A warm entry that survived a failed eviction is suppressed the
+        // same way: patching it and publishing would resurrect the roster
+        // recovery meant to drop and clear the mark.
+        client
+            .get_group_cache()
+            .insert(group.clone(), Arc::new(persisted))
+            .await;
+        recovery_state::warm_rejected_remember(&client, &group);
+        assert!(metadata.current().await.is_none());
+        assert!(metadata.current_or_persisted().await.unwrap().is_none());
         recovery_state::blob_forget(&client, &group);
+        assert!(metadata.current().await.is_some());
+    }
+
+    /// A warm entry left behind by a failed eviction must not be served to
+    /// routing: the read goes to the network with no phash and returns the
+    /// server roster, not the rejected warm one.
+    #[tokio::test]
+    async fn a_rejected_warm_roster_is_not_served_to_routing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let group: Jid = "120363000000000976@g.us".parse().unwrap();
+        let warm_participants = vec![Jid::lid("100000000000101"), Jid::lid("100000000000102")];
+        let warm = Arc::new(GroupRoutingInfo::new(
+            warm_participants.clone(),
+            AddressingMode::Lid,
+        ));
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(
+                &group.to_string(),
+                &serde_json::to_vec(warm.as_ref()).unwrap(),
+            )
+            .await
+            .unwrap();
+        client.get_group_cache().insert(group.clone(), warm).await;
+        recovery_state::blob_remember(&client, &group);
+        recovery_state::warm_rejected_remember(&client, &group);
+
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert!(
+            sent.get()
+                .get_optional_child("query")
+                .unwrap()
+                .attrs()
+                .optional_string("phash")
+                .is_none(),
+            "the rejected warm roster must not feed the phash"
+        );
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &group_result_with_description(&id, &group, None),
+        )
+        .await;
+        let info = query.await.unwrap().unwrap();
+        assert_ne!(
+            info.participants, warm_participants,
+            "routing must not return the rejected warm roster"
+        );
+        assert!(
+            !recovery_state::blob_contains(&client, &group),
+            "publishing the full answer overwrites the blob and clears the mark"
+        );
+    }
+
+    /// A failed blob read before a refresh publish cannot prove the blob
+    /// absent, so the publish is blocked and the rejected blob survives
+    /// intact instead of being overwritten.
+    #[tokio::test]
+    async fn a_failed_blob_read_blocks_publish_and_keeps_the_rejected_blob() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let failing = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("get_group_metadata", failing.clone()));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000975@g.us".parse().unwrap();
+        let rejected =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Lid);
+        raw.put_group_metadata(&group.to_string(), &serde_json::to_vec(&rejected).unwrap())
+            .await
+            .unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::lid("100000000000101")],
+                    AddressingMode::Lid,
+                )),
+            )
+            .await;
+
+        let fresh = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let guard = client.lock_group_metadata(&group).await;
+        guard.publish(Arc::clone(&fresh)).await;
+        drop(guard);
+
+        let blob = raw
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(
+            persisted.participants,
+            vec![Jid::lid("100000000000101")],
+            "the rejected blob must survive a blocked publish"
+        );
+        assert_eq!(persisted.addressing_mode, AddressingMode::Lid);
+        assert!(
+            client.get_group_cache().get(&group).await.is_none(),
+            "a blocked publish must evict the superseded warm roster"
+        );
+
+        failing.store(false, Ordering::Relaxed);
+        let guard = client.lock_group_metadata(&group).await;
+        guard.publish(fresh).await;
+        drop(guard);
+        let blob = raw
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(persisted.participants, vec![Jid::pn("15555550101")]);
+        assert!(
+            !recovery_state::blob_contains(&client, &group),
+            "the healed publish overwrites the blob and clears the mark"
+        );
     }
 
     #[test]

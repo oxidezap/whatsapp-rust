@@ -3166,7 +3166,16 @@ async fn recovery_eviction_failure_withholds_ack_until_confirmed() {
     assert_eq!(group_events(&collector), 1);
     assert!(
         client.get_group_cache().get(&group).await.is_some(),
-        "failed eviction leaves the warm snapshot served until the retry"
+        "failed eviction leaves the entry in the broken cache until the retry"
+    );
+    assert!(
+        client
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "the recovery-marked warm roster must not be served after a failed eviction"
     );
     assert!(
         client
@@ -3454,6 +3463,21 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
             AddressingMode::Pn,
         ));
         let guard = client.lock_group_metadata(&group).await;
+        if intent_fails_at_refresh {
+            // Seed the old warm roster the fresh refresh would replace, so
+            // the suppressed publish has a stale entry it must evict.
+            let retained_lid: Jid = "987654321098760@lid".parse().unwrap();
+            client
+                .get_group_cache()
+                .insert(
+                    group.clone(),
+                    Arc::new(GroupRoutingInfo::new(
+                        vec![retained_lid, departed_lid.clone()],
+                        AddressingMode::Lid,
+                    )),
+                )
+                .await;
+        }
         guard.publish(fresh.clone()).await;
         if intent_fails_at_refresh {
             assert!(
@@ -3462,10 +3486,26 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
                     .contains(&departed_lid),
                 "the rejected blob survives while intent writes keep failing"
             );
+            assert!(
+                client.get_group_cache().get(&group).await.is_none(),
+                "the suppressed publish must evict the old warm roster \
+                 while keeping the rejected blob as evidence"
+            );
             intent_failing.store(false, std::sync::atomic::Ordering::Relaxed);
             guard.publish(fresh).await;
         }
         drop(guard);
+
+        if fail_intent {
+            assert!(
+                raw.group_retirement_intent(&group.to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the refresh publish must record a durable retirement intent \
+                 the reopened handle can find without any local flag"
+            );
+        }
 
         client
             .process_node(Arc::new(participant_action_notification(
