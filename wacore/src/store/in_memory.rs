@@ -652,16 +652,27 @@ pub struct InMemoryBackend {
     fail_sender_key_writes: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     fail_sender_key_reads: AtomicBool,
-    /// Parks the next `load_signed_prekey` on a barrier. Test hook: lets a
-    /// harness promote a rotated key while a lookup is already in flight,
-    /// which is the window a caller's re-read exists to close.
+    /// Test hooks parking the next `load_signed_prekey` or `get_version`
+    /// on a barrier (one slot each in `TestReadGates`). The signed-prekey
+    /// gate lets a harness promote a rotated key while a lookup is
+    /// already in flight, which is the window a caller's re-read exists
+    /// to close. The version gate lets a harness retire a connection
+    /// while a batch is between its scope check and its send, which is
+    /// the window the bound-send checks exist to close. Both share this
+    /// one boxed slot: arming allocates, but the unarmed hooks cost the
+    /// single mutex the signed-prekey hook already had, so the retained
+    /// layout does not grow.
     #[cfg(any(test, feature = "test-util"))]
-    signed_prekey_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
-    /// Parks the next `get_version` on a barrier. Test hook: lets a harness
-    /// retire a connection while a batch is between its scope check and
-    /// its send, which is the window the bound-send checks exist to close.
-    #[cfg(any(test, feature = "test-util"))]
-    version_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    read_gates: std::sync::Mutex<Option<Box<TestReadGates>>>,
+}
+
+/// Armed read gates behind `InMemoryBackend::read_gates`. Allocated only
+/// when a harness arms one, so the unarmed backend carries no gate bytes
+/// beyond the slot pointer inside its mutex.
+#[cfg(any(test, feature = "test-util"))]
+struct TestReadGates {
+    signed_prekey: Option<Arc<async_lock::Barrier>>,
+    version: Option<Arc<async_lock::Barrier>>,
 }
 
 impl InMemoryBackend {
@@ -816,9 +827,7 @@ impl InMemoryBackend {
             #[cfg(any(test, feature = "test-util"))]
             fail_sender_key_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
-            signed_prekey_read_gate: std::sync::Mutex::new(None),
-            #[cfg(any(test, feature = "test-util"))]
-            version_read_gate: std::sync::Mutex::new(None),
+            read_gates: std::sync::Mutex::new(None),
         }
     }
 
@@ -878,20 +887,36 @@ impl InMemoryBackend {
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_signed_prekey_read(&self, gate: Arc<async_lock::Barrier>) {
-        *self
-            .signed_prekey_read_gate
+        let mut gates = self
+            .read_gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .get_or_insert_with(|| {
+                Box::new(TestReadGates {
+                    signed_prekey: None,
+                    version: None,
+                })
+            })
+            .signed_prekey = Some(gate);
     }
 
     /// Park the next `get_version` on `gate`, which it waits on twice:
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
-        *self
-            .version_read_gate
+        let mut gates = self
+            .read_gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates
+            .get_or_insert_with(|| {
+                Box::new(TestReadGates {
+                    signed_prekey: None,
+                    version: None,
+                })
+            })
+            .version = Some(gate);
     }
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
@@ -1164,10 +1189,11 @@ impl SignalStore for InMemoryBackend {
             // Taken, not borrowed, so the guard never crosses the await and
             // only the first read after arming is gated.
             let gate = self
-                .signed_prekey_read_gate
+                .read_gates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
+                .as_mut()
+                .and_then(|gates| gates.signed_prekey.take());
             if let Some(gate) = gate {
                 gate.wait().await;
                 gate.wait().await;
@@ -1507,10 +1533,11 @@ impl AppSyncStore for InMemoryBackend {
             // Taken, not borrowed, so the guard never crosses the await and
             // only the first read after arming is gated.
             let gate = self
-                .version_read_gate
+                .read_gates
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
+                .as_mut()
+                .and_then(|gates| gates.version.take());
             if let Some(gate) = gate {
                 gate.wait().await;
                 gate.wait().await;

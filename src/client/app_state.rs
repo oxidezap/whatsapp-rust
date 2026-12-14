@@ -720,16 +720,30 @@ impl SplitSettlement {
     /// was the last slice on the report's generation, and nothing while
     /// slices remain or once the generation has retired.
     pub(crate) fn report(self: &Arc<Self>, dirty: bool, generation: u64) -> Option<bool> {
-        let root = self.resolve();
-        let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
-        if root.generation != generation {
-            return None;
+        let mut root = self.resolve();
+        loop {
+            let forward = {
+                let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.forward.is_none() {
+                    if root.generation != generation {
+                        return None;
+                    }
+                    if dirty {
+                        state.poisoned = true;
+                    }
+                    state.outstanding = state.outstanding.saturating_sub(1);
+                    return (state.outstanding == 0).then_some(state.poisoned);
+                }
+                state.forward.clone().expect("forward was just checked")
+            };
+            if Arc::ptr_eq(&forward, &root) {
+                return None;
+            }
+            // The root moved under the first lock attempt. Follow the
+            // forward chain instead of decrementing the old root, whose
+            // count the union already folded into the survivor.
+            root = forward.resolve();
         }
-        if dirty {
-            state.poisoned = true;
-        }
-        state.outstanding = state.outstanding.saturating_sub(1);
-        (state.outstanding == 0).then_some(state.poisoned)
     }
 
     /// Add slices that were not counted at creation. Callers hold the
@@ -740,19 +754,43 @@ impl SplitSettlement {
         if count == 0 {
             return;
         }
-        let root = self.resolve();
-        let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.outstanding = state.outstanding.saturating_add(count);
+        let mut root = self.resolve();
+        loop {
+            let forward = {
+                let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.forward.is_none() {
+                    state.outstanding = state.outstanding.saturating_add(count);
+                    return;
+                }
+                state.forward.clone().expect("forward was just checked")
+            };
+            if Arc::ptr_eq(&forward, &root) {
+                return;
+            }
+            root = forward.resolve();
+        }
     }
 
     /// A would-be participant refused its slot, so the report can never
     /// prove every slice clean. Its slot is given up and the rest still
     /// resolve, ending armed.
     fn exclude(self: &Arc<Self>) {
-        let root = self.resolve();
-        let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.poisoned = true;
-        state.outstanding = state.outstanding.saturating_sub(1);
+        let mut root = self.resolve();
+        loop {
+            let forward = {
+                let mut state = root.state.lock().unwrap_or_else(|p| p.into_inner());
+                if state.forward.is_none() {
+                    state.poisoned = true;
+                    state.outstanding = state.outstanding.saturating_sub(1);
+                    return;
+                }
+                state.forward.clone().expect("forward was just checked")
+            };
+            if Arc::ptr_eq(&forward, &root) {
+                return;
+            }
+            root = forward.resolve();
+        }
     }
 }
 
@@ -2360,12 +2398,14 @@ impl Client {
                 // is reported by `send_iq` as an error rather than as a
                 // deferral, and an error here used to be logged and dropped.
                 let attempted = AtomicBool::new(false);
+                let attempt_signal = bound_guard.map(|bound| bound.shutdown.clone());
                 let outcome = self
                     .process_app_state_sync_task_in_scope(
                         name,
                         full_sync,
                         bound_guard,
                         Some(&attempted),
+                        true,
                     )
                     .await;
                 match &outcome {
@@ -2377,8 +2417,12 @@ impl Client {
                 }
                 let global = outcome.as_ref().err().and_then(global_iq_outcome);
                 // A retired or finished connection's refusal takes the
-                // owed-retry path below, not a fatal dispatch.
-                let current = self.admits(scope).is_ok() && !self.is_terminal();
+                // owed-retry path below, not a fatal dispatch. The bound
+                // attempt's own signal is asked too: a same-generation
+                // retirement fires it without moving the scope generation.
+                let current = self.admits(scope).is_ok()
+                    && !self.is_terminal()
+                    && !attempt_signal.is_some_and(|signal| signal.is_fired());
                 if current && matches!(global, Some(GlobalIqOutcome::Fatal)) {
                     drop(_guard);
                     self.dispatch_app_state_sync_failed(
@@ -2422,7 +2466,7 @@ impl Client {
                     .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
             }
             let res = self
-                .process_app_state_sync_task_in_scope(name, false, guard, None)
+                .process_app_state_sync_task_in_scope(name, false, guard, None, guard.is_none())
                 .await;
             match res {
                 Ok(SyncOutcome::Completed) => {
@@ -3155,6 +3199,18 @@ impl Client {
                         drop(client);
                         break Admission::RetryRound;
                     }
+                    // Peek the binding before admission takes merged
+                    // extras: a round that cannot bind spends no attempt
+                    // and keeps its duplicates for the replacement.
+                    if matches!(
+                        client.bind_scope(scope.generation()),
+                        ScopeBinding::Unavailable
+                    ) {
+                        debug!(target: "Client/AppState", "Dropping the {name:?} attempt: no bound connection for the reserved scope");
+                        drop(guard);
+                        drop(client);
+                        break Admission::RetryRound;
+                    }
                     match shared.begin_attempt(runtime.monotonic_time()) {
                         BeginAttempt::Floored => {
                             drop(guard);
@@ -3182,12 +3238,14 @@ impl Client {
                     }
                 };
                 let attempted = AtomicBool::new(false);
+                let attempt_signal = bound_guard.map(|bound| bound.shutdown.clone());
                 let outcome = client
                     .process_app_state_sync_task_in_scope(
                         name,
                         full_sync,
                         bound_guard,
                         Some(&attempted),
+                        true,
                     )
                     .await;
                 if attempted.load(Ordering::Acquire) {
@@ -3197,8 +3255,13 @@ impl Client {
                     drop(guard);
                     client.log_sync_error("app state task retry", e);
                     // Ungated refusals fall through to the owed check
-                    // below and rebind on the next round.
-                    if client.admits(scope).is_ok() && !client.is_terminal() {
+                    // below and rebind on the next round. The bound
+                    // attempt's signal is asked too, for the same
+                    // same-generation retirement the task handler checks.
+                    if client.admits(scope).is_ok()
+                        && !client.is_terminal()
+                        && !attempt_signal.is_some_and(|signal| signal.is_fired())
+                    {
                         match global_iq_outcome(e) {
                             Some(GlobalIqOutcome::Fatal) => {
                                 client.dispatch_app_state_sync_failed(
@@ -3401,6 +3464,22 @@ impl Client {
             for (name, owner) in &peeked {
                 if let Some(owner) = owner {
                     let _ = owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
+                }
+            }
+            // A single-collection task retry may own the same name under
+            // its own claim key. The floor alone merges there too, so
+            // its next send waits the server hint out without renewing
+            // its budget; the batched partition above still owns the
+            // settlement slice for the name.
+            if not_before.is_some() {
+                for &name in &collections {
+                    for full_sync in [true, false] {
+                        let key = SyncRegistryKey::Claim(RetryClaimKey::Task { name, full_sync });
+                        if let Some(SyncRegistryEntry::Claim(task_owner)) = claims.entries.get(&key)
+                        {
+                            let _ = task_owner.merge(&[], None, None, not_before);
+                        }
+                    }
                 }
             }
             let mut unclaimed: Vec<WAPatchName> = peeked
@@ -4176,21 +4255,19 @@ impl Client {
                     outcome.retryable.contains(name) || outcome.skipped.contains(name)
                 });
                 // Names this round synced keep no claim on this
-                // scheduler while siblings remain owed. Releasing each
-                // synced name's claim under the registry lock, by
-                // identity, lets a fresh notification for it claim its
-                // own scheduler and budget instead of inheriting the
-                // siblings' remaining attempts. Work that merged into
-                // this owner before the release is still in its extras
-                // and is fetched by a later round here. A fatal name
-                // keeps its claim: its evidence lives in this owner's
-                // settlement state, and a later covering report must
-                // merge here to supersede it.
-                if !pending.is_empty() {
-                    for &name in &outcome.synced {
-                        if !pending.contains(&name) {
-                            registry.release_batched_retry_claim(name, &shared);
-                        }
+                // scheduler, whether or not siblings remain owed.
+                // Releasing each synced name's claim under the registry
+                // lock, by identity, lets a fresh notification for it
+                // claim its own scheduler and budget instead of
+                // inheriting this owner's remaining attempts. Work that
+                // merged into this owner before the release is still in
+                // its extras and is fetched by a later round here. A
+                // fatal name keeps its claim: its evidence lives in this
+                // owner's settlement state, and a later covering report
+                // must merge here to supersede it.
+                for &name in &outcome.synced {
+                    if !pending.contains(&name) {
+                        registry.release_batched_retry_claim(name, &shared);
                     }
                 }
                 if pending.is_empty()
@@ -5395,7 +5472,7 @@ impl Client {
         name: WAPatchName,
         full_sync: bool,
     ) -> Result<SyncOutcome, AppStateSyncFailure> {
-        self.process_app_state_sync_task_in_scope(name, full_sync, None, None)
+        self.process_app_state_sync_task_in_scope(name, full_sync, None, None, true)
             .await
     }
 
@@ -5405,6 +5482,11 @@ impl Client {
         full_sync: bool,
         guard: Option<&BoundConnection<'_>>,
         attempted: Option<&AtomicBool>,
+        // Peer decode-key recovery stays with the caller that already
+        // scoped it (the patch send under the labels guard). Connection
+        // checks stay on `guard` either way: a bound send may still ask
+        // the primary for a missing key or a replacement snapshot.
+        key_recovery: bool,
     ) -> Result<SyncOutcome, AppStateSyncFailure> {
         if let Some(guard) = guard {
             guard
@@ -5556,7 +5638,7 @@ impl Client {
                 Vec::new()
             };
             // Peer key requests do not carry this connection scope.
-            if !missing.is_empty() && guard.is_some() {
+            if !missing.is_empty() && !key_recovery {
                 return Err(AppStateSyncFailureKind::DecodeKeysMissing(name).into());
             }
             if !missing.is_empty()
@@ -5593,7 +5675,7 @@ impl Client {
                     let error = self
                         .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
                         .await;
-                    if guard.is_none() {
+                    if key_recovery {
                         self.escalate_to_snapshot_recovery(name, &error).await;
                     }
                     return Err(error);
@@ -5614,7 +5696,7 @@ impl Client {
                     Vec::new()
                 }
             };
-            if guard.is_none() {
+            if key_recovery {
                 self.request_missing_keys_with_dedup(&missing, APP_STATE_KEY_REQUEST_DEDUP)
                     .await;
             }
@@ -10409,6 +10491,26 @@ mod sync_in_flight_tests {
             settlement.is_some_and(|arc| Arc::ptr_eq(&arc, &obligation)),
             "the following drain takes the preserved attachment"
         );
+    }
+
+    /// A report resolved through a victim root after a union must follow
+    /// the forward under the lock and decrement the survivor, whose count
+    /// absorbed the victim's. Reporting on the zeroed victim would settle
+    /// the gate early and lose the survivor's completion.
+    #[test]
+    fn report_on_a_moved_root_follows_the_forward() {
+        let first = SplitSettlement::new(7, 2);
+        let second = SplitSettlement::new(7, 1);
+        let survivor = SplitSettlement::union_roots(first.clone(), second.clone());
+        // Three slices now live on the survivor, whichever root reports.
+        assert_eq!(first.report(true, 7), None, "victim report follows forward");
+        assert_eq!(second.report(false, 7), None);
+        let last = survivor
+            .report(false, 7)
+            .expect("the last slice settles through the survivor");
+        assert!(last, "the dirty victim vote poisoned the survivor");
+        // A report on a retired generation still resolves nowhere.
+        assert_eq!(first.report(false, 8), None);
     }
 
     /// The attempt boundary is one transition at the fetch itself: extras

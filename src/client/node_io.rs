@@ -4571,10 +4571,11 @@ mod tests {
         );
         assert!(records[0].retryable.is_empty());
         // Completion witness: the background round has applied every
-        // collection it asked for — its last persist precedes its
-        // settle call in the same task slice sequence, and the poll
-        // loop yields between reads, so the settle has run by the
-        // time the final version is observed.
+        // collection it asked for and released its reservations. The
+        // reservation guards drop as the fetch returns, and the settle
+        // call follows in the same task slice with no await between,
+        // so a drained registry means the settle has already run. A
+        // scheduling yield alone would prove neither.
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 let mut all_applied = true;
@@ -4595,6 +4596,16 @@ mod tests {
         })
         .await
         .expect("the background round must apply every collection it asked for");
+        crate::test_utils::poll_until("the background round to release its reservations", || {
+            ["regular_low", "regular_high", "regular"]
+                .iter()
+                .all(|name| {
+                    !client
+                        .app_state_syncing
+                        .is_held(name.parse().expect("valid name"))
+                })
+        })
+        .await;
         assert!(
             client.needs_initial_full_sync.is_armed(),
             "a clean background round must not settle a fatally refused critical bootstrap"
@@ -4782,9 +4793,39 @@ mod tests {
             "refused critical collections stay with the existing owner, asked {asked:?}"
         );
         answers.add_permits(1);
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-        }
+        // Completion witness, not a yield count: the background round
+        // applied its collections and released its reservations, which
+        // is past every point where a detached sleep could register.
+        crate::test_utils::poll_until("the background round to finish", || {
+            ["regular_low", "regular_high", "regular"]
+                .iter()
+                .all(|name| {
+                    !client
+                        .app_state_syncing
+                        .is_held(name.parse().expect("valid name"))
+                })
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut all_applied = true;
+                for name in ["regular_low", "regular_high", "regular"] {
+                    let stored = client
+                        .persistence_manager
+                        .backend()
+                        .get_version(name)
+                        .await
+                        .expect("the test backend should stay readable");
+                    all_applied &= stored.is_some();
+                }
+                if all_applied {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the background round must apply every collection it asked for");
         assert_eq!(
             runtime.recorded(),
             vec![Duration::from_secs(1)],
