@@ -3259,6 +3259,87 @@ async fn recovery_eviction_failure_withholds_ack_until_confirmed() {
 }
 
 #[tokio::test]
+async fn add_recovery_absent_blob_keeps_warm_roster_suppressed_until_checked_eviction() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    const ABSENT_BLOB_GROUP: &str = "120363000000000995@g.us";
+    let failing = Arc::new(AtomicBool::new(true));
+    let store = Arc::new(FailingDeleteGroupCacheStore {
+        entries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        failing: failing.clone(),
+    });
+    let config = crate::cache_config::CacheConfig::default()
+        .with_cache_stores(crate::cache_config::CacheStores::default().with_group_cache(store));
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = ABSENT_BLOB_GROUP.parse().unwrap();
+    // Warm-only LID roster: the durable write behind it failed, so no blob
+    // exists for the preservation read to find.
+    client
+        .get_group_cache()
+        .insert(
+            group.clone(),
+            Arc::new(GroupRoutingInfo::new(
+                vec![Jid::lid("100000000000101"), Jid::lid("100000000000102")],
+                AddressingMode::Lid,
+            )),
+        )
+        .await;
+    assert!(
+        client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_none(),
+        "no persisted blob exists behind the warm roster"
+    );
+
+    client
+        .process_node(Arc::new(participant_action_notification(
+            ABSENT_BLOB_GROUP,
+            "pn-add-absent-blob",
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert!(
+        client.get_group_cache().get(&group).await.is_some(),
+        "the failed eviction leaves the warm entry physically in place"
+    );
+    assert!(
+        client
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "the absent-blob preservation read must not clear warm rejection \
+         before a checked eviction succeeds"
+    );
+
+    failing.store(false, Ordering::Relaxed);
+    client.lock_group_metadata(&group).await.invalidate().await;
+    assert!(
+        client.get_group_cache().get(&group).await.is_none(),
+        "the healed checked eviction removes the entry"
+    );
+}
+
+#[tokio::test]
 async fn publish_cache_set_failure_keeps_superseded_warm_roster_suppressed() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use wacore::client::context::GroupRoutingInfo;

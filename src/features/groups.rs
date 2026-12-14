@@ -2176,14 +2176,15 @@ impl GroupMetadataGuard<'_> {
         // Suppress the rejected roster before the preservation read: while
         // that read waits (or if this operation is cancelled during it),
         // cache-preferred routing must not return the rejected warm entry.
-        // An absent blob clears the premature marks again below.
+        // An absent blob clears only the premature blob mark below; the
+        // warm mark stays until a checked eviction confirms the entry is
+        // gone, since an absent blob does not prove the warm entry absent.
         recovery_state::blob_remember(self.client, self.jid);
         recovery_state::warm_rejected_remember(self.client, self.jid);
         let backend = self.client.persistence_manager.backend();
         match backend.get_group_metadata(&self.jid.to_string()).await {
             Ok(None) => {
                 recovery_state::blob_forget(self.client, self.jid);
-                recovery_state::warm_rejected_forget(self.client, self.jid);
             }
             Ok(Some(_)) => {
                 recovery_state::rotation_remember(self.client, self.jid);
@@ -2435,21 +2436,48 @@ impl GroupMetadataGuard<'_> {
 /// connected client's retained heap, and this set is empty unless storage
 /// fails. Another client in the same process sharing the group only pays one
 /// unconditional query.
+///
+/// Warm rejection is the exception: it is keyed by group-cache instance
+/// inside the module, because an eviction or replacement only ever affects
+/// the cache it ran on, never a sibling client's warm entry.
 mod recovery_state {
     use crate::client::Client;
-    use std::sync::{Mutex, PoisonError, Weak};
+    use std::sync::{Arc, Mutex, PoisonError, Weak};
     use wacore_binary::Jid;
 
     pub(super) const BLOB_SURVIVED: u8 = 1;
     pub(super) const ROTATION_OWED: u8 = 2;
-    /// The warm entry is the rejected roster recovery meant to drop. Kept
-    /// distinct from `BLOB_SURVIVED`: a failed patch write also marks the
-    /// blob, but there the warm entry is the newer patched roster and must
-    /// stay servable.
-    pub(super) const WARM_REJECTED: u8 = 4;
 
     type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
     type Entries = Vec<(BackendWeak, Jid, u8)>;
+
+    /// Warm rejection is scoped to one group-cache instance, not to the
+    /// backend: clients sharing a backend have separate warm caches, so
+    /// one client's checked eviction or replacement must not drop another
+    /// client's suppression while it still retains the rejected roster.
+    /// Kept distinct from `BLOB_SURVIVED` for the same reason: a failed
+    /// patch write marks the blob, but there the warm entry is the newer
+    /// patched roster and must stay servable.
+    type CacheWeak =
+        Weak<crate::cache_store::TypedCache<Jid, Arc<wacore::client::context::GroupRoutingInfo>>>;
+    type WarmEntries = Vec<(CacheWeak, Jid)>;
+
+    static WARM_STATE: Mutex<Option<WarmEntries>> = Mutex::new(None);
+
+    fn cache_weak(client: &Client) -> CacheWeak {
+        Arc::downgrade(client.get_group_cache())
+    }
+
+    fn warm_with<R>(f: impl FnOnce(&mut Option<WarmEntries>) -> R) -> R {
+        let mut guard = WARM_STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = guard.as_mut() {
+            entries.retain(|(cache, _)| cache.strong_count() > 0);
+            if entries.is_empty() {
+                *guard = None;
+            }
+        }
+        f(&mut guard)
+    }
 
     /// `None` until the first failure, so it holds no allocation otherwise.
     /// Keyed by weak backend identity plus group in a short linear list,
@@ -2461,7 +2489,7 @@ mod recovery_state {
     static STATE: Mutex<Option<Entries>> = Mutex::new(None);
 
     fn backend(client: &Client) -> BackendWeak {
-        std::sync::Arc::downgrade(&client.persistence_manager.backend())
+        Arc::downgrade(&client.persistence_manager.backend())
     }
 
     fn with<R>(f: impl FnOnce(&mut Option<Entries>) -> R) -> R {
@@ -2537,15 +2565,41 @@ mod recovery_state {
     }
 
     pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
-        set_flag(client, jid, WARM_REJECTED);
+        warm_with(|state| {
+            let entries = state.get_or_insert_default();
+            let cache = cache_weak(client);
+            if !entries
+                .iter()
+                .any(|(entry_cache, entry_jid)| entry_cache.ptr_eq(&cache) && entry_jid == jid)
+            {
+                entries.push((cache, jid.clone()));
+            }
+        });
     }
 
     pub(super) fn warm_rejected_forget(client: &Client, jid: &Jid) {
-        clear_flag(client, jid, WARM_REJECTED);
+        warm_with(|state| {
+            if let Some(entries) = state {
+                let cache = cache_weak(client);
+                entries.retain(|(entry_cache, entry_jid)| {
+                    !(entry_cache.ptr_eq(&cache) && entry_jid == jid)
+                });
+                if entries.is_empty() {
+                    *state = None;
+                }
+            }
+        });
     }
 
     pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
-        has_flag(client, jid, WARM_REJECTED)
+        let cache = cache_weak(client);
+        warm_with(|state| {
+            state.as_ref().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|(entry_cache, entry_jid)| entry_cache.ptr_eq(&cache) && entry_jid == jid)
+            })
+        })
     }
 
     pub(super) fn rotation_remember(client: &Client, jid: &Jid) {
@@ -5841,6 +5895,57 @@ mod tests {
             !recovery_state::blob_contains(&client, &group),
             "publishing the full answer overwrites the blob and clears the mark"
         );
+    }
+
+    /// Two clients sharing one backend have separate warm caches: warm
+    /// rejection recorded or cleared through one client's cache must not
+    /// suppress or revive the other client's entry. Blob and rotation
+    /// marks stay backend-wide.
+    #[tokio::test]
+    async fn warm_rejection_is_scoped_to_one_cache_instance() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let client_a = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let (mut probe_b, _) = ProbeBackend::new();
+        probe_b.backend = raw;
+        let client_b = crate::test_utils::create_test_client_with_backend(Arc::new(probe_b)).await;
+
+        let group: Jid = "120363000000000974@g.us".parse().unwrap();
+        let warm = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::lid("100000000000101")],
+            AddressingMode::Lid,
+        ));
+        client_a
+            .get_group_cache()
+            .insert(group.clone(), Arc::clone(&warm))
+            .await;
+        client_b.get_group_cache().insert(group.clone(), warm).await;
+        let guard_a = client_a.lock_group_metadata(&group).await;
+        let guard_b = client_b.lock_group_metadata(&group).await;
+        assert!(guard_a.current().await.is_some());
+        assert!(guard_b.current().await.is_some());
+
+        recovery_state::warm_rejected_remember(&client_b, &group);
+        assert!(
+            guard_b.current().await.is_none(),
+            "client B's rejected warm entry is suppressed"
+        );
+        assert!(
+            guard_a.current().await.is_some(),
+            "client A's entry is not suppressed by B's mark"
+        );
+
+        recovery_state::warm_rejected_forget(&client_a, &group);
+        assert!(
+            guard_b.current().await.is_none(),
+            "client A's clear must not revive client B's rejected entry"
+        );
+        assert!(guard_a.current().await.is_some());
+
+        recovery_state::warm_rejected_forget(&client_b, &group);
+        assert!(guard_b.current().await.is_some());
     }
 
     /// A failed blob read before a refresh publish cannot prove the blob
