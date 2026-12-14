@@ -675,8 +675,40 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.get_with_hash(key).1
+    }
+
+    /// Like `get`, but also returns the hash computed for the probe so a
+    /// following insert can reuse it instead of hashing the key a second
+    /// time. The borrowed-query hash must already match the owned key
+    /// hash for the probe to work, which is the same assumption `get` makes.
+    fn get_with_hash<Q>(&self, key: &Q) -> (u64, Option<&Slot<K, V>>)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash_of(key);
+        let slot = self.table.find(hash, |slot| slot.key.borrow() == key);
+        (hash, slot)
+    }
+
+    /// Probe by a hash an earlier probe of the same key already computed.
+    /// The hasher is fixed per cache, so the value carries across awaits.
+    fn get_by_hash<Q>(&self, hash: u64, key: &Q) -> Option<&Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         self.table.find(hash, |slot| slot.key.borrow() == key)
+    }
+
+    /// Mutable counterpart of [`CacheInner::get_by_hash`].
+    fn get_mut_by_hash<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.table.find_mut(hash, |slot| slot.key.borrow() == key)
     }
 
     fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut Slot<K, V>>
@@ -1424,24 +1456,47 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.get_inner(key, None).await.1
+    }
+
+    /// `get` that also returns the probe hash on the Managed path, so a
+    /// following double-check and insert can probe and place by it instead
+    /// of hashing the key again. Plain storage cannot probe by hash, so it
+    /// reports `None` and callers keep their current probes there. A given
+    /// hash probes by it directly without recomputing.
+    async fn get_inner<Q>(&self, key: &Q, hash: Option<u64>) -> (Option<u64>, Option<V>)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         enum Update {
             Expire { seq: u64, inserted_at: Instant },
             Renew,
         }
 
-        let (value, update) = {
+        let (hash, value, update) = {
             let guard = match self.inner.try_read() {
                 Some(guard) => guard,
                 None => self.inner.read().await,
             };
             let inner = match &*guard {
-                Storage::Plain(inner) => return inner.get(key).cloned(),
+                Storage::Plain(inner) => return (None, inner.get(key).cloned()),
                 Storage::Managed(inner) => inner,
             };
-            let entry = inner.get(key)?;
+            let (hash, entry) = match hash {
+                Some(hash) => (Some(hash), inner.get_by_hash(hash, key)),
+                None => {
+                    let (hash, entry) = inner.get_with_hash(key);
+                    (Some(hash), entry)
+                }
+            };
+            let Some(entry) = entry else {
+                return (hash, None);
+            };
             let now = self.entry_time();
             if self.is_expired(entry, now) {
                 (
+                    hash,
                     None,
                     Some((
                         now,
@@ -1458,6 +1513,7 @@ where
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 (
+                    hash,
                     Some(entry.value.clone()),
                     self.needs_tti_renewal(entry, now)
                         .then_some((now, Update::Renew)),
@@ -1468,7 +1524,7 @@ where
         if let Some((now, update)) = update {
             let mut guard = self.inner.write().await;
             let Storage::Managed(managed) = &mut *guard else {
-                return value;
+                return (hash, value);
             };
             match update {
                 Update::Expire { seq, inserted_at } => {
@@ -1493,7 +1549,7 @@ where
             }
         }
 
-        value
+        (hash, value)
     }
 
     pub async fn insert(&self, key: K, value: V) {
@@ -1600,8 +1656,11 @@ where
         }
     }
 
-    /// Insert and return a clone of the value in one write lock.
-    async fn insert_and_return(&self, key: K, value: V) -> V {
+    /// Insert and return a clone of the value in one write lock. A caller
+    /// that already probed this key passes that hash, so the Managed path
+    /// neither rehashes to probe nor to place. Plain storage ignores the
+    /// hash and hashes inside its own table.
+    async fn insert_and_return_with_hash(&self, key: K, value: V, hash: Option<u64>) -> V {
         if self.capacity_limit() == Some(0) {
             return value;
         }
@@ -1614,7 +1673,10 @@ where
                 ret
             }
             Storage::Managed(inner) => {
-                let (hash, entry) = inner.get_mut_with_hash(&key);
+                let (hash, entry) = match hash {
+                    Some(hash) => (hash, inner.get_mut_by_hash(hash, &key)),
+                    None => inner.get_mut_with_hash(&key),
+                };
                 if let Some(entry) = entry {
                     let ret = value.clone();
                     entry.value = value;
@@ -1877,10 +1939,11 @@ where
     where
         F: Future<Output = V> + MaybeSend,
     {
-        if let Some(v) = self.get(&key).await {
+        let (hash, hit) = self.get_inner(&key, None).await;
+        if let Some(v) = hit {
             return v;
         }
-        self.get_with_slow(key, Box::pin(init)).await
+        self.get_with_slow(key, Box::pin(init), hash).await
     }
 
     /// Get or insert (single-flight). Takes key by reference — only allocates
@@ -1892,17 +1955,19 @@ where
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
         F: Future<Output = V> + MaybeSend,
     {
-        if let Some(v) = self.get(key).await {
+        let (hash, hit) = self.get_inner(key, None).await;
+        if let Some(v) = hit {
             return v;
         }
-        self.get_with_slow(key.to_owned(), Box::pin(init)).await
+        self.get_with_slow(key.to_owned(), Box::pin(init), hash)
+            .await
     }
 
     /// Miss path shared by [`get_with`](Self::get_with) and
     /// [`get_with_by_ref`](Self::get_with_by_ref): single-flight init under the
     /// per-key lock, with a double-checked `get` so a collided or racing key
     /// still resolves to the first inserted value.
-    async fn get_with_slow(&self, key: K, init: BoxFuture<'_, V>) -> V {
+    async fn get_with_slow(&self, key: K, init: BoxFuture<'_, V>, probe_hash: Option<u64>) -> V {
         let registry = self.init_locks();
         let hash = registry.hash_of(&key);
         // The cleanup guard holds the sole long-lived Arc so its Drop sees an
@@ -1920,12 +1985,14 @@ where
                 .expect("init-lock cleanup still armed")
                 .lock()
                 .await;
-            // Double-check after acquiring the per-key lock.
-            if let Some(v) = self.get(&key).await {
+            // Double-check after acquiring the per-key lock, by the probe
+            // hash the fast path already computed for this key.
+            if let Some(v) = self.get_inner(&key, probe_hash).await.1 {
                 v
             } else {
                 let value = init.await;
-                self.insert_and_return(key, value).await
+                self.insert_and_return_with_hash(key, value, probe_hash)
+                    .await
             }
         };
 
@@ -4313,7 +4380,9 @@ mod managed_hash_budget {
         let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
         assert_eq!(
-            cache.insert_and_return(counting_key(1, &hashes), 7).await,
+            cache
+                .insert_and_return_with_hash(counting_key(1, &hashes), 7, None)
+                .await,
             7
         );
         assert_eq!(
@@ -4323,7 +4392,9 @@ mod managed_hash_budget {
         );
         reset_hashes(&hashes);
         assert_eq!(
-            cache.insert_and_return(counting_key(1, &hashes), 8).await,
+            cache
+                .insert_and_return_with_hash(counting_key(1, &hashes), 8, None)
+                .await,
             8
         );
         assert_eq!(hash_count(&hashes), 1, "insert_and_return hit hashes once");
@@ -4375,6 +4446,33 @@ mod managed_hash_budget {
             Storage::Plain(_) => None,
         };
         assert_eq!(stored, Some(9), "replacement entry is stored");
+    }
+
+    #[tokio::test]
+    async fn managed_get_with_reuses_the_fast_probe_hash() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        let value = cache.get_with(counting_key(1, &hashes), async { 7 }).await;
+        assert_eq!(value, 7);
+        assert_eq!(
+            hash_count(&hashes),
+            2,
+            "fast probe hash reused for double-check and placement, plus the init-lock registry hash"
+        );
+        reset_hashes(&hashes);
+        let value = cache.get_with(counting_key(1, &hashes), async { 99 }).await;
+        assert_eq!(value, 7, "hit returns the stored value");
+        assert_eq!(hash_count(&hashes), 1, "get_with hit hashes once");
+        reset_hashes(&hashes);
+        let value = cache
+            .get_with_by_ref(&counting_key(2, &hashes), async { 8 })
+            .await;
+        assert_eq!(value, 8);
+        assert_eq!(
+            hash_count(&hashes),
+            2,
+            "borrowed miss reuses the probe hash the same way"
+        );
     }
 }
 
