@@ -427,7 +427,7 @@ pub(crate) struct DeviceOwnershipGuard<'a> {
 
 /// One coherent publication: the device snapshot and the account
 /// revision observed with it. The revision advances in
-/// `DeviceMutation::drop` only when the PN or LID identity actually
+/// `DeviceMutation::drop` only when the effective paired identity
 /// changes, so a refresh bound to (identity, revision) cannot survive
 /// a managed A to B to A account round trip that made no queue call
 /// while at B. Ordinary state changes and same-account reconnects
@@ -437,26 +437,39 @@ struct PublishedDeviceSnapshot {
     account_revision: u64,
 }
 
-/// Paired-account equality on the non-AD identity only: user, server,
-/// and integrator, with no cloning. A device-only or agent-only change
-/// to the stored PN or LID names the same account the queue bound to,
-/// so it must not advance the revision and retire claimed work.
+/// Effective paired identity: PN when known, else LID. Learning the
+/// non-effective pairing (the LID under a known PN, or a PN-side
+/// detail change under a known PN) names the same bound account, so
+/// it must not advance the revision and retire queued or claimed
+/// work. Borrowed, so callers compare without cloning.
+pub(crate) fn effective_paired_identity<'a>(
+    pn: Option<&'a wacore_binary::Jid>,
+    lid: Option<&'a wacore_binary::Jid>,
+) -> Option<&'a wacore_binary::Jid> {
+    pn.or(lid)
+}
+
+/// Paired-account equality on the effective non-AD identity only:
+/// user, server, and integrator, with no cloning. A device-only or
+/// agent-only change to the stored PN or LID names the same account
+/// the queue bound to, so it must not advance the revision and
+/// retire claimed work.
 fn paired_identity_matches(
     a_pn: Option<&wacore_binary::Jid>,
     a_lid: Option<&wacore_binary::Jid>,
     b_pn: Option<&wacore_binary::Jid>,
     b_lid: Option<&wacore_binary::Jid>,
 ) -> bool {
-    fn same(a: Option<&wacore_binary::Jid>, b: Option<&wacore_binary::Jid>) -> bool {
-        match (a, b) {
-            (None, None) => true,
-            (Some(a), Some(b)) => {
-                a.user == b.user && a.server == b.server && a.integrator == b.integrator
-            }
-            _ => false,
+    match (
+        effective_paired_identity(a_pn, a_lid),
+        effective_paired_identity(b_pn, b_lid),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.user == b.user && a.server == b.server && a.integrator == b.integrator
         }
+        _ => false,
     }
-    same(a_pn, b_pn) && same(a_lid, b_lid)
 }
 
 /// Publish even when an advanced modifier unwinds or its future is cancelled.
@@ -2241,20 +2254,74 @@ mod tests {
         let lid = wacore_binary::Jid::lid("100000000000131");
         pm.process_command(DeviceCommand::SetLid(Some(lid.clone())))
             .await;
-        assert_eq!(revision(&pm), 2, "learning the LID pairing advances");
+        assert_eq!(
+            revision(&pm),
+            1,
+            "learning the LID under a known PN keeps the effective identity"
+        );
 
         pm.process_command(DeviceCommand::SetLid(Some(lid.with_device(3))))
             .await;
         assert_eq!(
             revision(&pm),
-            2,
+            1,
             "device-only LID change keeps the revision"
         );
 
         let other_pn = wacore_binary::Jid::pn("12025550132");
         pm.process_command(DeviceCommand::SetId(Some(other_pn)))
             .await;
-        assert_eq!(revision(&pm), 3, "a different bare PN advances");
+        assert_eq!(revision(&pm), 2, "a different bare PN advances");
+    }
+
+    #[tokio::test]
+    async fn account_revision_tracks_effective_identity_switches() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let lid_a = wacore_binary::Jid::lid("100000000000141");
+        let lid_b = wacore_binary::Jid::lid("100000000000142");
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first LID-only identity binds");
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.with_device(4))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "device-only LID change under a LID-only account keeps the revision"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "LID-only switch advances");
+
+        let pn = wacore_binary::Jid::pn("12025550141");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "PN arrival switches the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "learning a different LID under a known PN keeps the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetId(None)).await;
+        assert_eq!(
+            revision(&pm),
+            4,
+            "clearing the PN falls back to the LID as the effective identity"
+        );
     }
 
     #[tokio::test]

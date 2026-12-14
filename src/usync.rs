@@ -4215,21 +4215,23 @@ impl Client {
         Ok(())
     }
 
-    /// Account the offline queue is bound to: the own bare Jid, PN when
-    /// known, else LID. The server is part of the key, so the same digit
-    /// string under the other server is a different account. Identity is
-    /// fixed once paired, which is before any connection can queue work.
+    /// Account the offline queue is bound to: the effective paired
+    /// identity (PN when known, else LID) as a bare Jid. The server
+    /// is part of the key, so the same digit string under the other
+    /// server is a different account. Learning the non-effective
+    /// pairing keeps this identity and the manager revision stable,
+    /// so work queued PN-only still drains after the LID arrives.
     /// The bound account identity and manager account revision read
     /// as one coherent snapshot pair.
     pub(crate) fn device_sync_account_and_revision(&self) -> (Option<Jid>, u64) {
         let (snapshot, revision) = self
             .persistence_manager
             .get_device_snapshot_and_account_revision();
-        let account = snapshot
-            .pn
-            .as_ref()
-            .map(|jid| jid.to_non_ad())
-            .or_else(|| snapshot.lid.as_ref().map(|jid| jid.to_non_ad()));
+        let account = crate::store::persistence_manager::effective_paired_identity(
+            snapshot.pn.as_ref(),
+            snapshot.lid.as_ref(),
+        )
+        .map(|jid| jid.to_non_ad());
         (account, revision)
     }
 
@@ -7568,6 +7570,90 @@ mod tests {
         pds_flush_answering(&client, &transport, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_device_sync_offline_flush_after_lid_learned_under_same_pn() {
+        let (client, transport) = pds_iq_client().await;
+        let own = Jid::pn("12025550301");
+        pds_set_account(&client, &own).await;
+        let user = Jid::pn("12025550311");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+        assert_eq!(client.pending_device_sync.len(), 1);
+
+        // Login learns the LID pairing after the offline queue bound
+        // to the PN-only account. The effective identity (PN) is
+        // unchanged, so the queued entry must still drain.
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000301"))))
+            .await;
+        let before = transport.sent_count();
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert!(
+            transport.sent_count() > before,
+            "flush sent the device-list IQ after the LID was learned"
+        );
+        assert_eq!(client.pending_device_sync.len(), 0, "queue drained");
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_online_claim_remains_current_when_lid_learned_under_same_pn() {
+        let (client, _transport) = pds_iq_client().await;
+        let own = Jid::pn("12025550302");
+        pds_set_account(&client, &own).await;
+        let user = Jid::pn("12025550312");
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (account, revision) = client.device_sync_account_and_revision();
+        assert_eq!(account, Some(own.to_non_ad()));
+        let (epoch, bound_account, bound_revision) = client
+            .pending_device_sync
+            .add_online(&user, generation, account.as_ref(), revision, || {
+                (account.clone(), revision, generation)
+            })
+            .expect("online claim taken under the PN-only account");
+        assert_eq!(bound_account, account);
+        assert_eq!(bound_revision, revision);
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(Jid::lid("100000000000302"))))
+            .await;
+        assert!(
+            client.device_sync_binding_current(&bound_account, epoch, bound_revision),
+            "claim remains current after the LID was learned under the same PN"
+        );
+        assert!(
+            client
+                .pending_device_sync
+                .add_online(
+                    &user,
+                    generation,
+                    bound_account.as_ref(),
+                    bound_revision,
+                    || { (bound_account.clone(), bound_revision, generation) }
+                )
+                .is_none(),
+            "duplicate claim is coalesced under the same owner"
+        );
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550303"))))
+            .await;
+        assert!(
+            !client.device_sync_binding_current(&bound_account, epoch, bound_revision),
+            "a different PN retires the claimed binding"
+        );
         client.signal_shutdown_sync();
     }
 
