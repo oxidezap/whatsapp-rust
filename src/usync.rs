@@ -1108,7 +1108,11 @@ impl Client {
             };
             let identity = {
                 let Ok((_sessions, _mapping)) = self
-                    .device_list_identity_guards(std::slice::from_ref(&list.user))
+                    .device_list_identity_guards(
+                        std::slice::from_ref(&list.user),
+                        #[cfg(feature = "diagnostic-telemetry")]
+                        None,
+                    )
                     .await
                 else {
                     continue;
@@ -1392,7 +1396,13 @@ impl Client {
             .chain(basis.publication_alias.iter().cloned())
             .collect();
         let (_sessions, _mapping) = self
-            .device_list_identity_guards_with_recovery(&users, Some((user, &basis)), None)
+            .device_list_identity_guards_with_recovery(
+                &users,
+                Some((user, &basis)),
+                None,
+                #[cfg(feature = "diagnostic-telemetry")]
+                None,
+            )
             .await?;
         self.validate_adv_recovery_ownership(user, basis.publication_alias.as_ref())?;
         self.validate_adv_recovery_durable_alias(user, basis.publication_alias.as_ref(), &_mapping)
@@ -1978,6 +1988,8 @@ impl Client {
                     &users,
                     recovered_identity.map(|recovered| (&recovered.user, &recovered.snapshot)),
                     None,
+                    #[cfg(feature = "diagnostic-telemetry")]
+                    None,
                 )
                 .await?;
             if let Some(recovered) = recovered_identity {
@@ -2261,7 +2273,13 @@ impl Client {
                     eviction_result?;
                     owned_maintenance = Some(self.begin_signal_maintenance().await?);
                     let guards = self
-                        .device_list_identity_guards_with_recovery(&users, None, Some(&aliases))
+                        .device_list_identity_guards_with_recovery(
+                            &users,
+                            None,
+                            Some(&aliases),
+                            #[cfg(feature = "diagnostic-telemetry")]
+                            None,
+                        )
                         .await;
                     if mode == DeviceListApplyMode::StrictRefresh
                         && matches!(&guards, Err(error) if error.is_eviction_alias_changed())
@@ -2821,6 +2839,7 @@ impl Client {
     pub(crate) async fn device_list_identity_guards(
         &self,
         users: &[Jid],
+        #[cfg(feature = "diagnostic-telemetry")] diag_sink: Option<&crate::diag::GuardStageSink>,
     ) -> Result<
         (
             Vec<async_lock::MutexGuardArc<()>>,
@@ -2828,8 +2847,14 @@ impl Client {
         ),
         DeviceSyncError,
     > {
-        self.device_list_identity_guards_with_recovery(users, None, None)
-            .await
+        self.device_list_identity_guards_with_recovery(
+            users,
+            None,
+            None,
+            #[cfg(feature = "diagnostic-telemetry")]
+            diag_sink,
+        )
+        .await
     }
 
     /// Recovery cannot adopt a newly discovered alias while waiting for locks.
@@ -2839,6 +2864,7 @@ impl Client {
         users: &[Jid],
         recovery: Option<(&Jid, &AdvRecoverySnapshot)>,
         publication_aliases: Option<&[Option<Jid>]>,
+        #[cfg(feature = "diagnostic-telemetry")] diag_sink: Option<&crate::diag::GuardStageSink>,
     ) -> Result<
         (
             Vec<async_lock::MutexGuardArc<()>>,
@@ -2847,6 +2873,14 @@ impl Client {
         DeviceSyncError,
     > {
         for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_attempt_start = self.runtime.monotonic_time();
+            #[cfg(feature = "diagnostic-telemetry")]
+            let (mut diag_alias, mut diag_session, mut diag_mapping) = (
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+                std::time::Duration::ZERO,
+            );
             let mut aliases = Vec::with_capacity(users.len());
             let mut addresses: Vec<_> = users
                 .iter()
@@ -2869,10 +2903,37 @@ impl Client {
                 addresses.extend(alias.iter().map(wacore::types::jid::adv_account_jid));
                 aliases.push(alias);
             }
+            #[cfg(feature = "diagnostic-telemetry")]
+            {
+                diag_alias += self
+                    .runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_attempt_start);
+            }
             addresses.sort_unstable_by(wacore::types::jid::cmp_for_lock_order);
             addresses.dedup_by(|a, b| wacore::types::jid::cmp_for_lock_order(a, b).is_eq());
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_stage_start = self.runtime.monotonic_time();
             let sessions = self.session_guards_for(&addresses).await;
+            #[cfg(feature = "diagnostic-telemetry")]
+            {
+                diag_session += self
+                    .runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_stage_start);
+            }
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_stage_start = self.runtime.monotonic_time();
             let mapping = self.lid_pn_cache.lock_mutation().await;
+            #[cfg(feature = "diagnostic-telemetry")]
+            {
+                diag_mapping += self
+                    .runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_stage_start);
+            }
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_stage_start = self.runtime.monotonic_time();
             let mut unchanged = true;
             for (user, alias) in users.iter().zip(&aliases) {
                 let current = self.device_list_identity_alias(user).await;
@@ -2882,6 +2943,19 @@ impl Client {
                     return Err(DeviceSyncErrorKind::AccountAliasChangedDuringRecovery.into());
                 }
                 unchanged &= current == *alias;
+            }
+            #[cfg(feature = "diagnostic-telemetry")]
+            {
+                diag_alias += self
+                    .runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_stage_start);
+            }
+            // Only atomic adds reach the sink here, while the guards are
+            // held. The preparation caller emits after releasing them.
+            #[cfg(feature = "diagnostic-telemetry")]
+            if let Some(diag_sink) = diag_sink {
+                diag_sink.add(diag_alias, diag_session, diag_mapping);
             }
             if unchanged {
                 return Ok((sessions, mapping));
@@ -3161,9 +3235,42 @@ impl Client {
             })
             .map(|list| list.user.clone())
             .collect();
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_summary =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::diag::PrepareSummary::default()));
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_guard = crate::diag::PrepareDiagGuard::new(
+            self.runtime.clone(),
+            if mode.is_group() { "group" } else { "strict" },
+            crate::diag::prepare_size_bucket(users.len()),
+            diag_summary.clone(),
+        );
         if mode.is_group() {
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_stage_start = self.runtime.monotonic_time();
             self.park_cold_identity_keys(&users).await;
-            self.persist_parked_cold_identities(&users).await?;
+            #[cfg(feature = "diagnostic-telemetry")]
+            wacore::telemetry::diag_prepare_stage(
+                wacore::telemetry::DiagPrepareStage::Prefetch,
+                self.runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_stage_start),
+            );
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_stage_start = self.runtime.monotonic_time();
+            let parked = self.persist_parked_cold_identities(&users).await;
+            #[cfg(feature = "diagnostic-telemetry")]
+            wacore::telemetry::diag_prepare_stage(
+                wacore::telemetry::DiagPrepareStage::ParkedPersist,
+                self.runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_stage_start),
+            );
+            #[cfg(feature = "diagnostic-telemetry")]
+            if parked.is_err() {
+                diag_guard.finish(wacore::telemetry::DiagPrepareOutcome::Error);
+            }
+            parked?;
         }
         // Limit queued account work as well as active IQs. Ordered results keep
         // duplicate rows in response order. Strict callers stop at the first error.
@@ -3172,31 +3279,136 @@ impl Client {
         } else {
             1
         };
-        futures::stream::iter(users)
-            .map(|user| self.prepare_device_list_identity(user, mode))
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_phase_start = self.runtime.monotonic_time();
+        let collected = futures::stream::iter(users)
+            .map(|user| {
+                self.prepare_device_list_identity(
+                    user,
+                    mode,
+                    #[cfg(feature = "diagnostic-telemetry")]
+                    Some(diag_summary.clone()),
+                    #[cfg(feature = "diagnostic-telemetry")]
+                    Some(diag_phase_start),
+                )
+            })
             .buffered(concurrency)
             .try_collect()
-            .await
+            .await;
+        #[cfg(feature = "diagnostic-telemetry")]
+        diag_guard.finish(match &collected {
+            Ok(_) => wacore::telemetry::DiagPrepareOutcome::Ok,
+            Err(_) => wacore::telemetry::DiagPrepareOutcome::Error,
+        });
+        collected
     }
 
     async fn prepare_device_list_identity(
         &self,
         user: Jid,
         mode: DeviceListApplyMode,
+        #[cfg(feature = "diagnostic-telemetry")] diag_summary: Option<
+            std::sync::Arc<std::sync::Mutex<crate::diag::PrepareSummary>>,
+        >,
+        #[cfg(feature = "diagnostic-telemetry")] diag_phase_start: Option<wacore::time::Instant>,
     ) -> Result<(Jid, PreparedAccountIdentity), DeviceSyncError> {
-        let cached: Result<Option<[u8; 32]>, crate::prekeys::AdvBootstrapError> = {
+        #[cfg(feature = "diagnostic-telemetry")]
+        if let Some(diag_phase_start) = diag_phase_start {
+            let diag_queue = self
+                .runtime
+                .monotonic_time()
+                .saturating_duration_since(diag_phase_start);
+            wacore::telemetry::diag_prepare_stage(
+                wacore::telemetry::DiagPrepareStage::QueueDelay,
+                diag_queue,
+            );
+            if let Some(diag_summary) = &diag_summary {
+                let mut summary = diag_summary.lock().unwrap_or_else(|p| p.into_inner());
+                summary.max_buffered_queue = summary.max_buffered_queue.max(diag_queue);
+            }
+        }
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_sink = crate::diag::GuardStageSink::new();
+        let cached: Result<Option<[u8; 32]>, crate::prekeys::AdvBootstrapError>;
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_read_duration: std::time::Duration;
+        {
             let (_sessions, _mapping) = self
-                .device_list_identity_guards(std::slice::from_ref(&user))
+                .device_list_identity_guards(
+                    std::slice::from_ref(&user),
+                    #[cfg(feature = "diagnostic-telemetry")]
+                    Some(&diag_sink),
+                )
                 .await?;
-            self.device_list_account_identity(&user)
+            #[cfg(feature = "diagnostic-telemetry")]
+            let diag_read_start = self.runtime.monotonic_time();
+            cached = self
+                .device_list_account_identity(&user)
                 .await
-                .map_err(Into::into)
-        };
+                .map_err(Into::into);
+            #[cfg(feature = "diagnostic-telemetry")]
+            {
+                diag_read_duration = self
+                    .runtime
+                    .monotonic_time()
+                    .saturating_duration_since(diag_read_start);
+            }
+        }
+        // The guards are released here. Guard stage emission and the
+        // summary maxima updates run only after that release.
+        #[cfg(feature = "diagnostic-telemetry")]
+        {
+            let (diag_alias, diag_session, diag_mapping) = diag_sink.snapshot();
+            wacore::telemetry::diag_guard_stage(
+                wacore::telemetry::DiagPrepareStage::GuardAlias,
+                "one",
+                diag_alias,
+            );
+            wacore::telemetry::diag_guard_stage(
+                wacore::telemetry::DiagPrepareStage::GuardSession,
+                "one",
+                diag_session,
+            );
+            wacore::telemetry::diag_guard_stage(
+                wacore::telemetry::DiagPrepareStage::GuardMapping,
+                "one",
+                diag_mapping,
+            );
+            wacore::telemetry::diag_prepare_stage(
+                wacore::telemetry::DiagPrepareStage::IdentityRead,
+                diag_read_duration,
+            );
+            if let Some(diag_summary) = &diag_summary {
+                let mut summary = diag_summary.lock().unwrap_or_else(|p| p.into_inner());
+                summary.max_guard_session = summary.max_guard_session.max(diag_session);
+                summary.max_guard_mapping = summary.max_guard_mapping.max(diag_mapping);
+                summary.max_identity_read = summary.max_identity_read.max(diag_read_duration);
+            }
+        }
         let identity = match cached {
             Ok(Some(identity)) => Ok(identity),
             Ok(None) => {
-                self.ensure_adv_account_identity_for_refresh(&user, mode.is_group())
-                    .await
+                #[cfg(feature = "diagnostic-telemetry")]
+                let diag_boot_start = self.runtime.monotonic_time();
+                let bootstrapped = self
+                    .ensure_adv_account_identity_for_refresh(&user, mode.is_group())
+                    .await;
+                #[cfg(feature = "diagnostic-telemetry")]
+                {
+                    let diag_boot = self
+                        .runtime
+                        .monotonic_time()
+                        .saturating_duration_since(diag_boot_start);
+                    wacore::telemetry::diag_prepare_stage(
+                        wacore::telemetry::DiagPrepareStage::Bootstrap,
+                        diag_boot,
+                    );
+                    if let Some(diag_summary) = &diag_summary {
+                        let mut summary = diag_summary.lock().unwrap_or_else(|p| p.into_inner());
+                        summary.max_bootstrap = summary.max_bootstrap.max(diag_boot);
+                    }
+                }
+                bootstrapped
             }
             Err(error) => Err(error),
         };

@@ -292,6 +292,11 @@ impl Client {
                 && !info.source.is_bot_authored_non_bot_chat()
                 && Self::should_send_delivery_receipt(&info)
             {
+                #[cfg(feature = "diagnostic-telemetry")]
+                client.diag_retry_outcome(
+                    &info,
+                    wacore::telemetry::DiagBadMacRetryOutcome::Suppressed,
+                );
                 client.send_delivery_receipt(&info).await;
                 return;
             }
@@ -482,6 +487,11 @@ impl Client {
         // for it. The explicit API already refuses while disconnected; the
         // automatic path gets the same boundary here.
         if !self.is_socket_connected() || self.get_noise_socket().is_err() {
+            #[cfg(feature = "diagnostic-telemetry")]
+            self.diag_retry_outcome(
+                info,
+                wacore::telemetry::DiagBadMacRetryOutcome::NotConnected,
+            );
             return Err(crate::client::ClientError::NotConnected.into());
         }
 
@@ -525,6 +535,11 @@ impl Client {
         {
             RetryCountReservation::Charged(count) => count,
             RetryCountReservation::LimitReached => {
+                #[cfg(feature = "diagnostic-telemetry")]
+                self.diag_retry_outcome(
+                    info,
+                    wacore::telemetry::DiagBadMacRetryOutcome::LimitReached,
+                );
                 log::debug!(
                     "Max retries ({}) reached for message {} from {} [{:?}]. Requesting PDO fallback.",
                     MAX_DECRYPT_RETRIES,
@@ -536,6 +551,11 @@ impl Client {
                 return Ok(crate::features::RetryRequestOutcome::LimitReached);
             }
             RetryCountReservation::BlockedByIdentity { next_count, error } => {
+                #[cfg(feature = "diagnostic-telemetry")]
+                self.diag_retry_outcome(
+                    info,
+                    wacore::telemetry::DiagBadMacRetryOutcome::BlockedIdentity,
+                );
                 if next_count == 1 {
                     self.run_pdo_request(info).await;
                 }
@@ -574,6 +594,8 @@ impl Client {
                 info.source.sender.observe(),
                 info.source.chat.observe()
             );
+            #[cfg(feature = "diagnostic-telemetry")]
+            self.diag_retry_outcome(info, wacore::telemetry::DiagBadMacRetryOutcome::Suppressed);
             if retry_count == 1 {
                 self.run_pdo_request(info).await;
             }
@@ -589,6 +611,27 @@ impl Client {
                 options.decrypt_fail_mode(),
             )
             .await;
+
+        // Count the actual sent result before the PDO wait below, so a slow
+        // PDO cannot hide or delay a receipt that already went out. The
+        // keys flag is the one from the stanza that was actually built and
+        // sent in `send_retry_receipt`, not the intended one.
+        #[cfg(feature = "diagnostic-telemetry")]
+        self.diag_retry_outcome(
+            info,
+            match &send_result {
+                Ok(crate::retry::RetryReceiptSendOutcome::Sent {
+                    included_keys: true,
+                }) => wacore::telemetry::DiagBadMacRetryOutcome::SentKeys,
+                Ok(crate::retry::RetryReceiptSendOutcome::Sent {
+                    included_keys: false,
+                }) => wacore::telemetry::DiagBadMacRetryOutcome::SentNoKeys,
+                Ok(crate::retry::RetryReceiptSendOutcome::Suppressed) => {
+                    wacore::telemetry::DiagBadMacRetryOutcome::Suppressed
+                }
+                Err(_) => wacore::telemetry::DiagBadMacRetryOutcome::SendError,
+            },
+        );
 
         // PDO is an independent first-attempt recovery path. Preserve it even
         // when building or sending the retry receipt fails; the caller still

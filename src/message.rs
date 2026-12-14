@@ -82,6 +82,11 @@ pub(crate) struct EncPayload {
     /// The node's `session_type` attribute, verbatim. Absent on ordinary
     /// traffic, so the common case allocates nothing.
     pub session_type: Option<String>,
+    /// Declared `<enc count>` bucket for the diagnostic BadMac counters.
+    /// Absent and malformed stay distinct here, unlike the production
+    /// `u8` count. Compiled out unless `diagnostic-telemetry` is enabled.
+    #[cfg(feature = "diagnostic-telemetry")]
+    pub diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket,
 }
 
 impl EncPayload {
@@ -95,6 +100,10 @@ impl EncPayload {
         // remaining attributes are read here, through a single parser.
         let mut attrs = enc_node.attrs();
         let padding_version = attrs.optional_u64("v").unwrap_or(2) as u8;
+        #[cfg(feature = "diagnostic-telemetry")]
+        let diag_enc_count = wacore::protocol::retry::classify_sender_retry_count(
+            attrs.optional_string("count").as_deref(),
+        );
         Some(Self {
             ciphertext,
             enc_type,
@@ -104,6 +113,8 @@ impl EncPayload {
             session_type: attrs
                 .optional_string("session_type")
                 .map(|s| s.into_owned()),
+            #[cfg(feature = "diagnostic-telemetry")]
+            diag_enc_count,
         })
     }
 

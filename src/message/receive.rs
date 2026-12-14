@@ -2224,6 +2224,8 @@ impl Client {
                 enc_index,
                 state,
                 session_type,
+                #[cfg(feature = "diagnostic-telemetry")]
+                diag_enc_count,
             } = payload;
             let is_prekey = enc_type == EncType::PreKeyMessage;
             let enc_type = enc_type.as_wire_str();
@@ -2409,6 +2411,8 @@ impl Client {
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
                     outcome.decrypted = true;
+                    #[cfg(feature = "diagnostic-telemetry")]
+                    self.diag_pairwise_success(info);
                     if deferred.is_empty() && payloads_iter.as_slice().is_empty() {
                         deferred.reserve_exact(1);
                     }
@@ -2689,6 +2693,8 @@ impl Client {
                                 // Decrypt succeeded after the identity retry;
                                 // defer plaintext handling until the lock drops.
                                 outcome.decrypted = true;
+                                #[cfg(feature = "diagnostic-telemetry")]
+                                self.diag_pairwise_success(info);
                                 defer_plaintext(
                                     &mut deferred,
                                     enc_type,
@@ -2761,6 +2767,8 @@ impl Client {
                                     match migration {
                                         MigrationDecryptResult::Decrypted => {
                                             outcome.decrypted = true;
+                                            #[cfg(feature = "diagnostic-telemetry")]
+                                            self.diag_pairwise_success(info);
                                         }
                                         MigrationDecryptResult::Duplicate => {
                                             outcome.duplicate = true;
@@ -2824,16 +2832,32 @@ impl Client {
                                     // the more specific of the two: the retry
                                     // ran after the identity was cleared, and
                                     // nothing else explains it failing.
+                                    let reported_reason = match session_error_reason(&retry_err) {
+                                        EncDecryptFailureReason::SignalError => {
+                                            EncDecryptFailureReason::UntrustedIdentity
+                                        }
+                                        reason => reason,
+                                    };
+                                    #[cfg(feature = "diagnostic-telemetry")]
+                                    let diag_badmac_ctx = (reported_reason
+                                        == EncDecryptFailureReason::BadMac)
+                                        .then_some(crate::diag::BadMacContext {
+                                            enc_kind: if is_prekey {
+                                                wacore::telemetry::DiagEncKind::Pkmsg
+                                            } else {
+                                                wacore::telemetry::DiagEncKind::Msg
+                                            },
+                                            enc_count: diag_enc_count,
+                                        });
+                                    #[cfg(feature = "diagnostic-telemetry")]
+                                    if let Some(ctx) = diag_badmac_ctx {
+                                        self.diag_badmac_final(ctx, info);
+                                    }
                                     self.report_enc_decrypt_failure(
                                         info,
                                         enc_index,
                                         enc_type,
-                                        match session_error_reason(&retry_err) {
-                                            EncDecryptFailureReason::SignalError => {
-                                                EncDecryptFailureReason::UntrustedIdentity
-                                            }
-                                            reason => reason,
-                                        },
+                                        reported_reason,
                                     );
                                     outcome.undecryptable |= self
                                         .handle_decrypt_failure(
@@ -2908,6 +2932,8 @@ impl Client {
                         let (terminal, retry_override) = match migration {
                             MigrationDecryptResult::Decrypted => {
                                 outcome.decrypted = true;
+                                #[cfg(feature = "diagnostic-telemetry")]
+                                self.diag_pairwise_success(info);
                                 continue;
                             }
                             MigrationDecryptResult::Duplicate => {
@@ -2950,12 +2976,22 @@ impl Client {
                             ),
                         }
                         outcome.had_failure = true;
-                        self.report_enc_decrypt_failure(
-                            info,
-                            enc_index,
-                            enc_type,
-                            terminal.unwrap_or_else(|| session_error_reason(&e)),
-                        );
+                        let reported_reason = terminal.unwrap_or_else(|| session_error_reason(&e));
+                        #[cfg(feature = "diagnostic-telemetry")]
+                        let diag_badmac_ctx = (reported_reason == EncDecryptFailureReason::BadMac)
+                            .then_some(crate::diag::BadMacContext {
+                                enc_kind: if is_prekey {
+                                    wacore::telemetry::DiagEncKind::Pkmsg
+                                } else {
+                                    wacore::telemetry::DiagEncKind::Msg
+                                },
+                                enc_count: diag_enc_count,
+                            });
+                        #[cfg(feature = "diagnostic-telemetry")]
+                        if let Some(ctx) = diag_badmac_ctx {
+                            self.diag_badmac_final(ctx, info);
+                        }
+                        self.report_enc_decrypt_failure(info, enc_index, enc_type, reported_reason);
                         outcome.undecryptable |= self
                             .handle_decrypt_failure(
                                 info,
@@ -4140,6 +4176,8 @@ mod enc_bucket_tests {
             padding_version: 2,
             state: None,
             session_type: None,
+            #[cfg(feature = "diagnostic-telemetry")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }
     }
 
@@ -4248,6 +4286,8 @@ mod adv_tests {
             enc_index: usize::from(enc_type != EncType::PreKeyMessage),
             state: None,
             session_type: None,
+            #[cfg(feature = "diagnostic-telemetry")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         });
         for (id, failure, lane_generation, rejected) in [
             (
@@ -4323,6 +4363,8 @@ mod adv_tests {
             enc_index: 0,
             state: None,
             session_type: None,
+            #[cfg(feature = "diagnostic-telemetry")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }];
         let generation = client.connection_generation.load(Ordering::Acquire);
         let mut recheck = std::pin::pin!(client.recheck_incoming_companion_account(
@@ -4376,6 +4418,8 @@ mod adv_tests {
                 enc_index: 0,
                 state: None,
                 session_type: None,
+                #[cfg(feature = "diagnostic-telemetry")]
+                diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,
             *device.public_key.public_key_bytes(),

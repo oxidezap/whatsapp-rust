@@ -9791,6 +9791,8 @@ async fn pkmsg_parse_error_dispatches_parsing_error_nack() {
         padding_version: 2,
         state: None,
         session_type: None,
+        #[cfg(feature = "diagnostic-telemetry")]
+        diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
     };
 
     let outcome = client
@@ -9837,6 +9839,8 @@ async fn signal_message_parse_error_dispatches_parsing_error_nack() {
         padding_version: 2,
         state: None,
         session_type: None,
+        #[cfg(feature = "diagnostic-telemetry")]
+        diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
     };
 
     let outcome = client
@@ -25792,6 +25796,8 @@ async fn raw_pending_cancelled_bot_replay_preserves_live_and_drain_receipts() {
                 enc_index: 0,
                 state: None,
                 session_type: None,
+                #[cfg(feature = "diagnostic-telemetry")]
+                diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             };
             let mut info = create_test_message_info(chat, id, chat);
             info.meta_info = Some(Box::new(wacore::types::message::MsgMetaInfo {
