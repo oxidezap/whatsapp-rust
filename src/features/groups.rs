@@ -1662,10 +1662,19 @@ impl GroupMetadataGuard<'_> {
     }
 
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
-        self.client
+        // Only a confirmed replacement clears the warm-rejected mark: a
+        // durable blob write does not prove this install landed in a custom
+        // cache, and a failed install must keep serving nothing from the
+        // superseded warm entry.
+        if self
+            .client
             .get_group_cache()
-            .insert(self.jid.clone(), info)
-            .await;
+            .try_insert(self.jid.clone(), info)
+            .await
+            .is_ok()
+        {
+            recovery_state::warm_rejected_forget(self.client, self.jid);
+        }
     }
 
     #[cfg(test)]
@@ -1745,6 +1754,13 @@ impl GroupMetadataGuard<'_> {
             return true;
         }
         recovery_state::rotation_remember(self.client, self.jid);
+        // Suppress the superseded blob and warm roster before the intent
+        // await, so a blocked or cancelled put cannot leave either
+        // servable. The publish that follows clears the blob mark on a
+        // durable write and the warm mark only once the cache replacement
+        // is confirmed.
+        recovery_state::blob_remember(self.client, self.jid);
+        recovery_state::warm_rejected_remember(self.client, self.jid);
         match self.record_retirement_intent().await {
             Ok(_) => true,
             Err(error) => {
@@ -2128,6 +2144,9 @@ impl GroupMetadataGuard<'_> {
                 );
                 return Ok(PatchableSnapshot::RecoveryFailed { token: None });
             }
+            // Checked eviction succeeded, so no warm entry remains for the
+            // warm mark to suppress during the intent write.
+            recovery_state::warm_rejected_forget(self.client, self.jid);
             let token = match self.record_retirement_intent().await {
                 Ok(token) => token,
                 Err(error) => {
@@ -2154,13 +2173,20 @@ impl GroupMetadataGuard<'_> {
         if !scope.is_current(self.client) {
             return Err(GroupMetadataStoreError::StaleScope);
         }
+        // Suppress the rejected roster before the preservation read: while
+        // that read waits (or if this operation is cancelled during it),
+        // cache-preferred routing must not return the rejected warm entry.
+        // An absent blob clears the premature marks again below.
+        recovery_state::blob_remember(self.client, self.jid);
+        recovery_state::warm_rejected_remember(self.client, self.jid);
         let backend = self.client.persistence_manager.backend();
         match backend.get_group_metadata(&self.jid.to_string()).await {
-            Ok(None) => {}
+            Ok(None) => {
+                recovery_state::blob_forget(self.client, self.jid);
+                recovery_state::warm_rejected_forget(self.client, self.jid);
+            }
             Ok(Some(_)) => {
                 recovery_state::rotation_remember(self.client, self.jid);
-                recovery_state::blob_remember(self.client, self.jid);
-                recovery_state::warm_rejected_remember(self.client, self.jid);
                 // Evict before the intent write await, as on the Remove
                 // path, so a blocked or cancelled put cannot leave the
                 // rejected warm roster servable; the mark suppresses it
@@ -2287,7 +2313,11 @@ impl GroupMetadataGuard<'_> {
             return Err(GroupMetadataStoreError::StaleScope);
         }
         match self.client.get_group_cache().try_invalidate(self.jid).await {
-            Ok(()) => {}
+            Ok(()) => {
+                // Checked eviction succeeded: no warm entry remains to
+                // suppress, whatever the blob delete does next.
+                recovery_state::warm_rejected_forget(self.client, self.jid);
+            }
             Err(error) => {
                 // The warm entry is still readable, so deleting the blob
                 // and forgetting the mark would leave it servable with
@@ -2494,8 +2524,12 @@ mod recovery_state {
         set_flag(client, jid, BLOB_SURVIVED);
     }
 
+    /// Clears only the blob mark. A durable write proves the persisted
+    /// state was replaced, but not that the warm entry was, so the warm
+    /// mark survives until a checked cache replacement or eviction
+    /// confirms it (`warm_rejected_forget`).
     pub(super) fn blob_forget(client: &Client, jid: &Jid) {
-        clear_flag(client, jid, BLOB_SURVIVED | WARM_REJECTED);
+        clear_flag(client, jid, BLOB_SURVIVED);
     }
 
     pub(super) fn blob_contains(client: &Client, jid: &Jid) -> bool {
@@ -2504,6 +2538,10 @@ mod recovery_state {
 
     pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
         set_flag(client, jid, WARM_REJECTED);
+    }
+
+    pub(super) fn warm_rejected_forget(client: &Client, jid: &Jid) {
+        clear_flag(client, jid, WARM_REJECTED);
     }
 
     pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
@@ -5739,6 +5777,11 @@ mod tests {
         assert!(metadata.current().await.is_none());
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
         recovery_state::blob_forget(&client, &group);
+        assert!(
+            metadata.current().await.is_none(),
+            "clearing the blob mark alone must not revive the warm entry"
+        );
+        recovery_state::warm_rejected_forget(&client, &group);
         assert!(metadata.current().await.is_some());
     }
 

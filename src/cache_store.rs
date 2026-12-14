@@ -158,8 +158,17 @@ where
 
     /// Insert or update a value (takes ownership of key and value).
     pub async fn insert(&self, key: K, value: V) {
+        let _ = self.try_insert(key, value).await;
+    }
+
+    /// Checked insert: callers that must know a replacement actually landed
+    /// observe a failed host-cache write instead of trusting the attempt.
+    pub(crate) async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
         match &self.inner {
-            Inner::Local(cache) => cache.insert(key, value).await,
+            Inner::Local(cache) => {
+                cache.insert(key, value).await;
+                Ok(())
+            }
             Inner::Custom {
                 store,
                 namespace,
@@ -171,10 +180,13 @@ where
                     Ok(bytes) => {
                         if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
                             log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
+                            return Err(e);
                         }
+                        Ok(())
                     }
                     Err(e) => {
                         log::warn!("TypedCache[{namespace}]: serialise failed for {key_str}: {e}");
+                        Err(CacheError::new(e))
                     }
                 }
             }

@@ -3124,6 +3124,62 @@ impl crate::cache_store::CacheStore for FailingDeleteGroupCacheStore {
     }
 }
 
+struct FailingSetGroupCacheStore {
+    entries: FailingCacheEntries,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::cache_store::CacheStore for FailingSetGroupCacheStore {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_string(), key.to_string()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _ttl: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache set failure",
+            )));
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .insert((namespace.to_string(), key.to_string()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .remove(&(namespace.to_string(), key.to_string()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|(ns, _), _| ns != namespace);
+        Ok(())
+    }
+}
+
 #[tokio::test]
 async fn recovery_eviction_failure_withholds_ack_until_confirmed() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -3200,6 +3256,96 @@ async fn recovery_eviction_failure_withholds_ack_until_confirmed() {
     );
     assert_eq!(group_events(&collector), 2);
     assert_snapshot_absent(&client, &group).await;
+}
+
+#[tokio::test]
+async fn publish_cache_set_failure_keeps_superseded_warm_roster_suppressed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    const PUBLISH_GROUP: &str = "120363000000000996@g.us";
+    let failing = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(FailingSetGroupCacheStore {
+        entries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        failing: failing.clone(),
+    });
+    let config = crate::cache_config::CacheConfig::default()
+        .with_cache_stores(crate::cache_config::CacheStores::default().with_group_cache(store));
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let group: Jid = PUBLISH_GROUP.parse().unwrap();
+    let old_participants = vec![Jid::lid("100000000000101"), Jid::lid("100000000000102")];
+    let old = Arc::new(GroupRoutingInfo::new(
+        old_participants.clone(),
+        AddressingMode::Lid,
+    ));
+    client
+        .persistence_manager
+        .backend()
+        .put_group_metadata(
+            &group.to_string(),
+            &serde_json::to_vec(old.as_ref()).unwrap(),
+        )
+        .await
+        .unwrap();
+    client.get_group_cache().insert(group.clone(), old).await;
+    let fresh_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+    let fresh = Arc::new(GroupRoutingInfo::new(
+        vec![fresh_pn.clone()],
+        AddressingMode::Pn,
+    ));
+
+    failing.store(true, Ordering::Relaxed);
+    let guard = client.lock_group_metadata(&group).await;
+    guard.publish(Arc::clone(&fresh)).await;
+    drop(guard);
+
+    assert_eq!(
+        persisted_participants(&client, &group).await,
+        vec![fresh_pn.clone()],
+        "the durable write of the fresh roster succeeded"
+    );
+    assert_eq!(
+        client
+            .get_group_cache()
+            .get(&group)
+            .await
+            .unwrap()
+            .participants,
+        old_participants,
+        "the failed cache set leaves the old entry physically in place"
+    );
+    assert!(
+        client
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "the superseded warm roster stays suppressed until a cache \
+         replacement is confirmed"
+    );
+
+    failing.store(false, Ordering::Relaxed);
+    let guard = client.lock_group_metadata(&group).await;
+    guard.publish(fresh).await;
+    drop(guard);
+    assert_eq!(
+        client
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .unwrap()
+            .participants,
+        vec![fresh_pn],
+        "the healed replacement clears the warm suppression"
+    );
 }
 
 #[tokio::test]
@@ -3848,6 +3994,104 @@ async fn recovery_evicts_before_intent_put_and_reuses_its_token() {
     assert_sender_key_retired(&client).await;
     assert_snapshot_absent(&client, &group).await;
     assert_events_and_acks(&collector, &transport, "pn-remove-evict-first", 1).await;
+}
+
+#[tokio::test]
+async fn add_recovery_suppresses_roster_before_preservation_read() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    probe.gate_method = "get_group_metadata";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = GROUP.parse().unwrap();
+    let _departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+    let own_key = seed_local_sender_key(&client).await;
+
+    gate_enabled.store(true, Ordering::Relaxed);
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .process_node(Arc::new(participant_action_notification(
+                    GROUP,
+                    "pn-add-gated-read",
+                    "add",
+                    &[PN_PARTICIPANT],
+                    None,
+                )))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("the preservation read must park at the gate")
+        .unwrap();
+    assert!(
+        client.get_group_cache().get(&group).await.is_some(),
+        "the warm entry is still physically present while the read is parked"
+    );
+    assert!(
+        raw.get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the rejected blob remains intact while the read is parked"
+    );
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    gate_enabled.store(false, Ordering::Relaxed);
+    drop(release_tx);
+    assert!(
+        client
+            .lock_group_metadata(&group)
+            .await
+            .current()
+            .await
+            .is_none(),
+        "cancellation during the preservation read leaves the roster suppressed"
+    );
+    assert!(
+        raw.get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the rejected blob remains intact after the cancelled read"
+    );
+
+    client
+        .process_node(Arc::new(participant_action_notification(
+            GROUP,
+            "pn-add-gated-read",
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+
+    assert_events_and_acks(&collector, &transport, "pn-add-gated-read", 1).await;
+    assert_snapshot_absent(&client, &group).await;
+    assert!(
+        raw.group_retirement_intent(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the intent is recorded before the rejected blob is discarded"
+    );
+    assert!(
+        raw.get_sender_key(&own_key).await.unwrap().is_some(),
+        "the Add recovery path does not itself rotate the own sender key"
+    );
 }
 
 async fn persisted_participants(client: &Arc<crate::client::Client>, group: &Jid) -> Vec<Jid> {
