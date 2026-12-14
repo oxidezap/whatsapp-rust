@@ -34,6 +34,26 @@ fn pending_device_save(
     }
 }
 
+/// The stored account-sync socket identity. Only the weak handle is
+/// kept, never the socket, so allocation identity is exact. On wasm
+/// the socket is not Send, so the handle travels in the same
+/// SendWrapper as the pending save; every access happens under the
+/// slot lock on the runtime thread that stored it.
+#[cfg(not(target_arch = "wasm32"))]
+type PrefSocketHandle = std::sync::Weak<crate::socket::NoiseSocket>;
+#[cfg(target_arch = "wasm32")]
+type PrefSocketHandle = send_wrapper::SendWrapper<std::sync::Weak<crate::socket::NoiseSocket>>;
+
+fn pref_socket_handle(socket: std::sync::Weak<crate::socket::NoiseSocket>) -> PrefSocketHandle {
+    #[cfg(target_arch = "wasm32")]
+    let socket = send_wrapper::SendWrapper::new(socket);
+    socket
+}
+
+fn pref_socket_weak(handle: &PrefSocketHandle) -> &std::sync::Weak<crate::socket::NoiseSocket> {
+    handle
+}
+
 /// Managed device mutations publish a cached snapshot and schedule persistence.
 /// Reading a snapshot does not give access to the manager's writable lock:
 ///
@@ -111,7 +131,7 @@ struct ReadReceiptsPrefState {
     pending_sets: u64,
     live_tickets: u64,
     sync: SyncState,
-    socket: Option<std::sync::Weak<crate::socket::NoiseSocket>>,
+    socket: Option<PrefSocketHandle>,
     shutdown: Option<ShutdownSignal>,
     /// Serializes readreceipts setters from rank assignment until
     /// their IQ is submitted, so ticket order is wire order.
@@ -194,13 +214,13 @@ enum PrefAdmission {
 }
 
 fn pref_socket_matches(
-    scope_socket: &Option<std::sync::Weak<crate::socket::NoiseSocket>>,
+    scope_socket: &Option<PrefSocketHandle>,
     bound_socket: Option<&std::sync::Weak<crate::socket::NoiseSocket>>,
 ) -> bool {
     match (scope_socket, bound_socket) {
         (None, _) => true,
         (Some(_), None) => true,
-        (Some(scope), Some(bound)) => scope.ptr_eq(bound),
+        (Some(scope), Some(bound)) => pref_socket_weak(scope).ptr_eq(bound),
     }
 }
 
@@ -270,7 +290,7 @@ fn pref_create_scope<'a>(
         retry_watch_scheduled: false,
         retry_episode: 0,
         sync: SyncState::Idle,
-        socket,
+        socket: socket.map(pref_socket_handle),
         shutdown,
         superseded: false,
     });
@@ -1148,7 +1168,7 @@ impl PersistenceManager {
             PrefAdmission::Joined(index) => {
                 let state = &mut slot.scopes[index];
                 if state.socket.is_none() {
-                    state.socket = Some(socket.clone());
+                    state.socket = Some(pref_socket_handle(socket.clone()));
                 }
                 if state.shutdown.is_none() {
                     state.shutdown = Some(shutdown.clone());
