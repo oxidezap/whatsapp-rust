@@ -802,16 +802,18 @@ pub(crate) async fn handle_group_notification(
     let actions = std::mem::take(&mut notification.actions);
     let action_count = actions.len();
 
-    // The parsed flag defaults an absent attribute to PN. Presence comes from
-    // the raw node, the value from the parsed flag. Participant evidence can
-    // still retire a snapshot when the attribute is omitted.
-    let explicit_addressing_mode = node.get().get_attr("addressing_mode").is_some().then_some(
-        if notification.is_lid_addressing_mode {
-            AddressingMode::Lid
+    // Only recognized wire values assert a mode. An unknown or omitted
+    // attribute asserts nothing, leaving participant evidence to decide.
+    let explicit_addressing_mode = node.get().get_attr("addressing_mode").and_then(|value| {
+        let raw = &*value.as_str();
+        if raw == AddressingMode::Lid.as_str() {
+            Some(AddressingMode::Lid)
+        } else if raw == AddressingMode::Pn.as_str() {
+            Some(AddressingMode::Pn)
         } else {
-            AddressingMode::Pn
-        },
-    );
+            None
+        }
+    });
 
     for (action_index, action) in actions.into_iter().enumerate() {
         if !scope.is_current(client) {
@@ -830,7 +832,7 @@ pub(crate) async fn handle_group_notification(
                     return false;
                 };
                 let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
+                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants, false)
                     .await
                 {
                     Ok(snapshot) => snapshot,
@@ -873,7 +875,8 @@ pub(crate) async fn handle_group_notification(
                             );
                         }
                     }
-                    PatchableSnapshot::RecoveryFailed => {
+                    PatchableSnapshot::RecoveryFailed
+                    | PatchableSnapshot::RecoveryRequired { .. } => {
                         debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
@@ -888,7 +891,7 @@ pub(crate) async fn handle_group_notification(
                     return false;
                 };
                 let snapshot = match metadata
-                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
+                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants, true)
                     .await
                 {
                     Ok(snapshot) => snapshot,
@@ -906,13 +909,34 @@ pub(crate) async fn handle_group_notification(
                 // see only an absent snapshot and lose the recovery context.
                 // The departed row may live in the other namespace, where the
                 // conditional user-string match would miss it.
+                let recovery_token = match &snapshot {
+                    PatchableSnapshot::RecoveryRequired { token } => *token,
+                    _ => None,
+                };
                 if matches!(
                     snapshot,
-                    PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryFailed
-                ) && let Err(error) = metadata.force_rotate_own_sender_key().await
+                    PatchableSnapshot::Invalidated
+                        | PatchableSnapshot::RecoveryFailed
+                        | PatchableSnapshot::RecoveryRequired { .. }
+                ) && let Err(error) = metadata
+                    .force_retire_sender_key_on_remove_with_token(recovery_token)
+                    .await
                 {
                     warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
                     return false;
+                }
+                if matches!(snapshot, PatchableSnapshot::RecoveryRequired { .. }) {
+                    match metadata.confirm_recovery_delete(scope).await {
+                        Ok(()) => {}
+                        Err(GroupMetadataStoreError::StaleScope) => {
+                            debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
+                            return false;
+                        }
+                        Err(_) => {
+                            debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                            return false;
+                        }
+                    }
                 }
                 if !scope.is_current(client) {
                     return false;
@@ -953,7 +977,7 @@ pub(crate) async fn handle_group_notification(
                             return false;
                         }
                     }
-                    PatchableSnapshot::Invalidated => {
+                    PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryRequired { .. } => {
                         debug!(
                             target: "Client/Group",
                             "No patchable group metadata for {}: skipping in-place patch (remove)",

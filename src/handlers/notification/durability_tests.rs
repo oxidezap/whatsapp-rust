@@ -172,6 +172,28 @@ async fn seed_roster_snapshot(
     seed
 }
 
+async fn seed_only_warm_sender_row(client: &crate::Client, row: &Jid) {
+    client
+        .persistence_manager
+        .backend()
+        .clear_sender_key_devices(GROUP)
+        .await
+        .unwrap();
+    client
+        .set_sender_key_status_for_devices(GROUP, std::slice::from_ref(row), true, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .persistence_manager
+            .get_sender_key_devices(GROUP)
+            .await
+            .unwrap(),
+        vec![(row.to_string(), true)],
+        "only the seeded row may be warm"
+    );
+}
+
 async fn seed_two_member_snapshot(
     client: &crate::Client,
     group: &Jid,
@@ -243,6 +265,29 @@ async fn assert_events_and_acks(
     assert_eq!(group_events(collector), deliveries);
     wait_for_wire_frames(transport, deliveries).await;
     assert_eq!(wire_ack_ids(transport), vec![ack_id; deliveries]);
+}
+
+/// Deliver a notification on an unrelated group and wait for its ACK frame.
+/// ACKs share one queued writer, so once the witness frame is written every
+/// ACK admitted before it has been written too. Checks after this call can
+/// distinguish a withheld ACK from one still queued.
+async fn drain_ack_witness(
+    client: &Arc<crate::Client>,
+    transport: &crate::transport::mock::CapturingMockTransport,
+) {
+    client
+        .process_node(Arc::new(participant_action_notification(
+            "120363000000000099@g.us",
+            "witness-ack",
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+    crate::test_utils::poll_until("witness ack written", || {
+        wire_ack_ids(transport).iter().any(|id| id == "witness-ack")
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1746,7 +1791,7 @@ async fn addressing_evidence_decides_patch_or_invalidate() {
         Option<&'static str>,
         bool,
     );
-    let cases: [ModeRow; 16] = [
+    let cases: [ModeRow; 19] = [
         (
             "lid-add>pn",
             "add",
@@ -1891,6 +1936,33 @@ async fn addressing_evidence_decides_patch_or_invalidate() {
             None,
             true,
         ),
+        (
+            "unknown-lid-add",
+            "add",
+            Lid,
+            true,
+            &[LID_WITH_PN],
+            Some("unknown"),
+            true,
+        ),
+        (
+            "unknown-pn-remove-over-lid",
+            "remove",
+            Lid,
+            true,
+            &[PN_PARTICIPANT],
+            Some("unknown"),
+            false,
+        ),
+        (
+            "unknown-badmap-add",
+            "add",
+            Pn,
+            true,
+            &[(PN_PARTICIPANT.0, None, Some("12025550109@s.whatsapp.net"))],
+            Some("unknown"),
+            false,
+        ),
     ];
     for &(name, action, snapshot_mode, warm_l1, participants, addressing_mode, expect_patched) in
         &cases
@@ -2003,25 +2075,28 @@ async fn failed_delete_during_corrupt_recovery_withholds_ack_until_redelivery() 
     raw.put_group_metadata(FAILED_DELETE_GROUP, b"not-json")
         .await
         .unwrap();
-    let notification = || {
+    let notification = |id: &str| {
         Arc::new(participant_action_notification(
             FAILED_DELETE_GROUP,
-            "corrupt-delete-add",
+            id,
             "add",
             &[PN_PARTICIPANT],
             None,
         ))
     };
 
-    tokio::time::timeout(Duration::from_secs(5), client.process_node(notification()))
-        .await
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        client.process_node(notification("corrupt-delete-add")),
+    )
+    .await
+    .unwrap();
 
-    assert!(
-        transport.sent().is_empty(),
-        "a failed durable recovery must withhold the ACK"
-    );
-    assert_eq!(group_events(&collector), 0);
+    // The witness ACK can only be written after every ACK admitted before
+    // it, so a withheld first attempt is proven by its absence here.
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert_eq!(group_events(&collector), 1);
     assert_eq!(
         raw.get_group_metadata(FAILED_DELETE_GROUP).await.unwrap(),
         Some(b"not-json".to_vec()),
@@ -2029,14 +2104,21 @@ async fn failed_delete_during_corrupt_recovery_withholds_ack_until_redelivery() 
     );
 
     failing.store(false, Ordering::Relaxed);
-    client.process_node(notification()).await;
+    client
+        .process_node(notification("corrupt-delete-add-retry"))
+        .await;
 
     assert_eq!(
         raw.get_group_metadata(FAILED_DELETE_GROUP).await.unwrap(),
         None,
         "the redelivery must finish the durable recovery"
     );
-    assert_events_and_acks(&collector, &transport, "corrupt-delete-add", 1).await;
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "corrupt-delete-add-retry"]
+    );
+    assert_eq!(group_events(&collector), 2);
 }
 
 #[tokio::test]
@@ -2443,12 +2525,12 @@ async fn failed_force_rotation_on_mismatch_remove_retries_on_redelivery() {
         let collector = Arc::new(TestEventCollector::default());
         client.subscribe_handler(collector.clone()).detach();
         let group: Jid = GROUP.parse().unwrap();
-        let departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+        let _departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
         let own_key = seed_local_sender_key(&client).await;
-        client
-            .set_sender_key_status_for_devices(GROUP, &[departed_lid], true, false)
-            .await
-            .unwrap();
+        // Only a nonmatching same-family row is warm. Nothing in the rows
+        // alone proves the departed identity after a roster refresh.
+        let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        seed_only_warm_sender_row(&client, &nonmatching_pn).await;
         let notification = || {
             Arc::new(participant_action_notification(
                 GROUP,
@@ -2461,12 +2543,16 @@ async fn failed_force_rotation_on_mismatch_remove_retries_on_redelivery() {
 
         client.process_node(notification()).await;
 
+        drain_ack_witness(&client, &transport).await;
+        assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+        assert_eq!(group_events(&collector), 1);
+        assert!(client.get_group_cache().get(&group).await.is_none());
         assert!(
-            transport.sent().is_empty(),
-            "failed rotation must withhold ACK"
+            raw.get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_some()
         );
-        assert_eq!(group_events(&collector), 0);
-        assert_snapshot_absent(&client, &group).await;
         assert!(raw.get_sender_key(&own_key).await.unwrap().is_some());
 
         // A fresh compatible PN roster excluding the departed member lands
@@ -2510,7 +2596,12 @@ async fn failed_force_rotation_on_mismatch_remove_retries_on_redelivery() {
 
         assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
         assert_sender_key_retired(&client).await;
-        assert_events_and_acks(&collector, &transport, "pn-remove-failed-force", 1).await;
+        wait_for_wire_frames(&transport, 2).await;
+        assert_eq!(
+            wire_ack_ids(&transport),
+            ["witness-ack", "pn-remove-failed-force"]
+        );
+        assert_eq!(group_events(&collector), 2);
     }
 }
 
@@ -2520,12 +2611,11 @@ async fn failed_device_clear_on_mismatch_remove_retries_on_redelivery() {
 
     let (client, transport, collector) = seeded_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    let departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+    let _departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
     let own_key = seed_local_sender_key(&client).await;
-    client
-        .set_sender_key_status_for_devices(GROUP, &[departed_lid], true, false)
-        .await
-        .unwrap();
+    // Only a nonmatching same-family row is warm.
+    let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+    seed_only_warm_sender_row(&client, &nonmatching_pn).await;
     // The clear failure alone falls back to marking rows cold. Failing the
     // status write too makes the fallback fail, so rotation returns an error.
     client
@@ -2545,12 +2635,19 @@ async fn failed_device_clear_on_mismatch_remove_retries_on_redelivery() {
         )))
         .await;
 
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert_eq!(group_events(&collector), 1);
+    assert!(client.get_group_cache().get(&group).await.is_none());
     assert!(
-        transport.sent().is_empty(),
-        "failed rotation must withhold ACK"
+        client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some()
     );
-    assert_eq!(group_events(&collector), 0);
-    assert_snapshot_absent(&client, &group).await;
     assert!(
         client
             .persistence_manager
@@ -2560,6 +2657,26 @@ async fn failed_device_clear_on_mismatch_remove_retries_on_redelivery() {
             .unwrap()
             .is_none(),
         "the key delete committed, only the tracker clear failed"
+    );
+
+    // A fresh compatible PN roster lands before the retry. The owed
+    // tracking reset must survive it.
+    let fresh = Arc::new(wacore::client::context::GroupRoutingInfo::new(
+        vec![nonmatching_pn],
+        AddressingMode::Pn,
+    ));
+    let guard = client.lock_group_metadata(&group).await;
+    guard.publish(fresh).await;
+    drop(guard);
+    assert!(
+        client
+            .persistence_manager
+            .get_sender_key_devices(GROUP)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(_, warm)| *warm),
+        "republish must not flush the owed tracking reset"
     );
 
     client
@@ -2579,7 +2696,12 @@ async fn failed_device_clear_on_mismatch_remove_retries_on_redelivery() {
         .await;
 
     assert_sender_key_retired(&client).await;
-    assert_events_and_acks(&collector, &transport, "pn-remove-failed-clear", 1).await;
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "pn-remove-failed-clear"]
+    );
+    assert_eq!(group_events(&collector), 2);
 }
 
 #[tokio::test]
@@ -2645,12 +2767,16 @@ async fn failed_force_rotation_with_bad_alias_retries_on_redelivery() {
 
     client.process_node(notification()).await;
 
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert_eq!(group_events(&collector), 1);
+    assert!(client.get_group_cache().get(&group).await.is_none());
     assert!(
-        transport.sent().is_empty(),
-        "failed rotation must withhold ACK"
+        raw.get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some()
     );
-    assert_eq!(group_events(&collector), 0);
-    assert_snapshot_absent(&client, &group).await;
     assert!(raw.get_sender_key(&own_key).await.unwrap().is_some());
 
     failing.store(false, Ordering::Relaxed);
@@ -2658,7 +2784,12 @@ async fn failed_force_rotation_with_bad_alias_retries_on_redelivery() {
 
     assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
     assert_sender_key_retired(&client).await;
-    assert_events_and_acks(&collector, &transport, "pn-remove-bad-alias", 1).await;
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "pn-remove-bad-alias"]
+    );
+    assert_eq!(group_events(&collector), 2);
 }
 
 #[tokio::test]
@@ -2666,72 +2797,657 @@ async fn absent_remove_rotates_when_the_only_device_read_fails() {
     use crate::store::release::tests::ProbeBackend;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    // Only a nonmatching warm PN row exists. The unified decision reads
+    // the rows once: a failed read forces retirement, a successful read
+    // proves the conditional path sound and preserves the key.
+    for read_fails in [true, false] {
+        let (mut probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let failing = Arc::new(AtomicBool::new(read_fails));
+        probe.fail_before_method = Some(("get_sender_key_devices", failing.clone()));
+        let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let collector = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        let own_key = seed_local_sender_key(&client).await;
+        let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        client
+            .set_sender_key_status_for_devices(GROUP, &[nonmatching_pn], true, false)
+            .await
+            .unwrap();
+
+        client
+            .process_node(Arc::new(participant_action_notification(
+                GROUP,
+                "pn-remove-read-fails",
+                "remove",
+                &[PN_PARTICIPANT],
+                None,
+            )))
+            .await;
+        failing.store(false, Ordering::Relaxed);
+
+        if read_fails {
+            assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
+            assert_sender_key_retired(&client).await;
+        } else {
+            assert!(
+                raw.get_sender_key(&own_key).await.unwrap().is_some(),
+                "a successful read with only a nonmatching same-family row preserves the key"
+            );
+            assert!(
+                client
+                    .persistence_manager
+                    .get_sender_key_devices(GROUP)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, warm)| *warm),
+                "same-family warm row stays warm on the successful-read path"
+            );
+        }
+        assert_events_and_acks(&collector, &transport, "pn-remove-read-fails", 1).await;
+    }
+}
+
+#[tokio::test]
+async fn warm_compatible_remove_patches_retained_and_departing_precisely() {
+    use wacore::types::message::AddressingMode;
+
+    for disk_only in [false, true] {
+        let (client, transport, collector) = seeded_client().await;
+        let group: Jid = GROUP.parse().unwrap();
+        let departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+        if disk_only {
+            client.get_group_cache().invalidate(&group).await;
+        }
+        client
+            .set_sender_key_status_for_devices(GROUP, &[departed_lid], true, false)
+            .await
+            .unwrap();
+
+        client
+            .process_node(Arc::new(participant_action_notification(
+                GROUP,
+                "lid-remove-compatible",
+                "remove",
+                &[LID_PARTICIPANT],
+                None,
+            )))
+            .await;
+
+        let retained: Jid = "987654321098760@lid".parse().unwrap();
+        assert_eq!(
+            persisted_participants(&client, &group).await,
+            vec![retained.clone()]
+        );
+        if disk_only {
+            assert!(client.get_group_cache().get(&group).await.is_none());
+        } else {
+            let cached = client.get_group_cache().get(&group).await.unwrap();
+            assert_eq!(cached.participants, vec![retained]);
+        }
+        assert_sender_key_retired(&client).await;
+        assert_events_and_acks(&collector, &transport, "lid-remove-compatible", 1).await;
+    }
+}
+
+#[tokio::test]
+async fn recovery_delete_that_leaves_blob_withholds_ack_until_confirmed_gone() {
+    use crate::store::release::tests::ProbeBackend;
+
+    const SURVIVE_GROUP: &str = "120363000000000995@g.us";
     let (mut probe, _) = ProbeBackend::new();
     let raw = probe.backend.clone();
-    let failing = Arc::new(AtomicBool::new(false));
-    probe.fail_before_method = Some(("get_sender_key_devices", failing.clone()));
     let (entered_tx, entered_rx) = async_channel::bounded(1);
     let (release_tx, release_rx) = async_channel::bounded(1);
-    let gate_enabled = Arc::new(AtomicBool::new(false));
-    probe.gate_method = "get_sender_key_devices";
-    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.gate_method = "after:delete_group_metadata";
     probe.entered = Some(entered_tx);
     probe.gate = Some(release_rx);
     let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
     let collector = Arc::new(TestEventCollector::default());
     client.subscribe_handler(collector.clone()).detach();
-    let own_key = seed_local_sender_key(&client).await;
-    let departed_lid: Jid = LID_PARTICIPANT.0.parse().unwrap();
-    client
-        .set_sender_key_status_for_devices(GROUP, &[departed_lid], true, false)
+    raw.put_group_metadata(SURVIVE_GROUP, b"not-json")
         .await
         .unwrap();
+    let notification = |id: &str| {
+        Arc::new(participant_action_notification(
+            SURVIVE_GROUP,
+            id,
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        ))
+    };
 
-    gate_enabled.store(true, Ordering::Relaxed);
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    for (id, revive) in [
+        ("corrupt-survive-add", true),
+        ("corrupt-survive-retry", false),
+    ] {
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move { client.process_node(notification(id)).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("recovery delete must park after executing")
+            .unwrap();
+        if revive {
+            // The delete reports success, but the blob is still there.
+            raw.put_group_metadata(SURVIVE_GROUP, b"not-json")
+                .await
+                .unwrap();
+        }
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap();
+        if revive {
+            drain_ack_witness(&client, &transport).await;
+            assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+            assert_eq!(group_events(&collector), 1);
+            assert_eq!(
+                raw.get_group_metadata(SURVIVE_GROUP).await.unwrap(),
+                Some(b"not-json".to_vec()),
+                "the surviving blob must block the ACK"
+            );
+        }
+    }
+
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "corrupt-survive-retry"]
+    );
+    assert_eq!(group_events(&collector), 2);
+    assert!(
+        raw.get_group_metadata(SURVIVE_GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn recovery_readback_failure_withholds_ack_until_confirmed_gone() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    const READBACK_GROUP: &str = "120363000000000996@g.us";
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let failing_get = Arc::new(AtomicBool::new(false));
+    probe.fail_before_method = Some(("get_group_metadata", failing_get.clone()));
+    let (entered_tx, entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    probe.gate_method = "after:delete_group_metadata";
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    raw.put_group_metadata(READBACK_GROUP, b"not-json")
+        .await
+        .unwrap();
+    let notification = |id: &str| {
+        Arc::new(participant_action_notification(
+            READBACK_GROUP,
+            id,
+            "add",
+            &[PN_PARTICIPANT],
+            None,
+        ))
+    };
+
     let task = tokio::spawn({
         let client = client.clone();
         async move {
             client
+                .process_node(notification("corrupt-readback-add"))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("recovery delete must park after executing")
+        .unwrap();
+    failing_get.store(true, Ordering::Relaxed);
+    release_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+    failing_get.store(false, Ordering::Relaxed);
+
+    assert!(
+        raw.get_group_metadata(READBACK_GROUP)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert_eq!(group_events(&collector), 1);
+
+    let task = tokio::spawn({
+        let client = client.clone();
+        async move {
+            client
+                .process_node(notification("corrupt-readback-retry"))
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("redelivery must retry the recovery delete")
+        .unwrap();
+    release_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap()
+        .unwrap();
+
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "corrupt-readback-retry"]
+    );
+    assert_eq!(group_events(&collector), 2);
+}
+
+type FailingCacheEntries = Arc<Mutex<std::collections::HashMap<(String, String), Vec<u8>>>>;
+
+struct FailingDeleteGroupCacheStore {
+    entries: FailingCacheEntries,
+    failing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl crate::cache_store::CacheStore for FailingDeleteGroupCacheStore {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&(namespace.to_string(), key.to_string()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _ttl: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .insert((namespace.to_string(), key.to_string()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        if self.failing.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache secret 12025550111",
+            )));
+        }
+        self.entries
+            .lock()
+            .unwrap()
+            .remove(&(namespace.to_string(), key.to_string()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.entries
+            .lock()
+            .unwrap()
+            .retain(|(ns, _), _| ns != namespace);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn recovery_eviction_failure_withholds_ack_until_confirmed() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::types::message::AddressingMode;
+
+    const EVICT_GROUP: &str = "120363000000000997@g.us";
+    let failing = Arc::new(AtomicBool::new(true));
+    let store = Arc::new(FailingDeleteGroupCacheStore {
+        entries: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        failing: failing.clone(),
+    });
+    let config = crate::cache_config::CacheConfig::default()
+        .with_cache_stores(crate::cache_config::CacheStores::default().with_group_cache(store));
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        crate::test_utils::create_test_backend().await,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = EVICT_GROUP.parse().unwrap();
+    seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+    let notification = |id: &str| {
+        Arc::new(participant_action_notification(
+            EVICT_GROUP,
+            id,
+            "remove",
+            &[PN_PARTICIPANT],
+            None,
+        ))
+    };
+
+    client
+        .process_node(notification("pn-remove-evict-fails"))
+        .await;
+
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert_eq!(group_events(&collector), 1);
+    assert!(
+        client.get_group_cache().get(&group).await.is_some(),
+        "failed eviction leaves the warm snapshot served until the retry"
+    );
+    assert!(
+        client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the persisted blob survives the failed eviction attempt"
+    );
+
+    failing.store(false, Ordering::Relaxed);
+    client
+        .process_node(notification("pn-remove-evict-retry"))
+        .await;
+
+    wait_for_wire_frames(&transport, 2).await;
+    assert_eq!(
+        wire_ack_ids(&transport),
+        ["witness-ack", "pn-remove-evict-retry"]
+    );
+    assert_eq!(group_events(&collector), 2);
+    assert_snapshot_absent(&client, &group).await;
+}
+
+#[tokio::test]
+async fn cancellation_during_forced_retirement_keeps_duty_after_refresh() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for gate_method in ["delete_sender_key", "clear_sender_key_devices"] {
+        let (mut probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (_release_tx, release_rx) = async_channel::bounded(1);
+        let gate_enabled = Arc::new(AtomicBool::new(false));
+        probe.gate_method = match gate_method {
+            "delete_sender_key" => "delete_sender_key",
+            _ => "clear_sender_key_devices",
+        };
+        probe.gate_enabled = Some(gate_enabled.clone());
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let collector = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        let group: Jid = GROUP.parse().unwrap();
+        let _departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+        let own_key = seed_local_sender_key(&client).await;
+        let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        seed_only_warm_sender_row(&client, &nonmatching_pn).await;
+
+        gate_enabled.store(true, Ordering::Relaxed);
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .process_node(Arc::new(participant_action_notification(
+                        GROUP,
+                        "pn-remove-cancelled",
+                        "remove",
+                        &[PN_PARTICIPANT],
+                        None,
+                    )))
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("forced retirement must park at the gated operation")
+            .unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate_enabled.store(false, Ordering::Relaxed);
+        assert!(transport.sent().is_empty());
+        assert_eq!(group_events(&collector), 0);
+        if gate_method == "delete_sender_key" {
+            assert!(
+                raw.get_sender_key(&own_key).await.unwrap().is_some(),
+                "the gated key delete never executed"
+            );
+        } else {
+            assert!(
+                raw.get_sender_key(&own_key).await.unwrap().is_none(),
+                "the key delete committed before the gated tracking reset"
+            );
+        }
+
+        // A fresh compatible roster lands before the redelivery. The owed
+        // retirement must survive it.
+        let fresh = Arc::new(GroupRoutingInfo::new(
+            vec![nonmatching_pn.clone()],
+            AddressingMode::Pn,
+        ));
+        let guard = client.lock_group_metadata(&group).await;
+        guard.publish(fresh).await;
+        drop(guard);
+
+        client
+            .process_node(Arc::new(participant_action_notification(
+                GROUP,
+                "pn-remove-cancel-retry",
+                "remove",
+                &[PN_PARTICIPANT],
+                None,
+            )))
+            .await;
+
+        assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
+        assert_sender_key_retired(&client).await;
+        assert_events_and_acks(&collector, &transport, "pn-remove-cancel-retry", 1).await;
+    }
+}
+
+#[tokio::test]
+async fn forced_retirement_duty_survives_backend_reopen_without_refresh() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::AtomicBool;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let failing = Arc::new(AtomicBool::new(true));
+    probe.fail_before_method = Some(("delete_sender_key", failing.clone()));
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+    let group: Jid = GROUP.parse().unwrap();
+    let _departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+    let own_key = seed_local_sender_key(&client).await;
+    client.persistence_manager.flush().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while raw
+            .load()
+            .await
+            .unwrap()
+            .and_then(|device| device.lid)
+            .is_none()
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("device save must flush before the handle is dropped");
+    let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+    seed_only_warm_sender_row(&client, &nonmatching_pn).await;
+
+    client
+        .process_node(Arc::new(participant_action_notification(
+            GROUP,
+            "pn-remove-reopen-first",
+            "remove",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+
+    drain_ack_witness(&client, &transport).await;
+    assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+    assert!(raw.get_sender_key(&own_key).await.unwrap().is_some());
+    assert!(
+        raw.get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the rejected blob remains as durable evidence"
+    );
+    drop(client);
+
+    // A fresh handle over the same durable store: process-local duty and
+    // marks are gone, the blob and warm row remain.
+    let (mut probe, _) = ProbeBackend::new();
+    probe.backend = raw.clone();
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let collector = Arc::new(TestEventCollector::default());
+    client.subscribe_handler(collector.clone()).detach();
+
+    client
+        .process_node(Arc::new(participant_action_notification(
+            GROUP,
+            "pn-remove-reopen-retry",
+            "remove",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+
+    assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
+    assert_sender_key_retired(&client).await;
+    assert_snapshot_absent(&client, &group).await;
+    assert_events_and_acks(&collector, &transport, "pn-remove-reopen-retry", 1).await;
+}
+
+#[tokio::test]
+async fn forced_retirement_duty_survives_reopen_after_refresh() {
+    use crate::store::release::tests::ProbeBackend;
+    use std::sync::atomic::AtomicBool;
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    for fail_reset in [false, true] {
+        let (mut probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let failing = Arc::new(AtomicBool::new(!fail_reset));
+        if !fail_reset {
+            probe.fail_before_method = Some(("delete_sender_key", failing.clone()));
+        }
+        let own_key = {
+            let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+            let collector = Arc::new(TestEventCollector::default());
+            client.subscribe_handler(collector.clone()).detach();
+            let group: Jid = GROUP.parse().unwrap();
+            let _departed_lid =
+                seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+            let own_key = seed_local_sender_key(&client).await;
+            let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+            seed_only_warm_sender_row(&client, &nonmatching_pn).await;
+            if fail_reset {
+                client
+                    .persistence_manager
+                    .fail_sender_key_device_clears_for_tests(true);
+                client
+                    .persistence_manager
+                    .fail_sender_key_device_status_writes_for_tests(true);
+            }
+            client.persistence_manager.flush().await.unwrap();
+
+            client
                 .process_node(Arc::new(participant_action_notification(
                     GROUP,
-                    "pn-remove-read-fails",
+                    "pn-remove-reopen-first",
                     "remove",
                     &[PN_PARTICIPANT],
                     None,
                 )))
                 .await;
-            let _ = done_tx.send(());
-        }
-    });
-    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
-        .await
-        .expect("first device-row read must park at the gate")
-        .unwrap();
-    failing.store(true, Ordering::Relaxed);
-    release_tx.send(()).await.unwrap();
-    tokio::pin!(done_rx);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            tokio::select! {
-                entered = entered_rx.recv() => {
-                    entered.unwrap();
-                    failing.store(false, Ordering::Relaxed);
-                    release_tx.send(()).await.unwrap();
-                }
-                _done = done_rx.as_mut() => break,
-            }
-        }
-    })
-    .await
-    .expect("absent remove must finish");
-    failing.store(false, Ordering::Relaxed);
-    gate_enabled.store(false, Ordering::Relaxed);
-    task.await.unwrap();
 
-    assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
-    assert_sender_key_retired(&client).await;
-    assert_events_and_acks(&collector, &transport, "pn-remove-read-fails", 1).await;
+            drain_ack_witness(&client, &transport).await;
+            assert_eq!(wire_ack_ids(&transport), ["witness-ack"]);
+            assert_eq!(group_events(&collector), 1);
+            assert!(
+                raw.get_group_metadata(&group.to_string())
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "the rejected blob remains as durable evidence"
+            );
+            if fail_reset {
+                assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
+            } else {
+                assert!(raw.get_sender_key(&own_key).await.unwrap().is_some());
+            }
+            own_key
+            // client and its backend handle drop here.
+        };
+
+        let (mut probe, _) = ProbeBackend::new();
+        probe.backend = raw.clone();
+        let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let collector = Arc::new(TestEventCollector::default());
+        client.subscribe_handler(collector.clone()).detach();
+        let group: Jid = GROUP.parse().unwrap();
+        let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        let fresh = Arc::new(GroupRoutingInfo::new(
+            vec![nonmatching_pn.clone()],
+            AddressingMode::Pn,
+        ));
+        let guard = client.lock_group_metadata(&group).await;
+        guard.publish(fresh).await;
+        drop(guard);
+
+        client
+            .process_node(Arc::new(participant_action_notification(
+                GROUP,
+                "pn-remove-reopen-retry",
+                "remove",
+                &[PN_PARTICIPANT],
+                None,
+            )))
+            .await;
+
+        assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
+        assert_sender_key_retired(&client).await;
+        assert_eq!(
+            persisted_participants(&client, &group).await,
+            vec![nonmatching_pn]
+        );
+        assert_events_and_acks(&collector, &transport, "pn-remove-reopen-retry", 1).await;
+    }
 }
 
 async fn persisted_participants(client: &Arc<crate::client::Client>, group: &Jid) -> Vec<Jid> {

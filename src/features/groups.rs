@@ -178,6 +178,16 @@ pub(crate) fn sender_key_failure_reason(error: &crate::client::SenderKeyResetErr
     }
 }
 
+/// Typed category for a group-cache eviction failure, safe to log beside
+/// an observed JID. The summary walks typed sources only.
+pub(crate) fn cache_failure_reason(error: &wacore::store::cache::CacheError) -> String {
+    format!("cache {}", wacore::diagnostics::ErrorSummary(error))
+}
+
+fn intent_unsupported(error: &wacore::store::error::StoreError) -> bool {
+    matches!(error, wacore::store::error::StoreError::Io(io) if io.kind() == std::io::ErrorKind::Unsupported)
+}
+
 /// Outcome of adding group members and optionally sharing consumer-provided
 /// group history with the successful, explicitly opted-in receivers.
 #[derive(Debug, Clone)]
@@ -1584,6 +1594,14 @@ pub(crate) enum PatchableSnapshot {
     /// named the old identities is gone, so a Remove cannot resolve its
     /// departed rows by comparing incoming user strings.
     Invalidated,
+    /// A snapshot was rejected but NOT deleted yet: L1 was evicted and the
+    /// blob marked unusable, and the blob itself remains as durable
+    /// evidence until the caller confirms deletion after completing any
+    /// owed sender-key retirement. Carries the durable intent token when
+    /// the store confirmed one, so the forced retirement clears exactly
+    /// that record. Remove-only; Add and Promote delete during recovery
+    /// as before.
+    RecoveryRequired { token: Option<[u8; 16]> },
     /// A snapshot existed and its recovery delete failed. The blob survives
     /// under the undeleted mark and a redelivery retries the delete.
     RecoveryFailed,
@@ -1608,7 +1626,7 @@ impl GroupMetadataGuard<'_> {
     async fn persisted(&self) -> Result<Option<Arc<GroupRoutingInfo>>, GroupMetadataStoreError> {
         // Patching a blob an invalidation meant to drop and publishing the
         // result would resurrect it and clear the mark; treat it as absent.
-        if undeleted_blob::contains(self.client, self.jid) {
+        if recovery_state::blob_contains(self.client, self.jid) {
             return Ok(None);
         }
         let jid_str = self.jid.to_string();
@@ -1677,7 +1695,7 @@ impl GroupMetadataGuard<'_> {
             .put_group_metadata(&self.jid.to_string(), blob)
             .await;
         if res.is_ok() {
-            undeleted_blob::forget(self.client, self.jid);
+            recovery_state::blob_forget(self.client, self.jid);
         }
         res.map_err(|error| GroupMetadataStoreError::Persist {
             jid: self.jid.clone(),
@@ -1696,7 +1714,7 @@ impl GroupMetadataGuard<'_> {
     /// Mark the persisted blob unusable after a failed write left it stale
     /// behind a newer roster. The next durable replacement clears the mark.
     fn mark_blob_unusable(&self) {
-        undeleted_blob::remember(self.client, self.jid);
+        recovery_state::blob_remember(self.client, self.jid);
     }
 
     /// Persist or publish a patched loaded snapshot by origin. Warm
@@ -1805,50 +1823,228 @@ impl GroupMetadataGuard<'_> {
         users: &[&str],
         participants: &[GroupParticipantInfo],
     ) -> Result<(), crate::client::SenderKeyResetError> {
-        let rows = match self
+        if recovery_state::rotation_contains(self.client, self.jid)
+            || self.retirement_intent_pending().await
+        {
+            return self.force_retire_sender_key_on_remove().await;
+        }
+        enum Rotation {
+            Skip,
+            Force,
+        }
+        let decision = match self
             .client
             .persistence_manager
             .get_sender_key_devices(&self.jid.to_string())
             .await
         {
-            Ok(rows) => rows,
-            Err(_) => return self.force_rotate_own_sender_key().await,
+            Err(_) => Rotation::Force,
+            Ok(rows) => {
+                if rows
+                    .iter()
+                    .any(|row| Client::sender_key_row_matches_removed(row, users))
+                {
+                    Rotation::Force
+                } else {
+                    let force = match Self::participant_mode_evidence(participants) {
+                        ParticipantModeEvidence::Mode(incoming) => {
+                            rows.iter().any(|(jid_str, warm)| {
+                                *warm
+                                    && jid_str.parse::<Jid>().ok().is_some_and(|row_jid| {
+                                        Self::jid_mode_family(&row_jid)
+                                            .is_some_and(|family| family != incoming)
+                                    })
+                            })
+                        }
+                        ParticipantModeEvidence::Contradictory => {
+                            rows.iter().any(|(_, warm)| *warm)
+                        }
+                        ParticipantModeEvidence::None => false,
+                    };
+                    if force {
+                        Rotation::Force
+                    } else {
+                        Rotation::Skip
+                    }
+                }
+            }
         };
-        if rows
-            .iter()
-            .any(|row| Client::sender_key_row_matches_removed(row, users))
+        match decision {
+            Rotation::Skip => Ok(()),
+            Rotation::Force => self.retire_recorded().await,
+        }
+    }
+
+    /// Whether a durable retirement intent is recorded for this group.
+    /// Unsupported stores read as not pending. Any other read failure
+    /// also reads as pending, so the caller rotates conservatively
+    /// instead of mistaking a failed read for confirmed absence.
+    async fn retirement_intent_pending(&self) -> bool {
+        match self
+            .client
+            .persistence_manager
+            .backend()
+            .group_retirement_intent(&self.jid.to_string())
+            .await
         {
-            return self
-                .client
-                .rotate_own_sender_key_state(&self.jid.to_string())
-                .await;
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(error) if intent_unsupported(&error) => false,
+            Err(error) => {
+                log::warn!(
+                    "Failed to read group retirement intent for {}: {}",
+                    self.jid.observe(),
+                    store_failure_reason(&error)
+                );
+                true
+            }
         }
-        let force = match Self::participant_mode_evidence(participants) {
-            ParticipantModeEvidence::Mode(incoming) => rows.iter().any(|(jid_str, warm)| {
-                *warm
-                    && jid_str.parse::<Jid>().ok().is_some_and(|row_jid| {
-                        Self::jid_mode_family(&row_jid).is_some_and(|family| family != incoming)
-                    })
-            }),
-            ParticipantModeEvidence::Contradictory => rows.iter().any(|(_, warm)| *warm),
-            ParticipantModeEvidence::None => false,
+    }
+
+    /// Record the retirement intent under a fresh token. Returns the
+    /// token when the store confirmed the record and `None` when the
+    /// store reports unsupported. Real errors propagate to the caller.
+    async fn record_retirement_intent(
+        &self,
+    ) -> Result<Option<[u8; 16]>, wacore::store::error::StoreError> {
+        let token: [u8; 16] = rand::random();
+        match self
+            .client
+            .persistence_manager
+            .backend()
+            .put_group_retirement_intent(&self.jid.to_string(), &token)
+            .await
+        {
+            Ok(()) => Ok(Some(token)),
+            Err(error) if intent_unsupported(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Record the retirement duty locally and durably, rotate through the
+    /// shared state reset, and clear both duties only when durable key
+    /// deletion, tracking reset, and intent clearing all succeed.
+    /// Recording first means cancellation during the rotation cannot lose
+    /// the obligation in this process or, where the store supports it,
+    /// after a reopen.
+    async fn retire_recorded(&self) -> Result<(), crate::client::SenderKeyResetError> {
+        self.retire_recorded_with(None).await
+    }
+
+    async fn retire_recorded_with(
+        &self,
+        pre_recorded: Option<[u8; 16]>,
+    ) -> Result<(), crate::client::SenderKeyResetError> {
+        recovery_state::rotation_remember(self.client, self.jid);
+        let durable_token = match pre_recorded {
+            Some(token) => Some(token),
+            None => self.record_retirement_intent().await?,
         };
-        if force {
-            self.force_rotate_own_sender_key().await
-        } else {
-            Ok(())
+        let group_jid = self.jid.to_string();
+        match self.client.rotate_own_sender_key_state(&group_jid).await {
+            Ok(()) => {
+                if let Some(token) = durable_token {
+                    match self
+                        .client
+                        .persistence_manager
+                        .backend()
+                        .clear_group_retirement_intent(&group_jid, &token)
+                        .await
+                    {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            log::warn!(
+                                "Group retirement intent superseded for {}",
+                                self.jid.observe()
+                            );
+                            return Err(wacore::store::error::StoreError::Io(
+                                std::io::Error::other("group retirement intent superseded"),
+                            )
+                            .into());
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "Failed to clear group retirement intent for {}: {}",
+                                self.jid.observe(),
+                                store_failure_reason(&error)
+                            );
+                            return Err(error.into());
+                        }
+                    }
+                }
+                recovery_state::rotation_forget(self.client, self.jid);
+                Ok(())
+            }
+            Err(error) => Err(error),
         }
+    }
+
+    /// Force-rotate the own sender key for a recovery Remove. The duty is
+    /// recorded before the attempt, so cancellation cannot lose it, and
+    /// cleared only when both durable key deletion and tracking reset
+    /// succeed. It outlives any roster refresh until then.
+    pub(crate) async fn force_retire_sender_key_on_remove(
+        &self,
+    ) -> Result<(), crate::client::SenderKeyResetError> {
+        self.retire_recorded().await
+    }
+
+    /// Force-retire with the token the loader already recorded durably, so
+    /// the rotation clears exactly that intent and never replaces a newer
+    /// one recorded after it.
+    pub(crate) async fn force_retire_sender_key_on_remove_with_token(
+        &self,
+        token: Option<[u8; 16]>,
+    ) -> Result<(), crate::client::SenderKeyResetError> {
+        self.retire_recorded_with(token).await
     }
 
     async fn recover_snapshot(
         &self,
         scope: crate::client::NotificationScope<'_>,
+        owe_rotation: bool,
     ) -> Result<PatchableSnapshot, GroupMetadataStoreError> {
-        match self.try_invalidate_scoped(Some(scope)).await {
+        if owe_rotation {
+            // Record the duty and mark the blob unusable before evicting.
+            // The blob itself stays as durable evidence until the caller
+            // completes the owed retirement and confirms deletion, so a
+            // reopened handle re-derives the same recovery.
+            if !scope.is_current(self.client) {
+                return Err(GroupMetadataStoreError::StaleScope);
+            }
+            recovery_state::rotation_remember(self.client, self.jid);
+            recovery_state::blob_remember(self.client, self.jid);
+            let token = self
+                .record_retirement_intent()
+                .await
+                .map_err(GroupMetadataStoreError::Store)?;
+            return match self.client.get_group_cache().try_invalidate(self.jid).await {
+                Ok(()) => Ok(PatchableSnapshot::RecoveryRequired { token }),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to evict group metadata cache for {}: {}",
+                        self.jid.observe(),
+                        cache_failure_reason(&error)
+                    );
+                    Ok(PatchableSnapshot::RecoveryFailed)
+                }
+            };
+        }
+        match self.try_invalidate_scoped(Some(scope), true).await {
             Ok(()) => Ok(PatchableSnapshot::Invalidated),
             Err(GroupMetadataStoreError::StaleScope) => Err(GroupMetadataStoreError::StaleScope),
             Err(_) => Ok(PatchableSnapshot::RecoveryFailed),
         }
+    }
+
+    /// Complete a deferred recovery delete after the owed retirement has
+    /// succeeded. Checked eviction and a confirmation readback run under
+    /// the lane, exactly as for an immediate recovery.
+    pub(crate) async fn confirm_recovery_delete(
+        &self,
+        scope: crate::client::NotificationScope<'_>,
+    ) -> Result<(), GroupMetadataStoreError> {
+        self.try_invalidate_scoped(Some(scope), true).await
     }
 
     /// Load the snapshot a participant notification may patch in place.
@@ -1869,6 +2065,7 @@ impl GroupMetadataGuard<'_> {
         scope: crate::client::NotificationScope<'_>,
         explicit_mode: Option<AddressingMode>,
         participants: &[GroupParticipantInfo],
+        owe_rotation: bool,
     ) -> Result<PatchableSnapshot, GroupMetadataStoreError> {
         let loaded = match scope.run(self.client, self.current_or_persisted()).await {
             Some(loaded) => loaded,
@@ -1887,19 +2084,21 @@ impl GroupMetadataGuard<'_> {
                         ParticipantModeEvidence::Mode(mode) if mode != loaded.info().addressing_mode
                     );
                 if contradicts {
-                    self.recover_snapshot(scope).await
+                    self.recover_snapshot(scope, owe_rotation).await
                 } else {
                     Ok(PatchableSnapshot::Patchable(loaded))
                 }
             }
             Ok(None) => {
-                if undeleted_blob::contains(self.client, self.jid) {
-                    self.recover_snapshot(scope).await
+                if recovery_state::blob_contains(self.client, self.jid) {
+                    self.recover_snapshot(scope, owe_rotation).await
                 } else {
                     Ok(PatchableSnapshot::Absent)
                 }
             }
-            Err(GroupMetadataStoreError::Corrupt { .. }) => self.recover_snapshot(scope).await,
+            Err(GroupMetadataStoreError::Corrupt { .. }) => {
+                self.recover_snapshot(scope, owe_rotation).await
+            }
             Err(error) => Err(error),
         }
     }
@@ -1919,17 +2118,35 @@ impl GroupMetadataGuard<'_> {
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) {
-        let _ = self.try_invalidate_scoped(scope).await;
+        let _ = self.try_invalidate_scoped(scope, false).await;
     }
 
     async fn try_invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
+        confirm_absence: bool,
     ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
         }
-        self.client.get_group_cache().invalidate(self.jid).await;
+        match self.client.get_group_cache().try_invalidate(self.jid).await {
+            Ok(()) => {}
+            Err(error) => {
+                if confirm_absence {
+                    log::warn!(
+                        "Failed to evict group metadata cache for {}: {}",
+                        self.jid.observe(),
+                        cache_failure_reason(&error)
+                    );
+                    recovery_state::blob_remember(self.client, self.jid);
+                    return Err(GroupMetadataStoreError::Store(
+                        wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "group cache eviction failed",
+                        )),
+                    ));
+                }
+            }
+        }
         match self
             .client
             .persistence_manager
@@ -1938,8 +2155,44 @@ impl GroupMetadataGuard<'_> {
             .await
         {
             Ok(()) => {
-                undeleted_blob::forget(self.client, self.jid);
-                Ok(())
+                if confirm_absence {
+                    match self
+                        .client
+                        .persistence_manager
+                        .backend()
+                        .get_group_metadata(&self.jid.to_string())
+                        .await
+                    {
+                        Ok(None) => {
+                            recovery_state::blob_forget(self.client, self.jid);
+                            Ok(())
+                        }
+                        Ok(Some(_)) => {
+                            log::warn!(
+                                "Persisted group metadata survived deletion for {}",
+                                self.jid.observe()
+                            );
+                            recovery_state::blob_remember(self.client, self.jid);
+                            Err(GroupMetadataStoreError::Store(
+                                wacore::store::error::StoreError::Io(std::io::Error::other(
+                                    "group metadata survived deletion",
+                                )),
+                            ))
+                        }
+                        Err(error) => {
+                            log::warn!(
+                                "Failed to confirm group metadata deletion for {}: {}",
+                                self.jid.observe(),
+                                store_failure_reason(&error)
+                            );
+                            recovery_state::blob_remember(self.client, self.jid);
+                            Err(error.into())
+                        }
+                    }
+                } else {
+                    recovery_state::blob_forget(self.client, self.jid);
+                    Ok(())
+                }
             }
             Err(error) => {
                 log::warn!(
@@ -1947,7 +2200,7 @@ impl GroupMetadataGuard<'_> {
                     self.jid.observe(),
                     store_failure_reason(&error)
                 );
-                undeleted_blob::remember(self.client, self.jid);
+                recovery_state::blob_remember(self.client, self.jid);
                 Err(error.into())
             }
         }
@@ -1991,49 +2244,108 @@ impl GroupMetadataGuard<'_> {
 /// connected client's retained heap, and this set is empty unless storage
 /// fails. Another client in the same process sharing the group only pays one
 /// unconditional query.
-mod undeleted_blob {
+mod recovery_state {
     use crate::client::Client;
-    use std::collections::HashSet;
-    use std::sync::{Arc, Mutex, PoisonError};
+    use std::sync::{Mutex, PoisonError, Weak};
     use wacore_binary::Jid;
 
+    pub(super) const BLOB_SURVIVED: u8 = 1;
+    pub(super) const ROTATION_OWED: u8 = 2;
+
+    type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
+    type Entries = Vec<(BackendWeak, Jid, u8)>;
+
     /// `None` until the first failure, so it holds no allocation otherwise.
-    /// Keyed by the storage the blob lives in as well as the group: clients
-    /// in one process can each have their own backend, and one's successful
-    /// write says nothing about another's surviving blob.
-    static GROUPS: Mutex<Option<HashSet<(usize, Jid)>>> = Mutex::new(None);
+    /// Keyed by weak backend identity plus group in a short linear list,
+    /// since `Weak<dyn Backend>` has no usable hash or equality bound:
+    /// clients sharing one backend share state, clients with different
+    /// backends stay isolated, allocation identity (not address reuse)
+    /// decides matches, and entries for dropped backends are pruned on the
+    /// next operation instead of leaking or transferring.
+    static STATE: Mutex<Option<Entries>> = Mutex::new(None);
 
-    fn key(client: &Client, jid: &Jid) -> (usize, Jid) {
-        let store = Arc::as_ptr(&client.persistence_manager.backend()).cast::<()>() as usize;
-        (store, jid.clone())
+    fn backend(client: &Client) -> BackendWeak {
+        std::sync::Arc::downgrade(&client.persistence_manager.backend())
     }
 
-    fn with<R>(f: impl FnOnce(&mut Option<HashSet<(usize, Jid)>>) -> R) -> R {
-        f(&mut GROUPS.lock().unwrap_or_else(PoisonError::into_inner))
+    fn with<R>(f: impl FnOnce(&mut Option<Entries>) -> R) -> R {
+        let mut guard = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entries) = guard.as_mut() {
+            // Strong counts only: no temporary strong reference is created
+            // or dropped while the lock is held.
+            entries.retain(|(backend, _, _)| backend.strong_count() > 0);
+            if entries.is_empty() {
+                *guard = None;
+            }
+        }
+        f(&mut guard)
     }
 
-    pub(super) fn remember(client: &Client, jid: &Jid) {
-        let key = key(client, jid);
-        with(|groups| groups.get_or_insert_default().insert(key));
+    fn position(entries: &Entries, backend: &BackendWeak, jid: &Jid) -> Option<usize> {
+        entries.iter().position(|(entry_backend, entry_jid, _)| {
+            entry_backend.ptr_eq(backend) && entry_jid == jid
+        })
     }
 
-    pub(super) fn forget(client: &Client, jid: &Jid) {
-        with(|groups| {
-            if let Some(set) = groups {
-                set.remove(&key(client, jid));
-                if set.is_empty() {
-                    *groups = None;
+    fn set_flag(client: &Client, jid: &Jid, flag: u8) {
+        with(|state| {
+            let backend = backend(client);
+            let entries = state.get_or_insert_default();
+            match position(entries, &backend, jid) {
+                Some(index) => entries[index].2 |= flag,
+                None => entries.push((backend, jid.clone(), flag)),
+            }
+        });
+    }
+
+    fn clear_flag(client: &Client, jid: &Jid, flag: u8) {
+        with(|state| {
+            if let Some(entries) = state {
+                let backend = backend(client);
+                if let Some(index) = position(entries, &backend, jid) {
+                    entries[index].2 &= !flag;
+                    if entries[index].2 == 0 {
+                        entries.remove(index);
+                    }
+                }
+                if entries.is_empty() {
+                    *state = None;
                 }
             }
         });
     }
 
-    pub(super) fn contains(client: &Client, jid: &Jid) -> bool {
-        with(|groups| {
-            groups
-                .as_ref()
-                .is_some_and(|set| set.contains(&key(client, jid)))
+    fn has_flag(client: &Client, jid: &Jid, flag: u8) -> bool {
+        with(|state| {
+            state.as_ref().is_some_and(|entries| {
+                let backend = backend(client);
+                position(entries, &backend, jid).is_some_and(|index| entries[index].2 & flag != 0)
+            })
         })
+    }
+
+    pub(super) fn blob_remember(client: &Client, jid: &Jid) {
+        set_flag(client, jid, BLOB_SURVIVED);
+    }
+
+    pub(super) fn blob_forget(client: &Client, jid: &Jid) {
+        clear_flag(client, jid, BLOB_SURVIVED);
+    }
+
+    pub(super) fn blob_contains(client: &Client, jid: &Jid) -> bool {
+        has_flag(client, jid, BLOB_SURVIVED)
+    }
+
+    pub(super) fn rotation_remember(client: &Client, jid: &Jid) {
+        set_flag(client, jid, ROTATION_OWED);
+    }
+
+    pub(super) fn rotation_forget(client: &Client, jid: &Jid) {
+        clear_flag(client, jid, ROTATION_OWED);
+    }
+
+    pub(super) fn rotation_contains(client: &Client, jid: &Jid) -> bool {
+        has_flag(client, jid, ROTATION_OWED)
     }
 }
 
@@ -2124,7 +2436,7 @@ impl<'a> Groups<'a> {
                     // A blob an invalidation failed to delete must not feed
                     // the phash: the server would answer not-modified and
                     // the stale snapshot would come back.
-                    let persisted = if undeleted_blob::contains(self.client, jid) {
+                    let persisted = if recovery_state::blob_contains(self.client, jid) {
                         None
                     } else {
                         match backend.get_group_metadata(&jid_str).await {
@@ -5185,7 +5497,7 @@ mod tests {
             .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
             .await
             .unwrap();
-        undeleted_blob::remember(&client, &group);
+        recovery_state::blob_remember(&client, &group);
 
         let query = {
             let client = client.clone();
@@ -5211,7 +5523,7 @@ mod tests {
         .await;
         query.await.unwrap().unwrap();
         assert!(
-            !undeleted_blob::contains(&client, &group),
+            !recovery_state::blob_contains(&client, &group),
             "publishing the full answer overwrites the blob"
         );
     }
@@ -5232,9 +5544,9 @@ mod tests {
             .unwrap();
         let metadata = client.lock_group_metadata(&group).await;
         assert!(metadata.current_or_persisted().await.unwrap().is_some());
-        undeleted_blob::remember(&client, &group);
+        recovery_state::blob_remember(&client, &group);
         assert!(metadata.current_or_persisted().await.unwrap().is_none());
-        undeleted_blob::forget(&client, &group);
+        recovery_state::blob_forget(&client, &group);
     }
 
     #[test]
@@ -5242,15 +5554,15 @@ mod tests {
         use crate::client::SenderKeyResetError;
         use wacore::store::error::StoreError;
 
-        let jid: Jid = "15550009999@s.whatsapp.net".parse().unwrap();
-        let secret = "synthetic backend secret 15550009999";
+        let jid: Jid = "12025550111@s.whatsapp.net".parse().unwrap();
+        let secret = "synthetic backend secret 12025550111";
         let validation = GroupMetadataStoreError::Persist {
             jid: jid.clone(),
             source: StoreError::Validation(secret.into()),
         };
         let reason = publish_failure_reason(&validation);
         assert_eq!(reason, "validation");
-        assert!(!reason.contains("15550009999"), "{reason}");
+        assert!(!reason.contains("12025550111"), "{reason}");
         assert!(!reason.contains("synthetic backend secret"), "{reason}");
 
         let io = GroupMetadataStoreError::Store(StoreError::Io(std::io::Error::new(
@@ -5526,7 +5838,7 @@ mod tests {
                 .await;
         }
         if matches!(*seed, VoluntaryAddSeed::Tombstone) {
-            undeleted_blob::remember(&client, group);
+            recovery_state::blob_remember(&client, group);
         }
         if matches!(
             *seed,
@@ -5548,9 +5860,9 @@ mod tests {
         let persisted = persisted_raw
             .as_deref()
             .map(|blob| serde_json::from_slice(blob).expect("persisted blob must parse after add"));
-        let tombstoned = undeleted_blob::contains(&client, group);
+        let tombstoned = recovery_state::blob_contains(&client, group);
         if matches!(*seed, VoluntaryAddSeed::Tombstone) {
-            undeleted_blob::forget(&client, group);
+            recovery_state::blob_forget(&client, group);
         }
         let cached = client
             .get_group_cache()
@@ -6000,7 +6312,7 @@ mod tests {
                 seed,
                 VoluntaryAddSeed::FailedWrite | VoluntaryAddSeed::WarmFailedWrite
             ) {
-                undeleted_blob::forget(&outcome.client, &group);
+                recovery_state::blob_forget(&outcome.client, &group);
             }
         }
 
@@ -6078,7 +6390,7 @@ mod tests {
         let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
         assert_eq!(persisted.participants, vec![a.clone()]);
         assert!(outcome.client.get_group_cache().get(&group).await.is_none());
-        assert!(undeleted_blob::contains(&outcome.client, &group));
+        assert!(recovery_state::blob_contains(&outcome.client, &group));
 
         // The next routing read sends no phash from the marked blob. The
         // authoritative reply holding both added participants replaces the
@@ -6130,7 +6442,7 @@ mod tests {
         let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
         assert_eq!(persisted.participants, roster);
         assert!(
-            !undeleted_blob::contains(&outcome.client, &group),
+            !recovery_state::blob_contains(&outcome.client, &group),
             "the durable replacement clears the mark"
         );
         assert_eq!(outcome.transport.sent().len(), 3);
@@ -6200,11 +6512,26 @@ mod tests {
         let a = crate::test_utils::create_test_client().await;
         let b = crate::test_utils::create_test_client().await;
         let group: Jid = "120363000000000980@g.us".parse().unwrap();
-        undeleted_blob::remember(&a, &group);
-        assert!(!undeleted_blob::contains(&b, &group));
-        undeleted_blob::forget(&b, &group);
-        assert!(undeleted_blob::contains(&a, &group));
-        undeleted_blob::forget(&a, &group);
+        recovery_state::blob_remember(&a, &group);
+        assert!(!recovery_state::blob_contains(&b, &group));
+        recovery_state::blob_forget(&b, &group);
+        assert!(recovery_state::blob_contains(&a, &group));
+        recovery_state::blob_forget(&a, &group);
+    }
+
+    #[tokio::test]
+    async fn recovery_duty_does_not_transfer_to_a_recreated_backend() {
+        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+        {
+            let client = crate::test_utils::create_test_client().await;
+            recovery_state::rotation_remember(&client, &group);
+            recovery_state::blob_remember(&client, &group);
+            assert!(recovery_state::rotation_contains(&client, &group));
+            assert!(recovery_state::blob_contains(&client, &group));
+        }
+        let client = crate::test_utils::create_test_client().await;
+        assert!(!recovery_state::rotation_contains(&client, &group));
+        assert!(!recovery_state::blob_contains(&client, &group));
     }
 
     #[tokio::test]
@@ -6219,11 +6546,11 @@ mod tests {
         let group: Jid = "120363000000000978@g.us".parse().unwrap();
 
         client.lock_group_metadata(&group).await.invalidate().await;
-        assert!(undeleted_blob::contains(&client, &group));
+        assert!(recovery_state::blob_contains(&client, &group));
 
         failing.store(false, Ordering::Relaxed);
         client.lock_group_metadata(&group).await.invalidate().await;
-        assert!(!undeleted_blob::contains(&client, &group));
+        assert!(!recovery_state::blob_contains(&client, &group));
     }
 
     /// A warm snapshot can predate mappings learned since it was published.
