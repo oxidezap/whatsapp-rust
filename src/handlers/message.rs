@@ -313,7 +313,7 @@ async fn process_queued(
         // once-per-chat worker task instead of a fresh ~9 KB heap box
         // per message, which dominated per-message allocation churn.
         Arc::clone(client)
-            .handle_incoming_message_scoped(msg_node, spawn_generation)
+            .handle_incoming_message_scoped(msg_node, spawn_generation, shutdown)
             .await;
     }
     let elapsed = client
@@ -764,8 +764,12 @@ mod tests {
         drop(process_queued_fut);
 
         // 3. handle_incoming_message_scoped future
-        let handle_scoped_fut =
-            Arc::clone(&client).handle_incoming_message_scoped(Arc::clone(&dummy_node), 0);
+        let scoped_shutdown = client.connection_shutdown_signal();
+        let handle_scoped_fut = Arc::clone(&client).handle_incoming_message_scoped(
+            Arc::clone(&dummy_node),
+            0,
+            scoped_shutdown,
+        );
         let handle_scoped_size = size_of_val(&handle_scoped_fut);
         drop(handle_scoped_fut);
 
@@ -1038,5 +1042,282 @@ mod tests {
                     && message.contains("Message processing took"))
         );
         assert!(transport.sent().is_empty());
+    }
+
+    async fn newsletter_client() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::commands::DeviceCommand::SetId(Some(
+                "15550000001@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        (client, transport)
+    }
+
+    fn newsletter_message_node(
+        id: &str,
+        plaintext: Option<Vec<u8>>,
+    ) -> Arc<wacore_binary::OwnedNodeRef> {
+        let mut builder = NodeBuilder::new("message")
+            .attr("from", "120363000000042@newsletter")
+            .attr("id", id)
+            .attr("t", "1700000000");
+        if let Some(bytes) = plaintext {
+            builder = builder.children([NodeBuilder::new("plaintext").bytes(bytes).build()]);
+        }
+        node_to_owned_ref(&builder.build())
+    }
+
+    fn valid_newsletter_plaintext() -> Vec<u8> {
+        let mut message = waproto::whatsapp::Message::default();
+        message.conversation = Some("hello newsletter".to_string());
+        waproto::codec::message_to_vec(&message)
+    }
+
+    fn single_sent_frame(
+        transport: &crate::transport::mock::CapturingMockTransport,
+    ) -> Arc<wacore_binary::OwnedNodeRef> {
+        let frames = transport.sent();
+        assert_eq!(frames.len(), 1, "exactly one response frame");
+        let plaintexts = crate::test_utils::decrypt_wire_frames(&frames, &[0u8; 32]);
+        let unpacked = wacore_binary::util::unpack(&plaintexts[0]).expect("frame unpacks");
+        Arc::new(wacore_binary::OwnedNodeRef::new(unpacked.into_owned()).expect("frame decodes"))
+    }
+
+    fn assert_message_ack(ack: &wacore_binary::OwnedNodeRef, id: &str) {
+        assert_eq!(ack.tag(), "ack");
+        assert_eq!(
+            ack.attrs().optional_string("class").as_deref(),
+            Some("message")
+        );
+        assert_eq!(ack.attrs().optional_string("id").as_deref(), Some(id));
+        assert!(ack.attrs().optional_string("error").is_none());
+    }
+
+    async fn assert_outbound_drained(client: &Arc<Client>) {
+        assert_eq!(
+            client
+                .outbound_flush
+                .flush(&*client.runtime, Duration::from_secs(5))
+                .await,
+            crate::flush_scope::DrainOutcome::Completed,
+            "every tracked outbound task must finish"
+        );
+        crate::test_utils::wait_for_outbound_tasks(client).await;
+    }
+
+    #[tokio::test]
+    async fn queued_newsletter_gets_no_response_until_its_lane_runs() {
+        let (client, transport) = newsletter_client().await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        let chat: Jid = "120363000000042@newsletter".parse().unwrap();
+        let running = Arc::new(async_lock::Mutex::new(()));
+        let blocked = running.lock().await;
+        let lane = create_chat_lane(
+            &client,
+            Arc::new(async_lock::Mutex::new(())),
+            Arc::clone(&running),
+            Arc::new(crate::inbound_queue::ByteBudget::new(
+                crate::inbound_queue::CHAT_BYTES,
+            )),
+        );
+        client.chat_lanes.insert(chat.clone(), lane.clone()).await;
+
+        client
+            .process_node(newsletter_message_node(
+                "NL-PARKED-1",
+                Some(valid_newsletter_plaintext()),
+            ))
+            .await;
+        assert_eq!(
+            lane.queue_tx.len(),
+            1,
+            "message stays queued behind the parked worker"
+        );
+
+        // Completion of the flush scope is the barrier: an eager ack would
+        // have been tracked and written by now, so zero frames proves none
+        // is outstanding. On the old code this instead captures the early ack.
+        assert_outbound_drained(&client).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no response may be sent while the newsletter is still queued: {:?} frame(s)",
+            transport.sent().len()
+        );
+
+        client.notify_connection_shutdown();
+        client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+        client.reset_connection_shutdown();
+        drop(blocked);
+
+        // Lane closure and the byte charge returning are the retired worker's
+        // completion signals: it dropped the queued message without handling it.
+        crate::test_utils::poll_until("retired lane worker drops the queued message", || {
+            lane.queue_tx.is_closed()
+                && lane.byte_budget.available() == crate::inbound_queue::CHAT_BYTES
+        })
+        .await;
+        assert!(events.try_recv().is_err(), "retired lane never dispatched");
+
+        assert_outbound_drained(&client).await;
+        assert!(
+            transport.sent().is_empty(),
+            "a message retired before processing gets no response"
+        );
+    }
+
+    #[tokio::test]
+    async fn newsletter_is_acked_once_after_lane_processing() {
+        let (client, transport) = newsletter_client().await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+
+        client
+            .process_node(newsletter_message_node(
+                "NL-VALID-1",
+                Some(valid_newsletter_plaintext()),
+            ))
+            .await;
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .expect("newsletter event must dispatch")
+            .expect("event channel stays open");
+        assert_eq!(event.messages().count(), 1);
+
+        // The charge returns only after the lane worker drops the queued
+        // message, which is after the ack decision has been enqueued.
+        let chat: Jid = "120363000000042@newsletter".parse().unwrap();
+        let lane = client.chat_lanes.get(&chat).await.expect("lane created");
+        crate::test_utils::poll_until("lane finishes the valid stanza", || {
+            lane.byte_budget.available() == crate::inbound_queue::CHAT_BYTES
+        })
+        .await;
+        assert_outbound_drained(&client).await;
+        let ack = single_sent_frame(&transport);
+        assert_message_ack(&ack, "NL-VALID-1");
+        assert_eq!(
+            ack.attrs().optional_string("to").as_deref(),
+            Some("120363000000042@newsletter")
+        );
+        assert_eq!(
+            ack.attrs().optional_string("from").as_deref(),
+            Some("15550000001@s.whatsapp.net")
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_newsletter_is_acked_once_after_lane_processing() {
+        let (client, transport) = newsletter_client().await;
+
+        // Missing plaintext reaches a terminal outcome in the lane. The wire
+        // response stays the plain ack this path sent before, now after the
+        // lane has had its attempt instead of at enqueue.
+        client
+            .process_node(newsletter_message_node("NL-MALFORMED-1", None))
+            .await;
+
+        // Lane work is not tracked by the outbound flush scope, so wait for
+        // the queued charge to return: the worker releases it only after
+        // classification and its ack decision have run.
+        let chat: Jid = "120363000000042@newsletter".parse().unwrap();
+        let lane = client.chat_lanes.get(&chat).await.expect("lane created");
+        crate::test_utils::poll_until("lane finishes the malformed stanza", || {
+            lane.byte_budget.available() == crate::inbound_queue::CHAT_BYTES
+        })
+        .await;
+        assert_outbound_drained(&client).await;
+        assert_message_ack(&single_sent_frame(&transport), "NL-MALFORMED-1");
+    }
+    #[tokio::test]
+    async fn self_recipient_newsletter_gets_no_transport_ack() {
+        let (client, transport) = newsletter_client().await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+
+        // From is our own PN and the parsed chat comes from the recipient
+        // attr. Dispatch never acked this shape, and classification must not
+        // start acking it just because the parsed chat is a newsletter.
+        let node = node_to_owned_ref(
+            &NodeBuilder::new("message")
+                .attr("from", "15550000001@s.whatsapp.net")
+                .attr("recipient", "120363000000042@newsletter")
+                .attr("id", "NL-SELF-1")
+                .attr("t", "1700000000")
+                .children([NodeBuilder::new("plaintext")
+                    .bytes(valid_newsletter_plaintext())
+                    .build()])
+                .build(),
+        );
+        client.process_node(node).await;
+
+        let chat: Jid = "15550000001@s.whatsapp.net".parse().unwrap();
+        let lane = client.chat_lanes.get(&chat).await.expect("lane created");
+        crate::test_utils::poll_until("lane finishes the self recipient stanza", || {
+            lane.byte_budget.available() == crate::inbound_queue::CHAT_BYTES
+        })
+        .await;
+        assert_outbound_drained(&client).await;
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .expect("self recipient newsletter still processes")
+                .map_or(0, |event| event.messages().count()),
+            1,
+            "processing still dispatches the event"
+        );
+        assert!(
+            transport.sent().is_empty(),
+            "no transport ack for a stanza whose from is not a newsletter"
+        );
+    }
+
+    #[tokio::test]
+    async fn newsletter_with_retired_shutdown_signal_sends_no_ack() {
+        let (client, transport) = newsletter_client().await;
+        let (handler, events) = wacore::types::events::ChannelEventHandler::new();
+        client.core.event_bus.subscribe_handler(handler).detach();
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let retired = client.connection_shutdown_signal();
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+
+        Arc::clone(&client)
+            .handle_incoming_message_scoped(
+                newsletter_message_node("NL-RETIRED-1", Some(valid_newsletter_plaintext())),
+                generation,
+                retired,
+            )
+            .await;
+        assert_outbound_drained(&client).await;
+        assert!(
+            transport.sent().is_empty(),
+            "a retired shutdown scope must not ack on the replacement socket"
+        );
+
+        // Control: the replacement scope acks the same shape normally.
+        let current = client.connection_shutdown_signal();
+        Arc::clone(&client)
+            .handle_incoming_message_scoped(
+                newsletter_message_node("NL-CONTROL-1", Some(valid_newsletter_plaintext())),
+                generation,
+                current,
+            )
+            .await;
+        assert_outbound_drained(&client).await;
+        assert_message_ack(&single_sent_frame(&transport), "NL-CONTROL-1");
+        let mut dispatched = 0;
+        while events.try_recv().is_ok() {
+            dispatched += 1;
+        }
+        assert_eq!(dispatched, 2, "both scoped calls reached processing");
     }
 }

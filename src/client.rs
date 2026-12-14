@@ -474,6 +474,20 @@ use wacore::client::context::GroupRoutingInfo;
 /// list and LID/PN maps on every group send.
 type GroupCache = TypedCache<Jid, Arc<GroupRoutingInfo>>;
 
+/// Lazily built caches behind the client's one `OnceLock` slot. Carrying
+/// the blocklist pair in this existing slot, instead of a field of its
+/// own, leaves `Client` exactly as large as before and an untouched
+/// client exactly as heavy: neither cache allocates until its first use.
+#[derive(Default)]
+pub(crate) struct LazyClientCaches {
+    pub(crate) group_cache: std::sync::OnceLock<Arc<GroupCache>>,
+    // Boxed, not inlined and not `Arc`. Nothing ever clones the cell out,
+    // and a group-only client must not pay for the cell’s 112 bytes inside
+    // this wrapper. `Box` carries no refcount header on top of the cell.
+    pub(crate) blocklist_cache:
+        std::sync::OnceLock<Box<crate::features::blocking::BlocklistCacheCell>>,
+}
+
 /// Memoized SKDM warm state per group: the `(devices, sender-key map)` Weak
 /// pair + map generation it was computed against, the exact sending identity
 /// the filter ran as (it excludes that device, and own-device classification
@@ -757,6 +771,12 @@ pub struct MemoryReport {
     /// report the separate marker table here.
     pub lid_pn_persisted_entries: CollectionStats,
     pub recent_messages: CollectionStats,
+    /// Conditional-fetch blocklist cache. Entries stay zero until a pair
+    /// is stored and return to zero after an invalidation, while bytes
+    /// keep counting whatever allocations remain live, including the
+    /// shared lazy wrapper and an emptied cache cell. Zero bytes means
+    /// nothing was ever built. Reporting never builds the cache.
+    pub blocklist_cache: CollectionStats,
     pub sender_key_device_cache: CollectionStats,
     pub group_devices_memo: CollectionStats,
     pub dm_devices_memo: CollectionStats,
@@ -904,6 +924,11 @@ pub struct MemoryReport {
     /// wait alone; the reply in flight is not counted. Reads 0 until the first
     /// recovery reply builds the state that holds them.
     pub app_state_unrequested_recoveries_queued_bytes: u64,
+    /// On-demand history asks sent and still awaiting the primary's answer.
+    ///
+    /// Bounded at 64 entries. Reads 0 until the first on-demand fetch
+    /// builds the state that holds them.
+    pub pdo_on_demand_history_pending: usize,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -996,7 +1021,7 @@ pub struct SubsystemMemory {
 impl MemoryReport {
     /// Common byte-carrying collections used by both totals and `Display`.
     /// Feature-specific collections stay beside their gated report section.
-    fn collections(&self) -> [(&'static str, &CollectionStats); 22] {
+    fn collections(&self) -> [(&'static str, &CollectionStats); 23] {
         [
             ("group_cache:", &self.group_cache),
             ("device_registry_cache:", &self.device_registry_cache),
@@ -1020,6 +1045,11 @@ impl MemoryReport {
             ("inbound_chat_budgets:", &self.inbound_chat_budgets),
             ("mobile_session:", &self.mobile_session),
             ("mobile_session_binding:", &self.mobile_session_binding),
+            // Appended past every indexed section on purpose. The Display
+            // boundaries count entries from the front, so a new collection
+            // belongs at the end, printed by its own line under the
+            // capacity-only heading below.
+            ("blocklist_cache:", &self.blocklist_cache),
         ]
     }
 
@@ -1158,6 +1188,11 @@ impl std::fmt::Display for MemoryReport {
         writeln!(f, "  dispatched_messages:    {}", self.dispatched_messages)?;
         writeln!(f, "  pdo_pending_requests:   {}", self.pdo_pending_requests)?;
         writeln!(f, "  pdo_requested:          {}", self.pdo_requested)?;
+        writeln!(
+            f,
+            "  pdo_on_demand_history:  {}",
+            self.pdo_on_demand_history_pending
+        )?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -1190,6 +1225,10 @@ impl std::fmt::Display for MemoryReport {
             self.session_recreate_history
         )?;
         writeln!(f, "  skdm_warm_memo:         {}", self.skdm_warm_memo)?;
+        // Byte-capped like the rest of this section, so it stays out of
+        // unbounded_counts. Its bytes ride collections() for the total,
+        // and the line prints here beside the other capped caches.
+        line(f, "blocklist_cache:", &self.blocklist_cache)?;
         writeln!(
             f,
             "  scheduled_cancels:      {}",
@@ -2158,7 +2197,7 @@ pub(crate) struct CatalogOwnerToken {
 /// containers. These fields are deliberately unavailable to consumers:
 ///
 /// ```compile_fail,E0616
-/// fn raw_cache(client: &whatsapp_rust::Client) { let _ = &client.group_cache; }
+/// fn raw_cache(client: &whatsapp_rust::Client) { let _ = &client.lazy_caches; }
 /// ```
 /// ```compile_fail,E0616
 /// fn raw_policy(client: &whatsapp_rust::Client) { let _ = &client.session_state; }
@@ -2351,9 +2390,11 @@ pub struct Client {
     pub(crate) lid_pn_cache: Arc<LidPnCache>,
     pub(crate) ab_props: Arc<wacore::store::ab_props::AbPropsCache>,
 
-    /// Lazily built on the first group send and never replaced afterwards, so a
-    /// `OnceLock` keeps the read on that path down to an atomic load.
-    pub(crate) group_cache: std::sync::OnceLock<Arc<GroupCache>>,
+    /// Lazily built caches (group routing, the conditional-fetch blocklist
+    /// pair), built on first use and never replaced afterwards, so a
+    /// `OnceLock` keeps the read on those paths down to an atomic load.
+    /// See [`LazyClientCaches`].
+    pub(crate) lazy_caches: std::sync::OnceLock<Box<LazyClientCaches>>,
 
     /// Connection generation counter - incremented on each new connection.
     /// Used to detect stale post-login tasks from previous connections.
@@ -2490,8 +2531,9 @@ pub struct Client {
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,
     /// The state behind snapshot recoveries from the primary, built when the
-    /// first recovery reply arrives. Most clients never receive one, so they
-    /// pay for this cell and nothing else; what it holds, and why, is on
+    /// first recovery reply arrives, and behind pending on-demand history
+    /// asks, built when the first one is sent. Most clients use neither, so
+    /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
     pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
@@ -2635,8 +2677,10 @@ pub struct Client {
     >,
 
     /// Notification recovery shares the inbound journal, independently of capture.
-    pub(crate) history_sync_durability_hook:
-        std::sync::OnceLock<Arc<dyn crate::HistorySyncDurabilityHook>>,
+    /// The boxed registration exists only when a hook is installed.
+    pub(crate) history_sync_durability_registration: std::sync::OnceLock<
+        Box<crate::types::history_sync_durability::HistoryDurabilityRegistration>,
+    >,
 
     /// History capture is independent of message durability and immutable after build.
     pub(crate) history_sync_capture_hook:

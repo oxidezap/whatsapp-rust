@@ -723,7 +723,7 @@ impl Client {
             )),
             pending_call_offers: crate::handlers::call::pending_offers::PendingOffers::default(),
             ab_props: Arc::new(wacore::store::ab_props::AbPropsCache::new()),
-            group_cache: std::sync::OnceLock::new(),
+            lazy_caches: std::sync::OnceLock::new(),
 
             connection_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "bench-harness")]
@@ -845,8 +845,14 @@ impl Client {
             inbound_durability_hook: inbound_durability_hook
                 .map(std::sync::OnceLock::from)
                 .unwrap_or_default(),
-            history_sync_durability_hook: history_sync_durability_hook
-                .map(std::sync::OnceLock::from)
+            history_sync_durability_registration: history_sync_durability_hook
+                .map(|hook| {
+                    std::sync::OnceLock::from(Box::new(
+                        crate::types::history_sync_durability::HistoryDurabilityRegistration::new(
+                            hook,
+                        ),
+                    ))
+                })
                 .unwrap_or_default(),
             history_sync_capture_hook: history_sync_capture_hook
                 .map(std::sync::OnceLock::from)
@@ -2768,7 +2774,7 @@ impl Client {
         drop(terminal_gate);
         // Durable hooks and blocking leases can outlive this socket. Their
         // trackers must remain in the accounting generation until they drop.
-        if self.history_sync_durability_hook.get().is_none() {
+        if self.history_sync_durability_hook().is_none() {
             self.history_sync_activity.reset();
         }
         // Drain all pending IQ waiters so they fail fast with InternalChannelClosed

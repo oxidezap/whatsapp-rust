@@ -1125,11 +1125,24 @@ pub enum Event {
     /// A call that must not ring (e.g. an offer replayed from the offline queue on reconnect).
     /// Surfaced separately from [`IncomingCall`] so a consumer cannot accidentally auto-accept a
     /// dead call. Mirror of WA Web's `cancel_call` + `missed_call`.
+    ///
+    /// For a stale offer carrying a nonempty direct encrypted payload, a
+    /// redelivery of the same payload surfaces this once at ingress, and
+    /// only while its fingerprint remains in the bounded in-memory dedup
+    /// set. A different caller, call ID, or outcome, and eviction from that
+    /// set, can each produce another notice. Each bounded observer may drop
+    /// the event independently, and such a drop does not request replay, so
+    /// ingress dedup is not a guarantee that any observer received it.
     MissedCall(MissedCall),
 
     /// An incoming call we were ringing for was answered/declined on another of our devices, so the
     /// caller dismissed this one. Distinct from [`MissedCall`] -- mirrors WA Web's AcceptedElsewhere /
     /// Rejected call-log outcomes (`<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`).
+    ///
+    /// Like [`MissedCall`], a redelivery of the same encrypted stale offer
+    /// payload surfaces this once at ingress while its fingerprint remains
+    /// in the bounded in-memory dedup set. Each bounded observer may drop
+    /// it independently, and such a drop does not request replay.
     CallEndedElsewhere(CallEndedElsewhere),
 
     /// Retired: nothing dispatches this, and nothing can. The payload promised

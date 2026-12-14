@@ -197,6 +197,10 @@ pub(super) struct PlaintextSlot<'a> {
     pub annotations: EncNodeAnnotations<'a>,
     pub producer: raw_pending::StanzaOrigin,
     pub receipt: Option<Arc<live_retention::ReceiptScope>>,
+    // True when this slot replays retained plaintext instead of genuine
+    // first decryption. History slot completion keys on it, so a replay
+    // cannot complete an ask made after the first answer.
+    pub history_replay: bool,
 }
 
 #[inline(never)]
@@ -588,7 +592,9 @@ impl Client {
     #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn handle_incoming_message(self: Arc<Self>, node: Arc<OwnedNodeRef>) {
         let generation = self.connection_generation.load(Ordering::Acquire);
-        self.handle_incoming_message_scoped(node, generation).await
+        let shutdown = self.connection_shutdown_signal();
+        self.handle_incoming_message_scoped(node, generation, shutdown)
+            .await
     }
 
     /// `lane_generation` is the generation the CALLER validated (the chat-lane
@@ -603,6 +609,7 @@ impl Client {
         self: Arc<Self>,
         node: Arc<OwnedNodeRef>,
         lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
     ) {
         // Classification is not side-effect-free (newsletter dispatch,
         // unavailable-only acks, PDO scheduling), so a stale stanza must be
@@ -617,7 +624,10 @@ impl Client {
         // Phase 1: classify borrows the node tree, extracts owned payloads, returns quickly.
         // Phase 2: process_classified_message holds no node borrows across heavy .await points,
         // keeping the async state machine small.
-        let classified = match self.classify_incoming_message(&node).await {
+        let classified = match self
+            .classify_incoming_message_scoped(&node, lane_generation, shutdown)
+            .await
+        {
             Some(c) => c,
             None => return,
         };
@@ -627,16 +637,33 @@ impl Client {
             .await;
     }
 
-    #[cfg_attr(
-        feature = "tracing",
-        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
-    )]
+    #[cfg(test)]
     pub(crate) async fn classify_incoming_message(
         self: &Arc<Self>,
         node: &OwnedNodeRef,
     ) -> Option<ClassifiedMessage> {
+        let generation = self.connection_generation.load(Ordering::Acquire);
+        let shutdown = self.connection_shutdown_signal();
+        self.classify_incoming_message_scoped(node, generation, shutdown)
+            .await
+    }
+
+    /// Classification scoped to the lane that queued the stanza. The
+    /// generation and shutdown signal are the lane worker's own, captured
+    /// when it dequeued the message, so a reset between classification and
+    /// any response cannot swap in a replacement connection's scope.
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(name = "wa.recv.classify", level = "debug", skip_all)
+    )]
+    pub(crate) async fn classify_incoming_message_scoped(
+        self: &Arc<Self>,
+        node: &OwnedNodeRef,
+        lane_generation: u64,
+        shutdown: wacore::runtime::ShutdownSignal,
+    ) -> Option<ClassifiedMessage> {
         let nr = node.get();
-        let classification_generation = self.connection_generation.load(Ordering::Acquire);
+        let classification_generation = lane_generation;
 
         // The `<enc>` nodes are enumerated before the parse so the media type
         // they declare lands on `MessageInfo` while it is still owned. Every
@@ -761,8 +788,29 @@ impl Client {
         }
 
         // Newsletters use <plaintext> instead of <enc> because they are not E2E encrypted.
+        // This branch owns their transport ack: dispatch cancelled the generic
+        // enqueue ack, so the ack goes out only after handling reaches a
+        // terminal outcome, and never for a retired generation. A withheld
+        // ack leaves the stanza for server redelivery. Eligibility stays
+        // pinned to the dispatch predicate, so a stanza whose parsed chat is
+        // a newsletter only through our own from plus a recipient attr gets
+        // no ack, exactly as it got no generic ack before.
         if info.source.chat.is_newsletter() {
-            self.handle_newsletter_message(nr, &info).await;
+            let acknowledge = self.handle_newsletter_message(nr, &info).await;
+            let eligible = Self::should_ack_stanza(
+                wacore::stanza::wire_tags::StanzaTag::try_from(nr.tag.as_ref()).ok(),
+                nr,
+            );
+            if acknowledge
+                && eligible
+                && self.connection_generation.load(Ordering::Acquire) == classification_generation
+            {
+                let offline = self
+                    .offline_batch
+                    .track_extra_ack(classification_generation, nr);
+                self.maybe_deferred_ack_borrowed(node, &shutdown, offline)
+                    .await;
+            }
             return None;
         }
 
@@ -1995,6 +2043,7 @@ impl Client {
                         },
                         producer: stanza_origin,
                         receipt: prefix_receipt.clone(),
+                        history_replay: false,
                     },
                     info,
                 )
@@ -3160,6 +3209,7 @@ impl Client {
                                 annotations: payload.annotations(),
                                 producer: stanza_origin,
                                 receipt: None,
+                                history_replay: false,
                             },
                             info,
                         )
@@ -3436,6 +3486,7 @@ impl Client {
                 annotations,
                 producer: raw_pending::StanzaOrigin::new(),
                 receipt: None,
+                history_replay: false,
             },
             info,
         )
@@ -3455,6 +3506,7 @@ impl Client {
             annotations,
             producer: stanza_origin,
             receipt,
+            history_replay,
         } = slot;
         let origin = raw_pending::DeliveryOrigin {
             stanza: stanza_origin,
@@ -3501,6 +3553,18 @@ impl Client {
         let (original_msg, history_sync_taken) =
             wacore::messages::decode_unpadded_detached_history_sync(source)
                 .inspect_err(|_| self.finish_retained_raw(origin))?;
+        // Genuine trusted live intake completes the matching on-demand
+        // slot immediately after decode, before any auxiliary handling
+        // below can fail or return and strand the answered ask in its
+        // slot until expiry. Retained raw replay carries provenance
+        // instead, so redelivery cannot complete a fresh ask.
+        if !history_replay
+            && info.source.is_from_me
+            && info.source.sender.device == 0
+            && let Some(history_sync) = history_sync_taken.as_ref()
+        {
+            crate::history_sync::complete_on_demand_history_slot(self, history_sync);
+        }
         log::debug!(
             "[msg:{}] Successfully decrypted message from {}: type={} [batch path]",
             ObservedId::new(info.id.as_str()),
@@ -3675,7 +3739,7 @@ impl Client {
         if let Some(history_sync) = history_sync_taken {
             if info.source.is_from_me
                 && info.source.sender.device == 0
-                && self.history_sync_durability_hook.get().is_none()
+                && self.history_sync_durability_hook().is_none()
             {
                 self.handle_history_sync(info.id.to_string(), history_sync)
                     .await;

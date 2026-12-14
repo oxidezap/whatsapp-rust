@@ -1,4 +1,7 @@
 use crate::client::{Client, global_iq_outcome};
+use crate::features::{
+    GroupMetadataStoreError, PatchableSnapshot, publish_failure_reason, sender_key_failure_reason,
+};
 use crate::types::events::{Event, EventKind};
 use log::{debug, warn};
 use serde::Deserialize;
@@ -822,6 +825,17 @@ pub(crate) async fn handle_group_notification(
     let actions = std::mem::take(&mut notification.actions);
     let action_count = actions.len();
 
+    // The parsed flag defaults an absent attribute to PN. Presence comes from
+    // the raw node, the value from the parsed flag. Participant evidence can
+    // still retire a snapshot when the attribute is omitted.
+    let explicit_addressing_mode = node.get().get_attr("addressing_mode").is_some().then_some(
+        if notification.is_lid_addressing_mode {
+            AddressingMode::Lid
+        } else {
+            AddressingMode::Pn
+        },
+    );
+
     for (action_index, action) in actions.into_iter().enumerate() {
         if !scope.is_current(client) {
             return false;
@@ -838,39 +852,54 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                let current = match scope.run(client, metadata.current_or_persisted()).await {
-                    Some(Ok(current)) => current,
-                    Some(Err(err)) => {
-                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                let snapshot = match metadata
+                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
+                    .await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(GroupMetadataStoreError::StaleScope) => {
+                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
-                    None => return false,
+                    Err(err) => {
+                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
+                        return false;
+                    }
                 };
                 let is_add = matches!(action, GroupNotificationAction::Add { .. });
-                if let Some(info) = current {
-                    let mut info = Arc::unwrap_or_clone(info);
-                    info.add_participants(
-                        participants
-                            .iter()
-                            .map(|p| (&p.jid, p.phone_number.as_ref())),
-                    );
-                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
-                        warn!(target: "Client/Group", "Failed to persist group metadata on {}; ACK withheld: {err}", action.tag_name());
+                match snapshot {
+                    PatchableSnapshot::Patchable(mut loaded) => {
+                        loaded.info_mut().add_participants(
+                            participants
+                                .iter()
+                                .map(|p| (&p.jid, p.phone_number.as_ref())),
+                        );
+                        let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
+                        if let Err(err) = write {
+                            warn!(target: "Client/Group", "Failed to persist group metadata on {} for {}: {}; ACK withheld", action.tag_name(), notification.group_jid.observe(), publish_failure_reason(&err));
+                            return false;
+                        }
+                        debug!(
+                            target: "Client/Group",
+                            "Patched group metadata for {}: {} {} participants",
+                            notification.group_jid.observe(),
+                            if is_add { "added" } else { "promoted" },
+                            participants.len()
+                        );
+                    }
+                    PatchableSnapshot::Absent | PatchableSnapshot::Invalidated => {
+                        if is_add {
+                            debug!(
+                                target: "Client/Group",
+                                "No patchable group metadata for {}: skipping in-place patch (add)",
+                                notification.group_jid.observe()
+                            );
+                        }
+                    }
+                    PatchableSnapshot::RecoveryFailed => {
+                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
-                    debug!(
-                        target: "Client/Group",
-                        "Patched group cache for {}: {} {} participants",
-                        notification.group_jid.observe(),
-                        if is_add { "added" } else { "promoted" },
-                        participants.len()
-                    );
-                } else if is_add {
-                    debug!(
-                        target: "Client/Group",
-                        "No group metadata found for {}: skipping in-place patch (add)",
-                        notification.group_jid.observe()
-                    );
                 }
             }
             GroupNotificationAction::Remove { participants, .. } => {
@@ -881,46 +910,85 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                let current = match scope.run(client, metadata.current_or_persisted()).await {
-                    Some(Ok(current)) => current,
-                    Some(Err(err)) => {
-                        warn!(target: "Client/Group", "Failed to load group metadata from storage; ACK withheld: {err}");
+                let snapshot = match metadata
+                    .patchable_snapshot_scoped(scope, explicit_addressing_mode, participants)
+                    .await
+                {
+                    Ok(snapshot) => snapshot,
+                    Err(GroupMetadataStoreError::StaleScope) => {
+                        debug!(target: "Client/Group", "Group notification scope retired for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
-                    None => return false,
+                    Err(err) => {
+                        warn!(target: "Client/Group", "Failed to load patchable group metadata for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
+                        return false;
+                    }
                 };
+                // A recovery delete that started finishes under the lane. Retire
+                // the key before the scope recheck, because the redelivery will
+                // see only an absent snapshot and lose the recovery context.
+                // The departed row may live in the other namespace, where the
+                // conditional user-string match would miss it.
+                if matches!(
+                    snapshot,
+                    PatchableSnapshot::Invalidated | PatchableSnapshot::RecoveryFailed
+                ) && let Err(error) = metadata.force_rotate_own_sender_key().await
+                {
+                    warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
+                    return false;
+                }
                 if !scope.is_current(client) {
                     return false;
                 }
                 let mut publish_err = None;
-                if let Some(info) = current {
-                    let mut info = Arc::unwrap_or_clone(info);
-                    info.remove_participants(&users);
-                    if let Err(err) = metadata.publish_scoped(Arc::new(info), Some(scope)).await {
-                        warn!(target: "Client/Group", "Failed to persist group metadata on remove: {err}");
-                        publish_err = Some(err);
+                match snapshot {
+                    PatchableSnapshot::Patchable(mut loaded) => {
+                        loaded.info_mut().remove_participants(&users);
+                        let write = metadata.publish_patch_scoped(loaded, Some(scope)).await;
+                        if let Err(err) = write {
+                            warn!(target: "Client/Group", "Failed to persist group metadata on remove for {}: {}; ACK withheld", notification.group_jid.observe(), publish_failure_reason(&err));
+                            publish_err = Some(err);
+                        }
+                        debug!(
+                            target: "Client/Group",
+                            "Patched group metadata for {}: removed {} participants",
+                            notification.group_jid.observe(), participants.len()
+                        );
+                        if let Err(error) = metadata
+                            .rotate_sender_key_on_remove(&users, participants)
+                            .await
+                        {
+                            warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
+                            return false;
+                        }
                     }
-                    debug!(
-                        target: "Client/Group",
-                        "Patched group cache for {}: removed {} participants",
-                        notification.group_jid.observe(), participants.len()
-                    );
-                } else {
-                    debug!(
-                        target: "Client/Group",
-                        "No group metadata found for {}: skipping in-place patch (remove)",
-                        notification.group_jid.observe()
-                    );
+                    PatchableSnapshot::Absent => {
+                        debug!(
+                            target: "Client/Group",
+                            "No patchable group metadata for {}: skipping in-place patch (remove)",
+                            notification.group_jid.observe()
+                        );
+                        if let Err(error) = metadata
+                            .rotate_sender_key_on_remove(&users, participants)
+                            .await
+                        {
+                            warn!(target: "Client/Group", "Sender-key retirement failed for {}: {}; ACK withheld", notification.group_jid.observe(), sender_key_failure_reason(&error));
+                            return false;
+                        }
+                    }
+                    PatchableSnapshot::Invalidated => {
+                        debug!(
+                            target: "Client/Group",
+                            "No patchable group metadata for {}: skipping in-place patch (remove)",
+                            notification.group_jid.observe()
+                        );
+                    }
+                    PatchableSnapshot::RecoveryFailed => {
+                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                        return false;
+                    }
                 }
-                if let Err(error) = metadata
-                    .rotate_sender_key_on_participant_remove(&users)
-                    .await
-                {
-                    warn!(target: "Client/Group", "Sender-key retirement failed; ACK withheld: {error}");
-                    return false;
-                }
-                if let Some(err) = publish_err {
-                    warn!(target: "Client/Group", "Failed to persist group metadata on remove; ACK withheld: {err}");
+                if publish_err.is_some() {
                     return false;
                 }
             }
