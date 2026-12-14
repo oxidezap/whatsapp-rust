@@ -3370,29 +3370,32 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
 
-    for (fail_reset, fail_intent) in [(false, false), (true, false), (false, true)] {
+    for (fail_reset, fail_intent, intent_fails_at_refresh) in [
+        (false, false, false),
+        (true, false, false),
+        (false, true, false),
+        (false, true, true),
+    ] {
         let (mut probe, _) = ProbeBackend::new();
         let raw = probe.backend.clone();
         let failing = Arc::new(AtomicBool::new(!fail_reset));
+        let intent_failing = Arc::new(AtomicBool::new(fail_intent));
         if fail_intent {
             // Both intent writes and the key deletion fail in the first
             // session, so no durable intent survives the reopen. The
             // refresh publish must re-record it from the rejected blob.
-            probe.fail_before_method = Some((
-                "put_group_retirement_intent",
-                Arc::new(AtomicBool::new(true)),
-            ));
+            probe.fail_before_method =
+                Some(("put_group_retirement_intent", intent_failing.clone()));
             probe.fail_before_method_2 = Some(("delete_sender_key", failing.clone()));
         } else if !fail_reset {
             probe.fail_before_method = Some(("delete_sender_key", failing.clone()));
         }
-        let own_key = {
+        let (own_key, departed_lid) = {
             let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
             let collector = Arc::new(TestEventCollector::default());
             client.subscribe_handler(collector.clone()).detach();
             let group: Jid = GROUP.parse().unwrap();
-            let _departed_lid =
-                seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
+            let departed_lid = seed_two_member_snapshot(&client, &group, AddressingMode::Lid).await;
             let own_key = seed_local_sender_key(&client).await;
             let nonmatching_pn: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
             seed_only_warm_sender_row(&client, &nonmatching_pn).await;
@@ -3431,12 +3434,16 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
             } else {
                 assert!(raw.get_sender_key(&own_key).await.unwrap().is_some());
             }
-            own_key
+            (own_key, departed_lid)
             // client and its backend handle drop here.
         };
 
         let (mut probe, _) = ProbeBackend::new();
         probe.backend = raw.clone();
+        if intent_fails_at_refresh {
+            probe.fail_before_method =
+                Some(("put_group_retirement_intent", intent_failing.clone()));
+        }
         let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
         let collector = Arc::new(TestEventCollector::default());
         client.subscribe_handler(collector.clone()).detach();
@@ -3447,7 +3454,17 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
             AddressingMode::Pn,
         ));
         let guard = client.lock_group_metadata(&group).await;
-        guard.publish(fresh).await;
+        guard.publish(fresh.clone()).await;
+        if intent_fails_at_refresh {
+            assert!(
+                persisted_participants(&client, &group)
+                    .await
+                    .contains(&departed_lid),
+                "the rejected blob survives while intent writes keep failing"
+            );
+            intent_failing.store(false, std::sync::atomic::Ordering::Relaxed);
+            guard.publish(fresh).await;
+        }
         drop(guard);
 
         client
