@@ -1769,20 +1769,6 @@ impl Client {
 
     /// Whether two alias resolutions name the same canonical key
     /// and the same lookup key set, in order.
-    /// Alias stability for phased publication. The after snapshot
-    /// may know one more direction than the before snapshot (the
-    /// notification resolved forward while the loaded projection
-    /// resolved reverse-only, or vice versa). Learning an extra key
-    /// for the same canonical destination is not a remap. A changed
-    /// canonical key, or a before key the after snapshot no longer
-    /// names, is.
-    fn same_lookup_keys(left: &UserLookupKeys, right: &UserLookupKeys) -> bool {
-        left.canonical_key() == right.canonical_key()
-            && left
-                .all_keys()
-                .all(|key| right.all_keys().any(|after| after == key))
-    }
-
     /// Replace loaded records with their durable counterparts where
     /// one exists, using the same batched alias selection as final
     /// planning. Projected passes (staging and replan) share this so
@@ -1819,12 +1805,85 @@ impl Client {
     /// so the replay converges. The durable write and stale alias
     /// deletion then run under reacquired guards with the exact
     /// resolved pair. Returns false on any failure.
+    #[allow(clippy::too_many_arguments)]
     async fn publish_record_phased(
+        &self,
+        record: wacore::store::traits::DeviceListRecord,
+        update: wacore::store::traits::DeviceAccountTypeUpdate,
+        stale_alias_key: Option<Arc<str>>,
+        user: &str,
+        notification_lookup: &UserLookupKeys,
+        base_snapshot: Option<wacore::store::traits::DeviceListRecord>,
+        mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        guard: DeviceRegistryMutationGuard<'_>,
+    ) -> bool {
+        if !self.device_registry_cache.is_custom() {
+            // Local fast path: in-process cache effects are
+            // callback-free, so the whole publication stays
+            // serialized under the caller's guards.
+            let _mapping_hold = mapping_guard;
+            let original_before = Arc::clone(&record.user);
+            if let Err(error) = self
+                .update_device_list_guarded_inner(record, update, &guard, true)
+                .await
+            {
+                warn!(
+                    "guarded device write failed for {}: {}",
+                    wacore_binary::jid::ObservedJid::from(user),
+                    store_error_classification(&error)
+                );
+                return false;
+            }
+            if let Some(key) = &stale_alias_key
+                && key.as_ref() != original_before.as_ref()
+            {
+                let backend = self.persistence_manager.backend();
+                match backend.delete_devices(key).await {
+                    Ok(()) => {
+                        self.device_registry_cache.invalidate(&guard, key).await;
+                        return true;
+                    }
+                    Err(error) => {
+                        warn!(
+                            "guarded device write stale alias deletion failed for {}: {}",
+                            wacore_binary::jid::ObservedJid::from(user),
+                            store_error_classification(&error)
+                        );
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        self.publish_record_custom_phased(
+            record,
+            update,
+            stale_alias_key,
+            user,
+            notification_lookup,
+            base_snapshot,
+            mapping_guard,
+            guard,
+        )
+        .await
+    }
+
+    /// Custom-cache publication. The durable commit runs under
+    /// reacquired Mapping then Registry with no cache effects, so
+    /// host callbacks never run under either guard. Cache
+    /// confirmation happens afterwards outside both guards and
+    /// always writes the freshest durable row, invalidating instead
+    /// of reinserting when a newer writer landed during the
+    /// confirmation window.
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_record_custom_phased(
         &self,
         mut record: wacore::store::traits::DeviceListRecord,
         update: wacore::store::traits::DeviceAccountTypeUpdate,
         stale_alias_key: Option<Arc<str>>,
         user: &str,
+        notification_lookup: &UserLookupKeys,
+        base_snapshot: Option<wacore::store::traits::DeviceListRecord>,
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
     ) -> bool {
@@ -1839,42 +1898,65 @@ impl Client {
                 return false;
             }
         };
-        let alias_before = resolved.lookup.clone();
-        let members = MemberIndex::from_users(alias_before.all_keys());
+        // Touch and revalidation sets carry both the notification's
+        // resolved aliases and the selected row's aliases, including
+        // forward-only notifications whose PN alias the selected
+        // LID row's own resolution cannot see.
+        let mut alias_keys: Vec<String> = Vec::new();
+        for key in resolved
+            .lookup
+            .all_keys()
+            .chain(notification_lookup.all_keys())
+        {
+            if !alias_keys.iter().any(|seen| seen == key) {
+                alias_keys.push(key.to_string());
+            }
+        }
+        let members = MemberIndex::from_users(alias_keys.iter().map(String::as_str));
         let gen_snapshot = self.device_topology.current();
         drop(mapping_guard);
         drop(guard);
-        self.device_registry_cache
-            .insert_published(
-                Arc::clone(&resolved.canonical_key),
-                Arc::new(record.clone()),
-                resolved
-                    .lookup
-                    .all_keys()
-                    .chain(std::iter::once(&*resolved.original_user)),
-            )
-            .await;
+
         let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
         let alias_after = self.resolve_lookup_keys(user).await;
-        let intact = Self::same_lookup_keys(&alias_before, &alias_after)
-            && self
-                .device_topology
-                .touch_count_since(gen_snapshot, &members)
-                .is_some_and(|count| count <= 1);
-        if !intact {
-            // Repair by invalidation only. Reinserting a snapshot
-            // row here would let a stale callback-era value overwrite
-            // a newer writer that landed during the unlocked repair
-            // window. Dropping the snapshot keys lets the next read
-            // reload durable state under the existing discipline.
-            drop(mapping_guard);
-            drop(guard);
-            for key in alias_before.all_keys() {
-                self.device_registry_cache.invalidate_published(key).await;
-            }
+        let alias_ok = alias_after.canonical_key() == resolved.canonical_key.as_ref()
+            && alias_keys
+                .iter()
+                .all(|key| alias_after.all_keys().any(|after| after == key.as_str()));
+        let backend = self.persistence_manager.backend();
+        let durable_now = backend
+            .get_devices_batch(&alias_keys.iter().map(String::as_str).collect::<Vec<_>>())
+            .await
+            .ok()
+            .and_then(|rows| {
+                rows.iter()
+                    .find(|row| row.user.as_ref() == resolved.canonical_key.as_ref())
+                    .or_else(|| rows.first())
+                    .cloned()
+            });
+        let base_intact = match (&base_snapshot, &durable_now) {
+            (Some(base), Some(current)) => same_device_record(base, current),
+            (None, None) => true,
+            _ => false,
+        };
+        let untouched = self
+            .device_topology
+            .touch_count_since(gen_snapshot, &members)
+            .is_some_and(|count| count == 0);
+        if !alias_ok || !base_intact || !untouched {
+            // Nothing has been published yet in durable-first order,
+            // so aborting needs no cache repair.
             return false;
         }
+        // Record the durable publication boundary before the backend
+        // await, covering cancellation and post-commit errors
+        // conservatively. A competing writer that snapshot after our
+        // cache touch must see this bump on revalidation, even when
+        // the canonical key did not change.
+        self.device_topology
+            .record_registry(&guard, alias_keys.iter().map(String::as_str));
+        let cache_record = record.clone();
         if let Err(error) = self
             .persist_guarded_write_backend(record, &resolved, &guard, true, false)
             .await
@@ -1884,13 +1966,24 @@ impl Client {
                 wacore_binary::jid::ObservedJid::from(user),
                 store_error_classification(&error)
             );
+            // Preserve cache-first failure semantics: publish the
+            // failed row outside the guards so the retry can union
+            // its cached devices during cleanup.
+            drop(mapping_guard);
+            drop(guard);
+            self.device_registry_cache
+                .insert_published(
+                    Arc::clone(&resolved.canonical_key),
+                    Arc::new(cache_record),
+                    alias_keys.iter().map(String::as_str),
+                )
+                .await;
             return false;
         }
         let mut stale_deleted = true;
         if let Some(key) = &stale_alias_key
             && key.as_ref() != resolved.original_user.as_ref()
         {
-            let backend = self.persistence_manager.backend();
             match backend.delete_devices(key).await {
                 Ok(()) => {
                     self.device_topology.record_registry(&guard, [key.as_ref()]);
@@ -1907,6 +2000,44 @@ impl Client {
         }
         drop(mapping_guard);
         drop(guard);
+
+        // Cache confirmation outside both guards. Always write the
+        // freshest durable row, then verify no newer writer bumped
+        // during the load-plus-insert window. If one did, invalidate
+        // instead of leaving our snapshot in front.
+        let gen_confirm = self.device_topology.current();
+        match backend.get_devices(&resolved.canonical_key).await {
+            Ok(Some(row)) => {
+                let key = Arc::clone(&row.user);
+                self.device_registry_cache
+                    .insert_published(key.clone(), Arc::new(row), [key.as_ref()])
+                    .await;
+            }
+            Ok(None) => {
+                self.device_registry_cache
+                    .invalidate_published(&resolved.canonical_key)
+                    .await;
+            }
+            Err(error) => {
+                warn!(
+                    "guarded device write cache confirmation read failed for {}: {}",
+                    wacore_binary::jid::ObservedJid::from(user),
+                    store_error_classification(&error)
+                );
+                self.device_registry_cache
+                    .invalidate_published(&resolved.canonical_key)
+                    .await;
+            }
+        }
+        if self
+            .device_topology
+            .touch_count_since(gen_confirm, &members)
+            .is_some_and(|count| count > 1)
+        {
+            self.device_registry_cache
+                .invalidate_published(&resolved.canonical_key)
+                .await;
+        }
         if *resolved.canonical_key != *resolved.original_user {
             self.device_registry_cache
                 .invalidate_published(&resolved.original_user)
@@ -2002,6 +2133,8 @@ impl Client {
             };
             let mut account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Preserve;
             let stale_alias_key: Option<Arc<str>>;
+            let base_snapshot: Option<wacore::store::traits::DeviceListRecord>;
+
             if let Some(verified) = wacore::adv::verify_key_index_list_typed(bytes, &identity) {
                 let decoded = verified.decoded();
                 // Web ordering for device adds: the notification ts
@@ -2048,7 +2181,6 @@ impl Client {
                     };
                     cleanup_record = selection.cleanup_record;
                     cached_devices = selection.cached_devices;
-                    stale_alias_key = selection.stale_alias_key;
                     if selection.selected {
                         match backend.get_device_account_type(&record.user).await {
                             Ok(value) => stored_type = value,
@@ -2062,7 +2194,16 @@ impl Client {
                             }
                         }
                     }
-                    selection.selected.then_some(record.timestamp)
+                    stale_alias_key = selection.stale_alias_key;
+                    base_snapshot = selection.selected.then(|| record.clone());
+                    // Provenance rides on raw_id: signed writes always
+                    // carry one, a wall-clock fallback write carries
+                    // none, so only a signed-stamped row bounds this Add.
+                    if selection.selected && record.raw_id.is_some() {
+                        Some(record.timestamp)
+                    } else {
+                        None
+                    }
                     // No backend row under either alias. Keep the
                     // loaded record with unknown stored type, so a
                     // cache-only record still patches exactly as
@@ -2071,10 +2212,13 @@ impl Client {
                     // Legacy adapters skip durable selection above, so
                     // a replay after a committed flip would never
                     // derive the owed alias deletion. Detect it from
-                    // the notification keys instead.
+                    // the notification keys instead, and project from
+                    // the selected durable roster (canonical first,
+                    // then alias) so ordering and patching both use
+                    // the durable row rather than a warm cache lead.
                     let lookup = self.resolve_lookup_keys(user).await;
-                    match self.outstanding_alias_key(&lookup).await {
-                        Ok(key) => stale_alias_key = key,
+                    let stale = match self.outstanding_alias_key(&lookup).await {
+                        Ok(key) => key,
                         Err(error) => {
                             warn!(
                                 "patch_device_add: stored alias read failed for {}: {}",
@@ -2083,9 +2227,10 @@ impl Client {
                             );
                             return false;
                         }
-                    }
-                    match backend.get_devices(lookup.canonical_key()).await {
-                        Ok(row) => row.map(|row| row.timestamp),
+                    };
+                    let batch_keys: Vec<&str> = lookup.all_keys().collect();
+                    let rows = match backend.get_devices_batch(&batch_keys).await {
+                        Ok(rows) => rows,
                         Err(error) => {
                             warn!(
                                 "patch_device_add: stored record read failed for {}: {}",
@@ -2094,7 +2239,25 @@ impl Client {
                             );
                             return false;
                         }
+                    };
+                    let selected_row = rows
+                        .iter()
+                        .find(|row| row.user.as_ref() == lookup.canonical_key())
+                        .or_else(|| {
+                            lookup
+                                .all_keys()
+                                .find_map(|key| rows.iter().find(|row| row.user.as_ref() == key))
+                        })
+                        .cloned();
+                    if let Some(row) = &selected_row {
+                        record = row.clone();
                     }
+                    let bound = selected_row
+                        .as_ref()
+                        .and_then(|row| row.raw_id.is_some().then_some(row.timestamp));
+                    stale_alias_key = stale;
+                    base_snapshot = selected_row;
+                    bound
                 };
                 if let (Some(node), Some(bound)) = (node_ts, ordering_bound)
                     && node < bound
@@ -2244,11 +2407,14 @@ impl Client {
                 warn!("patch_device_add: retired processing scope: {error}");
                 return false;
             }
+            let notification_lookup = self.resolve_lookup_keys(user).await;
             self.publish_record_phased(
                 record,
                 account_type_update,
                 stale_alias_key,
                 user,
+                &notification_lookup,
+                base_snapshot,
                 mapping_guard,
                 guard,
             )
@@ -2559,6 +2725,7 @@ impl Client {
                     }
                 }
             }
+            let base_snapshot = selection.selected.then(|| record.clone());
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -2567,19 +2734,23 @@ impl Client {
                     updated = true;
                 }
             });
-            if updated
-                && !self
+            if updated {
+                let notification_lookup = self.resolve_lookup_keys(user).await;
+                if !self
                     .publish_record_phased(
                         record,
                         wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
                         selection.stale_alias_key.clone(),
                         user,
+                        &notification_lookup,
+                        base_snapshot,
                         mapping_guard,
                         guard,
                     )
                     .await
-            {
-                return false;
+                {
+                    return false;
+                }
             }
         }
         true
@@ -2623,10 +2794,18 @@ impl Client {
         lookup: &UserLookupKeys,
         patch: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
-        for key in lookup.all_keys() {
-            if let Some(record) = self.device_registry_cache.get(key).await {
-                // Cold load-modify-persist path: callers mutate the owned record.
-                return Some((*record).clone());
+        // Guarded loads run under Mapping and Registry. A custom
+        // cache get awaits host code there, which may reenter a
+        // mapping learn and stall on those same guards. Skip the
+        // host get on this path and read the durable row instead;
+        // unguarded loads keep the cache-first fast path.
+        let skip_cache_get = patch.is_some() && self.device_registry_cache.is_custom();
+        if !skip_cache_get {
+            for key in lookup.all_keys() {
+                if let Some(record) = self.device_registry_cache.get(key).await {
+                    // Cold load-modify-persist path: callers mutate the owned record.
+                    return Some((*record).clone());
+                }
             }
         }
 

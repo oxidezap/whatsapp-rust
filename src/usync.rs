@@ -1638,14 +1638,30 @@ impl Client {
                         authentication_epoch,
                         epoch_users.iter().map(String::as_str),
                     ) {
-                        // Signed rows keep their terminal epoch check in
-                        // staging. An unsigned row has no signature for
-                        // that check to protect, so a reply begun before
-                        // the retirement would reach the planner and
-                        // flip a stored HOSTED type back to E2EE. Stay
-                        // terminal for those accounts instead.
+                        // A topology-conflicted signed reply replays
+                        // through the unchecked fallback only when
+                        // staging can terminal-protect every row: hosted
+                        // rows keep staging's epoch check, and ordinary
+                        // signed rows whose own epoch changed re-verify
+                        // (or fail into identity recovery) under the
+                        // current identity plus the monotonic signed
+                        // bound. An ordinary signed row whose epoch is
+                        // intact while another account's epoch changed
+                        // is exactly the rollback case: a concurrent
+                        // writer may have published this roster under
+                        // the same key. Those batches fall through to
+                        // the bounded refetch below. Unsigned rows have
+                        // no signature for staging's epoch check to
+                        // protect, so a reply begun before the retirement
+                        // would reach the planner and flip a stored HOSTED
+                        // type back to E2EE; stay terminal for those
+                        // accounts instead, and only replay when every
+                        // unsigned row's own epoch is still intact.
+                        let mut replay_signed = true;
                         for list in &response.device_lists {
-                            if list.key_index_bytes.is_some() {
+                            if list.key_index_bytes.is_none()
+                                || list.devices.iter().any(|device| device.is_hosted)
+                            {
                                 continue;
                             }
                             let mut users = vec![list.user.user.to_string()];
@@ -1661,23 +1677,50 @@ impl Client {
                             {
                                 users.push(lid.to_string());
                             }
-                            if !self.signal_cache.identity_continuity.unchanged_primary_for(
+                            if self.signal_cache.identity_continuity.unchanged_primary_for(
                                 authentication_epoch,
                                 users.iter().map(String::as_str),
                             ) {
-                                return Err(
+                                replay_signed = false;
+                                break;
+                            }
+                        }
+                        if replay_signed {
+                            for list in &response.device_lists {
+                                if list.key_index_bytes.is_some() {
+                                    continue;
+                                }
+                                let mut users = vec![list.user.user.to_string()];
+                                if let Some(phone) = self
+                                    .lid_pn_cache
+                                    .get_phone_number_compact(&list.user.user)
+                                    .await
+                                {
+                                    users.push(phone.to_string());
+                                }
+                                if let Some(lid) =
+                                    self.lid_pn_cache.get_current_lid(&list.user.user).await
+                                {
+                                    users.push(lid.to_string());
+                                }
+                                if !self.signal_cache.identity_continuity.unchanged_primary_for(
+                                    authentication_epoch,
+                                    users.iter().map(String::as_str),
+                                ) {
+                                    return Err(
                                     DeviceSyncErrorKind::PrimaryIdentityRetiredBeforePublication
                                         .into(),
                                 );
+                                }
                             }
+                            return self
+                                .process_device_list_response_in_epoch(
+                                    &response,
+                                    freshness,
+                                    authentication_epoch,
+                                )
+                                .await;
                         }
-                        return self
-                            .process_device_list_response_in_epoch(
-                                &response,
-                                freshness,
-                                authentication_epoch,
-                            )
-                            .await;
                     }
                 }
                 if attempt + 1 == DEVICE_REFRESH_MAX_ATTEMPTS {
@@ -2837,13 +2880,36 @@ impl Client {
             };
             // Signed times above the i64 storage range cannot be
             // stamped losslessly. Reject here, before planning,
-            // eviction, or any retirement work runs.
-            if i64::try_from(verified.decoded().timestamp).is_err() {
-                return Err(wacore::store::error::StoreError::Validation(format!(
-                    "signed device-list timestamp {} exceeds the i64 storage range",
-                    verified.decoded().timestamp
-                ))
-                .into());
+            // eviction, or any retirement work runs. Group refresh
+            // rejects only this contact (and, through the edge
+            // propagation below, its proposed mapping); peers apply.
+            let signed_ts = match i64::try_from(verified.decoded().timestamp) {
+                Ok(ts) => ts,
+                Err(_) => {
+                    if mode.is_group() {
+                        accounts.reject(&user);
+                        continue;
+                    }
+                    return Err(wacore::store::error::StoreError::Validation(format!(
+                        "signed device-list timestamp {} exceeds the i64 storage range",
+                        verified.decoded().timestamp
+                    ))
+                    .into());
+                }
+            };
+            // Monotonic signed bound: a signed snapshot predating the
+            // stored signed timestamp is stale however it verifies.
+            // Provenance rides on raw_id (signed writes always carry
+            // one; wall-clock fallback writes carry none), so a prior
+            // wall timestamp never blocks signed evidence. Staging
+            // rejects group contacts here; the planner keeps the prior
+            // roster for non-group calls.
+            let prior_bound = previous_record
+                .as_ref()
+                .and_then(|record| record.raw_id.is_some().then_some(record.timestamp));
+            if mode.is_group() && prior_bound.is_some_and(|bound| signed_ts < bound) {
+                accounts.reject(&user);
+                continue;
             }
             let replacement = hosted
                 || identities
@@ -3748,6 +3814,13 @@ impl Client {
             // Preserve key_index values from existing records (set via account_sync)
             let mut existing_record = existing_records.next().flatten();
             let prior_timestamp = existing_record.as_ref().map(|existing| existing.timestamp);
+            // Signed-evidence bound: signed writes always carry a
+            // raw_id, the wall-clock fallback for a first unsigned
+            // write carries none. Only the former bounds later signed
+            // snapshots, with no schema change.
+            let prior_signed_bound = existing_record
+                .as_ref()
+                .and_then(|record| record.raw_id.is_some().then_some(record.timestamp));
 
             let hosted = user_list.devices.iter().any(|device| device.is_hosted);
             let proof = proofs
@@ -3835,6 +3908,54 @@ impl Client {
                 }
                 None
             };
+
+            // Validate the signed timestamp immediately after
+            // verification, before identity updates or any empty-row
+            // reset is scheduled for this contact. Overflow rejects
+            // only this contact in group mode. A signed snapshot
+            // predating the stored signed bound is stale: keep the
+            // prior roster and its bound instead of regressing either.
+            let signed_ts = match &verified_key_index {
+                Some(verified) => match i64::try_from(verified.decoded().timestamp) {
+                    Ok(ts) => Some(ts),
+                    Err(_) => {
+                        if mode.is_group() {
+                            continue;
+                        }
+                        return Err(wacore::store::error::StoreError::Validation(format!(
+                            "signed device-list timestamp {} exceeds the i64 storage range",
+                            verified.decoded().timestamp
+                        ))
+                        .into());
+                    }
+                },
+                None => None,
+            };
+            if let (Some(signed), Some(bound)) = (signed_ts, prior_signed_bound)
+                && signed < bound
+            {
+                if let Some(prior) = existing_record.clone()
+                    && !prior.devices.is_empty()
+                {
+                    if !mode.is_group() {
+                        for device in &prior.devices {
+                            fetched_devices.push(
+                                user_list
+                                    .user
+                                    .with_device_hosting(device.device_id(), device.is_hosted()),
+                            );
+                        }
+                    }
+                    device_records.push(prior);
+                    account_type_updates
+                        .push(wacore::store::traits::DeviceAccountTypeUpdate::Preserve);
+                    accepted_stored_types.push(stored_types[position]);
+                    if track_subjects {
+                        accepted_subjects.push(Some(&user_list.user));
+                    }
+                }
+                continue;
+            }
 
             // A hosted signature or authenticated primary recovery can authorize
             // a different key with unchanged raw_id. Retire the old trust epoch.
@@ -4231,19 +4352,10 @@ impl Client {
                 // in the same domain. Unsigned lists keep the prior
                 // record timestamp, falling back to wall time only
                 // when there is no prior record.
-                timestamp: match &verified_key_index {
-                    Some(verified) => match i64::try_from(verified.decoded().timestamp) {
-                        Ok(ts) => ts,
-                        Err(_) => {
-                            return Err(wacore::store::error::StoreError::Validation(format!(
-                                "signed device-list timestamp {} exceeds the i64 storage range",
-                                verified.decoded().timestamp
-                            ))
-                            .into());
-                        }
-                    },
-                    None => prior_timestamp.unwrap_or_else(|| self.runtime.wall_time_secs()),
-                },
+                // signed_ts was range-validated right after verification.
+                timestamp: signed_ts.unwrap_or_else(|| {
+                    prior_timestamp.unwrap_or_else(|| self.runtime.wall_time_secs())
+                }),
                 phash: user_list.phash.clone().map(Box::<str>::from),
                 raw_id,
             });
@@ -12393,7 +12505,9 @@ mod tests {
             .update_device_list(DeviceListRecord {
                 user: user.user.as_str().into(),
                 devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(3))].into(),
-                timestamp: wacore::time::now_secs(),
+                // Signed-domain seed: the fixture below is signed at
+                // 1_700_000_000, so the prior row sits at its bound.
+                timestamp: 1_700_000_000,
                 phash: Some("2:previous".into()),
                 raw_id: Some(1),
             })
@@ -12441,7 +12555,8 @@ mod tests {
                 .update_device_list(DeviceListRecord {
                     user: user.user.as_str().into(),
                     devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(3))].into(),
-                    timestamp: wacore::time::now_secs(),
+                    // Signed-domain seed at the fixture's signing time.
+                    timestamp: 1_700_000_000,
                     phash: Some("2:previous".into()),
                     raw_id: Some(raw_id),
                 })
@@ -12499,7 +12614,8 @@ mod tests {
             .update_device_list(DeviceListRecord {
                 user: user.user.as_str().into(),
                 devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(3))].into(),
-                timestamp: wacore::time::now_secs(),
+                // Signed-domain seed at the fixture's signing time.
+                timestamp: 1_700_000_000,
                 phash: Some("2:previous".into()),
                 raw_id: Some(2),
             })

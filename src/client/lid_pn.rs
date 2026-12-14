@@ -245,10 +245,63 @@ impl Client {
             crate::lid_pn_cache::WarmPending::Phones(&unmoved)
         };
         let count = entries.len();
+        let pairs: Vec<(String, String)> = entries
+            .iter()
+            .map(|entry| (entry.phone_number.clone(), entry.lid.clone()))
+            .collect();
         let start = self.runtime.monotonic_time();
         self.lid_pn_cache
             .warm_up_impl(entries.into_iter().map(mapping_to_entry), pending)
             .await;
+        // The evidence above predates the install, whose custom-cache
+        // writes can park while a concurrent writer recreates a PN
+        // roster. Re-read under the mapping guard (never Registry, so
+        // no registry lock spans the backend read) and demote any pair
+        // that now shows an unmoved PN row back to registry-pending
+        // instead of leaving a false Persisted marker behind.
+        if !read_failed {
+            let guard = self.lid_pn_cache.lock_mutation().await;
+            for chunk in pairs.chunks(256) {
+                let phones: Vec<&str> = chunk.iter().map(|(phone, _)| phone.as_str()).collect();
+                let present: std::collections::HashSet<Arc<str>> =
+                    match backend.get_devices_batch(&phones).await {
+                        Ok(rows) => rows.into_iter().map(|row| row.user).collect(),
+                        Err(error) => {
+                            log::warn!(
+                                "warm-up registry revalidation read failed: {}",
+                                crate::client::device_registry::store_error_classification(&error)
+                            );
+                            // Unknown evidence demotes the whole chunk:
+                            // pending is retryable, falsely complete is not.
+                            for (phone, lid) in chunk {
+                                self.lid_pn_cache
+                                    .transition_persisted_pair_state_guarded(
+                                        &guard,
+                                        phone,
+                                        lid,
+                                        crate::lid_pn_cache::PersistedPairState::Persisted,
+                                        crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
+                    };
+                for (phone, lid) in chunk {
+                    if present.contains(phone.as_str()) {
+                        self.lid_pn_cache
+                            .transition_persisted_pair_state_guarded(
+                                &guard,
+                                phone,
+                                lid,
+                                crate::lid_pn_cache::PersistedPairState::Persisted,
+                                crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
         debug!(
             "LID-PN cache warmed up with {} entries in {:?}",
             count,
@@ -3057,6 +3110,180 @@ mod tests {
             "the retry must complete the persisted marker"
         );
         client2.signal_shutdown_sync();
+    }
+
+    /// Cache store that parks the first armed `set`, so warm-up's
+    /// install can be interleaved with a concurrent roster write.
+    struct ParkFirstSetCache {
+        rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+        armed: std::sync::atomic::AtomicBool,
+        taken: std::sync::atomic::AtomicBool,
+        entered: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl wacore::store::CacheStore for ParkFirstSetCache {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            use std::sync::atomic::Ordering;
+            if self.armed.load(Ordering::Acquire) && !self.taken.swap(true, Ordering::AcqRel) {
+                self.entered.send(()).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .retain(|(stored, _), _| stored != namespace);
+            Ok(())
+        }
+    }
+
+    /// Roster evidence read before warm-up's install goes stale when a
+    /// concurrent writer recreates the PN roster while a custom-cache
+    /// set is parked mid-install. Post-install revalidation must demote
+    /// the pair back to registry-pending rather than leaving the
+    /// falsely complete marker the stale evidence produced.
+    #[tokio::test]
+    async fn test_warm_up_revalidates_roster_evidence_after_install() {
+        use crate::cache_config::{CacheConfig, CacheStores};
+        use crate::lid_pn_cache::PersistedPairState;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let backend = crate::test_utils::create_test_backend().await;
+        let phone = "5511900000093";
+        let lid = "200000000000093";
+        let (entered_tx, entered_rx) = async_channel::unbounded();
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let store = Arc::new(ParkFirstSetCache {
+            rows: std::sync::Mutex::new(Default::default()),
+            armed: AtomicBool::new(false),
+            taken: AtomicBool::new(false),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let config = CacheConfig::default().with_cache_stores(CacheStores {
+            lid_pn_cache: Some(store.clone()),
+            ..Default::default()
+        });
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                backend.clone(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+            drop(client.lid_pn_cache.lock_mutation().await);
+        })
+        .await
+        .unwrap();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: phone.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        client.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted,
+            "setup: with no PN roster the pair warms complete"
+        );
+
+        store.armed.store(true, Ordering::Release);
+        let warm = {
+            let client = client.clone();
+            tokio::spawn(async move { client.warm_up_lid_pn_cache().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("warm-up install must park in the armed cache set")
+            .unwrap();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), warm)
+            .await
+            .expect("warm-up must finish after release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "roster evidence recreated during install must revalidate to pending"
+        );
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED),
+            "the pending retry must land the roster at LID with its type"
+        );
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        client.signal_shutdown_sync();
     }
 
     /// A stale source (`MigrationSyncOld`) writes, but with `created_at = 0`,

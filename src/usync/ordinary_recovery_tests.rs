@@ -129,6 +129,70 @@ impl wacore::store::CacheStore for OwnershipCallbackCache {
     }
 }
 
+/// Device cache store that parks every armed `set` call until the
+/// test releases it, so phased publication interleaves are fully
+/// deterministic.
+struct ParkSetsCache {
+    rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    sets: std::sync::atomic::AtomicUsize,
+    armed: std::sync::atomic::AtomicBool,
+    entered: async_channel::Sender<usize>,
+    release: async_channel::Receiver<()>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::store::CacheStore for ParkSetsCache {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&(namespace.into(), key.into()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        use std::sync::atomic::Ordering;
+        let call = self.sets.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.armed.load(Ordering::Acquire) {
+            self.entered.send(call).await.unwrap();
+            self.release.recv().await.unwrap();
+        }
+        self.rows
+            .lock()
+            .unwrap()
+            .insert((namespace.into(), key.into()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .remove(&(namespace.into(), key.into()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|(stored, _), _| stored != namespace);
+        Ok(())
+    }
+}
+
 async fn check_hosted_cache_callback_ownership(cold_fill: bool, callback_enabled: bool) {
     use crate::cache_config::{CacheConfig, CacheStores};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -672,6 +736,10 @@ async fn add_publication_does_not_invert_against_concurrent_migration() {
         .await
         .expect("the cache callback must be entered")
         .unwrap();
+    // Hold Registry so the migration parks while holding Mapping:
+    // the Mapping-acquired checkpoint below is then stable state,
+    // not a timing assumption.
+    let registry_guard = client.device_topology.lock_registry().await;
     let migrate_client = client.clone();
     let migrate_pn = pn2.user.clone();
     let migrate_lid = lid2.user.clone();
@@ -680,8 +748,15 @@ async fn add_publication_does_not_invert_against_concurrent_migration() {
             .migrate_device_registry_on_lid_discovery(&migrate_pn, &migrate_lid)
             .await
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.lid_pn_cache.try_lock_mutation().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the migration must acquire Mapping");
     release_tx.send(()).await.unwrap();
+    drop(registry_guard);
     let applied = tokio::time::timeout(Duration::from_secs(10), &mut add_task)
         .await
         .expect("the Add must not invert lock order against the migration");
@@ -853,10 +928,14 @@ async fn phased_repair_does_not_overwrite_concurrent_writer() {
 
     let applied = tokio::time::timeout(Duration::from_secs(10), &mut add_task)
         .await
-        .expect("the aborted Add must complete its repair");
+        .expect("the remapped Add must complete its repair");
     assert!(
-        !applied.unwrap(),
-        "the remapped Add must withhold acknowledgement after repair"
+        applied.unwrap(),
+        "the Add durable commit stands; the remap only retires its cache confirmation"
+    );
+    assert!(
+        client.device_registry_cache.get(&lid1.user).await.is_none(),
+        "the abandoned lid1 cache entry must be absent after repair"
     );
     assert!(
         client.device_registry_cache.get(&pn.user).await.is_none(),
@@ -875,9 +954,183 @@ async fn phased_repair_does_not_overwrite_concurrent_writer() {
         "the concurrent writer cache row must not be overwritten: {:?}",
         cached_lid2.devices
     );
+    assert_eq!(
+        cached_lid2.timestamp, 300,
+        "the cached lid2 row must be the concurrent writer's exact row"
+    );
+    let durable_lid2 = backend.get_devices(&lid2.user).await.unwrap().unwrap();
+    assert_eq!(
+        durable_lid2.timestamp, 300,
+        "the durable lid2 row must be the concurrent writer's exact row"
+    );
     assert!(
-        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        durable_lid2
+            .devices
+            .iter()
+            .any(|device| device.device_id() == 9),
         "the concurrent writer durable row must survive"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Two same-account Adds interleave through phased publication.
+/// A publishes its cache touch first. B then snapshots that touch,
+/// loads the old durable row, and parks inside its own cache publish.
+/// A revalidates and commits durably. B must observe A's durable
+/// publication on revalidation and withhold its stale write, or the
+/// second acknowledgement would silently lose the first device.
+#[tokio::test]
+async fn phased_same_key_writers_cannot_both_ack_lost_update() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::bounded(16);
+    let store = Arc::new(ParkSetsCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        sets: AtomicUsize::new(0),
+        armed: AtomicBool::new(false),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550193");
+    let lid = Jid::lid("100000000000194");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: lid.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    client
+        .device_registry_cache
+        .raw_insert_for_tests(
+            lid.user.clone().into(),
+            Arc::new(DeviceListRecord {
+                user: lid.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            }),
+        )
+        .await;
+    store.sets.store(0, Ordering::SeqCst);
+    store.armed.store(true, Ordering::Release);
+
+    let signed_info = |device: u16, valid: Vec<u32>| {
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(u32::from(device));
+        details.valid_indexes = valid;
+        wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        }
+    };
+    let elem_for = |device: u16| wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(device),
+        key_index: Some(u32::from(device)),
+        lid: None,
+    };
+
+    let client_a = client.clone();
+    let pn_a = pn.user.clone();
+    let elem_a = elem_for(9);
+    let info_a = signed_info(9, vec![9]);
+    let mut task_a = tokio::spawn(async move {
+        client_a
+            .patch_device_add(&pn_a, &elem_a, Some(&info_a))
+            .await
+    });
+    let first = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("A must park inside its cache confirmation")
+        .unwrap();
+    assert_eq!(first, 1, "the first parked set must be A's confirmation");
+
+    let client_b = client.clone();
+    let pn_b = pn.user.clone();
+    let elem_b = elem_for(10);
+    let info_b = signed_info(10, vec![9, 10]);
+    let mut task_b = tokio::spawn(async move {
+        client_b
+            .patch_device_add(&pn_b, &elem_b, Some(&info_b))
+            .await
+    });
+    let second = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("B must park inside its cache confirmation")
+        .unwrap();
+    assert_eq!(second, 2, "the second parked set must be B's confirmation");
+
+    // Release A only. Its durable commit already landed before the
+    // confirmation parked, so B loaded A's committed row and built
+    // on it. A's confirmation then lands its snapshot row and the
+    // revision check invalidates instead of leaving it in front.
+    release_tx.send(()).await.unwrap();
+    let applied_a = tokio::time::timeout(Duration::from_secs(10), &mut task_a)
+        .await
+        .expect("A must finish its confirmation");
+    assert!(applied_a.unwrap(), "A must acknowledge its durable commit");
+
+    // Release B. Its confirmation writes the merged row last.
+    release_tx.send(()).await.unwrap();
+    let applied_b = tokio::time::timeout(Duration::from_secs(10), &mut task_b)
+        .await
+        .expect("B must finish after release");
+    assert!(
+        applied_b.unwrap(),
+        "B built on A's committed row, so both acknowledgements are honest"
+    );
+    let durable = backend.get_devices(&lid.user).await.unwrap().unwrap();
+    assert_eq!(
+        durable
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "both committed devices must survive in durable storage"
+    );
+    let cached = client
+        .load_device_record_for_jid(&lid)
+        .await
+        .expect("cache or durable reload must answer after confirmation");
+    assert_eq!(
+        cached
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "cache must agree with disk after both confirmations"
     );
     client.signal_shutdown_sync();
 }
@@ -2052,6 +2305,405 @@ async fn unsigned_stale_reply_after_primary_retirement_keeps_hosted_roster() {
             .collect::<Vec<_>>(),
         vec![0, 7, 9],
         "the stale unsigned reply must not collapse the rotated roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+fn signed_details(ts: u64, valid: Vec<u32>, current: u32) -> Vec<u8> {
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(ts);
+    details.current_index = Some(current);
+    details.valid_indexes = valid;
+    crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details))
+}
+
+/// The signed bound is monotonic across Add and USync: Add 200, then a
+/// signed USync 100 must not regress the bound (or the roster), and a
+/// delayed Add 150 stays rejected. A prior wall-clock timestamp (a
+/// first unsigned write carries no raw_id) is not signed evidence and
+/// must not block a later signed snapshot.
+#[tokio::test]
+async fn signed_bound_is_monotonic_across_add_and_usync() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550187");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: user.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // Add at signed 200.
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(signed_details(200, vec![9], 9)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem, Some(&info))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200, "setup: Add must stamp signed 200");
+    assert!(record.devices.iter().any(|d| d.device_id() == 9));
+
+    // Signed USync at 100 carrying only the primary must not regress.
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user.clone(),
+            devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![1], 1)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(
+        record.timestamp, 200,
+        "stale USync must not regress the bound"
+    );
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 9),
+        "stale USync must not collapse the roster"
+    );
+
+    // Delayed Add at 150 stays rejected against the 200 bound.
+    let elem10 = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(10),
+        key_index: Some(10),
+        lid: None,
+    };
+    let info150 = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 150,
+        signed_bytes: Some(signed_details(150, vec![10], 10)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem10, Some(&info150))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200);
+    assert!(
+        !record.devices.iter().any(|d| d.device_id() == 10),
+        "the delayed Add must stay rejected"
+    );
+
+    // Wall-clock prior (no raw_id) does not bound signed evidence.
+    let wall_user = Jid::pn("12025550188");
+    crate::test_utils::seed_adv_primary(&client, &wall_user).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: wall_user.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1000,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let fresh = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: wall_user.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(8, Some(8)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(200, vec![8], 8)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&fresh, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&wall_user.user).await.unwrap().unwrap();
+    assert_eq!(
+        record.timestamp, 200,
+        "signed evidence replaces the wall stamp"
+    );
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 8),
+        "signed 200 must apply over a wall-clock 1000 prior"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A group contact whose signed timestamp exceeds the i64 storage
+/// range is rejected alone, with its proposed mapping; valid peers in
+/// the same batch still publish.
+#[tokio::test]
+async fn group_signed_timestamp_overflow_rejects_only_that_contact() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let bad = Jid::pn("12025550193");
+    let bad_lid = Jid::lid("100000000000293");
+    let good = Jid::pn("12025550194");
+    for user in [&bad, &good] {
+        crate::test_utils::seed_adv_primary(&client, user).await;
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: bad.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: Some(signed_details(u64::MAX, vec![1], 1)),
+            },
+            wacore::usync::UserDeviceList {
+                user: good.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(5, Some(5)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(200, vec![5], 5)),
+            },
+        ],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: bad.user.clone(),
+            lid: bad_lid.user.clone(),
+        }],
+    };
+    let users = vec![bad.clone(), good.clone()];
+    let applied = client
+        .try_process_group_device_list_response(&response, &users, client.device_topology.current())
+        .await
+        .unwrap()
+        .expect("the group batch must publish its valid contact");
+    assert!(
+        applied.iter().any(|d| d.user == good.user && d.device == 5),
+        "the valid peer must publish"
+    );
+    let bad_record = backend.get_devices(&bad.user).await.unwrap().unwrap();
+    assert_eq!(
+        bad_record.timestamp, 100,
+        "the overflow contact's prior record must be untouched"
+    );
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&bad.user)
+            .await
+            .is_none(),
+        "the overflow contact's proposed mapping must be rejected with it"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A topology-conflicted signed batch must be refetched, never replayed
+/// through the unchecked fallback: an epoch change for one account must
+/// not let a stale signed snapshot roll back another account's roster
+/// published while the IQ was in flight.
+#[tokio::test]
+async fn topology_conflicted_signed_reply_refetches_instead_of_replaying() {
+    let (client, transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user_a = Jid::pn("12025550195");
+    let user_b = Jid::pn("12025550196");
+    for user in [&user_a, &user_b] {
+        crate::test_utils::seed_adv_primary(&client, user).await;
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    client.flush_signal_cache_batch_safe().await.unwrap();
+
+    let operation = {
+        let client = client.clone();
+        let users = vec![user_a.clone(), user_b.clone()];
+        tokio::spawn(async move { client.fetch_user_devices(users).await })
+    };
+    let iq = decode_sent_iq(&transport, 0).await;
+
+    // Concurrent publishes while the IQ is in flight: A gains device 9
+    // under its existing key; B rotates to a new hosted primary.
+    let a_fresh = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user_a.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(300, vec![9], 9)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&a_fresh, Freshness::Refresh)
+        .await
+        .unwrap();
+    let next_pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let b_signed = |ts: u64, valid: Vec<u32>, current: u32| {
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(ts);
+        details.current_index = Some(current);
+        details.valid_indexes = valid;
+        details.account_type = Some(waproto::whatsapp::ADVEncryptionType::HOSTED);
+        let details_bytes = waproto::codec::adv_key_index_list_to_vec(&details);
+        let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+        signed.details = Some(details_bytes.clone());
+        signed.account_signature_key = Some(next_pair.public_key.public_key_bytes().to_vec());
+        signed.account_signature = Some(
+            next_pair
+                .private_key
+                .calculate_signature(
+                    &[&[6, 2], details_bytes.as_slice()].concat(),
+                    &mut rand::make_rng::<rand::rngs::StdRng>(),
+                )
+                .unwrap()
+                .to_vec(),
+        );
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+    };
+    let b_rotation = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user_b.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(7, Some(1)).with_hosting(true),
+                wacore::usync::UsyncDevice::new(9, Some(9)).with_hosting(true),
+            ],
+            phash: None,
+            key_index_bytes: Some(b_signed(300, vec![1, 9], 9)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&b_rotation, Freshness::Refresh)
+        .await
+        .unwrap();
+
+    let wire_user = |user: &Jid, devices: &[u16], hosted: &[u16], ts: &str, sig: Vec<u8>| {
+        let mut nodes: Vec<wacore_binary::Node> = devices
+            .iter()
+            .map(|id| {
+                let mut node = NodeBuilder::new("device").attr("id", id.to_string());
+                if hosted.contains(id) {
+                    node = node.attr("is_hosted", "true");
+                }
+                if *id != 0 {
+                    node = node.attr("key-index", id.to_string());
+                }
+                node.build()
+            })
+            .collect();
+        let _ = &mut nodes;
+        NodeBuilder::new("user")
+            .attr("jid", user.to_string())
+            .children([NodeBuilder::new("devices")
+                .children([
+                    NodeBuilder::new("device-list").children(nodes).build(),
+                    NodeBuilder::new("key-index-list")
+                        .attr("ts", ts)
+                        .bytes(sig)
+                        .build(),
+                ])
+                .build()])
+            .build()
+    };
+    let wire = |a_devices: &[u16], a_sig: Vec<u8>, b_devices: &[u16], b_sig: Vec<u8>| {
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list")
+                    .children([
+                        wire_user(&user_a, a_devices, &[], "200", a_sig),
+                        wire_user(&user_b, b_devices, &[7, 9], "300", b_sig),
+                    ])
+                    .build()])
+                .build()])
+            .build()
+    };
+
+    // Answer the first IQ with A's stale [0] snapshot (signed 200) and
+    // B's rotated roster. The conflict must refetch, not replay.
+    let id0 = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    answer_iq(
+        &client,
+        &id0,
+        &wire(
+            &[0],
+            signed_details(200, vec![1], 1),
+            &[0, 7, 9],
+            b_signed(300, vec![1, 9], 9),
+        ),
+    )
+    .await;
+    let iq1 = decode_sent_iq(&transport, 1).await;
+    let id1 = iq1
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &id1,
+        &wire(
+            &[0, 9],
+            signed_details(300, vec![9], 9),
+            &[0, 7, 9],
+            b_signed(300, vec![1, 9], 9),
+        ),
+    )
+    .await;
+    let result = tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .expect("the refetched batch must complete")
+        .unwrap();
+    assert!(result.is_ok(), "the refetch must succeed: {result:?}");
+    let record_a = backend.get_devices(&user_a.user).await.unwrap().unwrap();
+    assert_eq!(
+        record_a
+            .devices
+            .iter()
+            .map(|d| d.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9],
+        "A's concurrently published roster must survive the stale reply"
+    );
+    assert_eq!(record_a.timestamp, 300);
+    let record_b = backend.get_devices(&user_b.user).await.unwrap().unwrap();
+    assert!(
+        record_b.devices.iter().any(|d| d.device_id() == 9),
+        "B's rotated roster must survive"
     );
     client.signal_shutdown_sync();
 }

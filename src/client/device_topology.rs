@@ -284,6 +284,12 @@ impl DeviceTopology {
 pub(crate) struct DeviceRegistryCache {
     cache: crate::cache_store::TypedCache<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>,
     topology: Arc<DeviceTopology>,
+    /// Keys whose custom-store contents are known rejected or
+    /// unconfirmed. Reads bypass them to the durable row until a
+    /// checked replacement or delete succeeds. Synchronous set: it
+    /// is only ever consulted and updated in short bursts with no
+    /// awaits held across it.
+    pending_invalid: std::sync::Mutex<std::collections::HashSet<Arc<str>>>,
 }
 
 impl DeviceRegistryCache {
@@ -301,13 +307,45 @@ impl DeviceRegistryCache {
         >,
         topology: Arc<DeviceTopology>,
     ) -> Self {
-        Self { cache, topology }
+        Self {
+            cache,
+            topology,
+            pending_invalid: std::sync::Mutex::new(std::collections::HashSet::new()),
+        }
+    }
+
+    pub(crate) fn is_custom(&self) -> bool {
+        self.cache.is_custom()
+    }
+
+    fn quarantine(&self, key: &Arc<str>) {
+        self.pending_invalid
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(Arc::clone(key));
+    }
+
+    fn clear_quarantine(&self, key: &str) {
+        self.pending_invalid
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|pending| pending.as_ref() != key);
+    }
+
+    fn is_quarantined(&self, key: &str) -> bool {
+        self.pending_invalid
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .contains(key)
     }
 
     pub(crate) async fn get(
         &self,
         key: &str,
     ) -> Option<Arc<wacore::store::traits::DeviceListRecord>> {
+        if self.is_quarantined(key) {
+            return None;
+        }
         self.cache.get(key).await
     }
 
@@ -353,21 +391,49 @@ impl DeviceRegistryCache {
     /// learns and registry migrations, so callers that already hold
     /// those guards must publish through here after releasing them
     /// and revalidate before any durable write.
+    /// Checked unguarded publication. A failed host set quarantines
+    /// the key so reads fall back to the durable row until a
+    /// confirmed replacement lands. Returns whether the host store
+    /// confirmed the write.
     pub(crate) async fn insert_published<'a>(
         &self,
         key: Arc<str>,
         record: Arc<wacore::store::traits::DeviceListRecord>,
         touched: impl IntoIterator<Item = &'a str>,
-    ) {
-        self.cache.insert(key, record).await;
+    ) -> bool {
+        let confirmed = match self.cache.try_insert(Arc::clone(&key), record).await {
+            Ok(()) => {
+                self.clear_quarantine(&key);
+                true
+            }
+            Err(error) => {
+                log::warn!("device registry cache set failed for {}: {error}", key);
+                self.quarantine(&key);
+                false
+            }
+        };
         self.topology.record(touched);
+        confirmed
     }
 
-    /// Unguarded counterpart of [`invalidate`](Self::invalidate) for
-    /// cache effects deferred until after guarded publication.
-    pub(crate) async fn invalidate_published(&self, key: &str) {
-        self.cache.invalidate(key).await;
+    /// Checked unguarded counterpart of [`invalidate`](Self::invalidate)
+    /// for cache effects deferred until after guarded publication. A
+    /// failed delete quarantines the key instead of reading as
+    /// absence. Returns whether the host store confirmed deletion.
+    pub(crate) async fn invalidate_published(&self, key: &str) -> bool {
+        let confirmed = match self.cache.try_invalidate(key).await {
+            Ok(()) => {
+                self.clear_quarantine(key);
+                true
+            }
+            Err(error) => {
+                log::warn!("device registry cache delete failed for {key}: {error}");
+                self.quarantine(&Arc::from(key));
+                false
+            }
+        };
         self.topology.record([key]);
+        confirmed
     }
 
     /// The publication worker releases all guards before invoking host code,

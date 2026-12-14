@@ -99,6 +99,15 @@ where
             cache.insert(key, value).await;
         }
     }
+
+    /// Whether this cache delegates to a host store whose callbacks
+    /// run embedder code. Guarded publication treats the two kinds
+    /// differently: local effects are callback-free and serialize
+    /// under the publication guards, custom effects must not await
+    /// host code while those guards are held.
+    pub(crate) fn is_custom(&self) -> bool {
+        matches!(self.inner, Inner::Custom { .. })
+    }
 }
 
 impl<K, V> TypedCache<K, V>
@@ -203,6 +212,30 @@ where
                         Err(CacheError::new(e))
                     }
                 }
+            }
+        }
+    }
+
+    /// Checked insert: host set failures surface instead of being
+    /// logged and forgotten, so callers can quarantine the key and
+    /// fall back to durable reads until a confirmed replacement
+    /// lands.
+    pub async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
+        match &self.inner {
+            Inner::Local(cache) => {
+                cache.insert(key, value).await;
+                Ok(())
+            }
+            Inner::Custom {
+                store,
+                namespace,
+                ttl,
+                ..
+            } => {
+                let key_str = key.to_string();
+                let bytes =
+                    serde_json::to_vec(&value).map_err(|e| CacheError::from_boxed(Box::new(e)))?;
+                store.set(namespace, &key_str, &bytes, *ttl).await
             }
         }
     }
