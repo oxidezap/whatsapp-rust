@@ -1356,6 +1356,8 @@ pub enum PinDuration {
     #[default]
     Days7,
     Days30,
+    /// Keep the message pinned until someone unpins it.
+    Always,
 }
 
 impl PinDuration {
@@ -1364,6 +1366,7 @@ impl PinDuration {
             Self::Hours24 => 86_400,
             Self::Days7 => 604_800,
             Self::Days30 => 2_592_000,
+            Self::Always => 0,
         }
     }
 }
