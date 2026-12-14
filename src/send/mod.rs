@@ -14796,6 +14796,114 @@ mod tests {
         );
     }
 
+    /// Issue #2388: a LID-mode group whose roster carries a legacy
+    /// PN-addressed participant resolves that member's devices in the PN
+    /// namespace. Refreshing the group metadata does not change the roster
+    /// shape, so the PN devices rode every stanza under
+    /// `addressing_mode="lid"` and the server nacked 421 forever, with a
+    /// full SKDM redistribution on each attempt. WA Web drops the
+    /// unconvertible devices before sending; the stanza must therefore
+    /// carry only LID recipients, and the follow-up send must be warm
+    /// (no `<participants>` redistribution at all).
+    #[tokio::test]
+    async fn lid_group_send_never_emits_pn_recipients() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let legacy_pn = Jid::pn("5511000099999");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(legacy_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(legacy_pn.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &legacy_pn).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut lid_to_pn_map = std::collections::HashMap::new();
+        for participant in &cached.participants {
+            if let Some(pn) = cached.phone_jid_for_lid_user(&participant.user) {
+                lid_to_pn_map.insert(participant.user.clone(), pn.clone());
+            }
+        }
+        let mut participants = cached.participants.clone();
+        participants.push(legacy_pn.clone());
+        client
+            .get_group_cache()
+            .insert(
+                fixture.group.clone(),
+                Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+                    participants,
+                    AddressingMode::Lid,
+                    lid_to_pn_map,
+                )),
+            )
+            .await;
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED1"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED1");
+        let stanza = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("stanza must reach the wire")
+        .expect("capture must resolve");
+        assert_eq!(
+            stanza.attrs().optional_string("addressing_mode").as_deref(),
+            Some("lid")
+        );
+        let participants = stanza
+            .get_optional_child("participants")
+            .expect("cold send distributes");
+        let targets = participants.children().expect("participant targets");
+        assert!(!targets.is_empty(), "cold send targets the LID members");
+        for target in targets {
+            let jid = target.attrs().optional_jid("jid").expect("target jid");
+            assert!(
+                jid.is_lid(),
+                "LID-mode stanza must not carry PN recipients, got {jid}"
+            );
+            assert_ne!(jid.user, legacy_pn.user);
+        }
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the cold send distributed and marked the LID member"
+        );
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED2"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED2");
+        let warm = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("warm stanza must reach the wire")
+        .expect("capture must resolve");
+        assert!(
+            warm.get_optional_child("participants").is_none(),
+            "the follow-up send is warm: no SKDM redistribution storm"
+        );
+    }
+
     /// #2244: a cancel owns its ack and carries no `ScheduledWire`, so it used
     /// to get no repair context. A cold cancel that distributes an SKDM and is
     /// rejected with 421 must still un-mark its recipients.
