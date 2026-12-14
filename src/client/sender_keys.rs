@@ -271,6 +271,18 @@ impl Client {
         drop(distribution_guard);
     }
 
+    pub(crate) fn sender_key_row_matches_removed(
+        row: &(String, bool),
+        removed_user_ids: &[&str],
+    ) -> bool {
+        row.1
+            && row
+                .0
+                .parse::<Jid>()
+                .ok()
+                .is_some_and(|jid| removed_user_ids.iter().any(|u| *u == jid.user.as_str()))
+    }
+
     /// Caller holds the group's metadata/distribution lock. Once admitted,
     /// membership and both identities' key retirement are one transition.
     pub(crate) async fn rotate_sender_key_on_participant_remove_locked(
@@ -300,13 +312,9 @@ impl Client {
             }
         };
 
-        let any_had_key = rows.iter().any(|(jid_str, has_key)| {
-            *has_key
-                && jid_str
-                    .parse::<Jid>()
-                    .ok()
-                    .is_some_and(|jid| removed_user_ids.iter().any(|u| *u == jid.user.as_str()))
-        });
+        let any_had_key = rows
+            .iter()
+            .any(|row| Self::sender_key_row_matches_removed(row, removed_user_ids));
         if !read_failed && !any_had_key {
             return Ok(());
         }

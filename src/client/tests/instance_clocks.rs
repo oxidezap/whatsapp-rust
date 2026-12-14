@@ -453,3 +453,197 @@ async fn expired_status_is_dropped_on_the_receive_path_using_its_instance_clock(
         client.signal_shutdown_sync();
     }
 }
+
+/// The preview accumulation window runs on the instance monotonic clock: a repeat
+/// 999 ms after the first preview adds its count, one at 1000 ms is dropped,
+/// and neither sends a batch. Frame counts, not coordinator beliefs, are
+/// what the assertions read.
+#[tokio::test]
+async fn offline_preview_window_follows_the_instance_clock() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+    let runtime: Arc<dyn Runtime> = Arc::new(ClockedRuntime::new(
+        Arc::new(crate::TokioRuntime),
+        clock.clone(),
+    ));
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(
+            1_000,
+        )))
+        .await;
+    crate::test_utils::poll_until("the first offline batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    // Stand in for processed arrivals without a continuation changing the
+    // bookings under assertion.
+    client
+        .offline_sync_metrics
+        .processed_messages
+        .store(1, Ordering::Release);
+
+    clock.advance(Duration::from_millis(999)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200]);
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        1_400,
+        "a repeat inside the window adds its count"
+    );
+    assert_eq!(
+        client.offline_batch.announced_total(),
+        1_400,
+        "and the pacing keeps the same announcement"
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        1,
+        "processed work is not reset"
+    );
+
+    clock.advance(Duration::from_millis(1)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200]);
+    assert_eq!(
+        client.offline_batch.announced_total(),
+        1_400,
+        "a repeat at the window boundary adds nothing"
+    );
+    assert_eq!(client.offline_batch.outstanding(), 200);
+}
+
+/// An initial booking of two spends its continuation election on the first
+/// arrival. A preview inside the window then adds 400 more. The added
+/// backlog must pull through continuations, with no second first batch and
+/// no reset of processed work. The virtual clock governs only the preview
+/// window. Frame polls govern the debounced continuations.
+#[tokio::test]
+async fn an_added_backlog_revives_an_exhausted_continuation() {
+    let clock = Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+    let runtime: Arc<dyn Runtime> = Arc::new(ClockedRuntime::new(
+        Arc::new(crate::TokioRuntime),
+        clock.clone(),
+    ));
+    let (client, _transport) =
+        crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+    let chat: Jid = "120363000000000054@g.us".parse().unwrap();
+
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(2)))
+        .await;
+    crate::test_utils::poll_until("the first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    assert_eq!(client.offline_batch.outstanding(), 2);
+
+    // Both announced stanzas arrive. The first elects a continuation whose
+    // reserve finds the booking exhausted.
+    client.process_node(offline_receipt(&chat, 0)).await;
+    client.process_node(offline_receipt(&chat, 1)).await;
+    crate::test_utils::poll_until("the exhausted drain to settle", || {
+        client.offline_batch.outstanding() == 0
+    })
+    .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2
+    );
+
+    // Let the elected debounce wake and find nothing to book. Its election
+    // is spent before the repeat preview arrives.
+    clock.advance(Duration::from_millis(100)).unwrap();
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        offline_batch_requests(&recorder).len(),
+        1,
+        "the exhausted debounce sent nothing"
+    );
+
+    // Inside the window, a repeat preview adds the backlog the exhausted
+    // election could not reach.
+    clock.advance(Duration::from_millis(400)).unwrap();
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&offline_preview(400)))
+        .await;
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .total_messages
+            .load(Ordering::Acquire),
+        402
+    );
+    assert_eq!(
+        client
+            .offline_sync_metrics
+            .processed_messages
+            .load(Ordering::Acquire),
+        2,
+        "processed work is not rebooked"
+    );
+
+    // Exactly one continuation batch follows for the added backlog. It is
+    // booked once, not as a second first batch on top of a rebooked total.
+    // Its debounce also runs on the virtual clock.
+    for _ in 0..40 {
+        if offline_batch_requests(&recorder).len() == 2 {
+            break;
+        }
+        clock.advance(Duration::from_millis(25)).unwrap();
+        tokio::task::yield_now().await;
+    }
+    crate::test_utils::poll_until("the revived continuation request", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    assert_eq!(client.offline_batch.outstanding(), 200);
+    assert_eq!(client.offline_batch.unbooked(), 200);
+
+    // The revived batch reopens the election for its own first arrival.
+    // Its debounce runs on the virtual clock, so advance past the debounce.
+    client.process_node(offline_receipt(&chat, 2)).await;
+    // The debounce task creates its virtual sleep when first polled, so
+    // advance in steps with yields between. That keeps every deadline
+    // reachable however the scheduler interleaves the spawned task.
+    for _ in 0..40 {
+        if offline_batch_requests(&recorder).len() == 3 {
+            break;
+        }
+        clock.advance(Duration::from_millis(25)).unwrap();
+        tokio::task::yield_now().await;
+    }
+    crate::test_utils::poll_until("the next continuation request", || {
+        offline_batch_requests(&recorder).len() == 3
+    })
+    .await;
+    assert_eq!(offline_batch_requests(&recorder), vec![200, 200, 200]);
+}

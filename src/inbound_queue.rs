@@ -372,6 +372,14 @@ impl QueueBudgets {
             .get_or_init(Arc::default)
     }
 
+    /// Observe the registry without allocating it, for checks and drops
+    /// that must stay free on clients that never needed cold discovery.
+    pub(crate) fn adv_bootstrap_if_initialized(
+        &self,
+    ) -> Option<&Arc<crate::prekeys::AdvBootstrapRegistry>> {
+        self.tasks.get().and_then(|tasks| tasks.adv_bootstrap.get())
+    }
+
     /// Count queue controllers, live chat budgets and retained ADV flights, including empty map capacity.
     pub(crate) fn memory_stats(&self) -> (wacore::stats::CollectionStats, u64, u64) {
         use wacore::stats::HeapSize;

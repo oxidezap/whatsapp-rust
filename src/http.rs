@@ -31,6 +31,8 @@ pub(crate) const HTTP_STATUS_UNAUTHORIZED: u16 = 401;
 pub(crate) const HTTP_STATUS_FORBIDDEN: u16 = 403;
 pub(crate) const HTTP_STATUS_NOT_FOUND: u16 = 404;
 pub(crate) const HTTP_STATUS_GONE: u16 = 410;
+pub(crate) const HTTP_STATUS_TOO_MANY_REQUESTS: u16 = 429;
+pub(crate) const HTTP_STATUS_INSUFFICIENT_STORAGE: u16 = 507;
 
 #[cfg(feature = "ureq-client")]
 pub use whatsapp_rust_ureq_http_client::UreqHttpClient;

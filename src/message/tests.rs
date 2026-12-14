@@ -444,6 +444,7 @@ async fn test_empty_session_record_treated_as_session_not_found() {
     let (client, _sync_rx) = build_message_test_client("empty_session")
         .await
         .into_parts();
+    let _transport = install_fresh_capturing_socket(&client);
 
     let sender_jid: Jid = "0000000000000@s.whatsapp.net"
         .parse()
@@ -4005,6 +4006,7 @@ async fn migration_plaintext_failure_nacks_without_signal_retry() {
 #[tokio::test]
 async fn test_badmac_preserves_session() {
     let client = crate::test_utils::create_test_client_with_name("badmac_preserves").await;
+    let _transport = install_fresh_capturing_socket(&client);
     let mut alice = AlicePeer::new("1111111111111@s.whatsapp.net").await;
     let alice_addr = alice.address.clone();
 
@@ -4162,6 +4164,7 @@ async fn await_retry_receipt(
 #[tokio::test]
 async fn test_prod_scenario_pkmsg_archives_old_session_after_badmac() {
     let client = crate::test_utils::create_test_client_with_name("prod_archive").await;
+    let _transport = install_fresh_capturing_socket(&client);
     let mut alice = AlicePeer::new("3333333333333@s.whatsapp.net").await;
 
     // X3DH round 1 — Alice initiates with Bob's bundle, sends pkmsg.
@@ -6456,13 +6459,16 @@ async fn test_spawn_retry_receipt_basic_flow() {
     // doesn't panic and updates the retry count correctly
 
     let client = create_test_client_for_retry_with_id("spawn_basic").await;
+    let transport = install_fresh_capturing_socket(&client);
     let info = create_test_message_info(
         "120363021033254949@g.us",
         "SPAWN_TEST_MSG",
         "5511999998888@s.whatsapp.net",
     );
 
-    let cache_key = format!("{}:{}:{}", info.source.chat, info.id, info.source.sender);
+    let cache_key = client
+        .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+        .await;
 
     // Verify count starts at 0
     assert!(
@@ -6482,13 +6488,17 @@ async fn test_spawn_retry_receipt_basic_flow() {
     // Let the spawned task run to completion
     crate::test_utils::wait_for_outbound_tasks(&client).await;
 
-    // Verify count was incremented (the actual send will fail due to no connection, but count should update)
     let stored = client
         .message_retry_counts
         .get(&cache_key)
         .await
         .map(|(c, _)| c);
     assert_eq!(stored, Some(1), "Retry count should be 1 after spawn");
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![("1".to_string(), String::new())],
+        "the spawned task must send the count 1 receipt"
+    );
 }
 
 #[tokio::test]
@@ -6826,6 +6836,7 @@ async fn test_no_sender_key_sends_immediate_retry() {
     let (client, _rx) = build_message_test_client("retry_immediate")
         .await
         .into_parts();
+    let _transport = install_fresh_capturing_socket(&client);
 
     let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
     let sender_jid: Jid = "1234567890:1@s.whatsapp.net".parse().unwrap();
@@ -7248,6 +7259,7 @@ async fn test_parse_edit_attribute_missing() {
 #[tokio::test]
 async fn test_revoked_message_still_retries() {
     let client = create_test_client_for_retry_with_id("revoke_retry").await;
+    let transport = install_fresh_capturing_socket(&client);
 
     let mut info = create_test_message_info(
         "status@broadcast",
@@ -7262,7 +7274,7 @@ async fn test_revoked_message_still_retries() {
     client.spawn_retry_receipt(&info, RetryReason::NoSession);
 
     // Wait for the spawned task to execute
-    tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
 
     let cache_key = client
         .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
@@ -7275,6 +7287,11 @@ async fn test_revoked_message_still_retries() {
             .map(|(c, _)| c),
         Some(1),
         "revoked message should still have retry count 1 (WA Web retries all messages)"
+    );
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![("1".to_string(), (RetryReason::NoSession as u8).to_string())],
+        "the revoked message retry must reach the wire at count 1"
     );
 }
 
@@ -7671,14 +7688,16 @@ impl EventRecorder {
     }
 }
 
-/// The three unrecoverable `<unavailable>` fanout flavours WA Web signals
-/// distinctly, plus a plain (recoverable) fanout.
+/// The unrecoverable `<unavailable>` fanout flavours WA Web signals
+/// distinctly, plus a plain (recoverable) fanout and the ACP `sender_drop`
+/// fanout.
 #[derive(Clone, Copy)]
 enum UnavailableKind {
     ViewOnce,
     Hosted,
     Bot,
     Plain,
+    SenderDrop,
 }
 
 fn build_unavailable_kind_stanza(
@@ -7694,6 +7713,9 @@ fn build_unavailable_kind_stanza(
             .build(),
         UnavailableKind::Hosted => NodeBuilder::new("unavailable")
             .attr("hosted", "true")
+            .build(),
+        UnavailableKind::SenderDrop => NodeBuilder::new("unavailable")
+            .attr("type", "sender_drop")
             .build(),
         UnavailableKind::Bot | UnavailableKind::Plain => NodeBuilder::new("unavailable").build(),
     };
@@ -7732,6 +7754,7 @@ fn build_unavailable_stanza(sender: &str, msg_id: &str, with_enc: bool) -> Arc<O
 #[tokio::test]
 async fn test_undecryptable_fires_before_retry_task() {
     let client = create_test_client_for_retry_with_id("undec_sync").await;
+    let transport = install_fresh_capturing_socket(&client);
     let recorder = Arc::new(EventRecorder::default());
     client.subscribe_handler(recorder.clone()).detach();
 
@@ -7788,6 +7811,14 @@ async fn test_undecryptable_fires_before_retry_task() {
             .map(|(c, _)| c),
         Some(1),
         "retry task runs after the dispatch",
+    );
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![(
+            "1".to_string(),
+            (RetryReason::InvalidKeyId as u8).to_string()
+        )],
+        "the retry task must send the count 1 receipt after the dispatch"
     );
 }
 
@@ -8306,7 +8337,7 @@ async fn poll_for_message_ack(
     false
 }
 
-/// Bot fanouts (a sibling `<bot>` child) are one of the three subtypes WA Web
+/// Bot fanouts (a sibling `<bot>` child) are one of the subtypes WA Web
 /// never placeholder-resends, so the bare stub must ack directly instead of
 /// gating on a futile PDO.
 #[tokio::test]
@@ -8399,7 +8430,7 @@ async fn hosted_numeric_bool_unavailable_stub_acks_without_pdo() {
 
 /// A plain `<unavailable>` fanout (no bot/hosted/view-once marker) stays
 /// recoverable, so it must classify as `Unknown` and keep the PDO path rather
-/// than being short-circuited like the three unrecoverable subtypes.
+/// than being short-circuited like the unrecoverable subtypes.
 #[tokio::test]
 async fn plain_unavailable_stub_classifies_as_unknown() {
     use crate::types::events::UnavailableType;
@@ -8420,6 +8451,156 @@ async fn plain_unavailable_stub_classifies_as_unknown() {
         1,
         "plain <unavailable> fanout must classify as Unknown (recoverable via PDO)",
     );
+}
+
+/// Seed a session for our own PN so a PDO request can reach the transport.
+async fn seeded_capturing_client(
+    test_id: &str,
+) -> (
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    let (client, transport) = capturing_client(test_id).await;
+    use crate::store::commands::DeviceCommand;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let own = client
+        .pn()
+        .expect("capturing client seeds a PN")
+        .to_non_ad();
+    crate::test_utils::seed_peer_session(&client, &own).await;
+    (client, transport)
+}
+
+/// Bare `<unavailable>` stubs. Web excludes bot, hosted, view_once and ACP
+/// fanouts from placeholder resend. Sender_drop keeps the Unknown event, and
+/// only the plain fanout sends a PDO, before its ack.
+#[tokio::test]
+async fn unavailable_stub_seeded_frame_sequence() {
+    use crate::types::events::UnavailableType;
+    const SENDER: &str = "5511777776666@s.whatsapp.net";
+    let cases = [
+        (
+            "sender_drop_seeded",
+            UnavailableKind::SenderDrop,
+            UnavailableType::Unknown,
+            false,
+            "SENDER_DROP_1",
+        ),
+        (
+            "plain_seeded",
+            UnavailableKind::Plain,
+            UnavailableType::Unknown,
+            true,
+            "PLAIN_1",
+        ),
+        (
+            "bot_seeded",
+            UnavailableKind::Bot,
+            UnavailableType::Bot,
+            false,
+            "BOT_1",
+        ),
+        (
+            "hosted_seeded",
+            UnavailableKind::Hosted,
+            UnavailableType::Hosted,
+            false,
+            "HOSTED_1",
+        ),
+        (
+            "view_once_seeded",
+            UnavailableKind::ViewOnce,
+            UnavailableType::ViewOnce,
+            false,
+            "VIEW_ONCE_1",
+        ),
+    ];
+    for (test_id, kind, expected_type, sends_pdo, msg_id) in cases {
+        let (client, transport) = seeded_capturing_client(test_id).await;
+        let own = client
+            .pn()
+            .expect("seeded client PN")
+            .to_non_ad()
+            .to_string();
+        let recorder = Arc::new(EventRecorder::default());
+        client.subscribe_handler(recorder.clone()).detach();
+        let node = build_unavailable_kind_stanza(SENDER, msg_id, kind, false);
+        client.clone().handle_incoming_message(node).await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+
+        assert_eq!(
+            recorder.unavailable_count(expected_type),
+            1,
+            "{test_id} event"
+        );
+        let total: usize = [
+            UnavailableType::Unknown,
+            UnavailableType::Bot,
+            UnavailableType::Hosted,
+            UnavailableType::ViewOnce,
+        ]
+        .iter()
+        .map(|ty| recorder.unavailable_count(*ty))
+        .sum();
+        assert_eq!(
+            total, 1,
+            "{test_id} must dispatch exactly one unavailable event"
+        );
+
+        let frames = transport.sent();
+        let plaintexts = crate::test_utils::decrypt_wire_frames(&frames, &[0; 32]);
+        let nodes: Vec<_> = plaintexts
+            .iter()
+            .map(|buf| {
+                wacore_binary::marshal::unmarshal_packed_ref(buf)
+                    .expect("captured frame must unmarshal")
+            })
+            .collect();
+        let mut expected: Vec<(&str, &str)> = Vec::new();
+        if sends_pdo {
+            expected.push(("message", own.as_str()));
+        }
+        expected.push(("ack", SENDER));
+        assert_eq!(
+            nodes.len(),
+            expected.len(),
+            "{test_id} frame sequence length"
+        );
+        for (node, (tag, to)) in nodes.iter().zip(&expected) {
+            assert!(
+                node.tag.as_ref() == *tag,
+                "{test_id} frame tag must be {tag}"
+            );
+            assert!(
+                node.get_attr("to").expect("frame destination").as_str() == *to,
+                "{test_id} frame destination must be {to}"
+            );
+            if *tag == "ack" {
+                assert!(
+                    node.get_attr("class").expect("ack class").as_str() == "message",
+                    "{test_id} ack class"
+                );
+                assert!(
+                    node.get_attr("id").expect("ack id").as_str() == msg_id,
+                    "{test_id} ack id"
+                );
+                assert!(
+                    node.get_attr("error").is_none(),
+                    "{test_id} ack must not carry an error"
+                );
+            } else {
+                assert!(
+                    node.get_attr("id").is_some(),
+                    "{test_id} PDO frame must carry a request id"
+                );
+            }
+        }
+    }
 }
 
 /// The event struct has no "recovery pending" flag, so consumers cannot
@@ -10185,20 +10366,17 @@ async fn bot_author_self_fanout_decrypt_failure_not_sender_receipt() {
 }
 
 /// If the resend request fails to send, the stanza must NOT be acked, so the
-/// server keeps it queued for another try.
+/// server keeps it queued for another try. A failure inside the transport
+/// write stays charged, because the frame may have reached the peer in
+/// part, so recovery on a fresh connection continues at count 2.
 #[tokio::test]
 async fn decrypt_failure_does_not_ack_when_retry_send_fails() {
     let (client, transport) = capturing_client("retry_fail_no_ack").await;
     let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
-    let info = Arc::new(MessageInfo {
-        id: "NOACK1".into(),
-        source: crate::types::message::MessageSource {
-            sender: sender.clone(),
-            chat: sender.clone(),
-            ..Default::default()
-        },
-        ..Default::default()
-    });
+    let info = retry_accounting_info("NOACK1", &sender);
+    let cache_key = client
+        .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+        .await;
     transport.fail_next_sends(1);
     client
         .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
@@ -10210,10 +10388,35 @@ async fn decrypt_failure_does_not_ack_when_retry_send_fails() {
     })
     .await
     .expect("retry receipt should reach the failing transport");
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
     assert!(
         find_message_ack(&transport.sent()).is_none(),
         "must not ack when the resend request failed to send"
     );
+    assert_eq!(
+        stored_retry_count(&client, &cache_key).await,
+        1,
+        "an uncertain transport write must stay charged"
+    );
+
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    let recovered_transport = install_fresh_capturing_socket(&client);
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        retry_counts_for(&recovered_transport.sent(), &info.id),
+        vec![("2".to_string(), (RetryReason::BadMac as u8).to_string())],
+        "the charged transport failure must advance the next receipt to count 2"
+    );
+    assert!(find_message_ack(&recovered_transport.sent()).is_some());
+    assert_eq!(stored_retry_count(&client, &cache_key).await, 2);
 }
 
 /// The retry receipt must be sent before the transport ack (one ordered
@@ -10271,6 +10474,263 @@ async fn decrypt_failure_sends_retry_before_ack() {
         retry_idx < ack_idx,
         "retry receipt (frame {retry_idx}) must be sent before the ack (frame {ack_idx})"
     );
+}
+
+fn retry_accounting_info(id: &str, sender: &Jid) -> Arc<MessageInfo> {
+    Arc::new(MessageInfo {
+        id: id.into(),
+        source: crate::types::message::MessageSource {
+            sender: sender.clone(),
+            chat: sender.clone(),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+}
+
+async fn stored_retry_count(client: &Arc<Client>, cache_key: &str) -> u8 {
+    client
+        .message_retry_counts
+        .get(cache_key)
+        .await
+        .map(|(count, _)| count)
+        .unwrap_or(0)
+}
+
+/// Install a fresh noise socket on a fresh capturing transport, the same
+/// reconnect shape the retry delivery probe used after a dead connection.
+fn install_fresh_capturing_socket(
+    client: &Arc<Client>,
+) -> Arc<crate::transport::mock::CapturingMockTransport> {
+    let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+    client.outbound_flush.reopen();
+    crate::test_utils::install_iq_test_socket(client, transport.clone());
+    transport
+}
+
+/// A companion with no ADV account, preseeded to count 1, so the next
+/// automatic attempt would carry keys and fail the identity prerequisite.
+async fn preseeded_identity_blocked_retry(
+    client: &Arc<Client>,
+    id: &str,
+) -> (Arc<MessageInfo>, String) {
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetAccount(None))
+        .await;
+    let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+    let info = retry_accounting_info(id, &sender);
+    let cache_key = client
+        .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+        .await;
+    client.preseed_retry_count(&cache_key, 1).await;
+    (info, cache_key)
+}
+
+/// A companion whose key bundle cannot be built (no ADV account) fails before
+/// the receipt stanza reaches the transport submission boundary. That failure
+/// must not spend retry budget, and the withheld ack must leave the stanza
+/// queued until a later delivery can send count 2 with keys.
+#[tokio::test]
+async fn prep_failure_before_submission_preserves_retry_budget_and_recovers() {
+    let (client, transport) = capturing_client("retry_prep_failure_budget").await;
+    let (info, cache_key) = preseeded_identity_blocked_retry(&client, "PREPFAIL1").await;
+    let before_next_pre_key_id = client
+        .persistence_manager
+        .get_device_snapshot()
+        .next_pre_key_id;
+
+    for attempt in 0..4 {
+        client
+            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "attempt {attempt}: preparation failure must not reach the transport"
+        );
+        assert!(
+            find_message_ack(&transport.sent()).is_none(),
+            "attempt {attempt}: the ack must stay withheld while no receipt went out"
+        );
+        assert_eq!(
+            stored_retry_count(&client, &cache_key).await,
+            1,
+            "attempt {attempt}: a failure before submission must not spend retry budget"
+        );
+    }
+    assert_eq!(
+        client
+            .persistence_manager
+            .get_device_snapshot()
+            .next_pre_key_id,
+        before_next_pre_key_id,
+        "preparation failed before any prekey could be reserved"
+    );
+
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![("2".to_string(), (RetryReason::BadMac as u8).to_string())],
+        "recovery must send the first receipt that actually reaches the wire at count 2"
+    );
+    assert!(find_message_ack(&transport.sent()).is_some());
+    assert_eq!(stored_retry_count(&client, &cache_key).await, 2);
+}
+
+/// An automatic attempt that cannot reach the transport socket never
+/// submitted a frame. It must preserve budget, unlike the explicit API which
+/// refuses before incrementing while disconnected. Both halves of the
+/// disconnected state are covered separately: the connected flag reading
+/// false with a socket still installed, and the flag still reading true
+/// after the socket itself is gone.
+#[tokio::test]
+async fn automatic_retry_without_socket_preserves_budget_and_recovers() {
+    for socket_present in [false, true] {
+        let (client, transport) =
+            capturing_client(&format!("retry_no_socket_{socket_present}")).await;
+        let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+        let info = retry_accounting_info("NOSOCKET1", &sender);
+        let cache_key = client
+            .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+            .await;
+
+        if socket_present {
+            client.set_connected_for_test(false);
+        } else {
+            *client.noise_socket.lock().unwrap() = None;
+        }
+        client
+            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(
+            stored_retry_count(&client, &cache_key).await,
+            0,
+            "socket_present={socket_present}: a known disconnected attempt \
+             must not spend retry budget"
+        );
+        assert_eq!(transport.sent_count(), 0, "socket_present={socket_present}");
+        assert!(
+            find_message_ack(&transport.sent()).is_none(),
+            "socket_present={socket_present}"
+        );
+
+        let recovered_transport = install_fresh_capturing_socket(&client);
+        client
+            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .await;
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(
+            retry_counts_for(&recovered_transport.sent(), &info.id),
+            vec![("1".to_string(), (RetryReason::BadMac as u8).to_string())],
+            "socket_present={socket_present}: the first submitted receipt \
+             must carry count 1"
+        );
+        assert!(find_message_ack(&recovered_transport.sent()).is_some());
+    }
+}
+
+/// Control: the cap still terminates. At the limit the handler acks and
+/// sends no receipt, and the stored count stays at the cap.
+#[tokio::test]
+async fn retry_budget_at_cap_acks_without_a_receipt() {
+    let (client, transport) = capturing_client("retry_cap_ack").await;
+    let sender: Jid = "5511777776666@s.whatsapp.net".parse().expect("sender");
+    let info = retry_accounting_info("RETRYCAP1", &sender);
+    let cache_key = client
+        .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
+        .await;
+    client
+        .preseed_retry_count(&cache_key, MAX_DECRYPT_RETRIES)
+        .await;
+
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert!(
+        retry_counts_for(&transport.sent(), &info.id).is_empty(),
+        "the cap must not emit another receipt"
+    );
+    assert!(
+        find_message_ack(&transport.sent()).is_some(),
+        "the cap must still ack the stanza"
+    );
+    assert_eq!(
+        stored_retry_count(&client, &cache_key).await,
+        MAX_DECRYPT_RETRIES
+    );
+}
+
+/// Two concurrent automatic attempts that both fail the identity
+/// prerequisite charge nothing. The scheduler chooses the interleaving, but
+/// every interleaving blocks inside the atomic reservation before charging,
+/// so the preseeded floor stands exactly and recovery continues from it.
+#[tokio::test]
+async fn concurrent_prep_failures_preserve_floor_and_recover() {
+    let (client, transport) = capturing_client("retry_concurrent_prep").await;
+    let (info, cache_key) = preseeded_identity_blocked_retry(&client, "CONCURRENT1").await;
+
+    let first = {
+        let client = Arc::clone(&client);
+        let info = Arc::clone(&info);
+        tokio::spawn(async move {
+            client
+                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .await
+        })
+    };
+    let second = {
+        let client = Arc::clone(&client);
+        let info = Arc::clone(&info);
+        tokio::spawn(async move {
+            client
+                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .await
+        })
+    };
+    let _ = first.await.expect("first failure handler should finish");
+    let _ = second.await.expect("second failure handler should finish");
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+
+    assert_eq!(transport.sent_count(), 0);
+    assert!(find_message_ack(&transport.sent()).is_none());
+    let stored = stored_retry_count(&client, &cache_key).await;
+    assert_eq!(
+        stored, 1,
+        "both attempts must block before charging, leaving the preseeded floor exact"
+    );
+
+    client
+        .persistence_manager
+        .process_command(crate::store::commands::DeviceCommand::SetAccount(Some(
+            wa::ADVSignedDeviceIdentity::default(),
+        )))
+        .await;
+    client
+        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .await;
+    crate::test_utils::wait_for_outbound_tasks(&client).await;
+    assert_eq!(
+        retry_counts_for(&transport.sent(), &info.id),
+        vec![(
+            (stored + 1).to_string(),
+            (RetryReason::BadMac as u8).to_string()
+        )],
+        "recovery must continue from the count the concurrent failures left behind"
+    );
+    assert!(find_message_ack(&transport.sent()).is_some());
 }
 
 /// Web's sent retry receipt owns the status response, without an enqueue ACK.
@@ -14869,6 +15329,7 @@ async fn rejected_legacy_revoke_retires_its_retained_raw_slot() {
                     annotations: Default::default(),
                     producer,
                     receipt: None,
+                    history_replay: false,
                 },
                 &info,
             )
@@ -15017,6 +15478,7 @@ async fn rejected_legacy_revoke_requests_ack_through_receipt_scope() {
                     annotations: Default::default(),
                     producer: raw_pending::StanzaOrigin::new(),
                     receipt,
+                    history_replay: false,
                 },
                 &info,
             )
@@ -15087,6 +15549,7 @@ async fn rejected_revoke_ack_waits_for_deferred_sibling_commit() {
         annotations: Default::default(),
         producer: raw_pending::StanzaOrigin::new(),
         receipt: None,
+        history_replay: false,
     };
     let forged = legacy_protocol_msg(
         wa::message::protocol_message::Type::REVOKE,
@@ -15999,6 +16462,7 @@ async fn raw_pending_live_equal_parts_survive_prefix_cleanup_and_later_hook_fail
                                 annotations: Default::default(),
                                 producer,
                                 receipt: None,
+                                history_replay: false,
                             },
                             &info,
                         )
@@ -19146,6 +19610,7 @@ async fn local_provider_failures_retry_both_receive_paths_and_allow_the_same_cip
 #[tokio::test]
 async fn test_invalid_signed_prekey_id_sends_retry_receipt() {
     let client = crate::test_utils::create_test_client_with_name("invalid_spk_id").await;
+    let _transport = install_fresh_capturing_socket(&client);
 
     // Bundle advertises a signed-prekey id the client never provisioned, so
     // Bob's decrypt hits InvalidSignedPreKeyId (as a rotated-out signed prekey
@@ -24683,6 +25148,7 @@ async fn raw_pending_sibling_bypass_keeps_default_duplicate_suppression() {
                     annotations: Default::default(),
                     producer,
                     receipt: None,
+                    history_replay: false,
                 },
                 &info,
             )

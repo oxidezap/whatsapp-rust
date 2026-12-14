@@ -1,6 +1,6 @@
 mod app_state_resync;
 pub(crate) mod app_state_settings;
-mod blocking;
+pub(crate) mod blocking;
 mod bots;
 mod business;
 pub(crate) mod call_log;
@@ -16,8 +16,12 @@ pub(crate) mod favorites;
 mod group_history;
 mod groups;
 pub(crate) use groups::GroupHistorySendContext;
+#[cfg(test)]
+pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
-    GroupMetadataRegistry, group_history_audience_is_current, notice_receivers_are_current,
+    GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
+    group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
+    sender_key_failure_reason,
 };
 pub(crate) mod labels;
 mod media_reupload;
@@ -130,9 +134,9 @@ pub use message_edit::{
 };
 
 pub use mex::{
-    CappingMvStatus, CappingOteStatus, CappingStatus, Mex, MexError, MexErrorExtensions,
-    MexFatalError, MexGraphQLError, MexRequest, MexResponse, NewChatMessageCapping, OwnUsername,
-    ReachoutTimelock,
+    CappingMvStatus, CappingOteStatus, CappingStatus, Mex, MexDetailedQueryError,
+    MexDetailedQuerySpec, MexError, MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest,
+    MexResponse, NewChatMessageCapping, OwnUsername, ReachoutTimelock,
 };
 pub use mex::{MexDoc, MexOperation};
 

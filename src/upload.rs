@@ -6,7 +6,9 @@ use wacore::sync_marker::MaybeSend;
 
 use crate::client::Client;
 use crate::http::{HttpRequest, HttpResponse, HttpStatusError};
-use crate::mediaconn::{MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, is_media_auth_error};
+use crate::mediaconn::{
+    MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, is_media_auth_error, is_media_throttle_status,
+};
 
 /// Failure to encrypt or upload media.
 #[derive(thiserror::Error)]
@@ -142,6 +144,14 @@ fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
         context,
         status: HttpStatusError { status },
     }
+}
+
+/// A typed throttle failure anywhere in the chain: the `Status` node from a
+/// response, or the `HttpStatusError` an adapter boxed into its `Http`
+/// error. Transport and source-IO failures carry no such node, so they keep
+/// failing over and never read as a status by their message text.
+fn is_throttle_error(error: &ClientUploadError) -> bool {
+    crate::error::ErrorChainExt::http_status(error).is_some_and(is_media_throttle_status)
 }
 
 /// Crypto metadata needed to finalize an upload, independent of how the
@@ -301,8 +311,15 @@ async fn upload_media_with_retry_dyn<'a>(
                     Some(p) => p.apply(check_req),
                     None => check_req,
                 };
-                if let Ok(check_resp) = execute_request(check_req).await {
-                    match parse_upload_progress(&check_resp, ciphertext_len) {
+                match execute_request(check_req).await {
+                    Ok(check_resp) if is_media_throttle_status(check_resp.status_code) => {
+                        // The check is a POST too: after a throttle answer,
+                        // sending the body would only spend another request
+                        // against the same refusal.
+                        return Err(upload_error_from_response(check_resp));
+                    }
+                    Err(err) if is_throttle_error(&err) => return Err(err),
+                    Ok(check_resp) => match parse_upload_progress(&check_resp, ciphertext_len) {
                         UploadExistsResult::Complete { url, direct_path } => {
                             return Ok(crypto.response(
                                 url,
@@ -325,9 +342,10 @@ async fn upload_media_with_retry_dyn<'a>(
                             }
                         }
                         UploadExistsResult::NotFound => {}
-                    }
+                    },
+                    Err(_) => {}
                 }
-                // Non-fatal: if the check request itself fails, proceed with full upload.
+                // Non-fatal otherwise: a failed check proceeds with a full upload.
             }
 
             let request = build_upload_request(
@@ -344,6 +362,7 @@ async fn upload_media_with_retry_dyn<'a>(
             };
             let response = match send_body(request, offset, ciphertext_len - offset).await {
                 Ok(response) => response,
+                Err(err) if is_throttle_error(&err) => return Err(err),
                 Err(err) => {
                     last_error = Some(err);
                     continue;
@@ -362,6 +381,10 @@ async fn upload_media_with_retry_dyn<'a>(
 
             let status_code = response.status_code;
             let err = upload_error_from_response(response);
+
+            if is_media_throttle_status(status_code) {
+                return Err(err);
+            }
 
             if is_media_auth_error(status_code) {
                 if attempt == 0 {
@@ -848,9 +871,9 @@ mod tests {
     /// message, so a caller that ran out of hosts got "Upload failed 507 …" as
     /// text and no way to tell a throttle from a broken upstream by type.
     ///
-    /// Every host refuses here, which is the case whose error actually reaches
-    /// the caller — the failover tests above only cover the ones it recovers
-    /// from.
+    /// Termination matters here: a 507 ends the upload at the first host, so
+    /// that refusal is the error that reaches the caller. The failover tests
+    /// above only cover the ones it recovers from.
     #[tokio::test]
     async fn the_upload_status_survives_to_the_public_error() {
         use crate::error::ErrorChainExt;
@@ -903,6 +926,222 @@ mod tests {
             error
                 .to_string()
                 .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
+        );
+    }
+
+    /// An adapter that surfaces a received status as a typed error instead
+    /// of a response, converted the way the real closures convert it.
+    fn throttle_adapter_error(status: u16) -> ClientUploadError {
+        crate::http::HttpError::adapter(HttpStatusError { status }).into()
+    }
+
+    // A throttle status is terminal: WA Web asks one host, then surfaces the
+    // error. Trying the next host spends another request against the same
+    // throttle. The typed status must survive on the public error, whether
+    // the adapter returned it as a response or as a typed adapter error.
+    #[tokio::test]
+    async fn upload_throttle_status_tries_only_one_host() {
+        use crate::error::ErrorChainExt;
+
+        for (status, via_adapter_error) in [(429u16, false), (507, false), (429, true), (507, true)]
+        {
+            let enc = wacore::upload::encrypt_media(b"throttled", MediaType::Image)
+                .expect("encryption should succeed");
+            let len = enc.data_to_upload.len() as u64;
+            let conn = media_conn("shared-auth", &["cdn1.example.com", "cdn2.example.com"]);
+            let seen_urls = Arc::new(Mutex::new(Vec::new()));
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                upload_media_with_retry(
+                    crypto_from(&enc),
+                    MediaType::Image,
+                    9,
+                    len,
+                    0,
+                    move |_force| {
+                        let conn = conn.clone();
+                        async move { Ok(conn) }
+                    },
+                    || async {},
+                    unreachable_check,
+                    {
+                        let seen_urls = Arc::clone(&seen_urls);
+                        move |request: HttpRequest, _offset, _remaining| {
+                            let seen_urls = Arc::clone(&seen_urls);
+                            async move {
+                                seen_urls.lock().await.push(request.url.clone());
+                                if via_adapter_error {
+                                    Err(throttle_adapter_error(status))
+                                } else {
+                                    Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                                }
+                            }
+                        }
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("upload must finish promptly")
+            .unwrap_err();
+            let seen = seen_urls.lock().await.clone();
+            assert_eq!(
+                seen.len(),
+                1,
+                "status {status} via_adapter_error={via_adapter_error} must not fail over: {seen:?}"
+            );
+            assert!(seen[0].contains("cdn1.example.com"));
+            let cause: &(dyn std::error::Error + 'static) = &err;
+            assert_eq!(cause.http_status(), Some(status));
+            if via_adapter_error {
+                assert!(
+                    matches!(err, ClientUploadError::Http(_)),
+                    "the adapter error must reach the caller untouched: {err:?}"
+                );
+            }
+        }
+    }
+
+    // The resume check is a POST too. After a throttle answer to it, sending
+    // the body (here or on the next host) would spend another request against
+    // the same throttle, so the check itself ends the upload.
+    #[tokio::test]
+    async fn upload_resume_check_throttle_status_skips_body_upload() {
+        use crate::error::ErrorChainExt;
+
+        for (status, via_adapter_error) in [(429u16, false), (507, false), (429, true), (507, true)]
+        {
+            let total: u64 = 6 * 1024 * 1024;
+            let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let crypto = UploadCrypto {
+                media_key: [0u8; 32],
+                file_sha256: [0u8; 32],
+                file_enc_sha256: [9u8; 32],
+                streaming_sidecar: None,
+            };
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                upload_media_with_retry(
+                    crypto,
+                    MediaType::Video,
+                    total,
+                    total,
+                    0,
+                    move |_force| {
+                        let conn = conn.clone();
+                        async move { Ok(conn) }
+                    },
+                    || async {},
+                    {
+                        let seen = Arc::clone(&seen);
+                        move |request: HttpRequest| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                seen.lock().await.push(format!("check:{}", request.url));
+                                if via_adapter_error {
+                                    Err(throttle_adapter_error(status))
+                                } else {
+                                    Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                                }
+                            }
+                        }
+                    },
+                    {
+                        let seen = Arc::clone(&seen);
+                        move |request: HttpRequest, _offset, _remaining| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                seen.lock().await.push(format!("body:{}", request.url));
+                                Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                            }
+                        }
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("upload must finish promptly")
+            .unwrap_err();
+            let seen = seen.lock().await.clone();
+            assert_eq!(
+                seen.len(),
+                1,
+                "status {status} via_adapter_error={via_adapter_error} on the resume check must end the upload: {seen:?}"
+            );
+            assert!(seen[0].starts_with("check:"), "requests seen: {seen:?}");
+            assert!(seen[0].contains("resume=1"), "requests seen: {seen:?}");
+            let cause: &(dyn std::error::Error + 'static) = &err;
+            assert_eq!(cause.http_status(), Some(status));
+            if via_adapter_error {
+                assert!(
+                    matches!(err, ClientUploadError::Http(_)),
+                    "the adapter error must reach the caller untouched: {err:?}"
+                );
+            }
+        }
+    }
+
+    // Positive control: a transient answer to the resume check still falls
+    // through to a full upload on the same host.
+    #[tokio::test]
+    async fn upload_resume_check_transient_status_still_sends_body_on_same_host() {
+        let total: u64 = 6 * 1024 * 1024;
+        let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let crypto = UploadCrypto {
+            media_key: [0u8; 32],
+            file_sha256: [0u8; 32],
+            file_enc_sha256: [9u8; 32],
+            streaming_sidecar: None,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            upload_media_with_retry(
+                crypto,
+                MediaType::Video,
+                total,
+                total,
+                0,
+                move |_force| {
+                    let conn = conn.clone();
+                    async move { Ok(conn) }
+                },
+                || async {},
+                {
+                    let seen = Arc::clone(&seen);
+                    move |request: HttpRequest| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push(format!("check:{}", request.url));
+                            Ok(HttpResponse::new(500, b"try again".to_vec()))
+                        }
+                    }
+                },
+                {
+                    let seen = Arc::clone(&seen);
+                    move |request: HttpRequest, _offset, _remaining| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push(format!("body:{}", request.url));
+                            Ok(ok_json("https://cdn1.example.com/f", "/dp"))
+                        }
+                    }
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("upload must finish promptly")
+        .expect("a transient resume-check answer must fall through to the body upload");
+        assert_eq!(result.direct_path, "/dp");
+        let seen = seen.lock().await.clone();
+        assert_eq!(seen.len(), 2, "requests seen: {seen:?}");
+        assert!(seen[0].starts_with("check:"), "requests seen: {seen:?}");
+        assert!(seen[1].starts_with("body:"), "requests seen: {seen:?}");
+        assert!(
+            seen[1].contains("cdn1.example.com"),
+            "requests seen: {seen:?}"
         );
     }
 
