@@ -167,10 +167,7 @@ macro_rules! forward_domains {
             {
                 Box::pin(async move {
                     self.before_call("commit_app_state_with_directory").await;
-                    if let Some((method, failing)) = &self.fail_before_method
-                        && *method == "commit_app_state_with_directory"
-                        && failing.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                    if self.should_fail_before("commit_app_state_with_directory") {
                         return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                             "synthetic failure before commit",
                         )));
@@ -209,12 +206,18 @@ macro_rules! forward_domains {
             {
                 Box::pin(async move {
                     self.before_call("read_business_directory").await;
-                    if let Some((method, failing)) = &self.fail_before_method
-                        && *method == "read_business_directory"
-                        && failing.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                    if self.should_fail_before("read_business_directory") {
                         return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                             "synthetic failure before commit",
+                        )));
+                    }
+                    if self
+                        .fail_before_reads
+                        .as_ref()
+                        .is_some_and(|failing| failing.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before directory read",
                         )));
                     }
                     if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
@@ -236,10 +239,7 @@ macro_rules! forward_domains {
             {
                 Box::pin(async move {
                     self.before_call("replace_business_directory_if_match").await;
-                    if let Some((method, failing)) = &self.fail_before_method
-                        && *method == "replace_business_directory_if_match"
-                        && failing.load(std::sync::atomic::Ordering::Relaxed)
-                    {
+                    if self.should_fail_before("replace_business_directory_if_match") {
                         return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                             "synthetic failure before commit",
                         )));

@@ -18,6 +18,7 @@
 //! requires it, accepting the trade-off that capacity-LRU eviction silently
 //! downgrades Signal addresses to `@c.us`.
 
+use portable_atomic::AtomicU64;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -184,6 +185,11 @@ pub struct LidPnCache {
     /// mappings plus registry snapshot without a concurrent writer slipping
     /// between those steps.
     mutation: async_lock::Mutex<()>,
+    /// Bumped by every guarded write that changes a direction (and by
+    /// `clear`), so multi-lookup readers can detect a mapping that
+    /// landed mid-scan and repeat against a consistent view. Capacity
+    /// or TTL eviction inside the maps does not bump it.
+    mapping_generation: AtomicU64,
     // This instance's startup writes break bootstrap ties. Retained external
     // cache rows carry no such provenance. Drop this state
     // after bootstrap; ordinary learning never grows a permanent shadow index.
@@ -296,6 +302,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
                 pn_to_entry: TypedCache::from_store(s, NS_PN, config.timeout),
                 mutation: async_lock::Mutex::new(()),
+                mapping_generation: AtomicU64::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_finished: AtomicBool::new(false),
                 identity_continuity,
@@ -309,6 +316,7 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_local(config.build_with_tti()),
                 pn_to_entry: TypedCache::from_local(config.build_with_tti()),
                 mutation: async_lock::Mutex::new(()),
+                mapping_generation: AtomicU64::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_finished: AtomicBool::new(false),
                 identity_continuity,
@@ -376,6 +384,15 @@ impl LidPnCache {
         }
     }
 
+    /// Current mapping generation; see the `mapping_generation` field.
+    pub(crate) fn mapping_generation(&self) -> u64 {
+        self.mapping_generation.load(Ordering::Acquire)
+    }
+
+    fn bump_mapping_generation(&self) {
+        self.mapping_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
     #[cfg(test)]
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
@@ -392,6 +409,7 @@ impl LidPnCache {
     pub(crate) async fn evict_reverse_for_tests(&self, lid: &str) {
         let _guard = self.lock_mutation().await;
         self.lid_to_entry.invalidate(lid).await;
+        self.bump_mapping_generation();
     }
 
     /// Test-only clones of the backing custom stores, one per direction map.
@@ -742,6 +760,9 @@ impl LidPnCache {
             }
         }
 
+        if mapping_changed {
+            self.bump_mapping_generation();
+        }
         if record_topology && let Some(topology) = self.topology.get() {
             topology.record([&*entry.lid, &*entry.phone_number]);
         }
@@ -886,6 +907,7 @@ impl LidPnCache {
         let _identity_change = self.identity_continuity.changing([]);
         self.lid_to_entry.clear().await;
         self.pn_to_entry.clear().await;
+        self.bump_mapping_generation();
         if let Some(cache) = &self.persisted {
             cache.clear().await;
         }
@@ -950,6 +972,28 @@ mod tests {
             cache
                 .identity_continuity
                 .unchanged_for(sent, ["15550000003"])
+        );
+    }
+
+    #[tokio::test]
+    async fn mapping_generation_bumps_only_on_direction_changes() {
+        let cache = LidPnCache::new();
+        let entry = LidPnEntry::new("100000000000001", "15550000001", LearningSource::Usync);
+        let before = cache.mapping_generation();
+        cache.add(&entry).await;
+        let after_add = cache.mapping_generation();
+        assert_ne!(after_add, before, "new mapping bumps the generation");
+        cache.add(&entry).await;
+        assert_eq!(
+            cache.mapping_generation(),
+            after_add,
+            "re-adding the same pair changes no direction"
+        );
+        cache.clear().await;
+        assert_ne!(
+            cache.mapping_generation(),
+            after_add,
+            "clear bumps the generation"
         );
     }
 

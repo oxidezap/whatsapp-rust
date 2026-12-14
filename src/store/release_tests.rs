@@ -30,6 +30,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
     pub(crate) fail_after_method: Option<&'static str>,
     /// When true, directory reads report no row and rewrites report
     /// no match, modelling trait-default backends that drop the
@@ -59,6 +60,7 @@ impl ProbeBackend {
                 gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
+                fail_before_reads: None,
                 fail_after_method: None,
                 drop_directory: Arc::new(AtomicBool::new(false)),
                 detach_identity_writes: false,
