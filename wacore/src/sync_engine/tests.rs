@@ -193,6 +193,69 @@ fn reconnect_keeps_retry_work_but_revokes_bootstrap_authority() {
 }
 
 #[test]
+fn stranded_reads_the_sticky_fact_across_absorb_observe_and_rebind() {
+    let mut state = CollectionRetryState::new(SyncSettles::JustTheCollections, false);
+    assert!(!state.stranded());
+    state.absorb(SyncSettles::JustTheCollections, true);
+    assert!(state.stranded());
+
+    let mut state = CollectionRetryState::new(SyncSettles::JustTheCollections, false);
+    assert_eq!(
+        state.observe(&BatchedSyncOutcome {
+            fatal: vec![WAPatchName::Regular],
+            ..Default::default()
+        }),
+        RetryProgress::Complete {
+            bootstrap_outstanding: None
+        }
+    );
+    assert!(state.stranded());
+    let mut scope = SyncScope {
+        generation: 1,
+        deadline: None,
+    };
+    assert!(state.rebind(&mut scope, 2));
+    assert!(state.stranded(), "rebind keeps the stranded fact");
+}
+
+#[test]
+fn absorb_upgrades_settlement_and_keeps_stranded_sticky() {
+    let mut state = CollectionRetryState::new(SyncSettles::JustTheCollections, false);
+    state.absorb(SyncSettles::JustTheCollections, false);
+    assert_eq!(
+        state.observe(&BatchedSyncOutcome::default()),
+        RetryProgress::Complete {
+            bootstrap_outstanding: None
+        }
+    );
+
+    let mut state = CollectionRetryState::new(SyncSettles::JustTheCollections, false);
+    state.absorb(SyncSettles::InitialSync, true);
+    assert_eq!(
+        state.observe(&BatchedSyncOutcome::default()),
+        RetryProgress::Complete {
+            bootstrap_outstanding: Some(true)
+        }
+    );
+
+    // Absorbing a plain report never downgrades a settling state, and a
+    // rebind after the upgrade still revokes only the authority.
+    let mut state = CollectionRetryState::new(SyncSettles::InitialSync, false);
+    state.absorb(SyncSettles::JustTheCollections, false);
+    let mut scope = SyncScope {
+        generation: 1,
+        deadline: None,
+    };
+    assert!(state.rebind(&mut scope, 2));
+    assert_eq!(
+        state.observe(&BatchedSyncOutcome::default()),
+        RetryProgress::Complete {
+            bootstrap_outstanding: None
+        }
+    );
+}
+
+#[test]
 fn only_initial_sync_may_settle_bootstrap_and_stranded_is_sticky() {
     for settles in [SyncSettles::InitialSync, SyncSettles::JustTheCollections] {
         for stranded in [false, true] {

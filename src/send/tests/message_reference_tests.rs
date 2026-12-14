@@ -1406,3 +1406,39 @@ async fn own_message_refs_are_refused_for_every_visibility() {
         ));
     }
 }
+
+#[tokio::test]
+async fn always_pin_is_an_explicit_zero_pin_for_all_distinct_from_unpin() {
+    let (client, _) = crate::test_utils::create_iq_test_client().await;
+    let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+    let target = MessageRef::new(&peer, MessageId::new("PIN_TARGET").unwrap(), None, true).unwrap();
+    let expected_key = target.to_raw_key();
+    type PinType = wa::message::pin_in_chat_message::Type;
+    assert_eq!(PinDuration::default(), PinDuration::Days7);
+
+    for (duration, expected_type, expected_secs) in [
+        (Some(PinDuration::Always), PinType::PinForAll, 0),
+        (Some(PinDuration::Hours24), PinType::PinForAll, 86_400),
+        (Some(PinDuration::Days7), PinType::PinForAll, 604_800),
+        (Some(PinDuration::Days30), PinType::PinForAll, 2_592_000),
+        (None, PinType::UnpinForAll, 0),
+    ] {
+        let result = match duration {
+            Some(duration) => client.pin_message(&target, duration).await.unwrap(),
+            None => client.unpin_message(&target).await.unwrap(),
+        };
+        let decoded =
+            waproto::codec::message_decode(&waproto::codec::message_to_vec(&result.message))
+                .unwrap();
+        let pin = decoded.pin_in_chat_message.as_option().unwrap();
+        assert_eq!(pin.key.as_option(), Some(&expected_key));
+        assert_eq!(pin.r#type, Some(expected_type));
+        assert_eq!(
+            decoded
+                .message_context_info
+                .as_option()
+                .and_then(|context| context.message_add_on_duration_in_secs),
+            Some(expected_secs)
+        );
+    }
+}

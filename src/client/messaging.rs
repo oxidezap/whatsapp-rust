@@ -26,6 +26,50 @@ impl Client {
         Ok(())
     }
 
+    /// Send pre-marshaled bytes on a captured socket, after rechecking
+    /// that its generation is still the live one. The scoped counterpart
+    /// of [`send_raw_bytes`](Client::send_raw_bytes) for callers that
+    /// captured their connection before waiting on other work. When
+    /// `accepted` is supplied it is set after the sender queue takes the
+    /// job and before its answer is awaited, the same acceptance point
+    /// the node path uses.
+    pub(crate) async fn send_raw_bytes_in_scope(
+        &self,
+        plaintext: Vec<u8>,
+        generation: u64,
+        socket: Arc<NoiseSocket>,
+        accepted: Option<&AtomicBool>,
+    ) -> Result<(), ClientError> {
+        if self.connection_generation.load(Ordering::Acquire) != generation
+            || self.authenticated_generation.load(Ordering::SeqCst) != generation
+            || !self.can_reach_server()
+        {
+            return Err(ClientError::StaleConnectionGeneration);
+        }
+        wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
+        self.send_plaintext_on_socket_accepted(plaintext.into(), None, socket, accepted)
+            .await
+    }
+
+    /// Enqueue one plaintext frame on a captured socket and await its
+    /// send result. `accepted` is set synchronously after the queue
+    /// admits the job, before the await. Callers that do not request
+    /// tracking pass `None` and pay no atomic write.
+    async fn send_plaintext_on_socket_accepted(
+        &self,
+        plaintext: bytes::Bytes,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        socket: Arc<NoiseSocket>,
+        accepted: Option<&AtomicBool>,
+    ) -> Result<(), ClientError> {
+        let receiver = socket.enqueue_send_observed(plaintext, observer).await?;
+        if let Some(accepted) = accepted {
+            accepted.store(true, Ordering::Release);
+        }
+        NoiseSocket::await_send(receiver).await?;
+        Ok(())
+    }
+
     /// Receivers a burst holds without allocating. Both callers cap their batch
     /// at 4 ([`MAX_ACK_BURST`](Self::MAX_ACK_BURST) and
     /// [`MAX_RECEIPT_BURST`](Self::MAX_RECEIPT_BURST)), so a real burst fits.
@@ -149,13 +193,29 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
+        self.send_node_observed_in_scope_accepted(node, observer, generation, socket, None)
+            .await
+    }
+
+    /// [`Self::send_node_observed_in_scope`] with `accepted` set at the
+    /// one point that proves the sender took the job: after
+    /// `enqueue_send_observed` returns, before awaiting its answer. A
+    /// capacity wait cancelled before that point never sets it.
+    pub(crate) async fn send_node_observed_in_scope_accepted(
+        &self,
+        node: Node,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        generation: u64,
+        socket: Arc<NoiseSocket>,
+        accepted: Option<&AtomicBool>,
+    ) -> Result<(), ClientError> {
         if self.connection_generation.load(Ordering::Acquire) != generation
             || self.authenticated_generation.load(Ordering::SeqCst) != generation
             || !self.can_reach_server()
         {
             return Err(ClientError::StaleConnectionGeneration);
         }
-        self.send_node_on_socket_observed(node, observer, socket)
+        self.send_node_on_socket_observed_accepted(node, observer, socket, accepted)
             .await
     }
 
@@ -165,13 +225,21 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
+        self.send_node_on_socket_observed_accepted(node, observer, socket, None)
+            .await
+    }
+
+    pub(crate) async fn send_node_on_socket_observed_accepted(
+        &self,
+        node: Node,
+        observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
+        socket: Arc<NoiseSocket>,
+        accepted: Option<&AtomicBool>,
+    ) -> Result<(), ClientError> {
         let plaintext = self.marshal_node_for_send(node)?;
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
-        let receiver = socket
-            .enqueue_send_observed(plaintext.into(), observer)
-            .await?;
-        NoiseSocket::await_send(receiver).await?;
-        Ok(())
+        self.send_plaintext_on_socket_accepted(plaintext.into(), observer, socket, accepted)
+            .await
     }
 
     pub(crate) fn sent_node_observed(&self) -> bool {
