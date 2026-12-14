@@ -704,7 +704,7 @@ struct AppStateWrite {
     data: Vec<u8>,
     macs: OwnedAppStateMacBatch,
     labels: Option<(bool, Vec<LabelMutationOp>)>,
-    directory: Option<Vec<u8>>,
+    directory: Option<DirectoryWrite>,
 }
 
 enum OwnedAppStateMacBatch {
@@ -3171,7 +3171,7 @@ impl SqliteStore {
         name: &str,
         state: &HashState,
         label_commit: Option<LabelCommit<'_>>,
-        directory: Option<Vec<u8>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> Result<()> {
         self.write_app_state_for_device(
@@ -3250,7 +3250,7 @@ impl SqliteStore {
         state: &HashState,
         mac_batch: OwnedAppStateMacBatch,
         label_commit: Option<LabelCommit<'_>>,
-        directory: Option<Vec<u8>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
         let version = state.version;
@@ -3299,8 +3299,8 @@ impl SqliteStore {
                                 .bind::<Integer, _>(device_id)
                                 .execute(conn)?;
                         }
-                        if let Some(data) = directory {
-                            upsert_business_directory(conn, data, device_id)?;
+                        if let Some(directory) = directory {
+                            upsert_business_directory(conn, &directory.bytes, device_id)?;
                         }
                         match macs {
                             OwnedAppStateMacBatch::None => Ok(()),
@@ -3342,7 +3342,7 @@ impl SqliteStore {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
-        directory: Option<Vec<u8>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> Result<()> {
         self.write_app_state_for_device(
@@ -4702,6 +4702,24 @@ impl AppSyncStore for SqliteStore {
         commit: AppStateCommit<'_>,
         label_commit: Option<LabelCommit<'_>>,
         directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.commit_app_state_with_directory_and_lease(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|bytes| DirectoryWrite { bytes, lease: None }),
+        )
+        .await
+    }
+
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
     ) -> Result<()> {
         match commit {
             AppStateCommit::Patch {

@@ -64,6 +64,11 @@ impl Directory {
         self.chats.get(key)
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_present_for_test(&self) -> bool {
+        self.pending.is_some()
+    }
+
     fn insert_entry(&mut self, key: String, entry: ChatEntry) {
         self.chats.insert(key, entry);
     }
@@ -285,6 +290,14 @@ pub(crate) struct LiveSlot {
     /// operation lock never touches it, so it cannot disarm the active
     /// writer.
     incomplete: bool,
+    /// Weak view of the last prepared directory commit's lease.
+    /// The strong lease lives in the prepared write (and, for
+    /// SQLite, in the write record cloned into the worker), so it
+    /// stays active until the actual backend commit completes,
+    /// even when the owning future was cancelled after admission.
+    /// Reads leave the marker armed while it is active; the next
+    /// operation awaits its actual release before reconciling.
+    commit_in_flight: Option<wacore::appstate_sync::DirectoryCommitLeaseWeak>,
 }
 
 /// Outcome of a compare-and-swap rewrite of the durable directory
@@ -412,7 +425,7 @@ impl ChatAssignments<'_> {
     }
 
     #[cfg(test)]
-    async fn load(&self) -> StoreResult<Directory> {
+    pub(crate) async fn load(&self) -> StoreResult<Directory> {
         Ok(self.load_row().await?.unwrap_or_default())
     }
 
@@ -512,6 +525,28 @@ impl ChatAssignments<'_> {
             slot.operation.clone()
         };
         let guard = operation.lock_arc().await;
+        // A previous operation cancelled while its backend commit
+        // was still landing (the native worker outlives the dropped
+        // future) must resolve before this operation reconciles or
+        // prepares: preparing from the pre-commit row would lose
+        // that commit when ours lands after it. Await the lease's
+        // actual release outside the slot lock; a commit that was
+        // never submitted released it at drop time, so this never
+        // waits on a timer or a database poll.
+        if let Some(witness) = {
+            let slot = self.directory().lock().await;
+            slot.commit_in_flight.clone()
+        } {
+            witness.wait().await;
+            let mut slot = self.directory().lock().await;
+            if slot
+                .commit_in_flight
+                .as_ref()
+                .is_none_or(|current| current.is_same(&witness))
+            {
+                slot.commit_in_flight = None;
+            }
+        }
         {
             let mut slot = self.directory().lock().await;
             let incomplete = slot.incomplete;
@@ -563,7 +598,13 @@ impl ChatAssignments<'_> {
             return;
         };
         let mut slot = slot_mutex.lock().await;
-        if !slot.live.as_ref().is_some_and(|live| live.retry_reconcile) {
+        if !slot.live.as_ref().is_some_and(|live| live.retry_reconcile)
+            && slot
+                .commit_in_flight
+                .as_ref()
+                .is_none_or(|witness| !witness.is_active())
+        {
+            slot.commit_in_flight = None;
             slot.incomplete = false;
         }
     }
@@ -581,7 +622,7 @@ impl ChatAssignments<'_> {
         };
         let operation = {
             let slot = slot_mutex.lock().await;
-            if slot.incomplete {
+            if slot.incomplete || slot.commit_in_flight.is_some() {
                 slot.operation.clone()
             } else {
                 return Ok(());
@@ -591,7 +632,19 @@ impl ChatAssignments<'_> {
             return Ok(());
         };
         let mut slot = slot_mutex.lock().await;
-        if !slot.incomplete {
+        if !slot.incomplete && slot.commit_in_flight.is_none() {
+            return Ok(());
+        }
+        // Still landing: serve the existing view untouched. Sampling
+        // activity only after a reload could clear the marker on a
+        // pre-landing row if the worker lands in between; activity
+        // is therefore sampled before any reload, under the
+        // operation guard this path holds.
+        if slot
+            .commit_in_flight
+            .as_ref()
+            .is_some_and(|witness| witness.is_active())
+        {
             return Ok(());
         }
         let Some(live) = slot.live.as_mut() else {
@@ -599,21 +652,27 @@ impl ChatAssignments<'_> {
             // cancelled before any preparation: nothing committed, and
             // the next read initializes from storage anyway.
             slot.incomplete = false;
+            slot.commit_in_flight = None;
             return Ok(());
         };
-        let outcome = match self.reload_from_durable_locked(live).await {
-            Ok(true) => Ok(()),
-            Ok(false) if !live.durable_seen => Ok(()),
-            Ok(false) => Err(StoreError::Serialization(Box::new(std::io::Error::new(
+        let version = self.durable_version().await?;
+        let reloaded = match self.reload_locked(live, version).await {
+            Ok(found) => found,
+            Err(error) => return Err(error),
+        };
+        if !reloaded && live.durable_seen {
+            return Err(StoreError::Serialization(Box::new(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "durable business directory vanished",
-            )))),
-            Err(error) => Err(error),
-        };
-        if outcome.is_ok() {
-            slot.incomplete = false;
+            ))));
         }
-        outcome
+        // The entry check above already proved any lease inactive
+        // before this reload, and the slot lock held throughout
+        // excludes a replacement prepare, so a successful reload
+        // here settles both markers unconditionally.
+        slot.commit_in_flight = None;
+        slot.incomplete = false;
+        Ok(())
     }
 
     /// Initialize the live view from storage on first use, or retry a
@@ -787,12 +846,22 @@ impl ChatAssignments<'_> {
                 .clone()
                 .or_else(|| loaded_dir.and_then(|row| row.pending.clone()));
         }
+        // Detach the comparison while applying: removals prune
+        // previous/pending as they are announced at dispatch, and
+        // pruning the prepared copy here would lose exactly the
+        // removals a restart must re-announce if this commit lands
+        // but dispatch never runs. The full comparison is restored
+        // before serialization.
+        let pending = next.pending.take();
         for change in mutations.iter().filter_map(parse) {
             self.apply(&mut next, change, None).await;
         }
+        next.pending = pending;
         let bytes =
             serde_json::to_vec(&next).map_err(|e| StoreError::Serialization(Box::new(e)))?;
+        let lease = wacore::appstate_sync::DirectoryCommitLease::new();
         let attempt = {
+            slot.commit_in_flight = Some(lease.downgrade());
             let current = slot.live.as_mut().expect("live view initialized above");
             current.durable_bytes = Some(bytes.clone());
             if replace {
@@ -812,6 +881,7 @@ impl ChatAssignments<'_> {
             bytes,
             attempt,
             replace,
+            lease: Some(lease),
         }))
     }
 
@@ -906,7 +976,10 @@ impl ChatAssignments<'_> {
 
     /// Reload the live view from committed storage without emitting
     /// events. Runs after a directory commit reported failure, which may
-    /// still have landed durably. The blob and cursor are only paired
+    /// still have landed durably. Callers must hold the assignments
+    /// operation for the failed Regular collection: settling here clears
+    /// the in-flight lease and pending attempt, which belong to that
+    /// operation alone. The blob and cursor are only paired
     /// when both were verified; any fetch failure keeps the retained view
     /// and marks it for retry on the next public read. An absent row
     /// keeps the live view too: it is the only copy on backends without
@@ -917,9 +990,11 @@ impl ChatAssignments<'_> {
             return;
         };
         let mut slot = slot_mutex.lock().await;
-        let Some(current) = slot.live.as_mut() else {
+        if slot.live.is_none() {
             return;
-        };
+        }
+        slot.commit_in_flight = None;
+        let current = slot.live.as_mut().expect("checked above");
         match self.reload_from_durable_locked(current).await {
             Ok(_) => {
                 current.pending = None;
@@ -941,6 +1016,7 @@ impl ChatAssignments<'_> {
             return;
         };
         let mut slot = slot_mutex.lock().await;
+        slot.commit_in_flight = None;
         let Some(current) = slot.live.as_mut() else {
             return;
         };
@@ -1024,24 +1100,46 @@ impl ChatAssignments<'_> {
     // cold restart captures and finds `None` on both sides and still
     // discharges the durable pending comparison.
     #[inline(never)]
-    pub(crate) async fn finish_snapshot(&self, attempt: Option<u64>) {
+    pub(crate) async fn finish_snapshot(&self, attempt: Option<u64>) -> bool {
         let mut slot = self.directory().lock().await;
         // A cold slot after a mid-snapshot restart initializes from the
         // durable row, whose pending comparison carries the view this
-        // finalization must diff against.
-        if slot.live.is_none()
-            && let Ok(live) = self.init_live().await
-        {
-            slot.live = Some(live);
+        // finalization must diff against. A transient read failure
+        // leaves a retry-marked placeholder instead of silently
+        // completing: callers propagate `false` as retryable, the
+        // durable pending stays intact, and the next finish or read
+        // reconciles from it.
+        if slot.live.is_none() {
+            match self.init_live().await {
+                Ok(live) => slot.live = Some(live),
+                Err(_) => {
+                    slot.live = Some(LiveDirectory {
+                        retry_reconcile: true,
+                        ..Default::default()
+                    });
+                    slot.incomplete = true;
+                    return false;
+                }
+            }
         }
         let Some(current) = slot.live.as_mut() else {
-            return;
+            return false;
         };
+        if current.retry_reconcile
+            && match self.reload_from_durable_locked(current).await {
+                Ok(false) if current.retry_reconcile => true,
+                Ok(_) => false,
+                Err(_) => true,
+            }
+        {
+            slot.incomplete = true;
+            return false;
+        }
         if current.directory.previous.is_none() && current.directory.pending.is_none() {
-            return;
+            return true;
         }
         if attempt != current.finalize_generation {
-            return;
+            return true;
         }
         // Phase 1: resolve every alias against the borrowed baseline.
         // Nothing is taken or mutated yet, so cancellation here leaves
@@ -1131,6 +1229,7 @@ impl ChatAssignments<'_> {
             current.retry_reconcile = true;
         }
         slot.incomplete = !discharged;
+        discharged
     }
 
     // `ctx` is `(version, position, total)` for the batch this mutation
@@ -1175,6 +1274,12 @@ impl ChatAssignments<'_> {
             current.version = version;
             current.position = position;
             current.total = total;
+            // The commit witness is deliberately not settled here: a
+            // completed commit has already dropped its lease, and a
+            // still-active one belongs to its owning worker. Version
+            // equality cannot tell the two apart (a competing write
+            // may carry the same version), so only actual lease
+            // release plus the owning operation's end settles it.
         }
         outcome
     }
@@ -1327,7 +1432,38 @@ mod tests {
         api.finish_snapshot(attempt).await;
     }
 
+    /// Commit a prepared directory through the leased backend path,
+    /// consuming the preparation exactly as the processor does. The
+    /// lease moves into the write and releases when the commit future
+    /// completes, so no fixture-held strong clone can block the next
+    /// `begin_operation` or read-side reconcile.
+    async fn commit_prepared(
+        backend: &Arc<dyn wacore::store::traits::Backend>,
+        state: wacore::appstate::hash::HashState,
+        prepared: wacore::appstate_sync::PreparedBusinessAssignments,
+    ) -> StoreResult<()> {
+        backend
+            .commit_app_state_with_directory_and_lease(
+                "regular",
+                state,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(wacore::store::traits::DirectoryWrite {
+                    bytes: prepared.bytes,
+                    lease: prepared.lease,
+                }),
+            )
+            .await
+    }
+
     async fn sync(client: &Client, mut batch: Vec<Mutation>, replace: bool) {
+        // Mirror the production lifecycle: one operation spans
+        // preparation, commit, publication, and dispatch, and its
+        // explicit end disarms the slot markers. Without the end, the
+        // stale commit witness would survive dispatch (the lease is
+        // already dropped) and a later read would reload the stored
+        // row over newer dispatched state.
+        let _operation = client.chat_assignments().begin_operation().await;
         // Simulate the processor commit that follows the directory save: the
         // cursor advances to the state the saved directory was prepared for.
         let backend = client.persistence_manager.backend();
@@ -1351,16 +1487,7 @@ mod tests {
             .unwrap()
             .expect("sync helper always prepares a directory");
         let attempt = prepared.attempt;
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         if replace {
             client.chat_assignments().publish_replacement(attempt).await;
         }
@@ -1374,6 +1501,8 @@ mod tests {
                 )
                 .await;
         }
+        client.chat_assignments().end_operation().await;
+        drop(_operation);
     }
 
     #[tokio::test]
@@ -1829,6 +1958,10 @@ mod tests {
             false,
         )
         .await;
+        assert!(
+            !api.operation_armed_for_test().await,
+            "sync fixture ends its operation like a production sync task"
+        );
         // A newer assignment dispatches first (reconnect won the race).
         api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 1)))
             .await;
@@ -1969,17 +2102,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state,
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state, prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&agent("a", None, false), true, Some((version, 1, 2)))
                 .await;
             api.dispatch(&chat(peer, Some("a")), true, Some((version, 2, 2)))
@@ -2018,17 +2143,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state,
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state, prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&agent("b", None, false), true, Some((version + 1, 1, 1)))
                 .await;
             finish_current(&api).await;
@@ -2130,15 +2247,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let result = backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(bytes.bytes),
-            )
-            .await;
+        let result = commit_prepared(&backend, state, bytes).await;
         assert!(result.is_err());
         assert_eq!(
             api.load()
@@ -2148,7 +2257,8 @@ mod tests {
                 .map(|entry| entry.agent.as_str()),
             Some("b")
         );
-        // The processor reconciles through the hook on this error path.
+        // The client layer reconciles through this entry on this error
+        // path.
         api.reconcile_business_assignments().await;
         // Preparation and reads after that serve the reconciled view,
         // without inventing a notification.
@@ -2193,13 +2303,18 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        // Model the owned in-flight path: the lease stays with this
+        // fixture while the direct commit lands, exactly as a detached
+        // backend worker would hold it, so reads keep serving the stale
+        // view until the lease releases below.
+        let wacore::appstate_sync::PreparedBusinessAssignments { bytes, lease, .. } = prepared;
         let result = backend
             .commit_app_state_with_directory(
                 "regular",
                 state,
                 wacore::store::traits::AppStateCommit::Version,
                 None,
-                Some(prepared.bytes),
+                Some(bytes),
             )
             .await;
         assert!(result.is_err());
@@ -2212,6 +2327,9 @@ mod tests {
             "b",
             "live view is stale until the next operation begins"
         );
+        // Releasing the fixture-held lease models the completed
+        // worker, which releases the witness begin_operation waits on.
+        drop(lease);
         let _operation = api.begin_operation().await;
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
@@ -2269,15 +2387,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let result = backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(bytes.bytes),
-            )
-            .await;
+        let result = commit_prepared(&backend, state, bytes).await;
         assert!(result.is_err());
         api.reconcile_business_assignments().await;
         assert_eq!(
@@ -2340,16 +2450,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let attempt = prepared.attempt;
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
         // Batch positions run over ALL regular mutations: position 3 is an
         // unrelated action dispatched through other handlers.
@@ -2407,16 +2508,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let attempt = prepared.attempt;
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         api.publish_replacement(attempt).await;
         finish_current(&api).await;
         let got = recorder.0.lock().unwrap();
@@ -2509,17 +2601,7 @@ mod tests {
         };
         let prepared_a = api.prepare(&[], true, &state2).await.unwrap().unwrap();
         let attempt_a = prepared_a.attempt;
-        let bytes_a = prepared_a.bytes;
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state2,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(bytes_a),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state2, prepared_a).await.unwrap();
         // A newer snapshot prepares before the delayed A publication lands.
         let state3 = wacore::appstate::hash::HashState {
             version: 3,
@@ -2532,17 +2614,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let attempt_b = prepared_b.attempt;
-        let bytes_b = prepared_b.bytes;
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state3,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(bytes_b),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state3, prepared_b).await.unwrap();
         // Delayed A publication must not consume B's pending slot.
         api.publish_replacement(attempt_a).await;
         assert_eq!(
@@ -2707,17 +2779,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(2),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes.clone()),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state(2), prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
                 .await;
             api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
@@ -2782,32 +2846,15 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(3),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state(3), prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&agent("a", None, false), true, Some((3, 1, 2)))
                 .await;
             api.dispatch(&chat(peer, Some("a")), true, Some((3, 2, 2)))
                 .await;
             let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(4),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
+            commit_prepared(&backend, state(4), prepared).await.unwrap();
             finish_current(&api).await;
             let (agent_removals, chat_clears, all_full_sync) = {
                 let got = recorder.0.lock().unwrap();
@@ -2925,17 +2972,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(2),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state(2), prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
                 .await;
             api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 2)))
@@ -2956,17 +2995,9 @@ mod tests {
             // Replacement 2 on the same manager: nothing remains. Commit
             // page one only, publish, dispatch nothing, then drop.
             let prepared = api.prepare(&[], true, &state(3)).await.unwrap().unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(3),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state(3), prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             assert!(
                 recorder.0.lock().unwrap().is_empty(),
                 "no premature removals after replacement 2 page one"
@@ -2990,16 +3021,7 @@ mod tests {
             let api = client.chat_assignments();
             let backend = client.persistence_manager.backend();
             let prepared = api.prepare(&[], false, &state(4)).await.unwrap().unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(4),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
+            commit_prepared(&backend, state(4), prepared).await.unwrap();
             finish_current(&api).await;
             let got = recorder.0.lock().unwrap();
             assert_eq!(
@@ -3158,17 +3180,9 @@ mod tests {
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.publish_replacement(prepared.attempt).await;
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
         let token = api.snapshot_attempt().await;
         store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
         let finisher = {
@@ -3232,17 +3246,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state(2),
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.publish_replacement(prepared.attempt).await;
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state(2), prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
         api.dispatch(&agent("a", None, false), true, Some((2, 1, 1)))
             .await;
         let token = api.snapshot_attempt().await;
@@ -3329,24 +3335,15 @@ mod tests {
         };
         let prepared = api
             .prepare(
-                &[agent("c", None, false), chat(peer, Some("b"))],
+                &[chat(peer, Some("b")), agent("c", None, false)],
                 false,
                 &state,
             )
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.dispatch(&chat(peer, Some("b")), false, Some((2, 2, 2)))
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.dispatch(&chat(peer, Some("b")), false, Some((2, 1, 2)))
             .await;
         drop(operation);
         // The next read reconciles with committed storage on its own.
@@ -3399,18 +3396,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        client
-            .persistence_manager
-            .backend()
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        let backend = client.persistence_manager.backend();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         drop(operation);
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
@@ -3487,16 +3474,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         drop(operation);
         assert_eq!(
             api.assigned_agent(&peer.parse().unwrap())
@@ -3515,21 +3493,6 @@ mod tests {
         let api = client.chat_assignments();
         let peer = "peer@s.whatsapp.net";
         let backend = client.persistence_manager.backend();
-        let commit = |state: wacore::appstate::hash::HashState, bytes: Vec<u8>| {
-            let backend = backend.clone();
-            async move {
-                backend
-                    .commit_app_state_with_directory(
-                        "regular",
-                        state,
-                        wacore::store::traits::AppStateCommit::Version,
-                        None,
-                        Some(bytes),
-                    )
-                    .await
-                    .unwrap()
-            }
-        };
         // Cold first operation commits durably and is dropped before
         // any dispatch. Its live view was initialized from no row, so
         // it has never seen a durable directory.
@@ -3555,7 +3518,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        commit(state, prepared.bytes).await;
+        commit_prepared(&backend, state, prepared).await.unwrap();
         drop(operation);
         // A second, unrelated operation runs to a clean end before any
         // public read. Its begin must reconcile the first operation's
@@ -3567,7 +3530,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
-        commit(state, prepared.bytes).await;
+        commit_prepared(&backend, state, prepared).await.unwrap();
         api.end_operation().await;
         drop(operation);
         assert_eq!(
@@ -3604,24 +3567,15 @@ mod tests {
         };
         let prepared = api
             .prepare(
-                &[agent("c", None, false), chat(peer, Some("c"))],
+                &[chat(peer, Some("c")), agent("c", None, false)],
                 false,
                 &state,
             )
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.dispatch(&chat(peer, Some("c")), false, Some((2, 2, 2)))
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.dispatch(&chat(peer, Some("c")), false, Some((2, 1, 2)))
             .await;
         drop(operation);
         // A clean second operation before any read must still recover
@@ -3634,16 +3588,7 @@ mod tests {
             ..Default::default()
         };
         let prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
         api.end_operation().await;
         drop(operation);
         assert!(
@@ -3687,17 +3632,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.publish_replacement(prepared.attempt).await;
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
@@ -3754,17 +3691,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        a.publish_replacement(prepared.attempt).await;
+        let attempt_a = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        a.publish_replacement(attempt_a).await;
         let mut remove_b = agent("b", None, false);
         remove_b.operation = SyncdOperation::Remove;
         remove_b.action_value = None;
@@ -3782,17 +3711,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        b.publish_replacement(prepared.attempt).await;
+        let attempt_b = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        b.publish_replacement(attempt_b).await;
         b.dispatch(&agent("a", None, false), true, Some((3, 1, 1)))
             .await;
         finish_current(&b).await;
@@ -3856,17 +3777,9 @@ mod tests {
             ..Default::default()
         };
         let prepared = api.prepare(&[], true, &state).await.unwrap().unwrap();
-        backend
-            .commit_app_state_with_directory(
-                "regular",
-                state,
-                wacore::store::traits::AppStateCommit::Version,
-                None,
-                Some(prepared.bytes),
-            )
-            .await
-            .unwrap();
-        api.publish_replacement(prepared.attempt).await;
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
         drop(operation);
         let slot = client
             .persistence_manager
@@ -4074,6 +3987,627 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn commit_lease_weak_wait_releases_on_last_drop() {
+        let lease = wacore::appstate_sync::DirectoryCommitLease::new();
+        let weak = lease.downgrade();
+        assert!(weak.is_active());
+        let mut waiter = tokio::spawn(async move { weak.wait().await });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), &mut waiter)
+                .await
+                .is_err(),
+            "waiter blocked while the lease is held"
+        );
+        drop(lease);
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut waiter)
+            .await
+            .expect("waiter released on last drop")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_commit_in_flight_reconciles_on_read_after_landing() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let gate_flag = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = async_channel::bounded(4);
+        let (release_tx, release_rx) = async_channel::bounded(4);
+        probe.gate_method = "commit_app_state_with_directory";
+        probe.gate_enabled = Some(gate_flag.clone());
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        gate_flag.store(true, Ordering::SeqCst);
+        // Writer A prepares a transfer; its commit is admitted into
+        // the gated backend worker and parked before landing. The
+        // owner then dies, leaving the worker outstanding (the
+        // detached spawn_blocking shape).
+        let operation_a = api.begin_operation().await;
+        let state2 = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mut prepared_a = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease_a = prepared_a.lease.take().expect("prepared lease");
+        let commit_a = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_app_state_with_directory_and_lease(
+                        "regular",
+                        state2,
+                        wacore::store::traits::AppStateCommit::Version,
+                        None,
+                        Some(wacore::store::traits::DirectoryWrite {
+                            bytes: prepared_a.bytes,
+                            lease: Some(lease_a),
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("A commit admitted")
+            .unwrap();
+        drop(operation_a);
+        // Writer B begins while A's worker is still parked: it must
+        // wait for A's commit to resolve instead of preparing from
+        // the pre-commit row (which would lose A's update when B's
+        // commit lands after it). Poll the pinned attempts directly
+        // so both are provably pending before any release.
+        {
+            let mut begin_b = Box::pin(api.begin_operation());
+            assert!(
+                futures::poll!(&mut begin_b).is_pending(),
+                "B begin waits for A's in-flight commit"
+            );
+            // B's actual future drops here (cancellation); it must not
+            // open the gate for the next writer.
+        }
+        // A same-version dispatch landing on its final position while
+        // A is still parked is accepted into the live view, but must
+        // not disarm A's active lease on version equality.
+        api.dispatch(&agent("b", None, false), false, Some((2, 1, 1)))
+            .await;
+        assert!(
+            api.directory()
+                .lock()
+                .await
+                .commit_in_flight
+                .as_ref()
+                .is_some_and(|witness| witness.is_active()),
+            "dispatch did not disarm the parked same-version lease"
+        );
+        let mut begin_c = Box::pin(api.begin_operation());
+        assert!(
+            futures::poll!(&mut begin_c).is_pending(),
+            "C still blocked after B was cancelled"
+        );
+        // A read before landing serves the old row and keeps the
+        // marker armed (no premature settle on pre-commit bytes).
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        assert!(
+            api.operation_armed_for_test().await,
+            "unlanded commit keeps marker armed after read"
+        );
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit_a)
+            .await
+            .expect("A commit landed")
+            .unwrap()
+            .unwrap();
+        let operation_b = tokio::time::timeout(std::time::Duration::from_secs(5), &mut begin_c)
+            .await
+            .expect("C begin completes after A lands");
+        // B builds on the landed state.
+        let state3 = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mut prepared_b = api
+            .prepare(
+                &[agent("c", None, false), chat(peer, Some("c"))],
+                false,
+                &state3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease_b = prepared_b.lease.take().expect("prepared lease");
+        let commit_b = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_app_state_with_directory_and_lease(
+                        "regular",
+                        state3,
+                        wacore::store::traits::AppStateCommit::Version,
+                        None,
+                        Some(wacore::store::traits::DirectoryWrite {
+                            bytes: prepared_b.bytes,
+                            lease: Some(lease_b),
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("B commit admitted")
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit_b)
+            .await
+            .expect("B commit landed")
+            .unwrap()
+            .unwrap();
+        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
+            .await;
+        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
+            .await;
+        api.end_operation().await;
+        drop(operation_b);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "c"
+        );
+        let ids: Vec<String> = api
+            .agents()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["a", "b", "c"],
+            "A's landed update is not lost under B"
+        );
+        assert!(!api.operation_armed_for_test().await);
+    }
+
+    /// A non-Regular failure surfaces through the client's error
+    /// dispatch while a Regular commit is parked in its backend
+    /// worker. The caller holds no assignments operation, so the
+    /// failure must not reconcile: settling would clear the parked
+    /// commit's lease and pending attempt and let a competing writer
+    /// prepare from the pre-commit row, losing the parked update
+    /// when both commits land.
+    #[tokio::test]
+    async fn cross_collection_assignment_failure_leaves_parked_commit_untouched() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let gate_flag = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = async_channel::bounded(4);
+        let (release_tx, release_rx) = async_channel::bounded(4);
+        probe.gate_method = "commit_app_state_with_directory";
+        probe.gate_enabled = Some(gate_flag.clone());
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        gate_flag.store(true, Ordering::SeqCst);
+        // Writer A prepares a replacement and parks its commit in the
+        // gated worker; its operation then dies, leaving the worker
+        // (and the lease it holds) outstanding.
+        let operation_a = api.begin_operation().await;
+        let state2 = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mut prepared_a = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                true,
+                &state2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt_a = prepared_a.attempt;
+        let lease_a = prepared_a.lease.take().expect("prepared lease");
+        let commit_a = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_app_state_with_directory_and_lease(
+                        "regular",
+                        state2,
+                        wacore::store::traits::AppStateCommit::Version,
+                        None,
+                        Some(wacore::store::traits::DirectoryWrite {
+                            bytes: prepared_a.bytes,
+                            lease: Some(lease_a),
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("A commit admitted")
+            .unwrap();
+        drop(operation_a);
+        // A plain CriticalBlock failure, with no operation held by the
+        // caller, must not settle A's lease or pending attempt.
+        let _failure = client
+            .dispatch_committed_mutations_from_error(
+                wacore::appstate_sync::AppStateProcessingError::from(StoreError::Io(
+                    std::io::Error::other("synthetic critical_block failure"),
+                )),
+                wacore::appstate::patch_decode::WAPatchName::CriticalBlock,
+                false,
+                false,
+                false,
+            )
+            .await;
+        // Lease intact: a competing writer still waits for A to land
+        // instead of preparing from the pre-commit row.
+        let mut begin_b = tokio::spawn({
+            let client = client.clone();
+            async move { client.chat_assignments().begin_operation().await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut begin_b)
+                .await
+                .is_err(),
+            "competing begin still waits for parked Regular commit"
+        );
+        begin_b.abort();
+        let _ = &mut begin_b.await;
+        // Live view and armed marker untouched while parked.
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        assert!(api.operation_armed_for_test().await);
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit_a)
+            .await
+            .expect("A commit landed")
+            .unwrap()
+            .unwrap();
+        // Pending attempt intact: A's publication still lands for the
+        // attempt its preparation opened.
+        api.publish_replacement(attempt_a).await;
+        assert_eq!(
+            api.snapshot_attempt().await,
+            Some(attempt_a),
+            "pending attempt survived the cross-collection failure"
+        );
+        // The competing writer now proceeds and builds on A's landed
+        // replacement.
+        let operation_b = api.begin_operation().await;
+        let state3 = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mut prepared_b = api
+            .prepare(
+                &[agent("c", None, false), chat(peer, Some("c"))],
+                false,
+                &state3,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let lease_b = prepared_b.lease.take().expect("prepared lease");
+        let commit_b = tokio::spawn({
+            let backend = backend.clone();
+            async move {
+                backend
+                    .commit_app_state_with_directory_and_lease(
+                        "regular",
+                        state3,
+                        wacore::store::traits::AppStateCommit::Version,
+                        None,
+                        Some(wacore::store::traits::DirectoryWrite {
+                            bytes: prepared_b.bytes,
+                            lease: Some(lease_b),
+                        }),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("B commit admitted")
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), commit_b)
+            .await
+            .expect("B commit landed")
+            .unwrap()
+            .unwrap();
+        api.dispatch(&agent("c", None, false), false, Some((3, 1, 2)))
+            .await;
+        api.dispatch(&chat(peer, Some("c")), false, Some((3, 2, 2)))
+            .await;
+        api.end_operation().await;
+        drop(operation_b);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "c"
+        );
+        let ids: Vec<String> = api
+            .agents()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        assert_eq!(
+            ids,
+            ["b", "c"],
+            "A's landed replacement is not lost under B"
+        );
+    }
+
+    #[tokio::test]
+    async fn never_submitted_commit_witness_expires_at_next_begin() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let backend = client.persistence_manager.backend();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(peer, Some("a"))],
+            false,
+        )
+        .await;
+        let operation = api.begin_operation().await;
+        let state2 = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        drop(operation);
+        drop(prepared);
+        // Never submitted: dropping the prepared write released
+        // the lease at drop time, so the first read reconciles the
+        // old row and settles immediately, with no wait anywhere.
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        assert!(
+            !api.operation_armed_for_test().await,
+            "released lease lets the read settle the marker"
+        );
+        let operation =
+            tokio::time::timeout(std::time::Duration::from_secs(15), api.begin_operation())
+                .await
+                .expect("begin completes immediately after lease release");
+        let prepared = api
+            .prepare(
+                &[agent("b", None, false), chat(peer, Some("b"))],
+                false,
+                &state2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state2, prepared).await.unwrap();
+        api.dispatch(&agent("b", None, false), false, Some((2, 1, 2)))
+            .await;
+        api.dispatch(&chat(peer, Some("b")), false, Some((2, 2, 2)))
+            .await;
+        api.end_operation().await;
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        assert!(!api.operation_armed_for_test().await);
+    }
+
+    #[tokio::test]
+    async fn prepared_pending_comparison_survives_until_dispatch() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let backend = client.persistence_manager.backend();
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        let mut remove_b = agent("b", None, false);
+        remove_b.operation = SyncdOperation::Remove;
+        remove_b.action_value = None;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[remove_b], true, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        let prepared_directory: Directory = serde_json::from_slice(&prepared.bytes).unwrap();
+        let pending = prepared_directory
+            .pending
+            .expect("prepared pending comparison");
+        assert!(
+            pending.agent("b").is_some(),
+            "prepared pending still carries the removed agent until dispatch"
+        );
+        assert!(pending.agent("a").is_some());
+        // Commit lands, dispatch never runs (cancelled), restart finishes.
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        let restarted = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let recorder = Arc::new(Recorder::default());
+        restarted
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let api2 = restarted.chat_assignments();
+        let captured = api2.snapshot_attempt().await;
+        assert_eq!(captured, None);
+        assert!(api2.finish_snapshot(captured).await);
+        let removals: Vec<String> = recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::DeviceAgentUpdate(update) if update.agent.is_none() => {
+                    Some(update.agent_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            removals,
+            ["a", "b"],
+            "restart announces every pruned removal exactly once"
+        );
+        assert!(
+            api2.load().await.unwrap().pending.is_none(),
+            "durable pending discharged after restart finish"
+        );
+    }
+
+    #[tokio::test]
+    async fn finish_init_failure_retries_from_durable_pending() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("read_business_directory", fail.clone()));
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client1 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let peer = "peer@s.whatsapp.net";
+        sync(
+            &client1,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(peer, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        // Open a replacement obligation without finishing it.
+        sync(&client1, vec![agent("a", None, false)], true).await;
+        let client2 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api2 = client2.chat_assignments();
+        let recorder = Arc::new(Recorder::default());
+        client2
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        fail.store(true, Ordering::SeqCst);
+        assert!(
+            !api2.finish_snapshot(None).await,
+            "transient init read failure is not completion"
+        );
+        assert!(
+            api2.operation_armed_for_test().await,
+            "marker retained after failed finish"
+        );
+        fail.store(false, Ordering::SeqCst);
+        assert!(
+            api2.load().await.unwrap().pending.is_some(),
+            "durable pending intact after failed finish"
+        );
+        assert!(
+            api2.finish_snapshot(None).await,
+            "retry finish discharges from the durable pending"
+        );
+        assert!(api2.load().await.unwrap().pending.is_none());
+        let removals: Vec<String> = recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::DeviceAgentUpdate(update) if update.agent.is_none() => {
+                    Some(update.agent_id.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(removals, ["b"], "removal announced exactly once on retry");
+    }
+
+    #[tokio::test]
     async fn abandoned_operation_without_durable_row_keeps_live_view() {
         let client = crate::test_utils::create_test_client().await;
         let api = client.chat_assignments();
@@ -4152,17 +4686,9 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(2),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
-            api.publish_replacement(prepared.attempt).await;
+            let attempt = prepared.attempt;
+            commit_prepared(&backend, state(2), prepared).await.unwrap();
+            api.publish_replacement(attempt).await;
             api.dispatch(&remove_a, true, Some((2, 1, 3))).await;
             api.dispatch(&chat(peer, None), true, Some((2, 2, 3))).await;
             api.dispatch(&chat(second, Some("a")), true, Some((2, 3, 3)))
@@ -4202,16 +4728,7 @@ mod tests {
             let api = client.chat_assignments();
             let backend = client.persistence_manager.backend();
             let prepared = api.prepare(&[], false, &state(3)).await.unwrap().unwrap();
-            backend
-                .commit_app_state_with_directory(
-                    "regular",
-                    state(3),
-                    wacore::store::traits::AppStateCommit::Version,
-                    None,
-                    Some(prepared.bytes),
-                )
-                .await
-                .unwrap();
+            commit_prepared(&backend, state(3), prepared).await.unwrap();
             finish_current(&api).await;
             assert!(
                 recorder.0.lock().unwrap().is_empty(),

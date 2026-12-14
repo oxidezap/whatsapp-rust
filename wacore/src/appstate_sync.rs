@@ -113,14 +113,92 @@ fn committed_mutations_error(
     }
 }
 
+/// Ownership token for one prepared directory commit. The last
+/// strong clone dropping fires completion, including clones held
+/// by a backend worker that outlives a cancelled caller future
+/// (for example a SQLite `spawn_blocking` write admitted before
+/// the cancellation). Holders that detach the write must clone
+/// this into the worker; the processor holds one clone for the
+/// whole commit future, so dropping the lease before submission
+/// or on failure is always safe and releases waiters promptly.
+#[derive(Clone)]
+pub struct DirectoryCommitLease {
+    inner: Arc<DirectoryCommitLeaseInner>,
+}
+
+struct DirectoryCommitLeaseInner {
+    done: event_listener::Event,
+}
+
+impl DirectoryCommitLease {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(DirectoryCommitLeaseInner {
+                done: event_listener::Event::new(),
+            }),
+        }
+    }
+
+    pub fn downgrade(&self) -> DirectoryCommitLeaseWeak {
+        DirectoryCommitLeaseWeak {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+}
+
+impl Default for DirectoryCommitLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DirectoryCommitLeaseInner {
+    fn drop(&mut self) {
+        self.done.notify(usize::MAX);
+    }
+}
+
+/// Weak view of a [`DirectoryCommitLease`] for slot-side tracking:
+/// active while any prepared-write owner still holds the lease.
+#[derive(Clone)]
+pub struct DirectoryCommitLeaseWeak {
+    inner: std::sync::Weak<DirectoryCommitLeaseInner>,
+}
+
+impl DirectoryCommitLeaseWeak {
+    pub fn is_active(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        std::sync::Weak::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Wait until the last strong lease holder drops.
+    pub async fn wait(&self) {
+        let Some(lease) = self.inner.upgrade() else {
+            return;
+        };
+        // Register first, then release our own strong clone: held
+        // over the await it would be the last owner preventing the
+        // very drop that fires completion. Any later drop of the
+        // last other owner notifies the registered listener.
+        let listener = lease.done.listen();
+        drop(lease);
+        listener.await;
+    }
+}
+
 /// A prepared business directory and the attempt identity its preparation
 /// opened. The processor publishes exactly this attempt after the commit
 /// carrying `bytes` succeeds, so a delayed completion from a retired sync
-/// task cannot publish over a newer attempt.
+/// task cannot publish over a newer attempt. `lease` is held by the
+/// prepared write until its backend worker drops it.
 pub struct PreparedBusinessAssignments {
     pub bytes: Vec<u8>,
     pub attempt: u64,
     pub replace: bool,
+    pub lease: Option<DirectoryCommitLease>,
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
@@ -148,13 +226,6 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<Option<PreparedBusinessAssignments>> {
         Ok(None)
     }
-
-    /// Reconcile the live business directory with committed storage after
-    /// a directory commit failed uncertainly: the backend may have
-    /// committed the cursor and directory together and only then reported
-    /// failure, in which case the retained live view is behind durable
-    /// state and no later sync may ever revisit those mutations.
-    async fn reconcile_business_assignments(&self) {}
 
     /// Publish a replacement prepared by [`Self::prepare_business_assignments`]
     /// once the regular cursor has committed. `attempt` is the identity the
@@ -1118,34 +1189,31 @@ impl AppStateProcessor {
             Some(prepared) => Box::pin(async move {
                 let result = self
                     .backend
-                    .commit_app_state_with_directory(
+                    .commit_app_state_with_directory_and_lease(
                         name,
                         state,
                         commit,
                         label_commit,
-                        Some(prepared.bytes),
+                        Some(crate::store::traits::DirectoryWrite {
+                            bytes: prepared.bytes,
+                            lease: prepared.lease,
+                        }),
                     )
                     .await;
-                match &result {
-                    Ok(()) => {
-                        if prepared.replace
-                            && let Some(persistence) = self.mutation_persistence.as_ref()
-                        {
-                            persistence
-                                .publish_business_replacement(prepared.attempt)
-                                .await;
-                        }
-                    }
-                    Err(_) => {
-                        if let Some(persistence) = self.mutation_persistence.as_ref() {
-                            // The write may have committed and only failed
-                            // at a post-commit barrier. Reconcile the live
-                            // directory with committed storage before
-                            // propagating, so reads cannot stay behind a
-                            // durable cursor that advanced.
-                            persistence.reconcile_business_assignments().await;
-                        }
-                    }
+                // No reconcile on error here: a failed commit may follow
+                // an earlier successful one whose mutations are still
+                // owed ordered dispatch, and reloading the live view
+                // now would advance its dispatch watermark past them
+                // and suppress their events. The client layer
+                // reconciles after that dispatch completes (or, when
+                // no dispatch is owed, before propagating).
+                if result.is_ok()
+                    && prepared.replace
+                    && let Some(persistence) = self.mutation_persistence.as_ref()
+                {
+                    persistence
+                        .publish_business_replacement(prepared.attempt)
+                        .await;
                 }
                 result
             }),

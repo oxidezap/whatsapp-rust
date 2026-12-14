@@ -2745,6 +2745,7 @@ pub(crate) mod tests {
                 bytes: Vec::new(),
                 attempt: 0,
                 replace,
+                lease: None,
             }))
         }
         async fn persist_status_privacy(

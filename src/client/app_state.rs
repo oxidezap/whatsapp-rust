@@ -315,12 +315,6 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         Box::pin(client.chat_assignments().prepare(mutations, replace, state)).await
     }
 
-    async fn reconcile_business_assignments(&self) {
-        if let Some(client) = self.client.upgrade() {
-            Box::pin(client.chat_assignments().reconcile_business_assignments()).await;
-        }
-    }
-
     async fn publish_business_replacement(&self, attempt: u64) {
         if let Some(client) = self.client.upgrade() {
             Box::pin(client.chat_assignments().publish_replacement(attempt)).await;
@@ -4489,7 +4483,16 @@ impl Client {
                         }
                         CollectionDisposition::Synced => {
                             debug!(target: "Client/AppState", "Collection {name:?} conflict is current with a persisted baseline");
-                            outcome.synced.push(name);
+                            if name == WAPatchName::Regular
+                                && !Box::pin(
+                                    self.chat_assignments().finish_snapshot(snapshot_attempt),
+                                )
+                                .await
+                            {
+                                outcome.retryable.push(name);
+                            } else {
+                                outcome.synced.push(name);
+                            }
                         }
                         CollectionDisposition::Retryable => {
                             warn!(target: "Client/AppState", "Collection {name:?} remains retryable: {error:?}");
@@ -4545,10 +4548,11 @@ impl Client {
                 // Check if this collection needs more patches
                 if list.has_more_patches {
                     needs_refetch.push(name);
+                } else if name == WAPatchName::Regular
+                    && !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await
+                {
+                    outcome.retryable.push(name);
                 } else {
-                    if name == WAPatchName::Regular {
-                        Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
-                    }
                     outcome.synced.push(name);
                 }
 
@@ -4591,7 +4595,13 @@ impl Client {
             if let Some((name, error)) = apply_error {
                 let full_sync = replaying_snapshot.contains(name);
                 let error = self
-                    .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
+                    .dispatch_committed_mutations_from_error(
+                        error,
+                        name,
+                        _operation.is_some(),
+                        full_sync,
+                        full_sync,
+                    )
                     .await;
                 // Disarm only after the owed dispatch completes. If that
                 // dispatch is cancelled, `incomplete` stays armed and the
@@ -4687,6 +4697,14 @@ impl Client {
         // has_more_patches=true without advancing the version (WA Web uses 500).
         let mut pages = Pagination::default();
         let mut outcome = SyncOutcome::Completed;
+
+        // Per-page operation guard, retained only through
+        // finalization on the final page. Holding it across fetches
+        // between pages would stall a fresh owner after a reconnect
+        // behind this task's stalled IQ; releasing it at a page
+        // boundary is safe because the captured snapshot identity
+        // below is resampled at every reacquisition.
+        let mut page_operation: Option<crate::features::assignments::AssignmentsOperation> = None;
 
         while has_more {
             if self.is_terminal() || !self.can_reach_server() {
@@ -4802,24 +4820,27 @@ impl Client {
             }
 
             // Serialize this page's process and dispatch against other
-            // assignments operations. Only the regular collection carries
-            // assignments; other collections never take the lock.
-            let _operation = if name == WAPatchName::Regular {
+            // assignments operations. Only the regular collection
+            // carries assignments; other collections never take the
+            // lock. Waiting for the lock can outlive the scope checked
+            // above, so revalidate again before uncommitted work;
+            // once this page commits, its dispatch is owed regardless.
+            page_operation = if name == WAPatchName::Regular {
                 Some(self.chat_assignments().begin_operation().await)
             } else {
                 None
             };
-            // Waiting for the operation lock can outlive the connection
-            // scope checked above, so revalidate before any uncommitted
-            // work. Once the process below commits, dispatch is owed no
-            // matter what the scope does afterwards.
-            if _operation.is_some()
+            if page_operation.is_some()
                 && let Some(guard) = guard
             {
                 guard
                     .ensure_current()
                     .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
             }
+            if name == WAPatchName::Regular {
+                snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+            }
+
             let (mutations, new_state, list) = match proc
                 .process_prepared_patch_list_tracking_baseline(
                     prepared,
@@ -4835,12 +4856,17 @@ impl Client {
                     // collection would recover only when its failure happened to
                     // arrive in a batch.
                     let error = self
-                        .dispatch_committed_mutations_from_error(error, full_sync, full_sync)
+                        .dispatch_committed_mutations_from_error(
+                            error,
+                            name,
+                            page_operation.is_some(),
+                            full_sync,
+                            full_sync,
+                        )
                         .await;
                     if name == WAPatchName::Regular {
                         self.chat_assignments().end_operation().await;
                     }
-                    drop(_operation);
                     if guard.is_none() {
                         self.escalate_to_snapshot_recovery(name, &error).await;
                     }
@@ -4876,12 +4902,11 @@ impl Client {
             ))
             .await;
             if name == WAPatchName::Regular {
-                self.chat_assignments().end_operation().await;
-            }
-            if name == WAPatchName::Regular
-                && let Some(attempt) = self.chat_assignments().snapshot_attempt().await
-            {
-                snapshot_attempt = Some(attempt);
+                snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                if list.has_more_patches {
+                    self.chat_assignments().end_operation().await;
+                    page_operation = None;
+                }
             }
 
             // A collection the server refused advances nothing: the processor
@@ -4896,21 +4921,37 @@ impl Client {
                 && new_state.version <= state.version
             {
                 use wacore::appstate::patch_decode::CollectionSyncError;
-                match refused {
-                    // WA Web reads a conflict with nothing left to come as
-                    // success once it has nothing to push, provided an explicit
-                    // snapshot request actually replayed and any partial baseline
-                    // has already finished bootstrapping.
-                    CollectionSyncError::Conflict { has_more: false }
-                        if Box::pin(has_complete_task_conflict_baseline(
+                // The baseline verdict is sampled before the disarm on
+                // each exit below, so the retained operation ends
+                // exactly once however this refusal resolves.
+                let baseline_complete =
+                    if matches!(refused, CollectionSyncError::Conflict { has_more: false }) {
+                        match Box::pin(has_complete_task_conflict_baseline(
                             &*backend,
                             name,
                             full_sync,
                             baseline_established,
                             &new_state,
                         ))
-                        .await? =>
-                    {
+                        .await
+                        {
+                            Ok(complete) => complete,
+                            Err(error) => {
+                                if page_operation.is_some() {
+                                    self.chat_assignments().end_operation().await;
+                                }
+                                return Err(error);
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                match refused {
+                    // WA Web reads a conflict with nothing left to come as
+                    // success once it has nothing to push, provided an explicit
+                    // snapshot request actually replayed and any partial baseline
+                    // has already finished bootstrapping.
+                    CollectionSyncError::Conflict { has_more: false } if baseline_complete => {
                         debug!(
                             target: "Client/AppState",
                             "{name:?} conflict with no more patches; nothing left to apply"
@@ -4919,6 +4960,9 @@ impl Client {
                     // A collection the server will not serve. Retrying is what
                     // the batched path already refuses to do with these.
                     CollectionSyncError::Fatal { code, text } => {
+                        if page_operation.is_some() {
+                            self.chat_assignments().end_operation().await;
+                        }
                         return Err(AppStateSyncFailureKind::SyncRefusedFatal {
                             name,
                             code: *code,
@@ -4931,6 +4975,9 @@ impl Client {
                     // completed would tell the conflict recovery that the base
                     // moved when it did not.
                     _ => {
+                        if page_operation.is_some() {
+                            self.chat_assignments().end_operation().await;
+                        }
                         return Err(AppStateSyncFailureKind::SyncRefusedRetryable {
                             name,
                             error: refused.clone(),
@@ -4949,10 +4996,19 @@ impl Client {
             outcome = SyncOutcome::Deferred;
         }
 
-        if name == WAPatchName::Regular && matches!(outcome, SyncOutcome::Completed) {
-            let _operation = self.chat_assignments().begin_operation().await;
-            Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
-            self.chat_assignments().end_operation().await;
+        if name == WAPatchName::Regular {
+            if matches!(outcome, SyncOutcome::Completed) {
+                if page_operation.is_none() {
+                    page_operation = Some(self.chat_assignments().begin_operation().await);
+                    snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                }
+                if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
+                    outcome = SyncOutcome::Deferred;
+                }
+            }
+            if page_operation.is_some() {
+                self.chat_assignments().end_operation().await;
+            }
         }
         // No version write here. `process_patch_list` persists each page as it
         // applies it, the snapshot branch persists its baseline, and a bootstrap
@@ -5614,11 +5670,14 @@ impl Client {
                         )
                         .await;
                     }
+                    let mut finish_ok = true;
                     if list.name == WAPatchName::Regular
                         && !list.has_more_patches
                         && list.error.is_none()
                     {
-                        Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
+                        finish_ok =
+                            Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt))
+                                .await;
                     }
                     if list.name == WAPatchName::Regular {
                         self.chat_assignments().end_operation().await;
@@ -5631,12 +5690,18 @@ impl Client {
                         );
                         false
                     } else {
-                        true
+                        finish_ok
                     }
                 }
                 Err(error) => {
                     let error = self
-                        .dispatch_committed_mutations_from_error(error, false, replaying_snapshot)
+                        .dispatch_committed_mutations_from_error(
+                            error,
+                            collection_name.parse().unwrap_or(WAPatchName::Unknown),
+                            _operation.is_some(),
+                            false,
+                            replaying_snapshot,
+                        )
                         .await;
                     if collection_name == WAPatchName::Regular.as_str() {
                         self.chat_assignments().end_operation().await;
@@ -5947,7 +6012,9 @@ impl Client {
                 .await;
                 if patch_name == WAPatchName::Regular {
                     let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
-                    Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await;
+                    if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
+                        self.converge_after_dropped_recovery_weak(patch_name);
+                    }
                 }
             }
             Ok(wacore::appstate_sync::RecoveryOutcome::Retired) => {
@@ -6691,9 +6758,11 @@ impl Client {
         }
     }
 
-    async fn dispatch_committed_mutations_from_error(
+    pub(crate) async fn dispatch_committed_mutations_from_error(
         &self,
         error: wacore::appstate_sync::AppStateProcessingError,
+        failed_collection: WAPatchName,
+        holds_operation: bool,
         event_full_sync: bool,
         log_full_sync: bool,
     ) -> AppStateSyncFailure {
@@ -6701,6 +6770,20 @@ impl Client {
             error.kind(),
             wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(_)
         ) {
+            // No dispatch is owed, but a directory commit may still
+            // have landed before reporting failure. Reconcile now so
+            // reads cannot stay behind a durable cursor that advanced;
+            // this is a no-op for clients that never initialized
+            // assignments state. Gated on the caller actually holding
+            // the operation for the failed Regular collection: any
+            // other failure must not clear the lease and pending
+            // attempt of a Regular commit another task still has in
+            // flight, whose owner reconciles on its own paths.
+            if holds_operation && failed_collection == WAPatchName::Regular {
+                self.chat_assignments()
+                    .reconcile_business_assignments()
+                    .await;
+            }
             return from_processing_error(error);
         }
         let wacore::appstate_sync::AppStateProcessingErrorKind::CommittedMutations(committed) =
@@ -6717,6 +6800,19 @@ impl Client {
             log_full_sync,
         ))
         .await;
+        // Reconcile only after the owed dispatch completes: reloading
+        // earlier would advance the live dispatch watermark to the
+        // durable cursor and suppress these very transitions. When
+        // the dispatch is cancelled this line is never reached and
+        // the armed operation marker reconciles on the next
+        // operation or read instead. The ownership gate matches the
+        // plain-error branch: a caller that never held the operation
+        // for this collection must not settle its markers.
+        if holds_operation && collection == WAPatchName::Regular {
+            self.chat_assignments()
+                .reconcile_business_assignments()
+                .await;
+        }
         from_processing_error(source)
     }
 
@@ -17266,6 +17362,683 @@ mod sync_outcome_tests {
                 assert!(view.is_complete_empty());
             }
         }
+    }
+
+    #[derive(Default)]
+    struct AssignmentRecorder(std::sync::Mutex<Vec<Arc<Event>>>);
+
+    impl wacore::types::events::EventHandler for AssignmentRecorder {
+        fn handle_event(&self, event: Arc<Event>) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    fn assignment_events(recorder: &AssignmentRecorder) -> Vec<String> {
+        use wacore::types::events::Event;
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::DeviceAgentUpdate(update) => Some(format!(
+                    "agent:{}:{}",
+                    update.agent_id,
+                    update.agent.is_some()
+                )),
+                Event::ChatAssignmentUpdate(update) => Some(format!(
+                    "chat:{}:{}",
+                    update.chat_jid,
+                    update.agent_id.as_deref().unwrap_or("none")
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn assignment_agent_value(id: &str) -> wa::SyncActionValue {
+        let mut value = wa::SyncActionValue::default();
+        let action = value.agent_action.get_or_insert_default();
+        action.name = Some(id.to_owned());
+        action.is_deleted = Some(false);
+        value
+    }
+
+    fn assignment_chat_value(agent_id: &str) -> wa::SyncActionValue {
+        let mut value = wa::SyncActionValue::default();
+        value
+            .chat_assignment
+            .get_or_insert_default()
+            .device_agent_id = Some(agent_id.to_owned());
+        value
+    }
+
+    /// Scan captured frames from `frame_index` for the next sync IQ
+    /// asking about Regular and return its id, advancing the index
+    /// past every frame examined. Frames are counter-encrypted by
+    /// position, so scanning stays in order; unrelated frames are
+    /// skipped by content. Carrying the index across calls avoids
+    /// rescanning frames already answered.
+    async fn next_regular_sync_id(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        frame_index: &mut usize,
+    ) -> String {
+        loop {
+            let request = crate::test_utils::decode_sent_iq(transport, *frame_index).await;
+            *frame_index += 1;
+            let node = request.get().to_owned();
+            let asks_regular = node.get_optional_child("sync").is_some_and(|sync| {
+                sync.get_children_by_tag("collection").any(|collection| {
+                    collection
+                        .attrs()
+                        .optional_string("name")
+                        .is_some_and(|name| name.as_ref() == WAPatchName::Regular.as_str())
+                })
+            });
+            if asks_regular {
+                return node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("every IQ carries an id")
+                    .into_owned();
+            }
+        }
+    }
+
+    /// Build the genesis assignment patch [agent b, chat peer -> b] on
+    /// a throwaway builder client, apply it there, and return its
+    /// bytes plus the chained patch for `next` at version 2. Patch
+    /// bytes are self-contained, so a second client with the same
+    /// key material and starting state applies them identically.
+    async fn assignment_patch_chain(groups: Vec<Vec<wa::SyncdMutation>>) -> Vec<Vec<u8>> {
+        let key_id: &[u8] = b"assign-two-patch";
+        let (builder, btransport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&builder);
+        builder
+            .persistence_manager
+            .backend()
+            .set_sync_key(
+                key_id,
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![5; 32],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut patches = Vec::with_capacity(groups.len());
+        let mut frame_index = 0usize;
+        for (index, group) in groups.into_iter().enumerate() {
+            let version = index as u64 + 1;
+            let (patch, base) = builder
+                .get_app_state_processor()
+                .build_patch(WAPatchName::Regular.as_str(), group)
+                .await
+                .unwrap();
+            assert_eq!(base, index as u64);
+            let patch = {
+                let mut decoded = waproto::codec::syncd_patch_decode(&patch).unwrap();
+                decoded.version.get_or_insert_default().version = Some(version);
+                waproto::codec::syncd_patch_to_vec(&decoded)
+            };
+            let server = {
+                let builder = builder.clone();
+                let btransport = btransport.clone();
+                let patch = patch.clone();
+                async move {
+                    let mut frame_index = frame_index;
+                    let id = next_regular_sync_id(&btransport, &mut frame_index).await;
+                    crate::test_utils::answer_iq(
+                        &builder,
+                        &id,
+                        &NodeBuilder::new("iq")
+                            .attr("type", "result")
+                            .attr("id", id.as_str())
+                            .attr("from", "s.whatsapp.net")
+                            .children([NodeBuilder::new("sync")
+                                .children([NodeBuilder::new("collection")
+                                    .attr("name", WAPatchName::Regular.as_str())
+                                    .children([NodeBuilder::new("patches")
+                                        .children([NodeBuilder::new("patch").bytes(patch).build()])
+                                        .build()])
+                                    .build()])
+                                .build()])
+                            .build(),
+                    )
+                    .await;
+                    frame_index
+                }
+            };
+            let (outcome, returned_index) = tokio::join!(
+                builder.process_app_state_sync_task(WAPatchName::Regular, false),
+                server,
+            );
+            frame_index = returned_index;
+            assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+            patches.push(patch);
+        }
+        patches
+    }
+
+    fn assignment_encode(
+        index: &[u8],
+        value: &wa::SyncActionValue,
+        version: u64,
+    ) -> wa::SyncdMutation {
+        let key_data = [5u8; 32];
+        let keys = wacore::appstate::keys::expand_app_state_keys(&key_data);
+        wacore::appstate::encode::encode_record(
+            wa::syncd_mutation::SyncdOperation::Set,
+            index,
+            value,
+            &keys,
+            b"assign-two-patch",
+            &[7; 16],
+            i32::try_from(version).expect("patch version fits i32"),
+        )
+        .0
+    }
+
+    /// Two patches in one Regular response: the first commits and
+    /// transfers the chat, the second fails before its commit lands.
+    /// The committed prefix must still dispatch its transitions
+    /// exactly once, in order, before any reconcile reload.
+    #[tokio::test]
+    async fn committed_prefix_dispatches_before_reconcile_on_later_commit_failure() {
+        let peer = "peer@s.whatsapp.net";
+        let patches = assignment_patch_chain(vec![
+            vec![
+                assignment_encode(b"[\"deviceAgent\",\"b\"]", &assignment_agent_value("b"), 1),
+                assignment_encode(
+                    b"[\"agentChatAssignment\",\"peer@s.whatsapp.net\"]",
+                    &assignment_chat_value("b"),
+                    1,
+                ),
+            ],
+            vec![
+                assignment_encode(b"[\"deviceAgent\",\"c\"]", &assignment_agent_value("c"), 2),
+                assignment_encode(
+                    b"[\"agentChatAssignment\",\"peer@s.whatsapp.net\"]",
+                    &assignment_chat_value("c"),
+                    2,
+                ),
+            ],
+        ])
+        .await;
+        let (patch1, patch2) = (patches[0].clone(), patches[1].clone());
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(4);
+        let (release_tx, release_rx) = async_channel::bounded(4);
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "commit_app_state_with_directory";
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        probe.fail_before_method = Some(("commit_app_state_with_directory", fail.clone()));
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        backend
+            .set_sync_key(
+                b"assign-two-patch",
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![5; 32],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let recorder = Arc::new(AssignmentRecorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", id.as_ref())
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([NodeBuilder::new("collection")
+                                .attr("name", WAPatchName::Regular.as_str())
+                                .children([NodeBuilder::new("patches")
+                                    .children([
+                                        NodeBuilder::new("patch").bytes(patch1).build(),
+                                        NodeBuilder::new("patch").bytes(patch2).build(),
+                                    ])
+                                    .build()])
+                                .build()])
+                            .build()])
+                        .build(),
+                )
+                .await;
+            }
+        };
+        let sync_task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .process_app_state_sync_task(WAPatchName::Regular, false)
+                    .await
+            }
+        });
+        let server_task = tokio::spawn(server);
+        // First commit lands; second commit is failed before landing.
+        tokio::time::timeout(Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("first commit entered")
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("second commit entered")
+            .unwrap();
+        fail.store(true, Ordering::SeqCst);
+        release_tx.send(()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(15), sync_task)
+            .await
+            .expect("sync finished")
+            .unwrap();
+        assert!(
+            result.is_err(),
+            "second commit failure propagates: {result:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), server_task)
+            .await
+            .expect("server finished")
+            .unwrap();
+        assert_eq!(
+            assignment_events(&recorder),
+            ["agent:b:true", "chat:peer@s.whatsapp.net:b"],
+            "committed prefix dispatches exactly once, in order, before reconcile"
+        );
+        let api = client.chat_assignments();
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        let agent_ids: Vec<String> = api
+            .agents()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|agent| agent.id)
+            .collect();
+        assert_eq!(agent_ids, ["b"], "uncommitted agent c never appears");
+        assert_eq!(
+            backend
+                .get_version(WAPatchName::Regular.as_str())
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
+    }
+
+    /// A replacement page publishes, an unrelated final page advances
+    /// the cursor, and finalization under the retained operation
+    /// still discharges the replacement exactly once.
+    #[tokio::test]
+    async fn retained_operation_finalizes_after_unrelated_last_page() {
+        let peer = "peer@s.whatsapp.net";
+        let mut push_one = wa::SyncActionValue::default();
+        push_one.push_name_setting.get_or_insert_default().name = Some("Shop Two".to_owned());
+        let mut push_two = wa::SyncActionValue::default();
+        push_two.push_name_setting.get_or_insert_default().name = Some("Shop Three".to_owned());
+        let patches = assignment_patch_chain(vec![
+            vec![
+                assignment_encode(b"[\"deviceAgent\",\"b\"]", &assignment_agent_value("b"), 1),
+                assignment_encode(
+                    b"[\"agentChatAssignment\",\"peer@s.whatsapp.net\"]",
+                    &assignment_chat_value("b"),
+                    1,
+                ),
+            ],
+            vec![assignment_encode(b"[\"setting_pushName\"]", &push_one, 2)],
+            vec![assignment_encode(b"[\"setting_pushName\"]", &push_two, 3)],
+        ])
+        .await;
+        let (patch1, patch2, patch3) = (patches[0].clone(), patches[1].clone(), patches[2].clone());
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sync_key(
+                b"assign-two-patch",
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![5; 32],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mutation =
+            |index: Vec<String>, value: wa::SyncActionValue| crate::appstate_sync::Mutation {
+                index,
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            };
+        let api = client.chat_assignments();
+        api.dispatch(
+            &mutation(
+                vec!["deviceAgent".to_owned(), "a".to_owned()],
+                assignment_agent_value("a"),
+            ),
+            false,
+            None,
+        )
+        .await;
+        api.dispatch(
+            &mutation(
+                vec!["agentChatAssignment".to_owned(), peer.to_owned()],
+                assignment_chat_value("a"),
+            ),
+            false,
+            None,
+        )
+        .await;
+        let recorder = Arc::new(AssignmentRecorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                // Answer each page's sync IQ by content, not frame
+                // position: unrelated frames may be interleaved.
+                // Frames are counter-encrypted by position, so scan in
+                // order skipping anything that is not a sync IQ asking
+                // about Regular.
+                let mut frame_index = 0usize;
+                for (patch, has_more) in [
+                    (patch1, Some("true")),
+                    (patch2, Some("true")),
+                    (patch3, None),
+                ] {
+                    let id = next_regular_sync_id(&transport, &mut frame_index).await;
+                    let mut collection =
+                        NodeBuilder::new("collection").attr("name", WAPatchName::Regular.as_str());
+                    if let Some(has_more) = has_more {
+                        collection = collection.attr("has_more_patches", has_more);
+                    }
+                    let collection = collection
+                        .children([NodeBuilder::new("patches")
+                            .children([NodeBuilder::new("patch").bytes(patch).build()])
+                            .build()])
+                        .build();
+                    crate::test_utils::answer_iq(
+                        &client,
+                        &id,
+                        &NodeBuilder::new("iq")
+                            .attr("type", "result")
+                            .attr("id", id.as_str())
+                            .attr("from", "s.whatsapp.net")
+                            .children([NodeBuilder::new("sync").children([collection]).build()])
+                            .build(),
+                    )
+                    .await;
+                }
+            }
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(
+                client.process_app_state_sync_task(WAPatchName::Regular, true),
+                server,
+            )
+        })
+        .await
+        .expect("sync finished");
+        assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+        assert_eq!(
+            assignment_events(&recorder),
+            [
+                "agent:b:true",
+                "chat:peer@s.whatsapp.net:b",
+                "agent:a:false",
+            ],
+            "replacement removals announced exactly once after the unrelated page"
+        );
+        assert!(
+            !api.load().await.unwrap().pending_present_for_test(),
+            "durable pending discharged by retained-operation finish"
+        );
+        assert!(
+            !api.operation_armed_for_test().await,
+            "retained operation disarmed after completion"
+        );
+    }
+
+    fn assignment_mutation(
+        index: Vec<String>,
+        value: wa::SyncActionValue,
+    ) -> crate::appstate_sync::Mutation {
+        crate::appstate_sync::Mutation {
+            index,
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(value),
+        }
+    }
+
+    /// Seed a complete Regular baseline plus an open assignments
+    /// snapshot obligation: agent a was replaced by agent b and
+    /// published, but never finished, so the durable pending
+    /// comparison is the seeded directory and the live previous
+    /// view still carries it.
+    async fn seed_open_assignments_snapshot(client: &Arc<Client>) {
+        use wacore::appstate::hash::HashState;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        let state1 = HashState {
+            version: 1,
+            hash: [7; 128],
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let agent_a = assignment_mutation(
+            vec!["deviceAgent".to_owned(), "a".to_owned()],
+            assignment_agent_value("a"),
+        );
+        let chat_a = assignment_mutation(
+            vec!["agentChatAssignment".to_owned(), peer.to_owned()],
+            assignment_chat_value("a"),
+        );
+        let prepared = api
+            .prepare(&[agent_a.clone(), chat_a.clone()], false, &state1)
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state1,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
+        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        let state2 = HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                state2.clone(),
+                &[],
+                Some(wacore::types::labels::LabelCommit {
+                    replace: true,
+                    ops: &[],
+                }),
+            )
+            .await
+            .unwrap();
+        let agent_b = assignment_mutation(
+            vec!["deviceAgent".to_owned(), "b".to_owned()],
+            assignment_agent_value("b"),
+        );
+        let prepared = api
+            .prepare(std::slice::from_ref(&agent_b), true, &state2)
+            .await
+            .unwrap()
+            .unwrap();
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state2,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(prepared.bytes),
+            )
+            .await
+            .unwrap();
+        api.publish_replacement(prepared.attempt).await;
+        api.dispatch(&agent_b, true, Some((2, 1, 1))).await;
+    }
+
+    #[tokio::test]
+    async fn batched_terminal_409_finalizes_pending_snapshot() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        seed_open_assignments_snapshot(&client).await;
+        let recorder = Arc::new(AssignmentRecorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let id = request.get().attrs().optional_string("id").unwrap();
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &batch_result(&id, &[("regular", Some("409"))]),
+                )
+                .await;
+            }
+        };
+        let (outcome, ()) = tokio::join!(
+            client.sync_collections_batched(vec![WAPatchName::Regular], client.sync_scope(None),),
+            server,
+        );
+        let outcome = outcome.unwrap();
+        assert_eq!(outcome.synced, vec![WAPatchName::Regular]);
+        assert_eq!(
+            assignment_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none", "agent:a:false"],
+            "terminal 409 discharges the pending snapshot before marking synced"
+        );
+        assert!(
+            !client
+                .chat_assignments()
+                .load()
+                .await
+                .unwrap()
+                .pending_present_for_test(),
+            "durable pending cleared by terminal-409 finalization"
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_paginated_409_does_not_finalize_pending_snapshot() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        seed_open_assignments_snapshot(&client).await;
+        let recorder = Arc::new(AssignmentRecorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                let first = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                let id = first.get().attrs().optional_string("id").unwrap();
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", id.as_ref())
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([NodeBuilder::new("collection")
+                                .attr("name", "regular")
+                                .attr("type", "error")
+                                .attr("has_more_patches", "true")
+                                .children([NodeBuilder::new("error")
+                                    .attr("code", "409")
+                                    .attr("text", "")
+                                    .build()])
+                                .build()])
+                            .build()])
+                        .build(),
+                )
+                .await;
+                // The refetch IQ proves the first response was fully
+                // processed (disposition Refetch, no finalization).
+                let _second = crate::test_utils::decode_sent_iq(&transport, 1).await;
+                done_tx.send(()).await.unwrap();
+                std::future::pending::<()>().await;
+            }
+        };
+        let sync_task = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .sync_collections_batched(vec![WAPatchName::Regular], client.sync_scope(None))
+                    .await
+            }
+        });
+        let server_task = tokio::spawn(server);
+        tokio::time::timeout(Duration::from_secs(10), done_rx.recv())
+            .await
+            .expect("refetch IQ arrived")
+            .unwrap();
+        server_task.abort();
+        sync_task.abort();
+        let _ = sync_task.await;
+        assert!(
+            client
+                .chat_assignments()
+                .load()
+                .await
+                .unwrap()
+                .pending_present_for_test(),
+            "paginated 409 leaves the durable pending intact"
+        );
+        assert!(
+            assignment_events(&recorder).is_empty(),
+            "paginated 409 announces nothing"
+        );
     }
 
     #[tokio::test]

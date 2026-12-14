@@ -1084,6 +1084,13 @@ pub trait SignalStore: Send + Sync {
     }
 }
 
+/// A prepared directory write: its bytes plus the completion
+/// lease the backend worker must hold until the write lands.
+pub struct DirectoryWrite {
+    pub bytes: Vec<u8>,
+    pub lease: Option<crate::appstate_sync::DirectoryCommitLease>,
+}
+
 /// One app-state cursor commit, carrying the inputs its existing
 /// `commit_*_with_labels` and `set_version_with_labels` methods take. The
 /// snapshot batch variant keeps the optimized MAC transfer: the caller must
@@ -1160,6 +1167,33 @@ pub trait AppSyncStore: Send + Sync {
                     .await
             }
         }
+    }
+
+    /// Like [`Self::commit_app_state_with_directory`], additionally
+    /// holding the write's completion lease for the whole commit so
+    /// a backend worker that outlives a cancelled caller still owns
+    /// the completion signal assignments waiters need. Backends
+    /// that detach their writes must clone the lease into the
+    /// worker (the SQLite backend does so via its write record);
+    /// in-line backends get this default, which holds it in this
+    /// future until the commit returns.
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
+    ) -> Result<()> {
+        let _lease = directory.as_ref().and_then(|write| write.lease.clone());
+        self.commit_app_state_with_directory(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|write| write.bytes),
+        )
+        .await
     }
 
     /// Get an app state sync key by ID.
