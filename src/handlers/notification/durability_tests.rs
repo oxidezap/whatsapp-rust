@@ -3539,7 +3539,39 @@ async fn compatible_remove_retires_despite_intent_put_failure() {
         "the PN own chain must be retired despite the intent put failure"
     );
     assert_sender_key_retired(&client).await;
-    assert_events_and_acks(&collector, &transport, "lid-remove-put-fails", 1).await;
+    // The intent write failed even though rotation landed, so the ACK
+    // stays withheld until a redelivery records the intent durably.
+    drain_ack_witness(&client, &transport).await;
+    assert!(
+        !wire_ack_ids(&transport)
+            .iter()
+            .any(|id| id == "lid-remove-put-fails"),
+        "no ACK while the retirement intent is unrecorded"
+    );
+    failing.store(false, std::sync::atomic::Ordering::Relaxed);
+    client
+        .process_node(Arc::new(participant_action_notification(
+            GROUP,
+            "lid-remove-put-fails",
+            "remove",
+            &[LID_PARTICIPANT],
+            None,
+        )))
+        .await;
+    crate::test_utils::poll_until("redelivery ack written", || {
+        wire_ack_ids(&transport)
+            .iter()
+            .any(|id| id == "lid-remove-put-fails")
+    })
+    .await;
+    assert_eq!(
+        wire_ack_ids(&transport)
+            .iter()
+            .filter(|id| **id == "lid-remove-put-fails")
+            .count(),
+        1,
+        "redelivery ACKs once the intent records and rotation replays"
+    );
 }
 
 #[tokio::test]
@@ -3577,8 +3609,47 @@ async fn recovery_remove_evicts_and_retires_despite_intent_put_failure() {
     );
     assert!(raw.get_sender_key(&own_key).await.unwrap().is_none());
     assert_sender_key_retired(&client).await;
+    assert!(
+        raw.get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_some(),
+        "the rejected blob remains as evidence while the intent is unrecorded"
+    );
+    // The intent write failed even though eviction and rotation landed,
+    // so the ACK stays withheld until redelivery records the intent.
+    drain_ack_witness(&client, &transport).await;
+    assert!(
+        !wire_ack_ids(&transport)
+            .iter()
+            .any(|id| id == "pn-remove-put-fails"),
+        "no ACK while the retirement intent is unrecorded"
+    );
+    failing.store(false, std::sync::atomic::Ordering::Relaxed);
+    client
+        .process_node(Arc::new(participant_action_notification(
+            GROUP,
+            "pn-remove-put-fails",
+            "remove",
+            &[PN_PARTICIPANT],
+            None,
+        )))
+        .await;
+    crate::test_utils::poll_until("redelivery ack written", || {
+        wire_ack_ids(&transport)
+            .iter()
+            .any(|id| id == "pn-remove-put-fails")
+    })
+    .await;
+    assert_eq!(
+        wire_ack_ids(&transport)
+            .iter()
+            .filter(|id| **id == "pn-remove-put-fails")
+            .count(),
+        1,
+        "redelivery ACKs once the intent records and rotation replays"
+    );
     assert_snapshot_absent(&client, &group).await;
-    assert_events_and_acks(&collector, &transport, "pn-remove-put-fails", 1).await;
 }
 
 #[tokio::test]

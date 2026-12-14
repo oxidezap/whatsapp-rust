@@ -1970,6 +1970,7 @@ impl GroupMetadataGuard<'_> {
         pre_recorded: Option<[u8; 16]>,
     ) -> Result<(), crate::client::SenderKeyResetError> {
         recovery_state::rotation_remember(self.client, self.jid);
+        let mut intent_error = None;
         let durable_token = match pre_recorded {
             Some(token) => Some(token),
             None => match self.record_retirement_intent().await {
@@ -1977,12 +1978,15 @@ impl GroupMetadataGuard<'_> {
                 Err(error) => {
                     // The local duty is already armed. Retire through the
                     // existing path anyway so a failed intent write can
-                    // never leave the old chain in use.
+                    // never leave the old chain in use, but keep the
+                    // error: the caller must withhold the ACK until a
+                    // redelivery records the intent durably.
                     log::warn!(
                         "Failed to record group retirement intent for {}: {}",
                         self.jid.observe(),
                         store_failure_reason(&error)
                     );
+                    intent_error = Some(error);
                     None
                 }
             },
@@ -2018,6 +2022,13 @@ impl GroupMetadataGuard<'_> {
                             return Err(error.into());
                         }
                     }
+                }
+                if let Some(error) = intent_error {
+                    // Rotation landed, but the duty was never recorded
+                    // durably. Keep the local duty armed and fail so the
+                    // notification stays unacknowledged until a redelivery
+                    // records the intent and rotates idempotently.
+                    return Err(error.into());
                 }
                 recovery_state::rotation_forget(self.client, self.jid);
                 Ok(())
