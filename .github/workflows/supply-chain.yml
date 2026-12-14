@@ -40,17 +40,27 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
-      # No build here: cargo-deny resolves the graph from Cargo.lock, so it
-      # needs neither protoc nor ALSA nor a warm target dir.
-      - name: Run cargo-deny
-        run: cargo deny --locked --all-features check
-      - name: Audit host tooling dependencies
-        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features --config tools/oracle-task/deny.toml check
+      - name: Set up Forge
+        uses: ./.github/actions/setup-forge
+        with:
+          cache-generation: supply-chain-audit
+          restore-cache: 'false'
+      # No build here: both audits resolve the graph from Cargo.lock, so they
+      # need neither protoc nor ALSA nor a warm target dir. Forge audit covers
+      # advisories for the whole workspace lockfile (tools/oracle-task is a
+      # root workspace member with no lockfile of its own); cargo-deny keeps
+      # the licenses, bans and sources dimensions forge audit cannot express.
+      - name: Run Forge audit (advisories)
+        run: forge audit --ignore RUSTSEC-2026-0173
+      - name: Run cargo-deny (licenses, bans and sources)
+        run: cargo deny --locked --all-features check licenses bans sources
+      - name: Audit host tooling licenses, bans and sources
+        run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features --config tools/oracle-task/deny.toml check licenses bans sources
 
   compatibility:
     name: ${{ matrix.validation == 'contracts' && 'Compatibility contracts' || 'Packaged consumers' }} (${{ matrix.lane }})
