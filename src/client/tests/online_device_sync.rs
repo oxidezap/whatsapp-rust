@@ -87,6 +87,7 @@ impl RefreshRuntime {
 
     /// Observe the next spawn and also resolve once its inner future
     /// first returns Pending after the gate opens.
+    #[allow(dead_code)]
     pub(super) fn observe_next_with_pending(
         &self,
         gate: Option<oneshot::Receiver<()>>,
@@ -194,15 +195,15 @@ async fn yield_limit_does_not_prove_release() {
     // Disconfirmation: a leaked guard would still fail this exact assertion
     // after the REAL refresh future and its captured guard have been dropped.
     assert_eq!(client.pending_device_sync.len(), 0);
+    let live_generation = client.connection_generation.load(Ordering::SeqCst);
     assert!(
         client
             .pending_device_sync
-            .add_online(
-                &jid,
-                client.connection_generation.load(Ordering::SeqCst),
+            .add_online(&jid, live_generation, None, 0, || (
                 None,
-                || None,
-            )
+                0,
+                live_generation
+            ),)
             .is_some()
     );
 }
@@ -333,6 +334,44 @@ async fn online_refresh_skips_work_after_account_change() {
     assert_eq!(client.pending_device_sync.len(), 0);
 }
 
+fn roster_result_node(user: &Jid) -> Node {
+    let mut key_index = waproto::whatsapp::ADVKeyIndexList::default();
+    key_index.raw_id = Some(1);
+    key_index.timestamp = Some(1_700_000_000);
+    key_index.current_index = Some(1);
+    key_index.valid_indexes = vec![1];
+    let signature = crate::test_utils::sign_adv_key_index(
+        waproto::codec::adv_key_index_list_to_vec(&key_index),
+    );
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", user.to_string())
+                    .children([NodeBuilder::new("devices")
+                        .children([
+                            NodeBuilder::new("device-list")
+                                .children([
+                                    NodeBuilder::new("device").attr("id", "0").build(),
+                                    NodeBuilder::new("device")
+                                        .attr("id", "2")
+                                        .attr("key-index", "1")
+                                        .build(),
+                                ])
+                                .build(),
+                            NodeBuilder::new("key-index-list")
+                                .attr("ts", "1700000000")
+                                .bytes(signature)
+                                .build(),
+                        ])
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build()
+}
+
 async fn seed_device_record(client: &Client, user: &Jid) {
     use wacore::store::traits::{DeviceInfo, DeviceListRecord};
     client
@@ -405,8 +444,10 @@ async fn delayed_online_refresh_on_dead_connection_skips_work() {
 }
 
 /// An account replacement on the same connection takes its own claim. The
-/// stale guard from the first account releases only its own tuple, and
-/// the second account's refresh still runs.
+/// online map holds one claim per user, so the replacement claim
+/// replaces the stale account's claim in place; the stale guard's
+/// removal then matches nothing and deletes nothing, and the second
+/// account's refresh still runs.
 #[tokio::test]
 async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
     use crate::store::commands::DeviceCommand;
@@ -437,8 +478,18 @@ async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
         .await;
     assert_eq!(
         client.pending_device_sync.len(),
-        2,
-        "the replacement account claims its own refresh"
+        1,
+        "one claim per user: the replacement claim replaces the stale account's in place"
+    );
+    // Ownership probe: under the replacement account the same user
+    // coalesces, so the stored claim belongs to the new binding.
+    client
+        .schedule_unknown_device_sync(target.clone(), false)
+        .await;
+    assert_eq!(
+        client.pending_device_sync.len(),
+        1,
+        "a repeat schedule under the replacement account is coalesced"
     );
 
     release_old.send(()).unwrap();
@@ -502,28 +553,36 @@ async fn account_replacement_claim_is_not_blocked_by_stale_guard() {
 async fn delayed_online_refresh_blocked_on_registry_lock_skips_after_retire() {
     use crate::store::commands::DeviceCommand;
 
-    let (client, runtime, _transport) = socket_fixture().await;
+    let (client, runtime, transport) = socket_fixture().await;
     let target: Jid = "15550000061@s.whatsapp.net".parse().unwrap();
     client
         .persistence_manager
         .process_command(DeviceCommand::SetId(Some(Jid::pn("15550000062"))))
         .await;
     seed_device_record(&client, &target).await;
+    crate::test_utils::seed_adv_primary(&client, &target).await;
 
     let registry_guard = client.device_topology.lock_registry().await;
-    let (release, gate) = oneshot::channel();
-    let (completion, pending) = runtime.observe_next_with_pending(Some(gate));
+    let lock_refs = client.device_topology.registry_lock_refs_for_test();
+    let completion = runtime.observe_next(None);
     client
         .schedule_unknown_device_sync(target.clone(), false)
         .await;
-    release.send(()).unwrap();
-    // The inner future's first Pending after the gate opens is the
-    // registry lock acquisition: every step before it in this path is
-    // synchronous, and this test holds the lock.
-    tokio::time::timeout(Duration::from_secs(5), pending)
-        .await
-        .expect("refresh parks on the registry lock")
-        .expect("pending observer stays alive");
+    // Deliver a valid differing roster on the old socket. The first
+    // Pending in this path is the USync IQ wait, not the registry
+    // lock, so the worker is witnessed on the registry lease itself.
+    let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let id = frame
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    crate::test_utils::answer_iq(&client, &id, &roster_result_node(&target)).await;
+    crate::test_utils::poll_until("refresh worker queued on the registry lock", || {
+        client.device_topology.registry_lock_refs_for_test() > lock_refs
+    })
+    .await;
 
     client.notify_connection_shutdown();
     let replacement = Arc::new(crate::transport::mock::CapturingMockTransport::new());
@@ -589,11 +648,16 @@ async fn delayed_online_refresh_retired_before_reply_sends_nothing_on_replacemen
         "the replacement connection is fully usable"
     );
 
+    // The late reply arrives through the real incoming-node path, as
+    // a network reply would, not the waiter-only test helper.
     let error = NodeBuilder::new("iq")
         .attr("type", "error")
+        .attr("id", id.as_str())
         .children([NodeBuilder::new("error").attr("code", "500").build()])
         .build();
-    crate::test_utils::answer_iq(&client, &id, &error).await;
+    client
+        .process_node(crate::test_utils::node_to_owned_ref(&error))
+        .await;
 
     wait(completion).await;
     assert_eq!(

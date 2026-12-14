@@ -172,7 +172,6 @@ macro_rules! forward_domains {
                 fn delete_base_key<'s, 'a, 'b>(this: &'s Self, address: &'a str, message_id: &'b str) -> Result<()>;
                 fn delete_expired_base_keys<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
                 fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
-                fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
                 fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
@@ -203,6 +202,45 @@ macro_rules! forward_domains {
                 fn delete_pending_inbound_if<'s, 'a>(this: &'s Self, key: PendingInboundKey<'a>, expected: PendingInboundRevision, max_bytes: usize, lease: PendingInboundLease) -> Result<PendingInboundMutation>;
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
+            }
+            fn update_device_lists<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if let Some(after) = self.fail_device_lists_after {
+                        for (index, record) in records.into_iter().enumerate() {
+                            if index == after {
+                                return Err(wacore::store::error::StoreError::Io(
+                                    std::io::Error::other("synthetic partial device-list failure"),
+                                ));
+                            }
+                            self.backend.update_device_list(record).await?;
+                        }
+                        return Ok(());
+                    }
+                    self.before_call("update_device_lists").await;
+                    if let Some((method, failing)) = &self.fail_before_method
+                        && *method == "update_device_lists"
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.update_device_lists(records).await;
+                    self.before_call("after:update_device_lists").await;
+                    if self.fail_after_method == Some("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
         }
         impl MsgSecretStore for $owner {

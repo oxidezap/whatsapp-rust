@@ -886,25 +886,16 @@ impl Client {
         self.execute_streaming_scoped(spec, None).await
     }
 
-    /// [`Client::execute_streaming`] bound to a captured connection. The
-    /// send rechecks the captured scope on both prepared branches and
-    /// sends on the captured socket, so a caller that waited on other
-    /// work cannot publish its query on a replacement connection. The
-    /// wait also ends when the captured shutdown fires. Callers combine
-    /// this with their own liveness check before accepting a result.
-    pub(crate) async fn execute_streaming_in_scope<S>(
-        &self,
-        spec: S,
-        scope: &crate::client::BoundConnection<'_>,
-    ) -> Result<S::Response, IqError>
-    where
-        S: IqStreamSpec + Send + 'static,
-        S::Response: Send + 'static,
-    {
-        self.execute_streaming_scoped(spec, Some(scope)).await
-    }
-
-    async fn execute_streaming_scoped<S>(
+    /// [`Client::execute_streaming`] optionally bound to a captured
+    /// connection. With `Some`, the send rechecks the captured scope
+    /// on both prepared branches and sends on the captured socket, so
+    /// a caller that waited on other work cannot publish its query on
+    /// a replacement connection. The wait also ends when the captured
+    /// shutdown fires. Callers combine this with their own liveness
+    /// check before accepting a result. With `None` the query is
+    /// unscoped, as in [`Client::execute_streaming`].
+    #[inline(never)]
+    pub(crate) async fn execute_streaming_scoped<S>(
         &self,
         spec: S,
         scope: Option<&crate::client::BoundConnection<'_>>,

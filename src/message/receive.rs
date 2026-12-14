@@ -3432,12 +3432,14 @@ impl Client {
         user_jid: Jid,
         is_offline: bool,
     ) {
-        let account = self.device_sync_account();
+        let (account, account_revision) = self.device_sync_account_and_revision();
         if is_offline {
-            if self
-                .pending_device_sync
-                .add_offline(&user_jid, account.as_ref(), || self.device_sync_account())
-            {
+            if self.pending_device_sync.add_offline(
+                &user_jid,
+                account.as_ref(),
+                account_revision,
+                || self.device_sync_account_and_revision(),
+            ) {
                 log::debug!(
                     "Queueing {} for pending device sync (offline)",
                     user_jid.observe()
@@ -3447,19 +3449,28 @@ impl Client {
         }
 
         let generation = self.connection_generation.load(Ordering::SeqCst);
-        let Some((epoch, bound_account)) =
-            self.pending_device_sync
-                .add_online(&user_jid, generation, account.as_ref(), || {
-                    self.device_sync_account()
-                })
-        else {
+        let Some((epoch, bound_account, bound_revision)) = self.pending_device_sync.add_online(
+            &user_jid,
+            generation,
+            account.as_ref(),
+            account_revision,
+            || {
+                let (account, revision) = self.device_sync_account_and_revision();
+                (
+                    account,
+                    revision,
+                    self.connection_generation.load(Ordering::SeqCst),
+                )
+            },
+        ) else {
             return;
         };
         // Bind the refresh scope here, at schedule time and in the same
         // synchronous section as the claim. Capturing it on the task's
         // first poll would bind a delayed task to whatever connection
         // replaced this one meanwhile.
-        let scope = self.capture_device_refresh_scope(&bound_account, epoch, generation);
+        let scope =
+            self.capture_device_refresh_scope(&bound_account, epoch, bound_revision, generation);
 
         log::debug!(
             "Triggering immediate device sync for {}",
@@ -4250,13 +4261,13 @@ mod tests {
             .schedule_unknown_device_sync(user.clone(), true)
             .await;
 
-        let (queued, epoch) = client
+        let (queued, epoch, revision) = client
             .pending_device_sync
             .queued_binding()
             .expect("user queued");
         let pending = client
             .pending_device_sync
-            .take_offline_scoped(queued.as_ref(), epoch, || None)
+            .take_offline_scoped(queued.as_ref(), epoch, revision, || (None, revision))
             .expect("current binding takes");
         assert_eq!(pending, vec![user]);
     }

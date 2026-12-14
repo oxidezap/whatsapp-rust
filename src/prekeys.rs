@@ -1118,13 +1118,10 @@ impl Client {
             return Err(crate::request::IqError::NotConnected.into());
         }
         let connection = scope.map(|scope| scope.connection_for(self));
-        match match &connection {
-            Some(connection) => {
-                self.query_adv_account_identity_scoped(primary, None, Some(connection))
-                    .await
-            }
-            None => self.query_adv_account_identity(primary, None).await,
-        } {
+        match self
+            .query_adv_account_identity_scoped(primary, None, connection.as_ref())
+            .await
+        {
             Ok(key) => Ok(QueriedAccountIdentity {
                 key,
                 alias: None,

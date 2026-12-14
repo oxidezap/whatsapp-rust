@@ -53,6 +53,17 @@ struct TopologyLog {
 type RegistryMutexSlot = std::sync::Mutex<Weak<async_lock::Mutex<()>>>;
 
 /// Shared tracker: a monotonic generation plus the bounded changed-users log.
+/// Outcome of a guarded batch publish whose durable write landed.
+/// `CacheFailedAfterDurable` means the rows are committed and their
+/// stale aliases were evicted, but at least one cache insert failed,
+/// so the caller still owes its post-commit cleanup before reporting
+/// the failure for retry. A real backend failure stays `Err` on the
+/// publish call itself and never reaches this type.
+pub(crate) enum DeviceListBatchPublishOutcome {
+    Published,
+    CacheFailedAfterDurable(wacore::store::error::StoreError),
+}
+
 pub(crate) struct DeviceTopology {
     generation: AtomicU64,
     log: std::sync::Mutex<TopologyLog>,
@@ -108,6 +119,21 @@ impl DeviceTopology {
 
     /// Share one mutex across holders and queued acquisitions, retaining
     /// publication ordering through ACK and retiring its allocation when idle.
+    /// Strong refs on the shared registry mutex (holder lease, guard,
+    /// and every queued acquisition). Tests poll this to witness a
+    /// worker actually waiting on `lock_registry` instead of guessing
+    /// with yields.
+    #[cfg(test)]
+    pub(crate) fn registry_lock_refs_for_test(&self) -> usize {
+        let slot = self
+            .registry_mutation
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        slot.upgrade()
+            .map(|mutex| Arc::strong_count(&mutex))
+            .unwrap_or(0)
+    }
+
     pub(crate) async fn lock_registry(&self) -> DeviceRegistryMutationGuard<'_> {
         let lease = {
             let mut slot = self

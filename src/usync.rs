@@ -854,13 +854,15 @@ pub(crate) struct DeviceRefreshScope {
     socket: std::sync::Weak<crate::socket::NoiseSocket>,
     account: Option<Jid>,
     epoch: u64,
+    account_revision: u64,
 }
 
 impl DeviceRefreshScope {
+    #[inline(never)]
     pub(crate) fn is_live(&self, client: &Client) -> bool {
         std::ptr::eq(self.client.as_ptr(), client)
             && self.connection_for(client).ensure_current().is_ok()
-            && client.device_sync_binding_current(&self.account, self.epoch)
+            && client.device_sync_binding_current(&self.account, self.epoch, self.account_revision)
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -1163,10 +1165,14 @@ impl Client {
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
             let response = self
-                .execute_streaming(DeviceListSpec::new(
-                    pending.take().unwrap_or_else(|| jids.to_vec()),
-                    self.generate_request_id(),
-                ))
+                .execute_device_list_query(
+                    DeviceListSpec::new(
+                        pending.take().unwrap_or_else(|| jids.to_vec()),
+                        self.generate_request_id(),
+                    ),
+                    false,
+                    None,
+                )
                 .await?;
             self.recover_group_adv_identities(&response, &mut recovery_budget)
                 .await;
@@ -1633,6 +1639,27 @@ impl Client {
         Ok(())
     }
 
+    /// Send one device-list IQ, scoped or unscoped, partial or complete.
+    /// Cold and shared so the streaming executor state machine and its
+    /// drop glue exist once for these query shapes instead of at every
+    /// call site in the fetch branches.
+    #[inline(never)]
+    async fn execute_device_list_query(
+        &self,
+        spec: DeviceListSpec,
+        require_complete: bool,
+        scope: Option<&DeviceRefreshScope>,
+    ) -> Result<DeviceListResponse, IqError> {
+        let connection = scope.map(|scope| scope.connection_for(self));
+        if require_complete {
+            self.execute_streaming_scoped(spec.require_complete_response(), connection.as_ref())
+                .await
+        } else {
+            self.execute_streaming_scoped(spec, connection.as_ref())
+                .await
+        }
+    }
+
     /// Fetch and verify a device list without starting ADV recovery recursively.
     #[inline(never)]
     fn fetch_user_devices_once<'s>(
@@ -1651,19 +1678,16 @@ impl Client {
                 if scope.is_some_and(|scope| !scope.is_live(self)) {
                     return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
                 }
+                // A scoped reply publishes only if no newer commit touched
+                // these users since the query. Capture the stamp before
+                // the IQ, as the refresh branch does; unscoped callers
+                // keep the previous unstamped application.
+                let topology_generation = scope.map(|_| self.device_topology.current());
                 let sid = self.generate_request_id();
                 let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = match scope {
-                    Some(scope) => {
-                        let connection = scope.connection_for(self);
-                        self.execute_streaming_in_scope(DeviceListSpec::new(jids, sid), &connection)
-                            .await?
-                    }
-                    None => {
-                        self.execute_streaming(DeviceListSpec::new(jids, sid))
-                            .await?
-                    }
-                };
+                let response = self
+                    .execute_device_list_query(DeviceListSpec::new(jids, sid), false, scope)
+                    .await?;
                 if scope.is_some_and(|scope| !scope.is_live(self)) {
                     return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
                 }
@@ -1671,6 +1695,7 @@ impl Client {
                     .process_device_list_response_in_epoch(
                         &response,
                         freshness,
+                        topology_generation,
                         authentication_epoch,
                         scope,
                     )
@@ -1684,22 +1709,9 @@ impl Client {
                 let topology_generation = self.device_topology.current();
                 let sid = self.generate_request_id();
                 let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-                let response = match scope {
-                    Some(scope) => {
-                        let connection = scope.connection_for(self);
-                        self.execute_streaming_in_scope(
-                            DeviceListSpec::new(jids, sid).require_complete_response(),
-                            &connection,
-                        )
-                        .await?
-                    }
-                    None => {
-                        self.execute_streaming(
-                            DeviceListSpec::new(jids, sid).require_complete_response(),
-                        )
-                        .await?
-                    }
-                };
+                let response = self
+                    .execute_device_list_query(DeviceListSpec::new(jids, sid), true, scope)
+                    .await?;
                 if scope.is_some_and(|scope| !scope.is_live(self)) {
                     return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
                 }
@@ -1793,6 +1805,7 @@ impl Client {
         self.process_device_list_response_in_epoch(
             response,
             freshness,
+            None,
             self.signal_cache.identity_continuity.primary_snapshot(),
             None,
         )
@@ -1803,13 +1816,14 @@ impl Client {
         &self,
         response: &DeviceListResponse,
         freshness: crate::cache::Freshness,
+        topology_generation: Option<u64>,
         authentication_epoch: Option<u64>,
         scope: Option<&DeviceRefreshScope>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         self.apply_device_list_response_in_epoch(
             response,
             freshness.into(),
-            None,
+            topology_generation,
             None,
             authentication_epoch,
             scope,
@@ -2349,6 +2363,14 @@ impl Client {
                     .snapshot
                     .validate_primary_epoch(&self.signal_cache.identity_continuity)?;
             }
+            // Staging above awaited alias and identity reads. Learning
+            // the response mappings is the first mutation after that
+            // planning, so the full origin is revalidated here too.
+            if let Some(scope) = identities.refresh_scope
+                && !scope.is_live(self)
+            {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
             self.learn_device_list_mappings_guarded(response, &mapping_guard)
                 .await?;
             if let Some(recovered) = recovered_identity {
@@ -2473,6 +2495,11 @@ impl Client {
                     }
                     (session_guards, mapping_guard) = guards?;
                     registry_guard = self.device_topology.lock_registry().await;
+                    if let Some(scope) = identities.refresh_scope
+                        && !scope.is_live(self)
+                    {
+                        return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                    }
                     let mut unchanged = owned_maintenance
                         .as_ref()
                         .is_some_and(|scope| scope.generation() == maintenance_generation)
@@ -3228,14 +3255,20 @@ impl Client {
         }
         let alias = alias.map(|alias| alias.to_protocol_address());
         let backend = self.persistence_manager.backend();
+        // The scope is rechecked inside the cache transaction after
+        // its awaited identity loads, before anything is staged or
+        // written. Unscoped callers admit unconditionally, as before.
+        let client = self;
+        let admit = move || scope.is_none_or(|scope| scope.is_live(client));
         Ok(self
             .signal_cache
-            .persist_identity_and_alias_in_epoch(
+            .persist_identity_and_alias_in_epoch_guarded(
                 &primary.to_protocol_address(),
                 alias.as_ref(),
                 key,
                 backend.as_ref(),
                 epoch,
+                &admit,
             )
             .await?)
     }
@@ -4008,6 +4041,15 @@ impl Client {
             pending_identity_resets,
             pending_removals,
         } = plan;
+        // Last gate before the first mutation of this commit. Planning
+        // above this call awaited mapping and identity reads after the
+        // registry admission check, so a scope that retired during
+        // planning stops here, before any trust or registry write.
+        if let Some(scope) = context.refresh_scope
+            && !scope.is_live(self)
+        {
+            return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+        }
         // Keep the durable old topology until every companion removal finishes.
         // It is the retry record if any cleanup operation fails. Only then may
         // invalidation and the verified identity replacement consume that history.
@@ -4048,8 +4090,24 @@ impl Client {
         if let Some(maintenance) = maintenance {
             maintenance.ensure_current()?;
         }
-        self.update_device_lists_guarded(device_records, guard)
-            .await?;
+        // A cache insert failure after the durable ACK is deferred,
+        // not fatal yet: the cleanup loops below are owed by the
+        // durable commit and must run before the failure is reported
+        // for retry. A real backend failure stops here with the
+        // previous sessions and sender-key state untouched.
+        let mut deferred_cache_error = None;
+        match self
+            .update_device_lists_guarded_scoped(device_records, guard, context.refresh_scope)
+            .await
+        {
+            Ok(crate::client::device_topology::DeviceListBatchPublishOutcome::Published) => {}
+            Ok(
+                crate::client::device_topology::DeviceListBatchPublishOutcome::CacheFailedAfterDurable(
+                    error,
+                ),
+            ) => deferred_cache_error = Some(error),
+            Err(error) => return Err(error.into()),
+        }
         for (user, device_id) in pending_removals {
             if device_id != 0 {
                 let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
@@ -4093,6 +4151,10 @@ impl Client {
             }
         }
 
+        if let Some(error) = deferred_cache_error {
+            return Err(error.into());
+        }
+
         Ok(fetched_devices)
     }
 
@@ -4134,13 +4196,14 @@ impl Client {
         let sid = self.generate_request_id();
         let spec = DeviceListSpec::with_hashes(jids, sid, hashes);
         let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-        let response = self.execute_streaming(spec).await?;
+        let response = self.execute_device_list_query(spec, false, None).await?;
         // `process_device_list_response` only touches users the server actually
         // returned, so unchanged (omitted) own devices keep their cache.
         let devices = self
             .process_device_list_response_in_epoch(
                 &response,
                 crate::cache::Freshness::CachePreferred,
+                None,
                 authentication_epoch,
                 None,
             )
@@ -4156,20 +4219,33 @@ impl Client {
     /// known, else LID. The server is part of the key, so the same digit
     /// string under the other server is a different account. Identity is
     /// fixed once paired, which is before any connection can queue work.
-    pub(crate) fn device_sync_account(&self) -> Option<Jid> {
-        let snapshot = self.persistence_manager.get_device_snapshot();
-        snapshot
+    /// The bound account identity and manager account revision read
+    /// as one coherent snapshot pair.
+    pub(crate) fn device_sync_account_and_revision(&self) -> (Option<Jid>, u64) {
+        let (snapshot, revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let account = snapshot
             .pn
             .as_ref()
             .map(|jid| jid.to_non_ad())
-            .or_else(|| snapshot.lid.as_ref().map(|jid| jid.to_non_ad()))
+            .or_else(|| snapshot.lid.as_ref().map(|jid| jid.to_non_ad()));
+        (account, revision)
     }
 
-    /// Whether work claimed under `account` at `epoch` may still act. The
-    /// snapshot identity must still be that account, and no bind or
-    /// terminal clear may have advanced the epoch since the claim.
-    pub(crate) fn device_sync_binding_current(&self, account: &Option<Jid>, epoch: u64) -> bool {
-        self.device_sync_account().as_ref() == account.as_ref()
+    /// Whether work claimed under `account` at `epoch` and `revision`
+    /// may still act. The snapshot identity and revision must still
+    /// match, and no bind or terminal clear may have advanced the
+    /// epoch since the claim.
+    pub(crate) fn device_sync_binding_current(
+        &self,
+        account: &Option<Jid>,
+        epoch: u64,
+        revision: u64,
+    ) -> bool {
+        let (current_account, current_revision) = self.device_sync_account_and_revision();
+        current_account.as_ref() == account.as_ref()
+            && current_revision == revision
             && self.pending_device_sync.binding_current(epoch)
     }
 
@@ -4180,6 +4256,7 @@ impl Client {
         &self,
         account: &Option<Jid>,
         epoch: u64,
+        account_revision: u64,
         generation: u64,
     ) -> Option<DeviceRefreshScope> {
         let connection = self.capture_connection_scope().ok()?;
@@ -4197,6 +4274,7 @@ impl Client {
             socket: connection.socket.clone(),
             account: account.clone(),
             epoch,
+            account_revision,
         })
     }
 
@@ -4215,22 +4293,25 @@ impl Client {
         // conditional take, so a replacement in between cannot make
         // this flush rebind the queue back to a stale account. The
         // peek allocates nothing on the normal no-work flush.
-        let Some((queued_account, epoch)) = self.pending_device_sync.queued_binding() else {
+        let Some((queued_account, epoch, queued_revision)) =
+            self.pending_device_sync.queued_binding()
+        else {
             return;
         };
         let generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::SeqCst);
-        let Some(scope) = self.capture_device_refresh_scope(&queued_account, epoch, generation)
+        let Some(scope) =
+            self.capture_device_refresh_scope(&queued_account, epoch, queued_revision, generation)
         else {
             return;
         };
-        let Some(pending) =
-            self.pending_device_sync
-                .take_offline_scoped(queued_account.as_ref(), epoch, || {
-                    self.device_sync_account()
-                })
-        else {
+        let Some(pending) = self.pending_device_sync.take_offline_scoped(
+            queued_account.as_ref(),
+            epoch,
+            queued_revision,
+            || self.device_sync_account_and_revision(),
+        ) else {
             return;
         };
         if pending.is_empty() {
@@ -4252,10 +4333,12 @@ impl Client {
         // never acts on a replacement account.
         let client = std::sync::Arc::clone(self);
         let mut guard = scopeguard::guard(
-            (pending, epoch, false),
-            move |(pending, epoch, committed)| {
+            (pending, epoch, queued_revision, false),
+            move |(pending, epoch, revision, committed)| {
                 if !committed {
-                    client.pending_device_sync.requeue_offline(&pending, epoch);
+                    client
+                        .pending_device_sync
+                        .requeue_offline(&pending, epoch, revision);
                 }
             },
         );
@@ -4316,7 +4399,7 @@ impl Client {
             deferred += retire_chunk(&mut guard.0, deferred, chunk_end, &resolved);
         }
         if guard.0.is_empty() {
-            guard.2 = true;
+            guard.3 = true;
             debug!(
                 "Pending device sync completed: {} devices across {} users",
                 total_devices, taken_count
@@ -7255,6 +7338,73 @@ mod tests {
             .unwrap();
     }
 
+    async fn pds_seed_record_full(
+        client: &Client,
+        user: &Jid,
+        devices: &[(u16, Option<u32>)],
+        raw_id: Option<u32>,
+    ) {
+        client
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: devices
+                    .iter()
+                    .map(|&(d, key_index)| DeviceInfo::new(d, key_index))
+                    .collect(),
+                timestamp: 1,
+                phash: None,
+                raw_id,
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn pds_seed_sender_row(client: &Client, group: &str, device_jid: &Jid) {
+        let jid = device_jid.to_string();
+        client
+            .persistence_manager
+            .set_sender_key_status(group, &[(jid.as_str(), true)])
+            .await
+            .unwrap();
+    }
+
+    async fn pds_has_sender_row(client: &Client, group: &str, device_jid: &Jid) -> bool {
+        let wanted = device_jid.to_string();
+        client
+            .persistence_manager
+            .get_sender_key_devices(group)
+            .await
+            .unwrap()
+            .iter()
+            .any(|(jid, has_key)| jid == &wanted && *has_key)
+    }
+
+    async fn pds_failing_store_client(
+        store: std::sync::Arc<crate::test_utils::FailingCacheStore>,
+    ) -> (
+        std::sync::Arc<Client>,
+        std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let config = crate::cache_config::CacheConfig {
+            cache_stores: crate::cache_config::CacheStores {
+                device_registry_cache: Some(
+                    store as std::sync::Arc<dyn crate::cache_store::CacheStore>,
+                ),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+            crate::test_utils::create_test_backend().await,
+            std::sync::Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+            std::sync::Arc::new(crate::test_utils::MockHttpClient),
+        )
+        .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        (client, transport)
+    }
+
     async fn pds_record_devices(client: &Client, user: &Jid) -> Vec<u16> {
         client
             .load_device_record_for_jid(user)
@@ -8110,6 +8260,7 @@ mod tests {
             .session_lock_for(user.to_protocol_address().as_str())
             .await;
         let _session_guard = session_lock.lock().await;
+        let lock_refs = std::sync::Arc::strong_count(&session_lock);
 
         let flush = {
             let c = client.clone();
@@ -8118,9 +8269,10 @@ mod tests {
         poll_until("flush query frame", || transport.sent_count() >= 1).await;
         let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
         pds_answer_frame(&client, &transport, 0, &answer).await;
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
-        }
+        // Witness the worker itself queued on the session lock, not a
+        // yield count: the first pending point after the reply can be
+        // the identity preparation lock acquisition.
+        crate::test_utils::wait_for_lock_waiter(&session_lock, lock_refs).await;
         assert!(!flush.is_finished(), "flush parks in identity preparation");
 
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
@@ -8162,11 +8314,16 @@ mod tests {
         };
         poll_until("flush query frame", || transport.sent_count() >= 1).await;
         let registry_guard = client.device_topology.lock_registry().await;
+        let lock_refs = client.device_topology.registry_lock_refs_for_test();
         let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
         pds_answer_frame(&client, &transport, 0, &answer).await;
-        for _ in 0..200 {
-            tokio::task::yield_now().await;
-        }
+        // Witness the worker queued on the registry lease itself. The
+        // first pending point after the reply may be an earlier read;
+        // only the lease ref count proves it reached publication.
+        poll_until("flush worker queued on the registry lock", || {
+            client.device_topology.registry_lock_refs_for_test() > lock_refs
+        })
+        .await;
         assert!(
             !flush.is_finished(),
             "publication parks on the registry lock"
@@ -8196,6 +8353,153 @@ mod tests {
         pds_flush_answering(&client, &replacement, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_device_sync_flush_older_reply_does_not_overwrite_newer_online_commit() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025551061");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+
+        // A newer online refresh commits device 3 while the older
+        // offline query is still in flight.
+        client
+            .schedule_unknown_device_sync(user.clone(), false)
+            .await;
+        poll_until("online query frame", || transport.sent_count() >= 2).await;
+        let newer = adv_wire_response_with_device(&user, signed_key_index_bytes(vec![1], 1), 3);
+        pds_answer_frame(&client, &transport, 1, &newer).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if pds_record_devices(&client, &user).await == vec![0, 3] {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("online commit lands");
+        let session = seed_fresh_session(&client, &user.with_device(3)).await;
+
+        // The older offline reply arrives last and must not replace
+        // the newer roster or retire its session.
+        let older = adv_wire_response_with_device(&user, signed_key_index_bytes(vec![1], 1), 2);
+        pds_answer_frame(&client, &transport, 0, &older).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("flush joins")
+            .unwrap();
+
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 3],
+            "older reply must not overwrite the newer roster"
+        );
+        assert!(
+            has_session(&client, &session).await,
+            "newer companion session survives the older reply"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "superseded flush work stays queued instead of being consumed"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_device_sync_flush_topology_change_at_publication_rejects_stale_reply() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025551063");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+        let registry_guard = client.device_topology.lock_registry().await;
+        let lock_refs = client.device_topology.registry_lock_refs_for_test();
+        let answer = adv_wire_response_with_device(&user, signed_key_index_bytes(vec![1], 1), 2);
+        pds_answer_frame(&client, &transport, 0, &answer).await;
+        poll_until("flush worker queued on the registry lock", || {
+            client.device_topology.registry_lock_refs_for_test() > lock_refs
+        })
+        .await;
+        assert!(
+            !flush.is_finished(),
+            "publication waits on the registry lock"
+        );
+
+        // The topology changes for this user while publication waits.
+        client.device_topology.record([user.user.as_str()]);
+        drop(registry_guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("flush joins")
+            .unwrap();
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0],
+            "stale reply publishes nothing"
+        );
+        assert_eq!(client.pending_device_sync.len(), 1, "entry stays queued");
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn pending_device_sync_flush_unrelated_topology_change_still_publishes() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025551067");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+        let registry_guard = client.device_topology.lock_registry().await;
+        let lock_refs = client.device_topology.registry_lock_refs_for_test();
+        let answer = adv_wire_response_with_device(&user, signed_key_index_bytes(vec![1], 1), 2);
+        pds_answer_frame(&client, &transport, 0, &answer).await;
+        poll_until("flush worker queued on the registry lock", || {
+            client.device_topology.registry_lock_refs_for_test() > lock_refs
+        })
+        .await;
+
+        client.device_topology.record(["12025559999"]);
+        drop(registry_guard);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("flush joins")
+            .unwrap();
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2],
+            "an unrelated change must not reject this reply"
+        );
+        assert_eq!(client.pending_device_sync.len(), 0);
         client.signal_shutdown_sync();
     }
 
@@ -8253,6 +8557,228 @@ mod tests {
         pds_flush_answering(&client, &transport, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// A cache write that fails after the durable commit must not skip
+    /// the removed-device cleanup queued behind the publish. The error
+    /// still surfaces and the batch stays queued, but the old session
+    /// and sender-key row are gone before any retry.
+    #[tokio::test]
+    async fn pending_device_sync_cache_failure_still_cleans_removed_device() {
+        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        let user = Jid::pn("12025551041");
+        let group = "120363000000000141@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2],
+            "durable roster landed"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "cache failure keeps the batch queued for retry"
+        );
+        assert!(
+            !has_session(&client, &session).await,
+            "removed device session is gone before the retry"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "removed device sender-key row is gone before the retry"
+        );
+
+        store
+            .fail_set
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// The raw_id rotation reset queued behind the same publish must
+    /// also run when the cache write fails after the durable commit.
+    #[tokio::test]
+    async fn pending_device_sync_cache_failure_still_resets_raw_id_change() {
+        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        let user = Jid::pn("12025551042");
+        let group = "120363000000000142@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(9),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session2 = seed_fresh_session(&client, &user.with_device(2)).await;
+        let session7 = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(2)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2],
+            "durable roster landed under the new raw identity"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "cache failure keeps the batch queued for retry"
+        );
+        assert!(
+            !has_session(&client, &session2).await && !has_session(&client, &session7).await,
+            "rotated device sessions are gone before the retry"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(2)).await
+                && !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "rotated sender-key rows are gone before the retry"
+        );
+
+        store
+            .fail_set
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    /// In a mixed batch the cleanup owed by one user runs even when a
+    /// different row is the one whose cache write failed.
+    #[tokio::test]
+    async fn pending_device_sync_mixed_batch_cache_failure_cleans_other_user() {
+        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        let user_a = Jid::pn("12025551043");
+        let user_b = Jid::pn("12025551044");
+        let group = "120363000000000143@g.us";
+        pds_seed_record_full(&client, &user_a, &[(0, None)], Some(1)).await;
+        pds_seed_record_full(
+            &client,
+            &user_b,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user_a).await;
+        crate::test_utils::seed_adv_primary(&client, &user_b).await;
+        let session_b7 = seed_fresh_session(&client, &user_b.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user_b.with_device(7)).await;
+        for user in [&user_a, &user_b] {
+            client
+                .schedule_unknown_device_sync(user.clone(), true)
+                .await;
+        }
+
+        // Every publish insert fails after the durable commit. User A
+        // owes no cleanup; user B does.
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let answer = pds_wire_response(&[user_a.clone(), user_b.clone()]);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(pds_record_devices(&client, &user_a).await, vec![0, 2]);
+        assert_eq!(pds_record_devices(&client, &user_b).await, vec![0, 2]);
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "the failed batch stays queued for retry"
+        );
+        assert!(
+            !has_session(&client, &session_b7).await,
+            "the other user's removed device session is gone before the retry"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user_b.with_device(7)).await,
+            "the other user's sender-key row is gone before the retry"
+        );
+
+        store
+            .fail_set
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let answer = pds_wire_response(&[user_a.clone(), user_b.clone()]);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    /// A genuine write failure before anything lands keeps the previous
+    /// roster state intact: sessions and sender-key rows survive.
+    #[tokio::test]
+    async fn pending_device_sync_backend_failure_keeps_removed_device_state() {
+        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store).await;
+        let user = Jid::pn("12025551045");
+        let group = "120363000000000145@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        client
+            .fail_next_device_list_write
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2, 7],
+            "a write that never happened keeps the previous roster"
+        );
+        assert_eq!(client.pending_device_sync.len(), 1);
+        assert!(
+            has_session(&client, &session).await,
+            "backend failure keeps the previous session"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "backend failure keeps the sender-key row"
+        );
+
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        assert!(
+            !has_session(&client, &session).await,
+            "the successful retry runs the removal cleanup"
+        );
         client.signal_shutdown_sync();
     }
 
@@ -8316,7 +8842,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_device_sync_flush_parked_on_registry_lock_skips_after_retire() {
+    async fn pending_device_sync_flush_retired_while_awaiting_reply_keeps_two_users_queued() {
         let (client, transport) = pds_iq_client().await;
         let users = [Jid::pn("12025550511"), Jid::pn("12025550512")];
         for user in &users {
@@ -8328,26 +8854,23 @@ mod tests {
         }
         assert_eq!(client.pending_device_sync.len(), 2);
 
-        // Hold the registry lock so the flush passes its live check and
-        // then blocks acquiring the lock for the first invalidation.
-        let registry_guard = client.device_topology.lock_registry().await;
-        let flush_client = client.clone();
-        let mut flush = Box::pin(async move {
-            flush_client.flush_pending_device_sync().await;
-        });
-        assert!(
-            futures::poll!(&mut flush).is_pending(),
-            "flush is parked acquiring the registry lock"
-        );
+        // The flush issues its query and waits for the reply. Retire
+        // the connection during that wait: the scoped query ends on
+        // shutdown and the guard requeues both entries.
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+        assert!(!flush.is_finished(), "flush waits for its reply");
 
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
-        drop(registry_guard);
 
-        assert!(
-            futures::poll!(&mut flush).is_ready(),
-            "flush stands down after the lock instead of invalidating"
-        );
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("flush joins after retirement")
+            .unwrap();
         for user in &users {
             assert_eq!(
                 pds_record_devices(&client, user).await,
@@ -8360,7 +8883,6 @@ mod tests {
             2,
             "batch stays queued under the original binding"
         );
-        assert_eq!(transport.sent_count(), 0, "retired flush sends no query");
 
         let transport = pds_reconnect(&client).await;
         let answer = pds_wire_response(&users);
@@ -8387,6 +8909,30 @@ mod tests {
         client.signal_shutdown_sync();
     }
 
+    /// Deliver a late IQ reply through the real incoming-node path
+    /// instead of `answer_iq`, which requires a registered waiter.
+    /// `process_node` resolves the waiter when one remains and drops
+    /// the reply harmlessly when cancellation already won.
+    async fn pds_deliver_frame_via_process_node(
+        client: &std::sync::Arc<Client>,
+        transport: &std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+        idx: usize,
+        answer: &wacore_binary::Node,
+    ) {
+        let frame = decode_sent_iq(transport, idx).await;
+        let id = frame
+            .get()
+            .attrs()
+            .optional_string("id")
+            .unwrap()
+            .into_owned();
+        let mut node = answer.clone();
+        node.attrs.insert("id", id.as_str());
+        client
+            .process_node(crate::test_utils::node_to_owned_ref(&node))
+            .await;
+    }
+
     #[tokio::test]
     async fn pending_device_sync_flush_retired_before_reply_sends_nothing_on_replacement() {
         let (client, transport) = pds_iq_client().await;
@@ -8408,9 +8954,10 @@ mod tests {
         let replacement = pds_reconnect(&client).await;
 
         // Late success on the original socket must not publish or
-        // retire the batch after retirement.
+        // retire the batch after retirement. It arrives through the
+        // real incoming-node path, as a network reply would.
         let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
-        pds_answer_frame(&client, &transport, 0, &answer).await;
+        pds_deliver_frame_via_process_node(&client, &transport, 0, &answer).await;
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)
             .await
             .expect("flush joins")
@@ -8430,6 +8977,127 @@ mod tests {
             1,
             "batch stays queued for the next live flush"
         );
+
+        pds_flush_answering(&client, &replacement, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// Cancellation already won before the reply arrives: the flush
+    /// future is aborted while its query is in flight, so no waiter
+    /// remains for the late changed roster. The incoming-node path
+    /// drops it instead of publishing or retiring the batch.
+    #[tokio::test]
+    async fn pending_device_sync_cancelled_flush_late_reply_publishes_nothing() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025551053");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "exactly the original flush query was sent"
+        );
+
+        flush.abort();
+        let _ = flush.await;
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "the cancelled flush requeues its batch on drop"
+        );
+
+        client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
+        client.notify_connection_shutdown();
+        let replacement = pds_reconnect(&client).await;
+
+        let answer = adv_wire_response_with_device(&user, signed_key_index_bytes(vec![1], 1), 7);
+        pds_deliver_frame_via_process_node(&client, &transport, 0, &answer).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0],
+            "late changed roster publishes nothing after cancellation"
+        );
+        assert_eq!(client.pending_device_sync.len(), 1, "batch stays queued");
+        assert_eq!(
+            replacement.sent_count(),
+            0,
+            "nothing lands on the replacement socket"
+        );
+
+        pds_flush_answering(&client, &replacement, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// Retirement during the roster planning read, after registry
+    /// admission already passed, must stop the publish before the
+    /// first mutation instead of landing the stale roster.
+    #[tokio::test]
+    async fn pending_device_sync_retired_during_planning_read_publishes_nothing() {
+        let (client, transport, entered, gate_tx, enabled) =
+            pds_gated_probe_client("get_devices_batch").await;
+        let user = Jid::pn("12025551055");
+        // Backend-only previous record, so planning reads the roster
+        // through the gated backend batch read.
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(DeviceListRecord {
+                user: user.user.as_str().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 1,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        enabled.store(true, std::sync::atomic::Ordering::SeqCst);
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        poll_until("flush query frame", || transport.sent_count() >= 1).await;
+        let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
+        pds_answer_frame(&client, &transport, 0, &answer).await;
+        pds_wait_parked(&entered).await;
+
+        client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
+        client.notify_connection_shutdown();
+        let replacement = pds_reconnect(&client).await;
+        gate_tx.send(()).await.expect("gate receiver lives");
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("flush joins")
+            .unwrap();
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0],
+            "retired during planning publishes nothing"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "batch stays queued for the next live flush"
+        );
+        assert_eq!(replacement.sent_count(), 0);
 
         pds_flush_answering(&client, &replacement, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
@@ -8514,6 +9182,71 @@ mod tests {
         client.signal_shutdown_sync();
     }
 
+    /// A managed A to B to A round trip with no queue call at B must
+    /// retire a scope claimed under the first A. The account identity
+    /// reads A again on return, so only the manager revision tells
+    /// the two A bindings apart.
+    #[tokio::test]
+    async fn managed_account_aba_round_trip_retires_claimed_scope() {
+        let (client, transport) = pds_iq_client().await;
+        let account_a = Jid::pn("12025550721");
+        let account_b = Jid::pn("12025550722");
+        let user = Jid::pn("12025550731");
+        pds_set_account(&client, &account_a).await;
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+        let epoch = client.pending_device_sync.current_epoch_for_test();
+        let (bound_account, bound_revision) = client.device_sync_account_and_revision();
+        assert_eq!(bound_account.as_ref(), Some(&account_a));
+        let scope = client
+            .capture_device_refresh_scope(
+                &bound_account,
+                epoch,
+                bound_revision,
+                client
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::SeqCst),
+            )
+            .expect("live scope captured");
+        assert!(scope.is_live(&client), "claimed scope is live under A");
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPushName("spinner".into()))
+            .await;
+        assert!(
+            scope.is_live(&client),
+            "ordinary state change keeps the scope live"
+        );
+
+        pds_set_account(&client, &account_b).await;
+        assert!(!scope.is_live(&client), "account B retires the scope");
+        pds_set_account(&client, &account_a).await;
+        assert!(
+            !scope.is_live(&client),
+            "returning to A keeps the first scope retired"
+        );
+
+        client.flush_pending_device_sync().await;
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
+            "work queued under the first A binding is discarded, not taken"
+        );
+        assert_eq!(transport.sent_count(), 0, "discarded flush sends nothing");
+
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
     /// ADV recovery captures a snapshot under locks after its entry
     /// scope check, then fetches the primary identity over the network.
     /// Retiring during the snapshot wait must stop the recovery before
@@ -8531,11 +9264,12 @@ mod tests {
             .schedule_unknown_device_sync(user.clone(), true)
             .await;
         let epoch = client.pending_device_sync.current_epoch_for_test();
-        let bound_account = client.device_sync_account();
+        let (bound_account, bound_revision) = client.device_sync_account_and_revision();
         let scope = client
             .capture_device_refresh_scope(
                 &bound_account,
                 epoch,
+                bound_revision,
                 client
                     .connection_generation
                     .load(std::sync::atomic::Ordering::SeqCst),

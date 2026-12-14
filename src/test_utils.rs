@@ -367,6 +367,7 @@ use std::sync::atomic::AtomicBool;
 pub struct FailingCacheStore {
     pub fail_set: Arc<AtomicBool>,
     pub fail_set_on_call: Option<usize>,
+    pub fail_set_for_keys: Arc<Mutex<Vec<String>>>,
     pub(crate) set_calls: std::sync::atomic::AtomicUsize,
     pub fail_delete: Arc<AtomicBool>,
     pub(crate) map: Mutex<HashMap<(String, String), Vec<u8>>>,
@@ -400,6 +401,12 @@ impl crate::cache_store::CacheStore for FailingCacheStore {
             + 1;
         if self.fail_set.load(std::sync::atomic::Ordering::SeqCst)
             || self.fail_set_on_call == Some(call)
+            || self
+                .fail_set_for_keys
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|failed| failed == key)
         {
             return Err(crate::cache_store::CacheError::new(std::io::Error::other(
                 "synthetic cache set failure",

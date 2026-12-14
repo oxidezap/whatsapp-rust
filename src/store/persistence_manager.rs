@@ -70,7 +70,7 @@ pub struct PersistenceManager {
     /// `modify_device` so it can never lag a committed mutation. Turns every
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
     /// Device clone (the snapshot is read on every inbound message).
-    device_snapshot: std::sync::RwLock<Arc<Device>>,
+    device_snapshot: std::sync::RwLock<PublishedDeviceSnapshot>,
     dirty: AtomicBool,
     /// Readreceipts publication scopes, boxed only while tickets are
     /// alive. One lock serializes admission, settlement, release, and
@@ -86,7 +86,9 @@ pub struct PersistenceManager {
     /// releases the driver lock but retains the future, including a backend's
     /// spawned I/O, so the next caller resumes it before writing a newer snapshot.
     pending_save: Mutex<Option<PendingDeviceSave>>,
-    save_notify: Arc<Event>,
+    // Inline: listeners own the shared inner state through their own
+    // Arc, so no outer allocation is retained for the manager alone.
+    save_notify: Event,
     /// Set to true when the background saver halts due to repeated flush failures.
     /// Inline: every access goes through the manager, and the saver task
     /// reaches it through its own weak upgrade, so no shared allocation
@@ -423,6 +425,40 @@ pub(crate) struct DeviceOwnershipGuard<'a> {
     _save: MutexGuard<'a, Option<PendingDeviceSave>>,
 }
 
+/// One coherent publication: the device snapshot and the account
+/// revision observed with it. The revision advances in
+/// `DeviceMutation::drop` only when the PN or LID identity actually
+/// changes, so a refresh bound to (identity, revision) cannot survive
+/// a managed A to B to A account round trip that made no queue call
+/// while at B. Ordinary state changes and same-account reconnects
+/// leave it untouched.
+struct PublishedDeviceSnapshot {
+    device: Arc<Device>,
+    account_revision: u64,
+}
+
+/// Paired-account equality on the non-AD identity only: user, server,
+/// and integrator, with no cloning. A device-only or agent-only change
+/// to the stored PN or LID names the same account the queue bound to,
+/// so it must not advance the revision and retire claimed work.
+fn paired_identity_matches(
+    a_pn: Option<&wacore_binary::Jid>,
+    a_lid: Option<&wacore_binary::Jid>,
+    b_pn: Option<&wacore_binary::Jid>,
+    b_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    fn same(a: Option<&wacore_binary::Jid>, b: Option<&wacore_binary::Jid>) -> bool {
+        match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.user == b.user && a.server == b.server && a.integrator == b.integrator
+            }
+            _ => false,
+        }
+    }
+    same(a_pn, b_pn) && same(a_lid, b_lid)
+}
+
 /// Publish even when an advanced modifier unwinds or its future is cancelled.
 /// The guard never escapes the manager, so no live mutation can bypass this path.
 struct DeviceMutation<'a> {
@@ -444,9 +480,21 @@ impl Drop for DeviceMutation<'_> {
                 .device_snapshot
                 .write()
                 .expect("snapshot publication only swaps prepared Arcs");
+            let account_changed = !paired_identity_matches(
+                published.device.pn.as_ref(),
+                published.device.lid.as_ref(),
+                snapshot.pn.as_ref(),
+                snapshot.lid.as_ref(),
+            );
+            let snapshot = PublishedDeviceSnapshot {
+                account_revision: published
+                    .account_revision
+                    .saturating_add(u64::from(account_changed)),
+                device: snapshot,
+            };
             std::mem::replace(&mut *published, snapshot)
         };
-        drop(previous);
+        drop(previous.device);
         // Broadcast, not a single permit: the background saver and any
         // registered identity watchers all wake on a publication, and the
         // saver's loop rechecks the dirty flag after every wake.
@@ -505,13 +553,16 @@ impl PersistenceManager {
             #[cfg(feature = "mobile-core")]
             mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
-            device_snapshot: std::sync::RwLock::new(snapshot),
+            device_snapshot: std::sync::RwLock::new(PublishedDeviceSnapshot {
+                device: snapshot,
+                account_revision: 0,
+            }),
             backend: BackendLease::new(backend),
             dirty: AtomicBool::new(false),
             read_receipts_pref: std::sync::Mutex::new(None),
             read_receipts_save_drive: std::sync::Mutex::new(SaveDriveState::Idle),
             pending_save: Mutex::new(None),
-            save_notify: Arc::new(Event::new()),
+            save_notify: Event::new(),
             saver_halted: AtomicBool::new(false),
             scheduled_cancels: std::sync::OnceLock::new(),
             #[cfg(test)]
@@ -781,13 +832,24 @@ impl PersistenceManager {
         self.device_snapshot
             .read()
             .expect("snapshot publication only swaps prepared Arcs")
+            .device
             .clone()
+    }
+
+    /// The snapshot and its account revision read as one coherent
+    /// pair, for callers that bind work to the account identity.
+    pub(crate) fn get_device_snapshot_and_account_revision(&self) -> (Arc<Device>, u64) {
+        let published = self
+            .device_snapshot
+            .read()
+            .expect("snapshot publication only swaps prepared Arcs");
+        (published.device.clone(), published.account_revision)
     }
 
     /// Fires on every device snapshot publication beside the saver's own
     /// wakeup. Register a listener before reading the snapshot so a
     /// publication between the read and the park cannot be missed.
-    pub(crate) fn save_notification(&self) -> &Arc<Event> {
+    pub(crate) fn save_notification(&self) -> &Event {
         &self.save_notify
     }
 
@@ -2120,6 +2182,79 @@ mod tests {
             second.get_device_snapshot().device_props.os.as_deref(),
             Some("rust")
         );
+    }
+
+    #[tokio::test]
+    async fn account_revision_advances_only_on_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+        assert_eq!(revision(&pm), 0);
+
+        let account_a = wacore_binary::Jid::pn("12025550121");
+        let account_b = wacore_binary::Jid::pn("12025550122");
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first identity binds");
+
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(revision(&pm), 1, "ordinary state change keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "same-account rewrite keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "account change advances");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "returning to A advances again instead of reusing the first A revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_revision_ignores_device_only_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let pn = wacore_binary::Jid::pn("12025550131");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1);
+
+        // Same bare account, different device id. The bound account
+        // identity is the non-AD form, so this is not an account change
+        // and must not retire work claimed under it.
+        pm.process_command(DeviceCommand::SetId(Some(pn.with_device(5))))
+            .await;
+        assert_eq!(revision(&pm), 1, "device-only PN change keeps the revision");
+
+        let lid = wacore_binary::Jid::lid("100000000000131");
+        pm.process_command(DeviceCommand::SetLid(Some(lid.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "learning the LID pairing advances");
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid.with_device(3))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            2,
+            "device-only LID change keeps the revision"
+        );
+
+        let other_pn = wacore_binary::Jid::pn("12025550132");
+        pm.process_command(DeviceCommand::SetId(Some(other_pn)))
+            .await;
+        assert_eq!(revision(&pm), 3, "a different bare PN advances");
     }
 
     #[tokio::test]

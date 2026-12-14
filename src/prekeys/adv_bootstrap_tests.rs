@@ -2524,15 +2524,22 @@ async fn scoped_bootstrap_does_not_publish_anchor_after_account_move() {
         .persistence_manager
         .process_command(DeviceCommand::SetId(Some(account_a.clone())))
         .await;
-    assert!(
-        client
-            .pending_device_sync
-            .add_offline(&primary, Some(&account_a), || client.device_sync_account())
-    );
+    let (_, account_revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.add_offline(
+        &primary,
+        Some(&account_a),
+        account_revision,
+        || client.device_sync_account_and_revision(),
+    ));
     let epoch = client.pending_device_sync.current_epoch_for_test();
     let generation = client.connection_generation.load(Ordering::SeqCst);
     let scope = client
-        .capture_device_refresh_scope(&Some(account_a.clone()), epoch, generation)
+        .capture_device_refresh_scope(
+            &Some(account_a.clone()),
+            epoch,
+            account_revision,
+            generation,
+        )
         .expect("live scope captured");
 
     let scoped_client = client.clone();

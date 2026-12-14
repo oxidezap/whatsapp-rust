@@ -2084,11 +2084,12 @@ async fn status_unknown_companion_refresh_survives_later_signal_failure() {
                 client
                     .pending_device_sync
                     .queued_binding()
-                    .and_then(|(queued, epoch)| {
+                    .and_then(|(queued, epoch, revision)| {
                         client.pending_device_sync.take_offline_scoped(
                             queued.as_ref(),
                             epoch,
-                            || client.device_sync_account(),
+                            revision,
+                            || client.device_sync_account_and_revision(),
                         )
                     })
                     .expect("queued entry taken"),
