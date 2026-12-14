@@ -1100,6 +1100,23 @@ async fn phased_same_key_writers_cannot_both_ack_lost_update() {
         .expect("A must finish its confirmation");
     assert!(applied_a.unwrap(), "A must acknowledge its durable commit");
 
+    // While B is still parked in its confirmation, reads must already
+    // see the merged roster (repaired cache or durable fallback). A
+    // readable stale [0, 9] row here would resurrect after B lands.
+    let mid_flight = client
+        .load_device_record_for_jid(&lid)
+        .await
+        .expect("registry must answer while B is parked");
+    assert_eq!(
+        mid_flight
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "mid-confirmation reads must not serve A's stale snapshot"
+    );
+
     // Release B. Its confirmation writes the merged row last.
     release_tx.send(()).await.unwrap();
     let applied_b = tokio::time::timeout(Duration::from_secs(10), &mut task_b)
@@ -2442,6 +2459,387 @@ async fn signed_bound_is_monotonic_across_add_and_usync() {
     assert!(
         record.devices.iter().any(|d| d.device_id() == 8),
         "signed 200 must apply over a wall-clock 1000 prior"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Pre-PR rows stored the local wall time beside a verified raw_id.
+/// That wall stamp must not bound a still-current signed list whose
+/// signed time predates the fetch, while a row actually stamped by a
+/// signed write still bounds later stale evidence.
+#[tokio::test]
+async fn legacy_wall_timestamp_with_raw_id_does_not_bound_signed_list() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+
+    let legacy = Jid::pn("12025550189");
+    crate::test_utils::seed_adv_primary(&client, &legacy).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: legacy.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1_700_000_100,
+            phash: Some("2:abcdef".into()),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let current = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: legacy.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(8, Some(8)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(1_700_000_000, vec![8], 8)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&current, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&legacy.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 1_700_000_000);
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 8),
+        "signed evidence must apply over a legacy wall stamp that carries a raw_id"
+    );
+
+    let stamped = Jid::pn("12025550190");
+    crate::test_utils::seed_adv_primary(&client, &stamped).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: stamped.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: stamped.clone(),
+            devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![1], 1)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&stamped.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200, "a signed-stamped row still bounds");
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 9),
+        "the stale signed row must not collapse the roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Duplicate rows for one account in a single response order against
+/// what the batch already accepted: a stale last duplicate must not
+/// erase the accepted update from storage or from the returned list,
+/// in either order.
+#[tokio::test]
+async fn duplicate_signed_rows_stale_duplicate_does_not_erase_accepted() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let seed_bound = |user: &Jid| {
+        let user = user.clone();
+        let backend = backend.clone();
+        async move {
+            backend
+                .update_device_list(DeviceListRecord {
+                    user: user.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+                    timestamp: 200,
+                    phash: Some(mark_signed_phash(Some("2:abcdef"))),
+                    raw_id: Some(1),
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let row = |user: &Jid, ts: u64, companions: &[u16]| wacore::usync::UserDeviceList {
+        user: user.clone(),
+        devices: std::iter::once(wacore::usync::UsyncDevice::new(0, None))
+            .chain(
+                companions
+                    .iter()
+                    .map(|&id| wacore::usync::UsyncDevice::new(id, Some(u32::from(id)))),
+            )
+            .collect(),
+        phash: None,
+        key_index_bytes: Some(signed_details(
+            ts,
+            companions.iter().map(|&id| u32::from(id)).collect(),
+            companions
+                .iter()
+                .map(|&id| u32::from(id))
+                .max()
+                .unwrap_or(1),
+        )),
+    };
+    let fetched_ids = |fetched: &[Jid], user: &Jid| {
+        let mut ids: Vec<u16> = fetched
+            .iter()
+            .filter(|jid| jid.user == user.user)
+            .map(|jid| jid.device)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let forward = Jid::pn("12025550191");
+    crate::test_utils::seed_adv_primary(&client, &forward).await;
+    seed_bound(&forward).await;
+    let response = DeviceListResponse {
+        device_lists: vec![row(&forward, 300, &[9, 10]), row(&forward, 100, &[])],
+        lid_mappings: Vec::new(),
+    };
+    let fetched = client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&forward.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert_eq!(
+        fetched_ids(&fetched, &forward),
+        vec![0, 9, 10],
+        "the returned list must be the accepted 300 roster exactly once"
+    );
+
+    let reverse = Jid::pn("12025550192");
+    crate::test_utils::seed_adv_primary(&client, &reverse).await;
+    seed_bound(&reverse).await;
+    let response = DeviceListResponse {
+        device_lists: vec![row(&reverse, 100, &[]), row(&reverse, 300, &[9, 11])],
+        lid_mappings: Vec::new(),
+    };
+    let fetched = client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&reverse.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert_eq!(
+        fetched_ids(&fetched, &reverse),
+        vec![0, 9, 11],
+        "the later accepted row must win in either order"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A mixed signed/unsigned batch for one account publishes the final
+/// unsigned row, which inherits its type from the signed row. The
+/// final record must carry that row's signed timestamp and raw_id or
+/// a later delayed Add is no longer bounded.
+#[tokio::test]
+async fn mixed_signed_unsigned_final_row_keeps_signed_bound() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550197");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![7], 7)),
+            },
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: None,
+            },
+        ],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300, "final row keeps the signed bound");
+    assert_eq!(record.raw_id, Some(1), "final row keeps the signed raw_id");
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(10),
+        key_index: Some(10),
+        lid: None,
+    };
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 150,
+        signed_bytes: Some(signed_details(150, vec![10], 10)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem, Some(&info))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert!(
+        !record.devices.iter().any(|d| d.device_id() == 10),
+        "the delayed Add must stay bounded by the mixed batch's signed row"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The mixed signed/unsigned final-row bound applies on the group
+/// path too: the planner is shared, but group staging and retirement
+/// differ, so the final record is checked through the group entry.
+#[tokio::test]
+async fn mixed_signed_unsigned_final_row_keeps_signed_bound_on_group_path() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550200");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![7], 7)),
+            },
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: None,
+            },
+        ],
+        lid_mappings: Vec::new(),
+    };
+    let users = vec![user.clone()];
+    client
+        .try_process_group_device_list_response(&response, &users, client.device_topology.current())
+        .await
+        .unwrap()
+        .expect("the group batch must publish");
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300, "final row keeps the signed bound");
+    assert_eq!(record.raw_id, Some(1), "final row keeps the signed raw_id");
+    assert!(
+        signed_timestamp_bound(&record).is_some(),
+        "the final row must carry signed provenance for later Adds"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A verified but stale reply on the non-group path must not learn
+/// its proposed LID mapping; the prior roster stays available. A
+/// current signed row still authorizes its mapping.
+#[tokio::test]
+async fn stale_signed_reply_does_not_learn_mapping_on_non_group_path() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let pn = Jid::pn("12025550198");
+    let lid = Jid::lid("100000000000298");
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![9], 9)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn.user.clone(),
+            lid: lid.user.clone(),
+        }],
+    };
+    let fetched = client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert!(
+        fetched
+            .iter()
+            .any(|jid| jid.user == pn.user && jid.device == 9),
+        "the prior roster stays available to the caller: {fetched:?}"
+    );
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn.user)
+            .await
+            .is_none(),
+        "the stale row's mapping must not be learned"
+    );
+    let record = backend.get_devices(&pn.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200);
+
+    let pn2 = Jid::pn("12025550199");
+    let lid2 = Jid::lid("100000000000299");
+    crate::test_utils::seed_adv_primary(&client, &pn2).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let current = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn2.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(5, Some(5)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(300, vec![5], 5)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn2.user.clone(),
+            lid: lid2.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&current, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn2.user)
+            .await
+            .map(|learned| learned.to_string()),
+        Some(lid2.user.to_string()),
+        "a valid current row still authorizes its mapping"
     );
     client.signal_shutdown_sync();
 }

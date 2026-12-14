@@ -90,6 +90,10 @@ struct DeviceListAuthentication {
 struct VerifiedDeviceListEnvelope {
     verified: wacore::adv::VerifiedKeyIndexList,
     key: [u8; 32],
+    /// Staging's stored signed bound when this row was classified stale
+    /// for a non-group call. Carried so the planner can discard the row
+    /// without the mapping staging filtered out.
+    signed_bound: Option<i64>,
 }
 
 /// Proofs stay positionally bound to these owned, immutable accepted rows.
@@ -111,6 +115,10 @@ struct StagedAccount {
     prepared: Option<[u8; 32]>,
     desired: Option<[u8; 32]>,
     rejected: bool,
+    /// A verified signed row predating the stored signed bound. Its
+    /// mapping is filtered below, but the row itself stays for the
+    /// planner's prior-roster fallback on non-group calls.
+    stale: bool,
     empty: bool,
     requires_maintenance: bool,
 }
@@ -129,6 +137,7 @@ impl StagedAccounts {
             prepared: None,
             desired: None,
             rejected: false,
+            stale: false,
             empty: false,
             requires_maintenance: false,
         });
@@ -169,6 +178,48 @@ fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
 #[inline(never)]
 fn staged_rejected(rejected: &StagedAccounts, user: &Jid) -> bool {
     rejected.row(user).is_some_and(|row| row.rejected)
+}
+
+#[inline(never)]
+fn staged_stale(accounts: &StagedAccounts, user: &Jid) -> bool {
+    accounts.row(user).is_some_and(|row| row.stale)
+}
+
+/// Suffix appended to a stored `phash` when the record's `timestamp`
+/// holds verified signed evidence rather than a wall-clock stamp.
+/// Legacy rows also carry a `raw_id`, so raw_id presence cannot prove
+/// provenance; `phash` is the only per-row stored field that is opaque
+/// to backends and has a single consumer (the own-device hash hint,
+/// which strips the suffix). Server hashes are `2:<hex>`, so the
+/// non-hex suffix cannot collide with a real one.
+const SIGNED_BOUND_PHASH_MARKER: &str = ":signed-bound-v1";
+
+/// The monotonic signed bound a stored record proves, if its timestamp
+/// was written by a signed path. Legacy wall-clock rows are unbounded.
+pub(crate) fn signed_timestamp_bound(
+    record: &wacore::store::traits::DeviceListRecord,
+) -> Option<i64> {
+    record
+        .phash
+        .as_deref()
+        .filter(|phash| phash.ends_with(SIGNED_BOUND_PHASH_MARKER))
+        .map(|_| record.timestamp)
+}
+
+/// Stamp signed provenance onto the phash stored with a signed record.
+pub(crate) fn mark_signed_phash(phash: Option<&str>) -> Box<str> {
+    match phash {
+        Some(existing) if existing.ends_with(SIGNED_BOUND_PHASH_MARKER) => Box::from(existing),
+        Some(existing) => format!("{existing}{SIGNED_BOUND_PHASH_MARKER}").into_boxed_str(),
+        None => Box::from(SIGNED_BOUND_PHASH_MARKER),
+    }
+}
+
+/// The server-issued phash inside a stored value, marker removed.
+pub(crate) fn unmark_signed_phash(phash: &str) -> &str {
+    phash
+        .strip_suffix(SIGNED_BOUND_PHASH_MARKER)
+        .unwrap_or(phash)
 }
 
 fn project_adv_devices(
@@ -2899,16 +2950,26 @@ impl Client {
             };
             // Monotonic signed bound: a signed snapshot predating the
             // stored signed timestamp is stale however it verifies.
-            // Provenance rides on raw_id (signed writes always carry
-            // one; wall-clock fallback writes carry none), so a prior
-            // wall timestamp never blocks signed evidence. Staging
-            // rejects group contacts here; the planner keeps the prior
-            // roster for non-group calls.
-            let prior_bound = previous_record
-                .as_ref()
-                .and_then(|record| record.raw_id.is_some().then_some(record.timestamp));
-            if mode.is_group() && prior_bound.is_some_and(|bound| signed_ts < bound) {
-                accounts.reject(&user);
+            // Only a timestamp stamped by a signed write bounds later
+            // evidence (see `signed_timestamp_bound`); legacy
+            // wall-clock rows carry no marker and never block. Staging
+            // rejects group contacts here. For non-group calls the row
+            // stays for the planner's prior-roster fallback, marked
+            // stale so its proposed mapping is filtered out below and
+            // the bound reaches the planner on the proof envelope.
+            let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
+            if prior_bound.is_some_and(|bound| signed_ts < bound) {
+                if mode.is_group() {
+                    accounts.reject(&user);
+                    continue;
+                }
+                let index = accounts.track(&user);
+                accounts.rows[index].stale = true;
+                proofs[position] = Some(VerifiedDeviceListEnvelope {
+                    verified,
+                    key,
+                    signed_bound: prior_bound,
+                });
                 continue;
             }
             let replacement = hosted
@@ -2963,13 +3024,21 @@ impl Client {
                     accounts.rows[index].empty = true;
                     // Keep the authenticated row for raw-id cleanup. It cannot
                     // authorize a new mapping or become a published fanout.
-                    proofs[position] = Some(VerifiedDeviceListEnvelope { verified, key });
+                    proofs[position] = Some(VerifiedDeviceListEnvelope {
+                        verified,
+                        key,
+                        signed_bound: None,
+                    });
                 } else {
                     accounts.reject(&user);
                 }
                 continue;
             }
-            proofs[position] = Some(VerifiedDeviceListEnvelope { verified, key });
+            proofs[position] = Some(VerifiedDeviceListEnvelope {
+                verified,
+                key,
+                signed_bound: None,
+            });
             for address in std::iter::once(&user).chain(alias_for(&user)) {
                 let index = accounts.track(address);
                 if let Some(previous) = accounts.rows[index].desired.replace(key)
@@ -3006,7 +3075,9 @@ impl Client {
             ]
             .iter()
             .all(|user| {
-                !staged_rejected(&accounts, user) && accounts.row(user).is_none_or(|row| !row.empty)
+                !staged_rejected(&accounts, user)
+                    && !staged_stale(&accounts, user)
+                    && accounts.row(user).is_none_or(|row| !row.empty)
             })
         });
         if metadata_only {
@@ -3028,6 +3099,7 @@ impl Client {
                 proposed.retain(|user, alias| {
                     [user, alias].into_iter().all(|user| {
                         !staged_rejected(&accounts, user)
+                            && !staged_stale(&accounts, user)
                             && accounts.row(user).is_none_or(|row| !row.empty)
                     })
                 });
@@ -3051,7 +3123,7 @@ impl Client {
                     .enumerate()
                 {
                     let user = list.user.with_device(0);
-                    if staged_rejected(&accounts, &user) {
+                    if staged_rejected(&accounts, &user) || staged_stale(&accounts, &user) {
                         continue;
                     }
                     let verified_ref = proof.as_ref().map(|proof| &proof.verified);
@@ -3807,6 +3879,17 @@ impl Client {
                 waproto::whatsapp::ADVEncryptionType,
             >,
         > = None;
+        // Signed bounds and accepted users from earlier rows of this
+        // response, keyed by the bare user the reply names. Duplicate
+        // rows for one account must order against what this batch
+        // already accepted, not only against the pre-response row.
+        let track_batch_bounds = response.device_lists.len() > 1;
+        let mut batch_signed_bounds: std::collections::HashMap<
+            wacore_binary::CompactString,
+            (i64, Option<u32>),
+        > = Default::default();
+        let mut batch_accepted_users: std::collections::HashSet<wacore_binary::CompactString> =
+            Default::default();
         let mut existing_records = existing_records.into_iter();
 
         for (position, user_list) in response.device_lists.iter().enumerate() {
@@ -3814,77 +3897,84 @@ impl Client {
             // Preserve key_index values from existing records (set via account_sync)
             let mut existing_record = existing_records.next().flatten();
             let prior_timestamp = existing_record.as_ref().map(|existing| existing.timestamp);
-            // Signed-evidence bound: signed writes always carry a
-            // raw_id, the wall-clock fallback for a first unsigned
-            // write carries none. Only the former bounds later signed
-            // snapshots, with no schema change.
-            let prior_signed_bound = existing_record
-                .as_ref()
-                .and_then(|record| record.raw_id.is_some().then_some(record.timestamp));
+            // Signed-evidence bound: only a timestamp stamped by a
+            // signed write bounds later signed snapshots. Legacy rows
+            // stored wall time alongside a verified raw_id, so they
+            // carry no marker and stay unbounded until a signed write
+            // replaces them.
+            let prior_signed_bound = existing_record.as_ref().and_then(signed_timestamp_bound);
 
             let hosted = user_list.devices.iter().any(|device| device.is_hosted);
             let proof = proofs
                 .and_then(|proofs| proofs.get(position))
                 .and_then(Option::as_ref);
+            let proof_signed_bound = proof.and_then(|proof| proof.signed_bound);
             let mut verified_identity = None;
             let verified_key_index = if let Some(bytes) = user_list.key_index_bytes.as_deref() {
-                let decoded = if hosted {
-                    proof
-                        .map(|proof| (proof.verified.clone(), proof.key))
-                        .or_else(|| wacore::adv::verify_hosted_key_index_list_typed(bytes))
-                        .map(|(verified, identity)| {
-                            verified_identity = Some(identity);
-                            verified
-                        })
-                } else {
-                    let identity = if let Some(recovered) = recovered_identity
-                        && recovered.user == user_list.user
-                    {
-                        self.validate_adv_recovery_ownership(
-                            &recovered.user,
-                            recovered.snapshot.publication_alias.as_ref(),
-                        )?;
-                        for (jid, previous) in &recovered.snapshot.identities {
-                            if self.cached_adv_account_identity(jid).await? != *previous {
+                let decoded =
+                    if let Some(stale_proof) = proof.filter(|proof| proof.signed_bound.is_some()) {
+                        // Staging verified this row and classified it stale;
+                        // the planner only discards it below, so no live
+                        // identity is resolved through the mapping staging
+                        // filtered out.
+                        Some(stale_proof.verified.clone())
+                    } else if hosted {
+                        proof
+                            .map(|proof| (proof.verified.clone(), proof.key))
+                            .or_else(|| wacore::adv::verify_hosted_key_index_list_typed(bytes))
+                            .map(|(verified, identity)| {
+                                verified_identity = Some(identity);
+                                verified
+                            })
+                    } else {
+                        let identity = if let Some(recovered) = recovered_identity
+                            && recovered.user == user_list.user
+                        {
+                            self.validate_adv_recovery_ownership(
+                                &recovered.user,
+                                recovered.snapshot.publication_alias.as_ref(),
+                            )?;
+                            for (jid, previous) in &recovered.snapshot.identities {
+                                if self.cached_adv_account_identity(jid).await? != *previous {
+                                    return Err(
+                                        DeviceSyncErrorKind::PrimaryIdentityChangedDuringRecovery
+                                            .into(),
+                                    );
+                                }
+                            }
+                            if self
+                                .device_list_identity_alias(&user_list.user)
+                                .await
+                                .as_ref()
+                                != recovered.snapshot.publication_alias.as_ref()
+                            {
                                 return Err(
-                                    DeviceSyncErrorKind::PrimaryIdentityChangedDuringRecovery
-                                        .into(),
+                                    DeviceSyncErrorKind::AccountAliasChangedDuringRecovery.into()
                                 );
                             }
+                            if let Some(alias) = &recovered.snapshot.publication_alias
+                                && self.device_list_identity_alias(alias).await.as_ref()
+                                    != Some(&recovered.user)
+                            {
+                                return Err(
+                                    DeviceSyncErrorKind::AccountAliasChangedDuringRecovery.into()
+                                );
+                            }
+                            verified_identity = Some(recovered.identity);
+                            recovered.identity
+                        } else {
+                            self.device_list_account_identity(&user_list.user)
+                                .await?
+                                .ok_or(DeviceSyncErrorKind::AccountIdentityUnavailable)?
+                        };
+                        if let Some(proof) = proof {
+                            // Envelope authentication is reusable; live primary
+                            // continuity is still checked under publication guards.
+                            (proof.key == identity).then(|| proof.verified.clone())
+                        } else {
+                            wacore::adv::verify_key_index_list_typed(bytes, &identity)
                         }
-                        if self
-                            .device_list_identity_alias(&user_list.user)
-                            .await
-                            .as_ref()
-                            != recovered.snapshot.publication_alias.as_ref()
-                        {
-                            return Err(
-                                DeviceSyncErrorKind::AccountAliasChangedDuringRecovery.into()
-                            );
-                        }
-                        if let Some(alias) = &recovered.snapshot.publication_alias
-                            && self.device_list_identity_alias(alias).await.as_ref()
-                                != Some(&recovered.user)
-                        {
-                            return Err(
-                                DeviceSyncErrorKind::AccountAliasChangedDuringRecovery.into()
-                            );
-                        }
-                        verified_identity = Some(recovered.identity);
-                        recovered.identity
-                    } else {
-                        self.device_list_account_identity(&user_list.user)
-                            .await?
-                            .ok_or(DeviceSyncErrorKind::AccountIdentityUnavailable)?
                     };
-                    if let Some(proof) = proof {
-                        // Envelope authentication is reusable; live primary
-                        // continuity is still checked under publication guards.
-                        (proof.key == identity).then(|| proof.verified.clone())
-                    } else {
-                        wacore::adv::verify_key_index_list_typed(bytes, &identity)
-                    }
-                };
                 if decoded.is_none() {
                     if mode.is_group() {
                         continue;
@@ -3931,9 +4021,31 @@ impl Client {
                 },
                 None => None,
             };
-            if let (Some(signed), Some(bound)) = (signed_ts, prior_signed_bound)
+            // The effective bound also covers signed rows this batch
+            // already accepted for the same user and any bound staging
+            // recorded on the proof, so a stale duplicate cannot win
+            // the ordered write over an earlier accepted row.
+            let batch_bound = if track_batch_bounds {
+                batch_signed_bounds
+                    .get(&user_list.user.user)
+                    .map(|(ts, _)| *ts)
+            } else {
+                None
+            };
+            let effective_bound = [prior_signed_bound, proof_signed_bound, batch_bound]
+                .into_iter()
+                .flatten()
+                .max();
+            if let (Some(signed), Some(bound)) = (signed_ts, effective_bound)
                 && signed < bound
             {
+                if track_batch_bounds && batch_accepted_users.contains(&user_list.user.user) {
+                    // An earlier row for this account already won the
+                    // batch. Skip the stale duplicate entirely: no
+                    // second write, no fallback devices appended after
+                    // the accepted row's.
+                    continue;
+                }
                 if let Some(prior) = existing_record.clone()
                     && !prior.devices.is_empty()
                 {
@@ -4342,6 +4454,23 @@ impl Client {
                 }
             }
 
+            // An unsigned row that follows a signed row for this
+            // account in the same batch inherits its type from that
+            // row (see `running_types` below); it must also carry the
+            // signed row's timestamp and raw_id, or the final record
+            // silently drops the signed ordering bound.
+            let running_signed = if track_batch_bounds {
+                batch_signed_bounds.get(&user_list.user.user).copied()
+            } else {
+                None
+            };
+            let final_raw_id = if signed_ts.is_some() {
+                raw_id
+            } else {
+                running_signed.map_or(raw_id, |(_, raw)| raw)
+            };
+            let signed_provenance =
+                signed_ts.is_some() || running_signed.is_some() || prior_signed_bound.is_some();
             device_records.push(wacore::store::traits::DeviceListRecord {
                 user: fallback_selected_user
                     .remove(&position)
@@ -4353,12 +4482,24 @@ impl Client {
                 // record timestamp, falling back to wall time only
                 // when there is no prior record.
                 // signed_ts was range-validated right after verification.
-                timestamp: signed_ts.unwrap_or_else(|| {
-                    prior_timestamp.unwrap_or_else(|| self.runtime.wall_time_secs())
-                }),
-                phash: user_list.phash.clone().map(Box::<str>::from),
-                raw_id,
+                timestamp: signed_ts
+                    .or(running_signed.map(|(ts, _)| ts))
+                    .unwrap_or_else(|| {
+                        prior_timestamp.unwrap_or_else(|| self.runtime.wall_time_secs())
+                    }),
+                phash: if signed_provenance {
+                    Some(mark_signed_phash(user_list.phash.as_deref()))
+                } else {
+                    user_list.phash.clone().map(Box::<str>::from)
+                },
+                raw_id: final_raw_id,
             });
+            if track_batch_bounds {
+                batch_accepted_users.insert(user_list.user.user.clone());
+                if let Some(signed) = signed_ts {
+                    batch_signed_bounds.insert(user_list.user.user.clone(), (signed, raw_id));
+                }
+            }
             account_type_updates.push(account_type_update);
             accepted_stored_types.push(stored_type);
             if needs_running {
@@ -4730,7 +4871,13 @@ impl Client {
             if let Some(record) = self.load_device_record_for_jid(&bare).await
                 && let Some(phash) = record.phash
             {
-                hashes.insert(bare.clone(), (String::from(phash), record.timestamp));
+                // The stored value may carry the signed-bound marker;
+                // the server only understands the bare hash. A
+                // marker-only value has no hash to hint with.
+                let phash = unmark_signed_phash(&phash);
+                if !phash.is_empty() {
+                    hashes.insert(bare.clone(), (phash.to_string(), record.timestamp));
+                }
             }
             jids.push(bare);
         }

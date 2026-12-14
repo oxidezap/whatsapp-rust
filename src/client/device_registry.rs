@@ -1956,7 +1956,6 @@ impl Client {
         // the canonical key did not change.
         self.device_topology
             .record_registry(&guard, alias_keys.iter().map(String::as_str));
-        let cache_record = record.clone();
         if let Err(error) = self
             .persist_guarded_write_backend(record, &resolved, &guard, true, false)
             .await
@@ -1966,18 +1965,15 @@ impl Client {
                 wacore_binary::jid::ObservedJid::from(user),
                 store_error_classification(&error)
             );
-            // Preserve cache-first failure semantics: publish the
-            // failed row outside the guards so the retry can union
-            // its cached devices during cleanup.
+            // The failed proposal is deliberately not cached: guarded
+            // retries skip the custom cache get and re-derive from the
+            // durable row, so storing it could only become a stale
+            // roster hit after a newer writer confirmed. Record the
+            // touch so memos recompute, then withhold acknowledgement.
             drop(mapping_guard);
             drop(guard);
-            self.device_registry_cache
-                .insert_published(
-                    Arc::clone(&resolved.canonical_key),
-                    Arc::new(cache_record),
-                    alias_keys.iter().map(String::as_str),
-                )
-                .await;
+            self.device_topology
+                .record(alias_keys.iter().map(String::as_str));
             return false;
         }
         let mut stale_deleted = true;
@@ -2001,12 +1997,25 @@ impl Client {
         drop(mapping_guard);
         drop(guard);
 
-        // Cache confirmation outside both guards. Always write the
-        // freshest durable row, then verify no newer writer bumped
-        // during the load-plus-insert window. If one did, invalidate
-        // instead of leaving our snapshot in front.
-        let gen_confirm = self.device_topology.current();
-        match backend.get_devices(&resolved.canonical_key).await {
+        // Cache confirmation. Sample the generation and read the
+        // durable row under Registry, so a cache-first writer (which
+        // publishes its cache row and commits under the same guard)
+        // is either fully included in the read or fully after the
+        // sample. Registry is released before the host set, which
+        // must never invoke custom callbacks under the guard; the
+        // revalidation below then catches any writer that landed in
+        // the unlocked window. Always write the freshest durable row
+        // read, then verify no newer writer bumped during the
+        // load-plus-insert window. If one did, invalidate instead of
+        // leaving our snapshot in front.
+        let (gen_confirm, confirm_read) = {
+            let confirm_guard = self.device_topology.lock_registry().await;
+            let generation = self.device_topology.current();
+            let row = backend.get_devices(&resolved.canonical_key).await;
+            drop(confirm_guard);
+            (generation, row)
+        };
+        match confirm_read {
             Ok(Some(row)) => {
                 let key = Arc::clone(&row.user);
                 self.device_registry_cache
@@ -2029,10 +2038,14 @@ impl Client {
                     .await;
             }
         }
+        // Count 1 is our own confirmation insert. A missing history
+        // (the log floor passed the sample while the host set
+        // waited) cannot prove no newer writer landed, so it
+        // invalidates too.
         if self
             .device_topology
             .touch_count_since(gen_confirm, &members)
-            .is_some_and(|count| count > 1)
+            .is_none_or(|count| count > 1)
         {
             self.device_registry_cache
                 .invalidate_published(&resolved.canonical_key)
@@ -2119,8 +2132,17 @@ impl Client {
             let mapping_guard = self.lid_pn_cache.lock_mutation().await;
             let guard = self.device_topology.lock_registry().await;
 
-            let Some(mut record) = self.load_device_record_guarded(user, &guard).await else {
-                return true;
+            let mut record = match self.load_device_record_guarded(user, &guard).await {
+                Ok(Some(record)) => record,
+                Ok(None) => return true,
+                Err(error) => {
+                    warn!(
+                        "patch_device_add: stored record read failed for {}: {}",
+                        wacore_binary::jid::ObservedJid::from(user),
+                        store_error_classification(&error)
+                    );
+                    return false;
+                }
             };
 
             let signed_bytes = key_index_info.and_then(|ki| ki.signed_bytes.as_deref());
@@ -2196,11 +2218,11 @@ impl Client {
                     }
                     stale_alias_key = selection.stale_alias_key;
                     base_snapshot = selection.selected.then(|| record.clone());
-                    // Provenance rides on raw_id: signed writes always
-                    // carry one, a wall-clock fallback write carries
-                    // none, so only a signed-stamped row bounds this Add.
-                    if selection.selected && record.raw_id.is_some() {
-                        Some(record.timestamp)
+                    // Only a row stamped by a signed write bounds this
+                    // Add. Legacy wall-clock rows carry no marker, even
+                    // when they hold a verified raw_id.
+                    if selection.selected {
+                        crate::usync::signed_timestamp_bound(&record)
                     } else {
                         None
                     }
@@ -2254,7 +2276,7 @@ impl Client {
                     }
                     let bound = selected_row
                         .as_ref()
-                        .and_then(|row| row.raw_id.is_some().then_some(row.timestamp));
+                        .and_then(crate::usync::signed_timestamp_bound);
                     stale_alias_key = stale;
                     base_snapshot = selected_row;
                     bound
@@ -2271,6 +2293,7 @@ impl Client {
                 // replaced the loaded record with the stored row.
                 if let Some(signed) = signed_ts {
                     record.timestamp = signed;
+                    record.phash = Some(crate::usync::mark_signed_phash(record.phash.as_deref()));
                 }
                 if supports_types {
                     account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Store(
@@ -2573,7 +2596,18 @@ impl Client {
                 }
             };
             let guard = self.device_topology.lock_registry().await;
-            if let Some(mut record) = self.load_device_record_guarded(user, &guard).await {
+            let loaded = match self.load_device_record_guarded(user, &guard).await {
+                Ok(record) => record,
+                Err(error) => {
+                    warn!(
+                        "patch_device_remove: stored record read failed for {}: {}",
+                        wacore_binary::jid::ObservedJid::from(user),
+                        store_error_classification(&error)
+                    );
+                    return false;
+                }
+            };
+            if let Some(mut record) = loaded {
                 let before = record.devices.len();
                 record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
                 if record.devices.len() != before {
@@ -2687,7 +2721,18 @@ impl Client {
             return true;
         };
 
-        if let Some(mut record) = self.load_device_record_guarded(user, &guard).await {
+        let loaded = match self.load_device_record_guarded(user, &guard).await {
+            Ok(record) => record,
+            Err(error) => {
+                warn!(
+                    "patch_device_update: stored record read failed for {}: {}",
+                    wacore_binary::jid::ObservedJid::from(user),
+                    store_error_classification(&error)
+                );
+                return false;
+            }
+        };
+        if let Some(mut record) = loaded {
             // Resolve the durable source under the same stabilized
             // mapping, so a replay after a failed flip carries the
             // original row's type and alias cleanup instead of
@@ -2703,12 +2748,11 @@ impl Client {
                     return false;
                 }
             };
-            if selection.stale_alias_key.is_none()
-                && !self
-                    .persistence_manager
-                    .backend_ref()
-                    .supports_device_account_types()
-            {
+            let supports_types = self
+                .persistence_manager
+                .backend_ref()
+                .supports_device_account_types();
+            if selection.stale_alias_key.is_none() && !supports_types {
                 // Legacy adapters derive no stale alias from durable
                 // selection. Detect the owed deletion directly so a
                 // replay after a failed flip delete still converges.
@@ -2725,7 +2769,45 @@ impl Client {
                     }
                 }
             }
-            let base_snapshot = selection.selected.then(|| record.clone());
+            // Legacy adapters skip durable selection, so
+            // `selection.selected` stays false and the loaded record
+            // may be a warm cache lead. Load the durable roster
+            // (canonical first, then alias order, as in Add) as both
+            // the editing base and the revalidation snapshot;
+            // otherwise custom-cache publication compares against
+            // `None` and rejects every existing-device update.
+            let base_snapshot = if supports_types {
+                selection.selected.then(|| record.clone())
+            } else {
+                let lookup = self.resolve_lookup_keys(user).await;
+                let batch_keys: Vec<&str> = lookup.all_keys().collect();
+                let backend = self.persistence_manager.backend();
+                match backend.get_devices_batch(&batch_keys).await {
+                    Ok(rows) => {
+                        let selected_row = rows
+                            .iter()
+                            .find(|row| row.user.as_ref() == lookup.canonical_key())
+                            .or_else(|| {
+                                lookup.all_keys().find_map(|key| {
+                                    rows.iter().find(|row| row.user.as_ref() == key)
+                                })
+                            })
+                            .cloned();
+                        if let Some(row) = &selected_row {
+                            record = row.clone();
+                        }
+                        selected_row
+                    }
+                    Err(error) => {
+                        warn!(
+                            "patch_device_update: stored record read failed for {}: {}",
+                            wacore_binary::jid::ObservedJid::from(user),
+                            store_error_classification(&error)
+                        );
+                        return false;
+                    }
+                }
+            };
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -2762,17 +2844,26 @@ impl Client {
         user: &str,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
         let lookup = self.resolve_lookup_keys(user).await;
-        self.load_device_record_in(&lookup, None).await
+        match self.load_device_record_in(&lookup, None).await {
+            Ok(record) => record,
+            Err(error) => {
+                warn!("load_device_record: DB lookup failed: {error}");
+                None
+            }
+        }
     }
 
     /// Patch callers already serialize the read and their later authoritative
     /// write. Do not start a second cache-fill worker or a cancellation-unsafe
-    /// promotion while their borrowed registry guard is held.
+    /// promotion while their borrowed registry guard is held. Errors stay
+    /// distinct from a confirmed miss so patch callers never acknowledge a
+    /// notification they could not apply.
     async fn load_device_record_guarded(
         &self,
         user: &str,
         guard: &DeviceRegistryMutationGuard<'_>,
-    ) -> Option<wacore::store::traits::DeviceListRecord> {
+    ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
+    {
         let lookup = self.resolve_lookup_keys(user).await;
         self.load_device_record_in(&lookup, Some(guard)).await
     }
@@ -2785,7 +2876,13 @@ impl Client {
         jid: &Jid,
     ) -> Option<wacore::store::traits::DeviceListRecord> {
         let lookup = self.resolve_lookup_keys_for_jid(jid).await;
-        self.load_device_record_in(&lookup, None).await
+        match self.load_device_record_in(&lookup, None).await {
+            Ok(record) => record,
+            Err(error) => {
+                warn!("load_device_record: DB lookup failed: {error}");
+                None
+            }
+        }
     }
 
     /// Prefer the current alias cache rows, then load a durable row under the supplied publication scope.
@@ -2793,7 +2890,8 @@ impl Client {
         &self,
         lookup: &UserLookupKeys,
         patch: Option<&DeviceRegistryMutationGuard<'_>>,
-    ) -> Option<wacore::store::traits::DeviceListRecord> {
+    ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
+    {
         // Guarded loads run under Mapping and Registry. A custom
         // cache get awaits host code there, which may reenter a
         // mapping learn and stall on those same guards. Skip the
@@ -2804,7 +2902,7 @@ impl Client {
             for key in lookup.all_keys() {
                 if let Some(record) = self.device_registry_cache.get(key).await {
                     // Cold load-modify-persist path: callers mutate the owned record.
-                    return Some((*record).clone());
+                    return Ok(Some((*record).clone()));
                 }
             }
         }
@@ -2820,11 +2918,8 @@ impl Client {
             self.read_device_registry_rows(&keys, kind, None).await
         };
         match result {
-            Ok(records) => records.first().map(|record| (**record).clone()),
-            Err(error) => {
-                warn!("load_device_record: DB lookup failed: {error}");
-                None
-            }
+            Ok(records) => Ok(records.first().map(|record| (**record).clone())),
+            Err(error) => Err(error),
         }
     }
 
@@ -3359,6 +3454,105 @@ mod tests {
             .device_registry_cache
             .raw_insert_for_tests(user.into(), Arc::new(record))
             .await;
+    }
+
+    /// In-memory custom registry store whose `set` can park while
+    /// armed, so phased-publication interleaves stay deterministic.
+    struct ParkableRegistryStore {
+        rows: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
+        armed: std::sync::atomic::AtomicBool,
+        entered: async_channel::Sender<usize>,
+        release: async_channel::Receiver<()>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl wacore::store::cache::CacheStore for ParkableRegistryStore {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _: Option<std::time::Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            if self.armed.load(std::sync::atomic::Ordering::Acquire) {
+                self.entered.send(1).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .retain(|(stored, _), _| stored != namespace);
+            Ok(())
+        }
+    }
+
+    fn parkable_store() -> (
+        Arc<ParkableRegistryStore>,
+        async_channel::Receiver<usize>,
+        async_channel::Sender<()>,
+    ) {
+        let (entered, entered_rx) = async_channel::unbounded();
+        let (release_tx, release_rx) = async_channel::unbounded();
+        (
+            Arc::new(ParkableRegistryStore {
+                rows: std::sync::Mutex::new(HashMap::new()),
+                armed: std::sync::atomic::AtomicBool::new(false),
+                entered,
+                release: release_rx,
+            }),
+            entered_rx,
+            release_tx,
+        )
+    }
+
+    async fn custom_cache_client(
+        backend: Arc<dyn wacore::store::traits::Backend>,
+        store: Arc<ParkableRegistryStore>,
+    ) -> Arc<Client> {
+        use crate::cache_config::{CacheConfig, CacheStores};
+        let config = CacheConfig::default().with_cache_stores(CacheStores {
+            device_registry_cache: Some(store),
+            ..Default::default()
+        });
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                backend,
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client
     }
 
     #[tokio::test]
@@ -4462,6 +4656,185 @@ mod tests {
                 .unwrap()
                 .key_index(),
             Some(5)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// Legacy backends skip durable selection, so an existing-device
+    /// Update used to publish with no base snapshot and the custom
+    /// publication revalidation rejected it against the durable row.
+    #[tokio::test]
+    async fn legacy_backend_custom_cache_update_publishes_existing_device() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.force_no_device_account_types = true;
+        let (store, _entered, _release) = parkable_store();
+        let client = custom_cache_client(Arc::new(probe), store).await;
+        let pn = "15551234567";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+                timestamp: 1000,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+
+        let elem = make_device_element(3, Some(5));
+        assert!(
+            client.patch_device_update(pn, &elem).await,
+            "legacy durable base must let custom publication revalidate"
+        );
+        let durable = backend.get_devices(pn).await.unwrap().unwrap();
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .find(|device| device.device_id() == 3)
+                .unwrap()
+                .key_index(),
+            Some(5)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A proposal whose durable write failed must never become the
+    /// roster normal lookups read; the retry converges from durable.
+    #[tokio::test]
+    async fn failed_custom_update_proposal_never_becomes_cache_hit() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("update_device_list_with_account_type", failing.clone()));
+        let (store, _entered, _release) = parkable_store();
+        let client = custom_cache_client(Arc::new(probe), store).await;
+        let pn = "15551234567";
+        let lid = "100000000000123";
+        // The LID flip converts Preserve into a typed write, which is
+        // the call the probe fails.
+        setup_lid_pn(&client, lid, pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+                timestamp: 1000,
+                phash: None,
+                raw_id: None,
+            })
+            .await
+            .unwrap();
+
+        let elem = make_device_element(3, Some(5));
+        assert!(!client.patch_device_update(pn, &elem).await);
+        assert!(
+            client.device_registry_cache.get(pn).await.is_none(),
+            "the failed proposal must not be served from the cache"
+        );
+        let loaded = client
+            .load_device_record_for_jid(&Jid::pn(pn))
+            .await
+            .unwrap();
+        assert_eq!(
+            loaded
+                .devices
+                .iter()
+                .find(|device| device.device_id() == 3)
+                .unwrap()
+                .key_index(),
+            Some(1),
+            "lookups must fall back to the durable row, not the proposal"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        assert!(client.patch_device_update(pn, &elem).await);
+        let durable = backend.get_devices(lid).await.unwrap().unwrap();
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .find(|device| device.device_id() == 3)
+                .unwrap()
+                .key_index(),
+            Some(5)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// When topology history is evicted while a custom confirmation
+    /// set waits, the touch count is unprovable and the confirmation
+    /// row must invalidate instead of staying in front of reads.
+    #[tokio::test]
+    async fn custom_confirmation_invalidates_when_topology_history_evicted() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        let (store, entered_rx, release_tx) = parkable_store();
+        let client = custom_cache_client(Arc::new(probe), store.clone()).await;
+        let pn = Jid::pn("15551234567");
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(7);
+        details.valid_indexes = vec![7];
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = make_device_element(7, Some(7));
+        store
+            .armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let client_add = client.clone();
+        let pn_user = pn.user.clone();
+        let mut task = tokio::spawn(async move {
+            client_add
+                .patch_device_add(&pn_user, &elem, Some(&info))
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("Add must park inside its cache confirmation")
+            .unwrap();
+        // Evict every generation at or before the confirmation sample.
+        client.device_topology.record_global();
+        release_tx.send(()).await.unwrap();
+        let applied = tokio::time::timeout(std::time::Duration::from_secs(10), &mut task)
+            .await
+            .expect("Add must finish after release")
+            .unwrap();
+        assert!(applied, "the durable commit landed before the park");
+        assert!(
+            client.device_registry_cache.get(&pn.user).await.is_none(),
+            "unprovable touch history must invalidate the confirmation row"
+        );
+        let loaded = client.load_device_record_for_jid(&pn).await.unwrap();
+        assert!(
+            loaded.devices.iter().any(|device| device.device_id() == 7),
+            "durable fallback must serve the committed roster"
         );
         client.signal_shutdown_sync();
     }
@@ -6605,7 +6978,9 @@ mod tests {
                         user: lid.user.clone().into(),
                         devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
                         timestamp: 300,
-                        phash: None,
+                        // A signed-stamped durable row: only the marker
+                        // makes its timestamp a signed bound.
+                        phash: Some(crate::usync::mark_signed_phash(None)),
                         raw_id: Some(1),
                     },
                     DeviceAccountTypeUpdate::Store(Type::HOSTED),
@@ -6664,7 +7039,7 @@ mod tests {
                         user: lid.user.clone().into(),
                         devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
                         timestamp: 100,
-                        phash: None,
+                        phash: Some(crate::usync::mark_signed_phash(None)),
                         raw_id: Some(1),
                     },
                     DeviceAccountTypeUpdate::Store(Type::E2EE),

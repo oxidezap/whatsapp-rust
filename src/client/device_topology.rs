@@ -284,12 +284,6 @@ impl DeviceTopology {
 pub(crate) struct DeviceRegistryCache {
     cache: crate::cache_store::TypedCache<Arc<str>, Arc<wacore::store::traits::DeviceListRecord>>,
     topology: Arc<DeviceTopology>,
-    /// Keys whose custom-store contents are known rejected or
-    /// unconfirmed. Reads bypass them to the durable row until a
-    /// checked replacement or delete succeeds. Synchronous set: it
-    /// is only ever consulted and updated in short bursts with no
-    /// awaits held across it.
-    pending_invalid: std::sync::Mutex<std::collections::HashSet<Arc<str>>>,
 }
 
 impl DeviceRegistryCache {
@@ -307,45 +301,17 @@ impl DeviceRegistryCache {
         >,
         topology: Arc<DeviceTopology>,
     ) -> Self {
-        Self {
-            cache,
-            topology,
-            pending_invalid: std::sync::Mutex::new(std::collections::HashSet::new()),
-        }
+        Self { cache, topology }
     }
 
     pub(crate) fn is_custom(&self) -> bool {
         self.cache.is_custom()
     }
 
-    fn quarantine(&self, key: &Arc<str>) {
-        self.pending_invalid
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(Arc::clone(key));
-    }
-
-    fn clear_quarantine(&self, key: &str) {
-        self.pending_invalid
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .retain(|pending| pending.as_ref() != key);
-    }
-
-    fn is_quarantined(&self, key: &str) -> bool {
-        self.pending_invalid
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .contains(key)
-    }
-
     pub(crate) async fn get(
         &self,
         key: &str,
     ) -> Option<Arc<wacore::store::traits::DeviceListRecord>> {
-        if self.is_quarantined(key) {
-            return None;
-        }
         self.cache.get(key).await
     }
 
@@ -391,10 +357,9 @@ impl DeviceRegistryCache {
     /// learns and registry migrations, so callers that already hold
     /// those guards must publish through here after releasing them
     /// and revalidate before any durable write.
-    /// Checked unguarded publication. A failed host set quarantines
-    /// the key so reads fall back to the durable row until a
-    /// confirmed replacement lands. Returns whether the host store
-    /// confirmed the write.
+    /// Checked unguarded publication. A failed host set evicts the
+    /// key so reads miss and fall back to the durable row. Returns
+    /// whether the host store confirmed the write.
     pub(crate) async fn insert_published<'a>(
         &self,
         key: Arc<str>,
@@ -402,13 +367,18 @@ impl DeviceRegistryCache {
         touched: impl IntoIterator<Item = &'a str>,
     ) -> bool {
         let confirmed = match self.cache.try_insert(Arc::clone(&key), record).await {
-            Ok(()) => {
-                self.clear_quarantine(&key);
-                true
-            }
+            Ok(()) => true,
             Err(error) => {
-                log::warn!("device registry cache set failed for {}: {error}", key);
-                self.quarantine(&key);
+                log::warn!(
+                    "device registry cache set failed for {}: {error}",
+                    wacore_binary::jid::ObservedJid::from(key.as_ref())
+                );
+                if let Err(evict_error) = self.cache.try_invalidate(key.as_ref()).await {
+                    log::warn!(
+                        "device registry cache eviction after failed set failed for {}: {evict_error}",
+                        wacore_binary::jid::ObservedJid::from(key.as_ref())
+                    );
+                }
                 false
             }
         };
@@ -417,18 +387,16 @@ impl DeviceRegistryCache {
     }
 
     /// Checked unguarded counterpart of [`invalidate`](Self::invalidate)
-    /// for cache effects deferred until after guarded publication. A
-    /// failed delete quarantines the key instead of reading as
-    /// absence. Returns whether the host store confirmed deletion.
+    /// for cache effects deferred until after guarded publication.
+    /// Returns whether the host store confirmed deletion.
     pub(crate) async fn invalidate_published(&self, key: &str) -> bool {
         let confirmed = match self.cache.try_invalidate(key).await {
-            Ok(()) => {
-                self.clear_quarantine(key);
-                true
-            }
+            Ok(()) => true,
             Err(error) => {
-                log::warn!("device registry cache delete failed for {key}: {error}");
-                self.quarantine(&Arc::from(key));
+                log::warn!(
+                    "device registry cache delete failed for {}: {error}",
+                    wacore_binary::jid::ObservedJid::from(key)
+                );
                 false
             }
         };
