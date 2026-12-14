@@ -2092,7 +2092,12 @@ impl Client {
                     }
                 };
                 let binding = bg_client.blocking();
-                let blocklist_fut = binding.get_blocklist();
+                // Shared form, mapped to unit so the returned list drops
+                // when the blocklist answer lands instead of being held
+                // across the other startup queries in the join below.
+                let blocklist_fut = async move {
+                    binding.get_blocklist_shared().await.map(|_| ())
+                };
                 let privacy_fut = bg_client.refresh_privacy_settings(bg_generation);
                 let digest_fut = bg_client.validate_digest_key();
                 // Off the pre-active critical path: WA Web's passive tasks don't

@@ -3837,7 +3837,7 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     );
     // Lazy init must reuse the retained store, not build a local cache.
     let _ = client.get_group_cache();
-    assert!(client.group_cache.get().is_some());
+    assert!(client.initialized_group_cache().is_some());
 }
 
 #[tokio::test]
@@ -6555,7 +6555,7 @@ async fn reconnect_cleanup_leaves_the_write_once_cells_installed() {
         "cleanup clears the processor's key cache in place, it does not replace it"
     );
     assert!(
-        client.group_cache.get().is_some() && client.app_state_processor.get().is_some(),
+        client.initialized_group_cache().is_some() && client.app_state_processor.get().is_some(),
         "and neither cell may fall back to uninitialized"
     );
 }
