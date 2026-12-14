@@ -245,6 +245,11 @@ pub(crate) struct LiveDirectory {
     durable_seen: bool,
     retry_reconcile: bool,
     pending_dirty: bool,
+    /// A captured-byte prune CAS was attempted and failed against the
+    /// row it targeted. Distinguishes that proven state from a merely
+    /// dirty (mid-dispatch) comparison: reloads may preserve the
+    /// pruned comparison only under this flag.
+    prune_failed: bool,
     durable_bytes: Option<Vec<u8>>,
 }
 
@@ -261,6 +266,7 @@ impl LiveDirectory {
             durable_seen,
             retry_reconcile: false,
             pending_dirty: false,
+            prune_failed: false,
             durable_bytes: None,
         }
     }
@@ -302,11 +308,15 @@ pub(crate) struct LiveSlot {
 
 /// Outcome of a compare-and-swap rewrite of the durable directory
 /// starting from bytes this manager captured. `Stale` installs and
-/// adopts nothing.
+/// adopts nothing; it carries the proposed replacement bytes when
+/// one could be built, so a caller
+/// whose acknowledgement was lost can prove the write landed by
+/// comparing authoritative bytes (empty when no proposal could be
+/// built).
 enum DirectoryRewrite {
     Replaced(Vec<u8>),
     AlreadyCurrent,
-    Stale,
+    Stale(Option<Vec<u8>>),
 }
 
 enum Change {
@@ -469,6 +479,32 @@ impl ChatAssignments<'_> {
     ) -> StoreResult<bool> {
         match self.load_state().await? {
             Some((bytes, directory)) => {
+                let same_row = live.durable_bytes.as_deref() == Some(bytes.as_slice());
+                if same_row && live.prune_failed {
+                    // Proven pending-prune failure against this exact
+                    // row: adopt the authoritative directory and
+                    // watermark, but keep the already-pruned comparison
+                    // and attempt identity. Replacing them from the
+                    // stored (unpruned) row would resurrect removals
+                    // already announced; preserving the whole live view
+                    // would instead strand undispatched state behind a
+                    // completed watermark.
+                    let mut directory = directory;
+                    if live.directory.previous.is_some() || live.directory.pending.is_some() {
+                        directory.previous = live.directory.previous.take();
+                        directory.pending = live.directory.pending.take();
+                    }
+                    live.directory = directory;
+                    live.version = durable_version;
+                    live.total = 0;
+                    live.position = u32::MAX;
+                    live.pending = None;
+                    // finalize_generation intentionally preserved.
+                    live.durable_seen = true;
+                    live.retry_reconcile = true;
+                    live.durable_bytes = Some(bytes);
+                    return Ok(true);
+                }
                 live.directory = directory;
                 live.version = durable_version;
                 live.total = 0;
@@ -477,6 +513,8 @@ impl ChatAssignments<'_> {
                 live.finalize_generation = None;
                 live.durable_seen = true;
                 live.retry_reconcile = false;
+                live.pending_dirty = false;
+                live.prune_failed = false;
                 live.durable_bytes = Some(bytes);
                 Ok(true)
             }
@@ -863,6 +901,11 @@ impl ChatAssignments<'_> {
         let attempt = {
             slot.commit_in_flight = Some(lease.downgrade());
             let current = slot.live.as_mut().expect("live view initialized above");
+            if current.durable_bytes.as_deref() != Some(bytes.as_slice()) {
+                // A different captured row: any earlier prune failure
+                // targeted the old row and must not carry over.
+                current.prune_failed = false;
+            }
             current.durable_bytes = Some(bytes.clone());
             if replace {
                 current.generation += 1;
@@ -901,11 +944,11 @@ impl ChatAssignments<'_> {
         pending: Option<Box<Directory>>,
     ) -> DirectoryRewrite {
         let Ok(mut row) = serde_json::from_slice::<Directory>(expected) else {
-            return DirectoryRewrite::Stale;
+            return DirectoryRewrite::Stale(None);
         };
         row.pending = pending;
         let Ok(replacement) = serde_json::to_vec(&row) else {
-            return DirectoryRewrite::Stale;
+            return DirectoryRewrite::Stale(None);
         };
         if replacement == expected {
             return DirectoryRewrite::AlreadyCurrent;
@@ -916,7 +959,7 @@ impl ChatAssignments<'_> {
             .await
         {
             Ok(true) => DirectoryRewrite::Replaced(replacement),
-            _ => DirectoryRewrite::Stale,
+            _ => DirectoryRewrite::Stale(Some(replacement)),
         }
     }
 
@@ -937,8 +980,18 @@ impl ChatAssignments<'_> {
         let Some(current) = slot.live.as_mut() else {
             return;
         };
+        self.flush_pending_prune_locked(current).await;
+    }
+
+    /// Locked core of [`Self::flush_pending_prune`]: true when no prune
+    /// remains outstanding. A failed CAS is adopted only when the
+    /// authoritative bytes exactly equal the proposed pruned row (the
+    /// write landed but its acknowledgement was lost); any other
+    /// mismatch is a newer writer or a genuine failure and stays
+    /// retryable without looping on the stale capture.
+    async fn flush_pending_prune_locked(&self, current: &mut LiveDirectory) -> bool {
         if !current.pending_dirty {
-            return;
+            return true;
         }
         let Some(mut snapshot) = current
             .directory
@@ -947,7 +1000,8 @@ impl ChatAssignments<'_> {
             .or_else(|| current.directory.pending.clone())
         else {
             current.pending_dirty = false;
-            return;
+            current.prune_failed = false;
+            return true;
         };
         snapshot.previous = None;
         snapshot.pending = None;
@@ -955,22 +1009,48 @@ impl ChatAssignments<'_> {
             // No captured durable row: nothing to prune against. The
             // in-memory comparison stays authoritative for this client.
             current.pending_dirty = false;
-            return;
+            current.prune_failed = false;
+            return true;
         };
+        // Whether the retry flag is owed to this prune's earlier
+        // failure. Only then may a successful prune clear it; an
+        // unrelated reconciliation retry must survive.
+        let retry_owed_by_prune = current.prune_failed;
         let outcome = self
             .rewrite_captured_directory(expected, Some(snapshot))
             .await;
-        match outcome {
+        let mut adopted: Option<Vec<u8>> = None;
+        let landed = match outcome {
             DirectoryRewrite::Replaced(replacement) => {
-                current.pending_dirty = false;
                 current.durable_bytes = Some(replacement);
+                true
             }
-            DirectoryRewrite::AlreadyCurrent => {
-                current.pending_dirty = false;
+            DirectoryRewrite::AlreadyCurrent => true,
+            DirectoryRewrite::Stale(proposed) => {
+                let landed = matches!(
+                    (proposed.as_deref(), self.load_state().await),
+                    (Some(proposed), Ok(Some((bytes, _)))) if bytes == proposed
+                );
+                if landed {
+                    adopted = proposed;
+                }
+                landed
             }
-            DirectoryRewrite::Stale => {
-                current.retry_reconcile = true;
+        };
+        if landed {
+            if let Some(proposed) = adopted {
+                current.durable_bytes = Some(proposed);
             }
+            current.pending_dirty = false;
+            current.prune_failed = false;
+            if retry_owed_by_prune {
+                current.retry_reconcile = false;
+            }
+            true
+        } else {
+            current.prune_failed = true;
+            current.retry_reconcile = true;
+            false
         }
     }
 
@@ -1125,15 +1205,27 @@ impl ChatAssignments<'_> {
         let Some(current) = slot.live.as_mut() else {
             return false;
         };
-        if current.retry_reconcile
-            && match self.reload_from_durable_locked(current).await {
+        if current.retry_reconcile {
+            let same_attempt = attempt.is_some() && attempt == current.finalize_generation;
+            if same_attempt && current.prune_failed {
+                // Retry the captured-byte prune while this attempt is
+                // still the live owner. Reloading first would discard
+                // the pruned comparison and clear the attempt identity,
+                // turning a transient failure into a false success at
+                // the identity check below. Uncertain recovery stays
+                // retryable with the attempt intact for the next finish.
+                if !self.flush_pending_prune_locked(current).await {
+                    slot.incomplete = true;
+                    return false;
+                }
+            } else if match self.reload_from_durable_locked(current).await {
                 Ok(false) if current.retry_reconcile => true,
                 Ok(_) => false,
                 Err(_) => true,
+            } {
+                slot.incomplete = true;
+                return false;
             }
-        {
-            slot.incomplete = true;
-            return false;
         }
         if current.directory.previous.is_none() && current.directory.pending.is_none() {
             return true;
@@ -1223,7 +1315,7 @@ impl ChatAssignments<'_> {
                 current.durable_bytes = Some(replacement);
                 true
             }
-            Some(DirectoryRewrite::Stale) => false,
+            Some(DirectoryRewrite::Stale(_)) => false,
         };
         if !discharged {
             current.retry_reconcile = true;
@@ -3649,6 +3741,307 @@ mod tests {
             pending.agent("a").is_some() && pending.agent("b").is_none(),
             "explicit removal pruned from the durable comparison"
         );
+    }
+
+    fn recorded_events(recorder: &Recorder) -> Vec<String> {
+        recorder
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::DeviceAgentUpdate(update) => Some(format!(
+                    "agent:{}:{}",
+                    update.agent_id,
+                    update.agent.is_some()
+                )),
+                Event::ChatAssignmentUpdate(update) => Some(format!(
+                    "chat:{}:{}",
+                    update.chat_jid,
+                    update.agent_id.as_deref().unwrap_or("none")
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Seed a,b,c with peer+peer2 assigned to b, then run one
+    /// replacement operation to [a, peer->a]: commit, publish, and
+    /// dispatch agent a, chat peer, and the explicit removal of c.
+    /// Missing agent b and chat peer2 remain for finalization.
+    /// Optionally arms the probe to fail the prune CAS before
+    /// (`fail_before`, flag-controlled) or after landing (`fail_after`).
+    struct PruneScenario {
+        client: Arc<Client>,
+        backend: Arc<dyn wacore::store::traits::Backend>,
+        recorder: Arc<Recorder>,
+        attempt: u64,
+        operation: AssignmentsOperation,
+        fail_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    }
+
+    async fn prune_scenario(fail_before: bool, fail_after: bool) -> PruneScenario {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let flag = Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        if fail_before {
+            probe.fail_before_method = Some(("replace_business_directory_if_match", flag.clone()));
+        }
+        if fail_after {
+            probe.fail_after_method = Some("replace_business_directory_if_match");
+        }
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let peer = "peer@s.whatsapp.net";
+        let peer2 = "peer2@s.whatsapp.net";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                agent("c", None, false),
+                chat(peer, Some("b")),
+                chat(peer2, Some("b")),
+            ],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("a", None, false), chat(peer, Some("a"))],
+                true,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
+        let mut remove_c = agent("c", None, false);
+        remove_c.operation = SyncdOperation::Remove;
+        remove_c.action_value = None;
+        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
+            .await;
+        api.dispatch(&chat(peer, Some("a")), true, Some((2, 2, 3)))
+            .await;
+        api.dispatch(&remove_c, true, Some((2, 3, 3))).await;
+        let _ = Ordering::SeqCst;
+        PruneScenario {
+            client,
+            backend,
+            recorder,
+            attempt,
+            operation,
+            fail_flag: fail_before.then_some(flag),
+        }
+    }
+
+    const PRUNE_DISPATCHED: [&str; 3] = [
+        "agent:a:true",
+        "chat:peer@s.whatsapp.net:a",
+        "agent:c:false",
+    ];
+    const PRUNE_FINISHED: [&str; 5] = [
+        "agent:a:true",
+        "chat:peer@s.whatsapp.net:a",
+        "agent:c:false",
+        "chat:peer2@s.whatsapp.net:none",
+        "agent:b:false",
+    ];
+
+    /// An explicit removal is dispatched and pruned from the live
+    /// comparison, then the durable prune fails transiently. Finishing
+    /// must stay retryable: reloading first would clear the attempt
+    /// identity and report success with the remaining removals
+    /// unannounced. Once the prune can land, the retry emits exactly
+    /// the remaining removals once and never repeats the explicit one.
+    #[tokio::test]
+    async fn transient_prune_failure_finishes_retryable_then_emits_remaining_once() {
+        use std::sync::atomic::Ordering;
+        let scenario = prune_scenario(true, false).await;
+        let PruneScenario {
+            client,
+            recorder,
+            attempt,
+            operation,
+            fail_flag,
+            ..
+        } = scenario;
+        let flag = fail_flag.expect("fail-before scenario carries its flag");
+        let api = client.chat_assignments();
+        flag.store(true, Ordering::SeqCst);
+        api.flush_pending_prune().await;
+        assert!(
+            !api.finish_snapshot(Some(attempt)).await,
+            "transient prune failure must stay retryable, not finish successfully"
+        );
+        assert_eq!(recorded_events(&recorder), PRUNE_DISPATCHED);
+        flag.store(false, Ordering::SeqCst);
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        api.end_operation().await;
+        drop(operation);
+        // Same-process recovery finish does not re-announce anything.
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        assert!(
+            !api.load().await.unwrap().pending_present_for_test(),
+            "durable pending discharged"
+        );
+    }
+
+    /// Production-shaped recovery: the failed operation ends, a public
+    /// read reconciles, and the next operation begins -- all before
+    /// the retry. Reconciliation preserves the pruned comparison and
+    /// attempt identity only on proven same captured bytes, so the
+    /// retry emits the remaining removals exactly once.
+    #[tokio::test]
+    async fn transient_prune_failure_survives_read_and_reacquired_operation() {
+        use std::sync::atomic::Ordering;
+        let scenario = prune_scenario(true, false).await;
+        let peer = "peer@s.whatsapp.net";
+        let PruneScenario {
+            client,
+            recorder,
+            attempt,
+            operation,
+            fail_flag,
+            ..
+        } = scenario;
+        let flag = fail_flag.expect("fail-before scenario carries its flag");
+        let api = client.chat_assignments();
+        flag.store(true, Ordering::SeqCst);
+        api.flush_pending_prune().await;
+        api.end_operation().await;
+        drop(operation);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+        let operation = api.begin_operation().await;
+        assert_eq!(
+            api.snapshot_attempt().await,
+            Some(attempt),
+            "attempt identity survives read and reacquired-operation reconciliation"
+        );
+        flag.store(false, Ordering::SeqCst);
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        api.end_operation().await;
+        drop(operation);
+        assert!(
+            !api.load().await.unwrap().pending_present_for_test(),
+            "durable pending discharged"
+        );
+    }
+
+    /// The prune succeeds in a separate flush -- as
+    /// `dispatch_collection_mutations` runs it at batch end -- after
+    /// re-entering the operation. That success discharges the retry
+    /// owed to the earlier prune failure, so finish emits the
+    /// remaining removals once and ends fully disarmed.
+    #[tokio::test]
+    async fn separate_successful_flush_then_finish_emits_remaining_once() {
+        use std::sync::atomic::Ordering;
+        let scenario = prune_scenario(true, false).await;
+        let PruneScenario {
+            client,
+            recorder,
+            attempt,
+            operation,
+            fail_flag,
+            ..
+        } = scenario;
+        let flag = fail_flag.expect("fail-before scenario carries its flag");
+        let api = client.chat_assignments();
+        flag.store(true, Ordering::SeqCst);
+        api.flush_pending_prune().await;
+        api.end_operation().await;
+        drop(operation);
+        let operation = api.begin_operation().await;
+        flag.store(false, Ordering::SeqCst);
+        api.flush_pending_prune().await;
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        api.end_operation().await;
+        drop(operation);
+        assert!(
+            !api.operation_armed_for_test().await,
+            "operation disarmed after separate-flush finish"
+        );
+        assert_eq!(api.snapshot_attempt().await, None);
+        let slot = api.directory().lock().await;
+        let live = slot.live.as_ref().expect("live view initialized");
+        assert!(!live.retry_reconcile, "no retry flag remains after finish");
+        assert!(!live.pending_dirty && !live.prune_failed);
+        drop(slot);
+        assert!(
+            !api.load().await.unwrap().pending_present_for_test(),
+            "durable pending discharged"
+        );
+    }
+
+    /// The prune CAS lands but its acknowledgement is lost: the retry
+    /// path proves the landing by comparing authoritative bytes to the
+    /// exact proposed bytes, adopts them, and finish emits the
+    /// remaining removals once. The discharge CAS ack is likewise lost
+    /// here (always-failing-after probe), so the first finish reports
+    /// retryable after emitting, and the recovery finish discharges
+    /// without re-announcing.
+    #[tokio::test]
+    async fn prune_ack_lost_adopts_proven_bytes_and_emits_remaining_once() {
+        let scenario = prune_scenario(false, true).await;
+        let PruneScenario {
+            client,
+            backend,
+            recorder,
+            attempt,
+            operation,
+            ..
+        } = scenario;
+        let api = client.chat_assignments();
+        api.flush_pending_prune().await;
+        // The CAS landed despite the lost acknowledgement: durable
+        // pending is the pruned comparison (c gone, b retained).
+        let stored: Directory =
+            serde_json::from_slice(&backend.read_business_directory().await.unwrap().unwrap())
+                .unwrap();
+        let pending = stored.pending.expect("pruned comparison landed durably");
+        assert!(
+            pending.agent("c").is_none() && pending.agent("b").is_some(),
+            "ack-lost prune adopted only proven proposed bytes"
+        );
+        assert!(!api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        // Recovery finish: durable pending already discharged by the
+        // ack-lost CAS; nothing re-announces.
+        assert!(api.finish_snapshot(Some(attempt)).await);
+        assert_eq!(recorded_events(&recorder), PRUNE_FINISHED);
+        let stored: Directory =
+            serde_json::from_slice(&backend.read_business_directory().await.unwrap().unwrap())
+                .unwrap();
+        assert!(stored.pending.is_none(), "durable pending discharged");
+        api.end_operation().await;
+        drop(operation);
     }
 
     #[tokio::test]
