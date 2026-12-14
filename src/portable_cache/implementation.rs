@@ -691,6 +691,9 @@ where
     /// following insert or removal can reuse it instead of hashing the key a
     /// second time. The borrowed-query hash must already match the owned key
     /// hash for the probe to work, which is the same assumption `get` makes.
+    /// Always inline: the previous `get_mut` body was inlined into its
+    /// callers, and leaving this variant out of line regressed the hit paths.
+    #[inline(always)]
     fn get_mut_with_hash<Q>(&mut self, key: &Q) -> (u64, Option<&mut Slot<K, V>>)
     where
         K: Borrow<Q>,
