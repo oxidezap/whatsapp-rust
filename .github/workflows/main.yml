@@ -44,33 +44,42 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt
-      - name: Set up Mr. Boxington
-        id: mbx
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-format
       - name: Select feature shards
         id: crates
-        run: mbx xt ci feature-matrix-crates --github-output
+        run: forge xt ci feature-matrix-crates --github-output
       - name: Check Bartender image pins
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
-        run: mbx xt ci sync-bartender-image --check
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
+        run: forge xt ci sync-bartender-image --check
       - name: Check formatting
         if: ${{ !cancelled() && steps.toolchain.outcome == 'success' }}
         run: cargo fmt --all -- --check
       # The vendored files must match the pinned whatspec IR. Bound the fetch
       # so a hung external repository cannot stall the whole workflow.
       - name: Check generated artifacts
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
         timeout-minutes: 15
-        run: mbx run -p whatspec-codegen -- --check
+        run: forge run -p whatspec-codegen -- --check
       - name: Check protobuf generation and public API
-        if: ${{ !cancelled() && steps.mbx.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.forge.outcome == 'success' }}
         timeout-minutes: 15
-        run: mbx xt proto-codecs --check
+        run: forge xt proto-codecs --check
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   clippy:
     name: Clippy Linter
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
@@ -81,7 +90,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: clippy
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
@@ -90,13 +99,23 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-clippy
       - name: Run Clippy
-        run: mbx clippy --all-targets -- -D warnings
+        run: forge clippy --all-targets -- -D warnings
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   test:
     name: Build & Test
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
@@ -123,7 +142,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -133,8 +152,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-test
       # No separate build step. There used to be one, and it was pure waste: in
@@ -155,7 +175,7 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: mbx xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
+        run: forge xt ci nextest-timed workspace -- --workspace --exclude e2e-tests
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -174,8 +194,17 @@ jobs:
       # none, so they need their own libtest step — the workspace has ~200 doc
       # examples whose compilation is asserted nowhere else.
       - name: Run doctests
-        run: mbx test --workspace --exclude e2e-tests --doc --verbose
+        run: forge test --workspace --exclude e2e-tests --doc --verbose
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   waproto-serde:
     name: waproto serde representations
     runs-on: ubuntu-latest
@@ -191,13 +220,14 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-waproto-serde
       # No doctest counterpart: the features only swap derives on generated
@@ -206,7 +236,7 @@ jobs:
         env:
           NEXTEST_PROFILE: ci
           TEST_TIMINGS_DIR: ${{ runner.temp }}/test-timings
-        run: mbx xt ci test-waproto-features
+        run: forge xt ci test-waproto-features
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -217,6 +247,15 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   test-all-features:
     name: Build & Lint (all features)
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
@@ -226,8 +265,6 @@ jobs:
     env:
       CARGO_PROFILE_DEV_DEBUG: "1"
       CARGO_PROFILE_TEST_DEBUG: "1"
-      # Stop storing new cache objects before the build runs out of disk.
-      MBX_GC_STORE_RESERVE_SIZE: 16GiB
     # Runs on every PR (no voip path filter): the voip-gated code is scattered across the client,
     # handler, send and stanza layers, so enumerating its files in a path filter kept leaking. The
     # webrtc/opus tree compiles once on a populated cache, so the steady-state cost is the
@@ -239,7 +276,7 @@ jobs:
       - *reclaim-android-sdk
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip example (built under --all-features --all-targets) links cpal,
       # which needs ALSA on Linux.
       - name: Install ALSA dev headers
@@ -248,15 +285,15 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-all-features
-          incremental: 'false'
       - name: Build (all features)
-        run: mbx build --workspace --exclude e2e-tests --all-features --all-targets --verbose
+        run: forge build --workspace --exclude e2e-tests --all-features --all-targets --verbose
       - name: Clippy (all features)
-        run: mbx clippy --workspace --exclude e2e-tests --all-features --all-targets -- -D warnings
+        run: forge clippy --workspace --exclude e2e-tests --all-features --all-targets -- -D warnings
       # There is no `cargo test --all-features` because a few features cannot
       # share a build with the rest. `cargo xt ci test-features` derives the
       # set that can from cargo metadata and carries the exclusions with their
@@ -272,7 +309,7 @@ jobs:
         # wacore/mobile and transport/tcp are off by default. Include both
         # owners here so their unit tests execute, rather than only compiling
         # through all-features or constructing a factory in an API consumer.
-        run: mbx xt ci test-feature-packages wacore wacore-derive wacore-libsignal whatsapp-rust whatsapp-rust-tokio-transport
+        run: forge xt ci test-feature-packages wacore wacore-derive wacore-libsignal whatsapp-rust whatsapp-rust-tokio-transport
       - name: Report build disk space
         if: ${{ !cancelled() }}
         run: df -h .
@@ -286,6 +323,15 @@ jobs:
           if-no-files-found: warn
           overwrite: true
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   rustdoc:
     name: Rustdoc
     # Keep ALSA-dependent builds on a fixed Ubuntu LTS release.
@@ -301,7 +347,7 @@ jobs:
       - *reclaim-android-sdk
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip-cli member links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -309,17 +355,26 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: protoc@${{ env.PROTOC_VERSION }}
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-rustdoc
-          incremental: 'false'
       # --all-features so the voip-gated docs are covered too. Default features
       # alone would leave their links unchecked, and docs.rs builds with features
       # on (hence the `cfg(docsrs)` in the workspace check-cfg).
       - name: Build docs
-        run: mbx doc --workspace --no-deps --all-features
+        run: forge doc --workspace --no-deps --all-features
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   feature-matrix:
     name: Feature Matrix (${{ matrix.shard.name }})
     runs-on: ubuntu-latest
@@ -350,7 +405,7 @@ jobs:
       # what keeps this claim answerable rather than asserted.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install protoc
         uses: taiki-e/install-action@v2
         with:
@@ -359,8 +414,9 @@ jobs:
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-hack
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-feature-${{ matrix.shard.name }}
       # --no-dev-deps: dev-dependencies enable features on the crate under test
@@ -371,11 +427,20 @@ jobs:
           FEATURE_CRATES: ${{ join(matrix.shard.crates, ' ') }}
         run: |
           read -r -a crates <<< "$FEATURE_CRATES"
-          mbx xt ci check-feature-packages "${crates[@]}"
+          forge xt ci check-feature-packages "${crates[@]}"
       - name: Report free disk space
         if: ${{ !cancelled() }}
         run: df -h /
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   test-stable:
     name: Test Stable (MSRV)
     runs-on: ubuntu-latest
@@ -429,7 +494,7 @@ jobs:
           -p whatsapp-rust-ureq-http-client
           -p whatsapp-rust-sqlite-storage -p whatsapp-rust-tokio-transport
       # Standalone API hosts run in consumers.yml through the central xtask
-      # registry; its driver uses Rust 1.100.0 while each MSRV host uses 1.95.0.
+      # registry; its driver uses Rust 1.100.1 while each MSRV host uses 1.95.0.
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7

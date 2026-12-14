@@ -24,18 +24,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-appstate
       - name: Verify pinned app-state programs and native output
         env:
           RUSTFLAGS: ''
-        run: mbx run -p whatspec-codegen --bin appstate-validation -- --check
+        run: forge run -p whatspec-codegen --bin appstate-validation -- --check
       - name: Compare generated validators with the official isolated-method fixtures
         env:
           RUSTFLAGS: ''
-        run: mbx test -p wacore-appstate --lib validation
+        run: forge test -p wacore-appstate --lib validation
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}

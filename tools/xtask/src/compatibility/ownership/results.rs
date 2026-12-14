@@ -426,7 +426,7 @@ mod tests {
         let host = include_str!("../../../../../.github/workflows/consumer-hosts.yml");
         let wrapper = include_str!("../../../../../.github/workflows/consumers.yml");
         let check = |host: &str| {
-            execution_sources("example/project", HEAD, Lane::Native, "1.100.0", |args| {
+            execution_sources("example/project", HEAD, Lane::Native, "1.100.1", |args| {
                 let endpoint = args[3];
                 assert!(endpoint.ends_with(&format!("?ref={HEAD}")));
                 Ok(if endpoint.contains("consumer-hosts.yml") {
@@ -434,14 +434,14 @@ mod tests {
                 } else if endpoint.contains("consumers.yml") {
                     wrapper
                 } else {
-                    "[toolchain]\nchannel = \"1.100.0\""
+                    "[toolchain]\nchannel = \"1.100.1\""
                 }
                 .as_bytes()
                 .to_vec())
             })
         };
         check(host).unwrap();
-        assert!(check(&host.replace("--toolchain 1.100.0", "--toolchain 1.95.0")).is_err());
+        assert!(check(&host.replace("--toolchain 1.100.1", "--toolchain 1.95.0")).is_err());
     }
 
     #[test]
