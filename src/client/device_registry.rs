@@ -470,9 +470,13 @@ impl Client {
                     }
                 }
                 (false, server) if server.is_lid_family() => {
+                    // A stale reverse row would convert this LID to a phone
+                    // number whose current LID is a different account. Only a
+                    // reciprocal pair converges, so the device stays unchanged
+                    // for the filter below to drop.
                     match self
                         .lid_pn_cache
-                        .get_phone_number_compact(&device.user)
+                        .reciprocal_phone_number(&device.user)
                         .await
                     {
                         Some(pn) => {
@@ -2414,6 +2418,59 @@ mod tests {
         );
         assert_eq!(device_ids_of(&devices, &member_pn.user), vec![0, 6]);
         assert!(devices.iter().all(|d| d.user != stray_lid.user));
+    }
+
+    /// A PN-mode roster member behind a stale reverse row must not convert:
+    /// its phone number now belongs to a newer LID, so converting would
+    /// re-derive that newer account for this member's devices. A reciprocal
+    /// pair still converts and keeps its devices.
+    #[tokio::test]
+    async fn pn_group_resolve_drops_devices_behind_a_stale_reverse_mapping() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let own_pn = Jid::pn("15550103211");
+        let reciprocal_lid_user = "100000000000040";
+        let reciprocal_pn = Jid::pn("15550103212");
+        let stale_lid_user = "100000000000041";
+        let remapped_lid_user = "100000000000042";
+        let stale_pn = Jid::pn("15550103213");
+        setup_lid_pn(&client, reciprocal_lid_user, &reciprocal_pn.user).await;
+        setup_lid_pn(&client, stale_lid_user, &stale_pn.user).await;
+        setup_lid_pn(&client, remapped_lid_user, &stale_pn.user).await;
+        setup_device_record(&client, &own_pn.user, &[0]).await;
+        setup_device_record(&client, reciprocal_lid_user, &[0, 6]).await;
+        setup_device_record(&client, stale_lid_user, &[0, 1]).await;
+
+        let info = GroupRoutingInfo::new(
+            vec![
+                own_pn.clone(),
+                Jid::lid(reciprocal_lid_user),
+                Jid::lid(stale_lid_user),
+            ],
+            AddressingMode::Pn,
+        );
+        let devices = client
+            .resolve_group_devices_uncached(&info, &own_pn, crate::cache::Freshness::CachePreferred)
+            .await
+            .expect("resolve should succeed");
+
+        assert!(
+            devices.iter().all(|d| !d.server.is_lid_family()),
+            "PN-mode fan-out must carry no LID-family devices, got {devices:?}"
+        );
+        assert_eq!(
+            device_ids_of(&devices, &reciprocal_pn.user),
+            vec![0, 6],
+            "reciprocal LID member converts to its PN devices"
+        );
+        assert!(
+            devices
+                .iter()
+                .all(|d| d.user != stale_pn.user && d.user != stale_lid_user),
+            "stale reverse mapping must not convert the member to the remapped phone number"
+        );
     }
 
     #[tokio::test]
