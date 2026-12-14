@@ -3370,11 +3370,20 @@ async fn forced_retirement_duty_survives_reopen_after_refresh() {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
 
-    for fail_reset in [false, true] {
+    for (fail_reset, fail_intent) in [(false, false), (true, false), (false, true)] {
         let (mut probe, _) = ProbeBackend::new();
         let raw = probe.backend.clone();
         let failing = Arc::new(AtomicBool::new(!fail_reset));
-        if !fail_reset {
+        if fail_intent {
+            // Both intent writes and the key deletion fail in the first
+            // session, so no durable intent survives the reopen. The
+            // refresh publish must re-record it from the rejected blob.
+            probe.fail_before_method = Some((
+                "put_group_retirement_intent",
+                Arc::new(AtomicBool::new(true)),
+            ));
+            probe.fail_before_method_2 = Some(("delete_sender_key", failing.clone()));
+        } else if !fail_reset {
             probe.fail_before_method = Some(("delete_sender_key", failing.clone()));
         }
         let own_key = {

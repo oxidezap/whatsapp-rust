@@ -1678,8 +1678,39 @@ impl GroupMetadataGuard<'_> {
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) {
+        self.preserve_retirement_on_replacement(info.addressing_mode)
+            .await;
         if let Err(error) = self.publish_scoped(info, None).await {
             log::warn!("Failed to publish group metadata for {}: {error}", self.jid);
+        }
+    }
+
+    /// A refresh replacing a rejected blob must not erase the evidence of
+    /// an unfinished retirement. When the persisted snapshot is corrupt or
+    /// in another addressing mode, record the retirement intent (and arm
+    /// the local duty) before the replacement lands, so a later redelivery
+    /// still retires the old sender key instead of deciding from the
+    /// refreshed roster alone. Stores without intent support keep only the
+    /// process-local duty.
+    async fn preserve_retirement_on_replacement(&self, new_mode: AddressingMode) {
+        let backend = self.client.persistence_manager.backend();
+        let Ok(Some(blob)) = backend.get_group_metadata(&self.jid.to_string()).await else {
+            return;
+        };
+        let rejected = match serde_json::from_slice::<GroupRoutingInfo>(&blob) {
+            Ok(old) => old.addressing_mode != new_mode,
+            Err(_) => true,
+        };
+        if !rejected {
+            return;
+        }
+        recovery_state::rotation_remember(self.client, self.jid);
+        if let Err(error) = self.record_retirement_intent().await {
+            log::warn!(
+                "Failed to record group retirement intent for {}: {}",
+                self.jid.observe(),
+                store_failure_reason(&error)
+            );
         }
     }
 
