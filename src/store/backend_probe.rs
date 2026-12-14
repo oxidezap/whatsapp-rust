@@ -148,10 +148,69 @@ macro_rules! forward_domains {
                 fn commit_snapshot_with_labels<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, mutation_macs: &'b [AppStateMutationMAC], label_commit: Option<wacore::types::labels::LabelCommit<'c>>) -> Result<()>;
                 fn set_version_with_labels<'s, 'a, 'b>(this: &'s Self, name: &'a str, state: HashState, label_commit: Option<wacore::types::labels::LabelCommit<'b>>) -> Result<()>;
                 fn commit_app_state_with_directory<'s, 'a, 'b, 'c>(this: &'s Self, name: &'a str, state: HashState, commit: wacore::store::traits::AppStateCommit<'b>, label_commit: Option<wacore::types::labels::LabelCommit<'c>>, directory: Option<Vec<u8>>) -> Result<()>;
-                fn read_business_directory<'s>(this: &'s Self) -> Result<Option<Vec<u8>>>;
-                fn replace_business_directory_if_match<'s, 'a, 'b>(this: &'s Self, expected: &'a [u8], replacement: &'b [u8]) -> Result<bool>;
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
                 fn read_all_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
+            }
+            fn read_business_directory<'s, 'async_trait>(
+                &'s self,
+            ) -> BoxFuture<'async_trait, Result<Option<Vec<u8>>>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("read_business_directory").await;
+                    if let Some((method, failing)) = &self.fail_before_method
+                        && *method == "read_business_directory"
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    self.backend.read_business_directory().await
+                })
+            }
+            fn replace_business_directory_if_match<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                expected: &'a [u8],
+                replacement: &'b [u8],
+            ) -> BoxFuture<'async_trait, Result<bool>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("replace_business_directory_if_match").await;
+                    if let Some((method, failing)) = &self.fail_before_method
+                        && *method == "replace_business_directory_if_match"
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let result = self
+                        .backend
+                        .replace_business_directory_if_match(expected, replacement)
+                        .await;
+                    self.before_call("after:replace_business_directory_if_match")
+                        .await;
+                    if self.fail_after_method == Some("replace_business_directory_if_match") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
         }
         impl ProtocolStore for $owner {

@@ -4763,6 +4763,13 @@ impl Client {
             // processor below (no second parse).
             let (mut pl, server_version) =
                 wacore::appstate::patch_decode::parse_sync_patch_list_ref(resp.get())?;
+            if pl.name != name {
+                return Err(AppStateSyncFailureKind::PatchCollectionMismatch {
+                    requested: name.as_str().to_owned(),
+                    got: pl.name.as_str(),
+                }
+                .into());
+            }
             let served_data = pl.error.is_none()
                 && (pl.snapshot.is_some() || pl.snapshot_ref.is_some() || !pl.patches.is_empty());
             if want_snapshot && !served_data && pl.error.is_none() {
@@ -5660,16 +5667,18 @@ impl Client {
                     } else {
                         None
                     };
-                    let total = mutations.len();
-                    for (position, mut m) in mutations.into_iter().enumerate() {
-                        self.dispatch_app_state_mutation_inner(
-                            &mut m,
-                            false, // event provenance: a conflict absorb is not a full sync
-                            replaying_snapshot, // logging mode: snapshot replays stay at TRACE
-                            Some((list.name, new_state.version, position + 1, total)),
-                        )
-                        .await;
-                    }
+                    // Via the collection dispatcher so a Regular page
+                    // also flushes its pruned comparison durably before
+                    // the operation is released below. Event provenance
+                    // stays false; log volume follows the snapshot replay.
+                    Box::pin(self.dispatch_collection_mutations(
+                        mutations,
+                        list.name,
+                        new_state.version,
+                        false,
+                        replaying_snapshot,
+                    ))
+                    .await;
                     let mut finish_ok = true;
                     if list.name == WAPatchName::Regular
                         && !list.has_more_patches
@@ -6031,6 +6040,15 @@ impl Client {
                 );
             }
             Err(e) => {
+                if name == WAPatchName::Regular.as_str() {
+                    // The commit may have landed before the backend
+                    // reported failure: reconcile under the held
+                    // operation before disarming, preserving the retry
+                    // marker if the reload itself fails.
+                    self.chat_assignments()
+                        .reconcile_business_assignments()
+                        .await;
+                }
                 // The ask is released all the same, by the caller. One request
                 // was answered and this was the answer, so keeping its marker
                 // would only suppress the next ask for the rest of the window
@@ -7274,7 +7292,7 @@ mod tests {
         );
     }
 
-    fn empty_recovery(collection: &str, version: u64) -> wa::SyncdSnapshotRecovery {
+    pub(crate) fn empty_recovery(collection: &str, version: u64) -> wa::SyncdSnapshotRecovery {
         let mut recovery = wa::SyncdSnapshotRecovery::default();
         recovery.collection_name = Some(collection.to_string());
         let mut synced = wa::SyncdVersion::default();
@@ -17689,6 +17707,226 @@ mod sync_outcome_tests {
         );
     }
 
+    /// A single-collection sync must reject a response naming a
+    /// different collection before prefetch, key work, or commit:
+    /// applying it would advance the wrong cursor (and, for
+    /// assignments, commit under no operation guard).
+    #[tokio::test]
+    async fn single_sync_rejects_mismatched_collection_response() {
+        let peer = "peer@s.whatsapp.net";
+        let patches = assignment_patch_chain(vec![
+            vec![
+                assignment_encode(b"[\"deviceAgent\",\"b\"]", &assignment_agent_value("b"), 1),
+                assignment_encode(
+                    b"[\"agentChatAssignment\",\"peer@s.whatsapp.net\"]",
+                    &assignment_chat_value("b"),
+                    1,
+                ),
+            ],
+            vec![assignment_encode(
+                b"[\"deviceAgent\",\"c\"]",
+                &assignment_agent_value("c"),
+                2,
+            )],
+        ])
+        .await;
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sync_key(
+                b"assign-two-patch",
+                crate::store::traits::AppStateSyncKey {
+                    key_data: vec![5; 32],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let api = client.chat_assignments();
+        let mut frame_index = 0usize;
+        // Phase 1: a matching Regular response applies normally.
+        let patch1 = patches[0].clone();
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                let id = next_regular_sync_id(&transport, &mut frame_index).await;
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", id.as_str())
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([NodeBuilder::new("collection")
+                                .attr("name", WAPatchName::Regular.as_str())
+                                .children([NodeBuilder::new("patches")
+                                    .children([NodeBuilder::new("patch").bytes(patch1).build()])
+                                    .build()])
+                                .build()])
+                            .build()])
+                        .build(),
+                )
+                .await;
+                frame_index
+            }
+        };
+        let (outcome, returned) = tokio::join!(
+            client.process_app_state_sync_task(WAPatchName::Regular, false),
+            server,
+        );
+        frame_index = returned;
+        assert_eq!(outcome.unwrap(), SyncOutcome::Completed);
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .map(|agent| agent.id),
+            Some("b".to_owned())
+        );
+        let regular_before = backend.get_version("regular").await.unwrap().unwrap();
+        // Phase 2: the response names regular_low instead. It must be
+        // rejected untouched: no cursor moves, no directory change.
+        let patch2 = patches[1].clone();
+        let server = {
+            let client = client.clone();
+            let transport = transport.clone();
+            async move {
+                let id = next_regular_sync_id(&transport, &mut frame_index).await;
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", id.as_str())
+                        .attr("from", "s.whatsapp.net")
+                        .children([NodeBuilder::new("sync")
+                            .children([NodeBuilder::new("collection")
+                                .attr("name", WAPatchName::RegularLow.as_str())
+                                .children([NodeBuilder::new("patches")
+                                    .children([NodeBuilder::new("patch").bytes(patch2).build()])
+                                    .build()])
+                                .build()])
+                            .build()])
+                        .build(),
+                )
+                .await;
+                frame_index
+            }
+        };
+        let (result, _) = tokio::join!(
+            client.process_app_state_sync_task(WAPatchName::Regular, false),
+            server,
+        );
+        let failure = result.expect_err("mismatched collection must be rejected");
+        assert!(
+            matches!(
+                failure.kind(),
+                AppStateSyncFailureKind::PatchCollectionMismatch { .. }
+            ),
+            "expected PatchCollectionMismatch, got {failure}"
+        );
+        let regular_after = backend.get_version("regular").await.unwrap().unwrap();
+        assert_eq!(regular_after.version, regular_before.version);
+        assert_eq!(regular_after.hash, regular_before.hash);
+        assert!(
+            backend.get_version("regular_low").await.unwrap().is_none(),
+            "regular_low cursor untouched by the rejected response"
+        );
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .map(|agent| agent.id),
+            Some("b".to_owned()),
+            "directory unchanged by the rejected response"
+        );
+    }
+
+    /// A peer snapshot recovery whose commit lands but reports an
+    /// error must reconcile the Regular directory under the recovery
+    /// operation before disarming, so the next read reflects what
+    /// actually committed.
+    #[tokio::test]
+    async fn peer_recovery_error_after_landing_reconciles_before_disarm() {
+        use crate::store::release::tests::ProbeBackend;
+        let peer = "peer@s.whatsapp.net";
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_after_method = Some("commit_app_state_with_directory");
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let client = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api = client.chat_assignments();
+        let mutation =
+            |index: Vec<String>, value: wa::SyncActionValue| crate::appstate_sync::Mutation {
+                index,
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            };
+        let agent_a = mutation(
+            vec!["deviceAgent".to_owned(), "a".to_owned()],
+            assignment_agent_value("a"),
+        );
+        let chat_a = mutation(
+            vec!["agentChatAssignment".to_owned(), peer.to_owned()],
+            assignment_chat_value("a"),
+        );
+        let state1 = wacore::appstate::hash::HashState {
+            version: 1,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[agent_a.clone(), chat_a.clone()], false, &state1)
+            .await
+            .unwrap()
+            .unwrap();
+        let wacore::appstate_sync::PreparedBusinessAssignments { bytes, lease, .. } = prepared;
+        // Lands durably, then the probe reports failure (ignored here).
+        let _ = backend
+            .commit_app_state_with_directory(
+                "regular",
+                state1,
+                wacore::store::traits::AppStateCommit::Version,
+                None,
+                Some(bytes),
+            )
+            .await;
+        drop(lease);
+        api.dispatch(&agent_a, false, Some((1, 1, 2))).await;
+        api.dispatch(&chat_a, false, Some((1, 2, 2))).await;
+        assert_eq!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .map(|agent| agent.id),
+            Some("a".to_owned())
+        );
+        // Empty recovery at v8 replaces the collection with an empty
+        // directory; its commit lands, then reports failure.
+        client
+            .apply_recovered_collection("regular", None, tests::empty_recovery("regular", 8))
+            .await;
+        assert_eq!(
+            backend
+                .get_version("regular")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            8,
+            "recovery cursor landed before the reported error"
+        );
+        assert!(
+            api.assigned_agent(&peer.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "read reflects the landed recovery, not the stale view"
+        );
+    }
+
     /// A replacement page publishes, an unrelated final page advances
     /// the cursor, and finalization under the retained operation
     /// still discharges the replacement exactly once.
@@ -17733,24 +17971,44 @@ mod sync_outcome_tests {
                 action_value: Some(value),
             };
         let api = client.chat_assignments();
-        api.dispatch(
-            &mutation(
+        // Seed durable agent A + chat through the backend (not
+        // in-memory only), so a premature disarm/reacquire would have
+        // a durable baseline to reload and drift-check against.
+        let seed_state = wacore::appstate::hash::HashState {
+            version: 0,
+            bootstrapped: false,
+            ..Default::default()
+        };
+        let seed_mutations = vec![
+            mutation(
                 vec!["deviceAgent".to_owned(), "a".to_owned()],
                 assignment_agent_value("a"),
             ),
-            false,
-            None,
-        )
-        .await;
-        api.dispatch(
-            &mutation(
+            mutation(
                 vec!["agentChatAssignment".to_owned(), peer.to_owned()],
                 assignment_chat_value("a"),
             ),
-            false,
-            None,
-        )
-        .await;
+        ];
+        {
+            let prepared = api
+                .prepare(&seed_mutations, false, &seed_state)
+                .await
+                .unwrap()
+                .unwrap();
+            backend
+                .commit_app_state_with_directory(
+                    "regular",
+                    seed_state,
+                    wacore::store::traits::AppStateCommit::Version,
+                    None,
+                    Some(prepared.bytes),
+                )
+                .await
+                .unwrap();
+        }
+        for seed_mutation in &seed_mutations {
+            api.dispatch(seed_mutation, false, None).await;
+        }
         let recorder = Arc::new(AssignmentRecorder::default());
         client
             .core
