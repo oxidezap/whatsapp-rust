@@ -963,7 +963,7 @@ impl Client {
                                 .socket
                                 .upgrade()
                                 .ok_or(ClientError::StaleConnectionGeneration)?;
-                            self.send_raw_bytes_in_scope(buf, scope.generation, socket)
+                            self.send_raw_bytes_in_scope(buf, scope.generation, socket, None)
                                 .await
                         }
                         None => self.send_raw_bytes(buf).await,

@@ -1125,7 +1125,10 @@ impl Client {
             || self.connection_generation.load(Ordering::Acquire),
             |scope| scope.generation(),
         );
-        if let Some(queried) = self.take_parked_account_identity(primary, generation).await {
+        if let Some(queried) = self
+            .take_parked_account_identity(primary, generation, scope)
+            .await
+        {
             return Ok(queried);
         }
         if scope.is_some_and(|scope| !scope.is_live(self)) {
@@ -1183,13 +1186,21 @@ impl Client {
     /// entry comparison runs against it, never against a live reload,
     /// so a bootstrap whose connection retired before this call (or
     /// while the alias await below waited) cannot consume a key
-    /// parked by the replacement connection.
+    /// parked by the replacement connection. When a full refresh
+    /// scope is carried, it is rechecked before the direct LID take
+    /// and again after the PN alias wait: losing the account binding
+    /// while generation still matches must not spend the one-shot
+    /// key, which the next live lookup still needs.
     async fn take_parked_account_identity(
         &self,
         primary: &Jid,
         generation: u64,
+        scope: Option<&crate::usync::DeviceRefreshScope>,
     ) -> Option<QueriedAccountIdentity> {
         if primary.is_lid() {
+            if scope.is_some_and(|scope| !scope.is_live(self)) {
+                return None;
+            }
             let (key, epoch) =
                 self.take_unchanged_parked_identity_key(&primary.to_non_ad(), None, generation)?;
             return Some(QueriedAccountIdentity {
@@ -1199,6 +1210,9 @@ impl Client {
             });
         }
         let alias = self.trusted_lid_alias(primary).await?;
+        if scope.is_some_and(|scope| !scope.is_live(self)) {
+            return None;
+        }
         if self.connection_generation.load(Ordering::Acquire) != generation {
             return None;
         }
@@ -1492,7 +1506,7 @@ impl Client {
             let primary = wacore::types::jid::adv_account_jid(primary);
             if seen.insert(primary.clone())
                 && let Some(queried) = self
-                    .take_parked_account_identity(&primary, generation)
+                    .take_parked_account_identity(&primary, generation, None)
                     .await
             {
                 entries.push((primary, queried));

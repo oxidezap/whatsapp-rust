@@ -4268,9 +4268,14 @@ impl Client {
                 let backend = self.persistence_manager.backend();
                 for user in &cleanup_users {
                     let lookup_keys = self.device_registry_lookup_keys(&user.user).await;
-                    let Some(planned) =
-                        lookup_keys.iter().find_map(|key| planned_rosters.get(key))
-                    else {
+                    // The cleanup user must be judged against its own
+                    // planned record, never another alias's: a mapped
+                    // PN/LID pair can carry two different signed rows
+                    // in one batch, and the canonical row landing must
+                    // not authorize the other alias's cleanup (its
+                    // removals are derived from a roster that never
+                    // landed).
+                    let Some(planned) = planned_rosters.get(user.user.as_str()) else {
                         continue;
                     };
                     for key in &lookup_keys {
@@ -9224,6 +9229,153 @@ mod tests {
         client.signal_shutdown_sync();
     }
 
+    /// A mapped PN/LID pair can carry two different signed rows in
+    /// one batch. When only the LID row lands ([0,7]) and the PN row
+    /// ([0,8]) fails, cleanup may only retire what the landed roster
+    /// dropped (device 8); device 7 stays listed durably, so its
+    /// session and sender-key state must survive until a retry lands
+    /// the PN roster.
+    #[tokio::test]
+    async fn pending_device_sync_alias_pair_partial_commit_cleans_only_landed_roster() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use wacore_binary::builder::NodeBuilder;
+
+        fn alias_pair_wire_response(lid: &Jid, pn: &Jid) -> wacore_binary::Node {
+            let device = |id: &str| {
+                NodeBuilder::new("device")
+                    .attr("id", id)
+                    .attr("key-index", "1")
+                    .build()
+            };
+            let user_node = |user: &Jid, devices: Vec<wacore_binary::Node>| {
+                NodeBuilder::new("user")
+                    .attr("jid", user.to_string())
+                    .children([NodeBuilder::new("devices")
+                        .children([
+                            NodeBuilder::new("device-list").children(devices).build(),
+                            NodeBuilder::new("key-index-list")
+                                .attr("ts", "1700000000")
+                                .bytes(signed_key_index_bytes(vec![1], 1))
+                                .build(),
+                        ])
+                        .build()])
+                    .build()
+            };
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list")
+                        .children([
+                            user_node(
+                                lid,
+                                vec![
+                                    NodeBuilder::new("device").attr("id", "0").build(),
+                                    device("7"),
+                                ],
+                            ),
+                            user_node(
+                                pn,
+                                vec![
+                                    NodeBuilder::new("device").attr("id", "0").build(),
+                                    device("8"),
+                                ],
+                            ),
+                        ])
+                        .build()])
+                    .build()])
+                .build()
+        }
+
+        let fail_limit = Arc::new(AtomicUsize::new(1));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_device_lists_after_limit = Some(fail_limit.clone());
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let pn = Jid::pn("12025551057");
+        let lid = Jid::lid("100000000000957");
+        let group = "120363000000000157@g.us";
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        pds_seed_record_full(
+            &client,
+            &pn,
+            &[(0, None), (7, Some(1)), (8, Some(1))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        crate::test_utils::seed_adv_primary(&client, &lid).await;
+        let session7 = seed_fresh_session(&client, &pn.with_device(7)).await;
+        let session8 = seed_fresh_session(&client, &pn.with_device(8)).await;
+        pds_seed_sender_row(&client, group, &pn.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &pn.with_device(8)).await;
+        client.schedule_unknown_device_sync(pn.clone(), true).await;
+
+        let answer = alias_pair_wire_response(&lid, &pn);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        let durable = client
+            .persistence_manager
+            .backend()
+            .get_devices(&lid.user)
+            .await
+            .unwrap()
+            .expect("the LID row landed durably");
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0, 7],
+            "only the first (LID) row landed"
+        );
+        assert_eq!(client.pending_device_sync.len(), 1);
+        assert!(
+            has_session(&client, &session7).await,
+            "device 7 is still listed by the landed roster and must keep its session"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &pn.with_device(7)).await,
+            "device 7 sender-key row survives the partial commit"
+        );
+        assert!(
+            !has_session(&client, &session8).await,
+            "device 8 was dropped by the landed roster and is retired"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &pn.with_device(8)).await,
+            "device 8 sender-key row is retired by the landed roster"
+        );
+
+        fail_limit.store(usize::MAX, Ordering::SeqCst);
+        let answer = alias_pair_wire_response(&lid, &pn);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(
+            pds_record_devices(&client, &pn).await,
+            vec![0, 8],
+            "the retry lands the PN roster last"
+        );
+        assert!(
+            !has_session(&client, &session7).await,
+            "the retry retires device 7 once its roster lands"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &pn.with_device(7)).await,
+            "the retry cleans up device 7 sender-key state"
+        );
+        client.signal_shutdown_sync();
+    }
+
     /// A backend failure before any row commits must not leave the
     /// optimistic cache publish behind: reads fall through to the old
     /// durable roster, the removed-device cleanup waits, and the
@@ -9576,6 +9728,138 @@ mod tests {
             "confirmed eviction requeues for cache repopulation"
         );
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// A batch flip whose PN cache row survives a failing custom
+    /// store must not report eviction complete: the flip cleanup's
+    /// invalidate discards the delete error, so reconciliation
+    /// retries the PN key itself. While the delete keeps failing the
+    /// unscoped refresh retains its error; once deletes work, the
+    /// same refresh succeeds and the stale PN row is gone.
+    #[tokio::test]
+    async fn unscoped_batch_flip_with_failed_pn_eviction_propagates_error() {
+        use std::sync::Arc;
+        use wacore::usync::{UserDeviceList, UsyncDevice};
+
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, _transport) = pds_failing_store_client(store.clone()).await;
+        let pn = Jid::pn("12025551058");
+        let lid = Jid::lid("100000000000958");
+        let group = "120363000000000158@g.us";
+        client
+            .add_lid_pn_mapping(
+                &lid.user,
+                &pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let stale = |user: &Jid| DeviceListRecord {
+            user: Arc::from(user.user.as_str()),
+            devices: vec![DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 1,
+            phash: None,
+            raw_id: Some(1),
+        };
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(Arc::from(pn.user.as_str()), Arc::new(stale(&pn)))
+            .await;
+        client
+            .persistence_manager
+            .backend()
+            .update_device_list(stale(&pn))
+            .await
+            .unwrap();
+        let session = seed_fresh_session(&client, &pn.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &pn.with_device(7)).await;
+        let response = DeviceListResponse {
+            device_lists: vec![UserDeviceList {
+                user: pn.clone(),
+                devices: vec![UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: Some(signed_key_index_bytes(vec![1], 1)),
+            }],
+            lid_mappings: Vec::new(),
+        };
+        let response = authenticated_response_fixture(&client, response).await;
+
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = client
+            .process_device_list_response(&response, Freshness::CachePreferred)
+            .await;
+        assert!(
+            result.is_err(),
+            "a surviving PN flip row must not take the unscoped Ok path"
+        );
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert!(
+            !has_session(&client, &session).await,
+            "cleanup owed by the durable commit still ran"
+        );
+        let durable = client
+            .persistence_manager
+            .backend()
+            .get_devices(&lid.user)
+            .await
+            .unwrap()
+            .expect("durable LID row landed");
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0],
+            "the flipped roster landed durably"
+        );
+        let shadow = client
+            .device_registry_cache
+            .get(pn.user.as_str())
+            .await
+            .expect("the stale PN cache row survives while deletes fail");
+        assert_eq!(
+            shadow
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0, 7],
+            "the surviving PN row still lists the removed device"
+        );
+
+        store
+            .fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let devices = client
+            .process_device_list_response(&response, Freshness::CachePreferred)
+            .await
+            .expect("confirmed PN eviction restores the unscoped Ok path");
+        assert!(
+            devices.contains(&pn.with_device(0)) && !devices.contains(&pn.with_device(7)),
+            "only the durable roster is returned: {devices:?}"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "confirmed eviction requeues for cache repopulation"
+        );
+        assert!(
+            client
+                .device_registry_cache
+                .get(pn.user.as_str())
+                .await
+                .is_none(),
+            "the stale PN row is evicted once deletes work"
+        );
+        assert_eq!(pds_record_devices(&client, &pn).await, vec![0]);
         client.signal_shutdown_sync();
     }
 

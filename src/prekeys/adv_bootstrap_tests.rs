@@ -2360,7 +2360,7 @@ async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
     );
 
     let taken = client
-        .take_parked_account_identity(&primary, scope.generation())
+        .take_parked_account_identity(&primary, scope.generation(), Some(&scope))
         .await;
     assert!(
         taken.is_none(),
@@ -2374,6 +2374,93 @@ async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
         ),
         Some(parked_epoch),
         "the replacement key stays parked for its own connection"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Losing the account binding while the connection generation still
+/// matches must not spend the one-shot parked key: the parked take
+/// rechecks the full refresh scope before the direct LID take and
+/// again after the PN alias resolution, so the next live lookup
+/// still finds the entry parked.
+#[tokio::test]
+async fn scope_binding_loss_does_not_consume_parked_identity_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let pn = Jid::pn("12025550420");
+    let lid = Jid::lid("100000000000420");
+    let lid_direct = Jid::lid("100000000000421");
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&pn, account.as_ref(), revision, || {
+                client.device_sync_account_and_revision()
+            })
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+    seed_lid_alias(&client, &pn, &lid).await;
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        generation,
+        client.runtime.monotonic_time(),
+        [(lid.clone(), [4u8; 32]), (lid_direct.clone(), [5u8; 32])],
+    );
+    assert!(scope.is_live(&client), "scope starts live");
+
+    // The account binding moves underneath the scope while the
+    // connection generation stays put.
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550421"))))
+        .await;
+    assert!(
+        !scope.is_live(&client),
+        "account rebinding retires the scope"
+    );
+    assert_eq!(
+        client.connection_generation.load(Ordering::Acquire),
+        scope.generation(),
+        "only the binding was lost, not the generation"
+    );
+
+    let taken = client
+        .take_parked_account_identity(&pn, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken.is_none(),
+        "binding loss after alias resolution must refuse the PN take"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the alias parked key remains for the next live lookup"
+    );
+
+    let taken_direct = client
+        .take_parked_account_identity(&lid_direct, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken_direct.is_none(),
+        "binding loss must refuse the direct LID take before consuming"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid_direct,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the directly parked key remains for the next live lookup"
     );
     client.signal_shutdown_sync();
 }
