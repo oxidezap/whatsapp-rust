@@ -1,0 +1,85 @@
+name: Set up Forge
+description: Install the pinned Forge release, verify its checksum, and restore the shared Forge store cache
+inputs:
+  cache-generation:
+    description: Namespace suffix that keeps this job's saved store key unique within a run
+    required: true
+  forge-version:
+    description: Pinned Forge release tag to install
+    default: 'v0.2.1'
+  restore-cache:
+    description: Restore the Forge store before the job builds
+    default: 'true'
+outputs:
+  cache-primary-key:
+    description: Primary GitHub cache key used by the restore step
+    value: ${{ steps.forge-store.outputs.cache-primary-key }}
+  cache-hit:
+    description: Whether the exact GitHub cache key was restored
+    value: ${{ steps.forge-store.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: Install Forge ${{ inputs.forge-version }}
+      shell: bash
+      env:
+        FORGE_VERSION: ${{ inputs.forge-version }}
+      run: |
+        set -euo pipefail
+        FORGE_HOME="${FORGE_HOME:-$HOME/.forge}"
+        case "$(uname -s)-$(uname -m)" in
+          Linux-x86_64|Linux-amd64) TARGET=x86_64-unknown-linux-gnu ;;
+          Linux-aarch64|Linux-arm64) TARGET=aarch64-unknown-linux-gnu ;;
+          Darwin-arm64|Darwin-aarch64) TARGET=aarch64-apple-darwin ;;
+          MINGW*-x86_64|MSYS*-x86_64|CYGWIN*-x86_64) TARGET=x86_64-pc-windows-msvc ;;
+          *) echo "no prebuilt Forge for $(uname -s) $(uname -m)" >&2; exit 1 ;;
+        esac
+        if [ "$TARGET" != aarch64-apple-darwin ] && command -v ldd >/dev/null 2>&1 && ldd --version 2>&1 | grep -qi musl; then
+          echo "the Forge Linux release needs glibc" >&2; exit 1
+        fi
+        ASSET="forge-$FORGE_VERSION-$TARGET.tar.gz"
+        BASE="https://github.com/0xtlt/forge/releases/download/$FORGE_VERSION"
+        STAGE=$(mktemp -d)
+        trap 'rm -rf "$STAGE"' EXIT
+        fetch() { curl -q --proto '=https' --tlsv1.2 -fsSL --retry 3 --connect-timeout 15 --max-time 300 "$@"; }
+        fetch -o "$STAGE/SHA256SUMS.txt" "$BASE/SHA256SUMS.txt"
+        fetch -o "$STAGE/$ASSET" "$BASE/$ASSET"
+        expected=$(awk -v f="$ASSET" '{ n = $2; sub(/^\*/, "", n); if (n == f) { print tolower($1); exit } }' "$STAGE/SHA256SUMS.txt")
+        test -n "$expected"
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual=$(sha256sum "$STAGE/$ASSET" | cut -d' ' -f1)
+        else
+          actual=$(shasum -a 256 "$STAGE/$ASSET" | cut -d' ' -f1)
+        fi
+        actual=$(printf '%s' "$actual" | tr 'A-F' 'a-f')
+        if [ "$expected" != "$actual" ]; then
+          echo "SHA-256 mismatch for $ASSET: expected $expected, got $actual" >&2; exit 1
+        fi
+        mkdir "$STAGE/unpacked"
+        tar -xzf "$STAGE/$ASSET" -C "$STAGE/unpacked"
+        test -x "$STAGE/unpacked/bin/forge" || chmod +x "$STAGE/unpacked/bin/forge"
+        find "$STAGE/unpacked/backend" -name 'librustc_codegen_forge.*' -type f | grep -q .
+        mkdir -p "$FORGE_HOME/bin" "$FORGE_HOME/backend"
+        cp -R "$STAGE/unpacked/backend/." "$FORGE_HOME/backend/"
+        cp "$STAGE/unpacked/bin/forge" "$FORGE_HOME/bin/forge"
+        chmod +x "$FORGE_HOME/bin/forge"
+        if [ -f "$STAGE/unpacked/manifest.json" ]; then
+          cp "$STAGE/unpacked/manifest.json" "$FORGE_HOME/manifest.json"
+        fi
+        "$FORGE_HOME/bin/forge" --forge-version >/dev/null
+        FORGE_HOME="$FORGE_HOME" "$FORGE_HOME/bin/forge" setup
+        printf '%s\n' "FORGE_HOME=$FORGE_HOME" "FORGE_VERSION=$FORGE_VERSION" >> "$GITHUB_ENV"
+        printf '%s\n' "$FORGE_HOME/bin" >> "$GITHUB_PATH"
+    - name: Check the Forge installation
+      shell: bash
+      run: forge doctor
+    - name: Restore the Forge store
+      id: forge-store
+      if: inputs.restore-cache == 'true'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/.forge/store
+        key: forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.cache-generation }}
+        restore-keys: |
+          forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}-
+          forge-store-${{ inputs.forge-version }}-${{ runner.os }}-${{ runner.arch }}-
