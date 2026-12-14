@@ -2330,6 +2330,54 @@ async fn retired_scope_does_not_consume_parked_identity_key_in_identity_query() 
     client.signal_shutdown_sync();
 }
 
+/// A bootstrap whose scope retired before the parked take starts
+/// must not consume the replacement connection's parked key: the
+/// take compares against the caller's captured scope generation,
+/// not the live generation at entry.
+#[tokio::test]
+async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let primary = Jid::lid("100000000000419");
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+
+    // The connection retires and is replaced before this bootstrap
+    // reaches the parked take; the replacement parks its own answer.
+    client.advance_generation_for_test(1, Ordering::SeqCst);
+    let replacement_generation = client.connection_generation.load(Ordering::Acquire);
+    assert_ne!(replacement_generation, generation);
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        replacement_generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), [3u8; 32])],
+    );
+
+    let taken = client
+        .take_parked_account_identity(&primary, scope.generation())
+        .await;
+    assert!(
+        taken.is_none(),
+        "retired scope generation must not match the replacement entry"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &primary,
+            replacement_generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the replacement key stays parked for its own connection"
+    );
+    client.signal_shutdown_sync();
+}
+
 /// A member whose primary identity changed after the batch loses its
 /// parked key and falls through to the ordinary bundle-first lookup;
 /// the rest of the batch is unaffected.

@@ -54,14 +54,17 @@ type RegistryMutexSlot = std::sync::Mutex<Weak<async_lock::Mutex<()>>>;
 
 /// Shared tracker: a monotonic generation plus the bounded changed-users log.
 /// Outcome of a guarded batch publish whose durable write landed.
-/// `CacheFailedAfterDurable` means the rows are committed and their
-/// stale aliases were evicted, but at least one cache insert failed,
-/// so the caller still owes its post-commit cleanup before reporting
-/// the failure for retry. A real backend failure stays `Err` on the
-/// publish call itself and never reaches this type.
+/// `CacheFailedAfterDurable` means the rows are committed but at
+/// least one cache insert failed, so the caller still owes its
+/// post-commit cleanup before reporting the failure for retry. The
+/// bool reports whether every stale alias eviction was confirmed:
+/// only then is the durable row guaranteed to be what later reads
+/// see, which an unscoped caller needs before it may treat the
+/// durable result as the answer. A real backend failure stays `Err`
+/// on the publish call itself and never reaches this type.
 pub(crate) enum DeviceListBatchPublishOutcome {
     Published,
-    CacheFailedAfterDurable(wacore::store::error::StoreError),
+    CacheFailedAfterDurable(wacore::store::error::StoreError, bool),
 }
 
 pub(crate) struct DeviceTopology {

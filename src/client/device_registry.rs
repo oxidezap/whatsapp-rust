@@ -1167,6 +1167,7 @@ impl Client {
             super::device_topology::DeviceListBatchPublishOutcome::Published => Ok(()),
             super::device_topology::DeviceListBatchPublishOutcome::CacheFailedAfterDurable(
                 error,
+                _,
             ) => Err(error),
         }
     }
@@ -1175,24 +1176,31 @@ impl Client {
     /// aliases in topology once. `flip_cleanup_ran` is set only on the
     /// durable-success path, where canonical-flip cleanup already
     /// evicted the original key; on backend failure no flip cleanup
-    /// ran, so the original key must be evicted here too.
+    /// ran, so the original key must be evicted here too. Returns
+    /// whether every eviction attempted here was confirmed, so the
+    /// durable-success caller can tell a caller that may trust the
+    /// durable row on later reads from one that must still fail.
     async fn reconcile_failed_cache_positions(
         &self,
         lookups: &[(UserLookupKeys, Arc<str>)],
         failed_positions: &[usize],
         guard: &DeviceRegistryMutationGuard<'_>,
         flip_cleanup_ran: bool,
-    ) {
+    ) -> bool {
         if failed_positions.is_empty() {
-            return;
+            return true;
         }
+        let mut all_evicted = true;
         for position in failed_positions {
             let (lookup, original_user) = &lookups[*position];
             let skip_original =
                 flip_cleanup_ran && lookup.canonical_key() != original_user.as_ref();
-            let _ = self
+            if !self
                 .evict_lookup_aliases(lookup, original_user, skip_original)
-                .await;
+                .await
+            {
+                all_evicted = false;
+            }
         }
         self.device_topology.record_registry(
             guard,
@@ -1200,6 +1208,7 @@ impl Client {
                 .iter()
                 .flat_map(|position| lookups[*position].0.all_keys()),
         );
+        all_evicted
     }
 
     /// Scoped publish for refresh callers. The scope is rechecked after
@@ -1320,12 +1329,15 @@ impl Client {
             // every alias of each failed row (a duplicate whose later
             // write succeeded is ambiguous) so no stale alias entry
             // shadows the durable row, record the failed aliases once,
-            // then report the failure.
-            self.reconcile_failed_cache_positions(&lookups, &failed_positions, guard, true)
+            // then report the failure together with whether every
+            // eviction was confirmed.
+            let aliases_evicted = self
+                .reconcile_failed_cache_positions(&lookups, &failed_positions, guard, true)
                 .await;
             return Ok(
                 super::device_topology::DeviceListBatchPublishOutcome::CacheFailedAfterDurable(
                     wacore::store::error::StoreError::Io(std::io::Error::other(error)),
+                    aliases_evicted,
                 ),
             );
         }

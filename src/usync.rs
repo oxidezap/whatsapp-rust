@@ -724,6 +724,48 @@ struct PendingIdentityReset<'a> {
     invalidate_registry: bool,
 }
 
+/// The content of one planned device record, extracted before the
+/// publish call moves the records. A backend-error partial commit is
+/// proven per user by comparing this against the durable row: device
+/// ids alone would also match an old row whose raw identity, key
+/// indexes, or hosting flags the already-rejected replacement was
+/// meant to supersede. Timestamp is excluded because backends do not
+/// all store it verbatim (SQLite narrows it to i32).
+struct PlannedDeviceRecord {
+    devices: Vec<(u16, Option<u32>, bool)>,
+    raw_id: Option<u32>,
+    phash: Option<Box<str>>,
+}
+
+impl PlannedDeviceRecord {
+    fn from_record(record: &wacore::store::traits::DeviceListRecord) -> Self {
+        let mut devices: Vec<(u16, Option<u32>, bool)> = record
+            .devices
+            .iter()
+            .map(|device| (device.device_id(), device.key_index(), device.is_hosted()))
+            .collect();
+        devices.sort_unstable();
+        Self {
+            devices,
+            raw_id: record.raw_id,
+            phash: record.phash.clone(),
+        }
+    }
+
+    fn matches(&self, row: &wacore::store::traits::DeviceListRecord) -> bool {
+        if row.raw_id != self.raw_id || row.phash != self.phash {
+            return false;
+        }
+        let mut stored: Vec<(u16, Option<u32>, bool)> = row
+            .devices
+            .iter()
+            .map(|device| (device.device_id(), device.key_index(), device.is_hosted()))
+            .collect();
+        stored.sort_unstable();
+        stored == self.devices
+    }
+}
+
 struct DeviceListPlan<'a> {
     fetched_devices: Vec<Jid>,
     device_records: Vec<wacore::store::traits::DeviceListRecord>,
@@ -4170,21 +4212,17 @@ impl Client {
         if let Some(maintenance) = maintenance {
             maintenance.ensure_current()?;
         }
-        // Extract the planned rosters before the records move into
-        // the publish call. On a backend error the batch may have
+        // Extract the planned records before they move into the
+        // publish call. On a backend error the batch may have
         // committed a prefix (the default trait impl loops per row;
         // SQLite is transactional), and this map is the only record
-        // of what each user's new roster was supposed to be.
-        let mut planned_rosters: std::collections::HashMap<String, std::collections::HashSet<u16>> =
+        // of what each user's new record was supposed to be.
+        let mut planned_rosters: std::collections::HashMap<String, PlannedDeviceRecord> =
             std::collections::HashMap::new();
         for record in &device_records {
             planned_rosters.insert(
                 record.user.to_string(),
-                record
-                    .devices
-                    .iter()
-                    .map(|device| device.device_id())
-                    .collect(),
+                PlannedDeviceRecord::from_record(record),
             );
         }
         // A cache insert failure after the durable ACK is deferred,
@@ -4208,8 +4246,9 @@ impl Client {
             Ok(
                 crate::client::device_topology::DeviceListBatchPublishOutcome::CacheFailedAfterDurable(
                     error,
+                    aliases_evicted,
                 ),
-            ) => deferred_cache_error = Some(error),
+            ) => deferred_cache_error = Some((error, aliases_evicted)),
             Err(error) => {
                 backend_error = Some(error);
                 let mut cleanup_users: Vec<Jid> = Vec::new();
@@ -4237,13 +4276,7 @@ impl Client {
                     for key in &lookup_keys {
                         match backend.get_devices(key).await {
                             Ok(Some(row)) => {
-                                if row
-                                    .devices
-                                    .iter()
-                                    .map(|device| device.device_id())
-                                    .collect::<std::collections::HashSet<u16>>()
-                                    == *planned
-                                {
+                                if planned.matches(&row) {
                                     committed.insert(user.clone());
                                 }
                                 break;
@@ -4284,18 +4317,23 @@ impl Client {
         }
         cleanup_result?;
 
-        if let Some(error) = deferred_cache_error {
-            if context.refresh_scope.is_none() {
+        if let Some((error, aliases_evicted)) = deferred_cache_error {
+            if context.refresh_scope.is_none() && aliases_evicted {
                 // Unscoped resolution: the durable write and the
-                // cleanup above succeeded, so only cache repopulation
-                // is still owed. Failing here would block a live send
-                // (for example a history send) on a cache-only fault;
-                // requeue the planned users for the offline device
-                // sync instead, which repopulates the cache on the
-                // next flush. Scoped callers keep the error so their
-                // ACK stays withheld for a scoped retry, and backend
-                // or cleanup failures above still propagate for
-                // everyone.
+                // cleanup above succeeded and every stale alias was
+                // confirmed evicted, so only cache repopulation is
+                // still owed and later reads fall through to the
+                // durable roster. Failing here would block a live
+                // send (for example a history send) on a cache-only
+                // fault; requeue the planned users for the offline
+                // device sync instead, which repopulates the cache on
+                // the next flush. With an eviction unconfirmed a
+                // stale cache entry may still shadow the durable row
+                // and a group reread could return the old device
+                // list, so the error propagates below exactly as it
+                // does for scoped callers, whose ACK stays withheld
+                // for a scoped retry. Backend or cleanup failures
+                // above still propagate for everyone.
                 warn!(
                     "Device registry cache write failed after the durable commit for {} \
                      planned user(s); requeueing them for the offline device sync instead \
@@ -9251,6 +9289,124 @@ mod tests {
         client.signal_shutdown_sync();
     }
 
+    /// Matching device ids alone do not prove a backend-rejected
+    /// batch landed: when the reply only rotates the raw identity
+    /// (same devices, new raw_id) and the backend rejects the write,
+    /// the old durable row still matches on ids, yet no cleanup may
+    /// run. The retry lands the replacement and only then cleans up.
+    #[tokio::test]
+    async fn pending_device_sync_rejected_raw_id_change_keeps_sessions_until_retry() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore_binary::builder::NodeBuilder;
+
+        fn same_ids_wire_response(user: &Jid) -> wacore_binary::Node {
+            let device = |id: &str, key_index: Option<&str>| {
+                let node = NodeBuilder::new("device").attr("id", id);
+                let node = match key_index {
+                    Some(index) => node.attr("key-index", index),
+                    None => node,
+                };
+                node.build()
+            };
+            let user_node = NodeBuilder::new("user")
+                .attr("jid", user.to_string())
+                .children([NodeBuilder::new("devices")
+                    .children([
+                        NodeBuilder::new("device-list")
+                            .children([
+                                device("0", None),
+                                device("2", Some("1")),
+                                device("7", Some("1")),
+                            ])
+                            .build(),
+                        NodeBuilder::new("key-index-list")
+                            .attr("ts", "1700000000")
+                            .bytes(signed_key_index_bytes(vec![1], 1))
+                            .build(),
+                    ])
+                    .build()])
+                .build();
+            NodeBuilder::new("iq")
+                .attr("type", "result")
+                .children([NodeBuilder::new("usync")
+                    .children([NodeBuilder::new("list").children([user_node]).build()])
+                    .build()])
+                .build()
+        }
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("update_device_lists", failing.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let user = Jid::pn("12025551050");
+        let group = "120363000000000150@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(9),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session2 = seed_fresh_session(&client, &user.with_device(2)).await;
+        let session7 = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(2)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        let answer = same_ids_wire_response(&user);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        let stored = client
+            .load_device_record_for_jid(&user)
+            .await
+            .expect("old record survives the rejected batch");
+        assert_eq!(
+            stored.raw_id,
+            Some(9),
+            "the rejected replacement never landed"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "the rejected batch stays queued"
+        );
+        assert!(
+            has_session(&client, &session2).await && has_session(&client, &session7).await,
+            "matching device ids alone must not retire working sessions"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user.with_device(2)).await
+                && pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "matching device ids alone must not retire sender-key rows"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        let answer = same_ids_wire_response(&user);
+        pds_flush_answering_node(&client, &transport, &answer).await;
+        assert_eq!(client.pending_device_sync.len(), 0);
+        let stored = client
+            .load_device_record_for_jid(&user)
+            .await
+            .expect("replacement record lands on the retry");
+        assert_eq!(stored.raw_id, Some(1), "the retry lands the new raw_id");
+        assert!(
+            !has_session(&client, &session2).await && !has_session(&client, &session7).await,
+            "the retry runs the raw-id reset cleanup"
+        );
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(2)).await
+                && !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "the retry cleans up the sender-key rows"
+        );
+        client.signal_shutdown_sync();
+    }
+
     /// An unscoped caller must not fail a live send on a cache-only
     /// publish failure: the durable roster and the removal cleanup
     /// land, the fetched devices come back Ok, and the user is
@@ -9320,6 +9476,105 @@ mod tests {
             .store(false, std::sync::atomic::Ordering::SeqCst);
         pds_flush_answering(&client, &transport, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// The unscoped cache-failure fast path may only succeed when
+    /// every stale alias eviction was confirmed. With cache deletes
+    /// failing too, the durable commit lands and cleanup runs, but
+    /// the stale cache entry survives, so the error must propagate
+    /// instead of letting a reread return the old device list.
+    #[tokio::test]
+    async fn unscoped_cache_failure_with_failed_alias_eviction_propagates_error() {
+        use std::sync::Arc;
+        use wacore::usync::{UserDeviceList, UsyncDevice};
+
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, _transport) = pds_failing_store_client(store.clone()).await;
+        let user = Jid::pn("12025551051");
+        let group = "120363000000000151@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        let session = seed_fresh_session(&client, &user.with_device(7)).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        let response = DeviceListResponse {
+            device_lists: vec![UserDeviceList {
+                user: user.clone(),
+                devices: vec![UsyncDevice::new(0, None), UsyncDevice::new(2, Some(1))],
+                phash: None,
+                key_index_bytes: Some(signed_key_index_bytes(vec![1], 1)),
+            }],
+            lid_mappings: Vec::new(),
+        };
+        let response = authenticated_response_fixture(&client, response).await;
+
+        store
+            .fail_set
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        store
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let result = client
+            .process_device_list_response(&response, Freshness::CachePreferred)
+            .await;
+        assert!(
+            result.is_err(),
+            "unconfirmed alias eviction must not take the unscoped Ok path"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
+            "the failed path does not requeue as a cache-only fault"
+        );
+        assert!(
+            !has_session(&client, &session).await,
+            "cleanup owed by the durable commit still ran"
+        );
+        let durable = client
+            .persistence_manager
+            .backend()
+            .get_devices(&user.user)
+            .await
+            .unwrap()
+            .expect("durable roster landed");
+        assert_eq!(
+            durable
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0, 2],
+            "durable roster landed behind the surviving stale shadow"
+        );
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2, 7],
+            "the stale cache entry is exactly why the error propagated"
+        );
+
+        store
+            .fail_delete
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let devices = client
+            .process_device_list_response(&response, Freshness::CachePreferred)
+            .await
+            .expect("confirmed eviction restores the unscoped Ok path");
+        assert!(
+            devices.contains(&user.with_device(0)) && devices.contains(&user.with_device(2)),
+            "fetched devices come back once eviction is confirmed: {devices:?}"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "confirmed eviction requeues for cache repopulation"
+        );
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
         client.signal_shutdown_sync();
     }

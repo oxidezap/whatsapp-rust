@@ -1116,7 +1116,16 @@ impl Client {
         group: Option<GroupIdentityMiss>,
         scope: Option<&crate::usync::DeviceRefreshScope>,
     ) -> Result<QueriedAccountIdentity, AdvIdentityQueryError> {
-        if let Some(queried) = self.take_parked_account_identity(primary).await {
+        // The parked take compares against the caller's captured
+        // generation, never a live reload: a bootstrap whose scope
+        // retired before this call must not consume a key the
+        // replacement connection parked. Unscoped callers capture
+        // the live generation here, with no await before the take.
+        let generation = scope.map_or_else(
+            || self.connection_generation.load(Ordering::Acquire),
+            |scope| scope.generation(),
+        );
+        if let Some(queried) = self.take_parked_account_identity(primary, generation).await {
             return Ok(queried);
         }
         if scope.is_some_and(|scope| !scope.is_live(self)) {
@@ -1170,13 +1179,16 @@ impl Client {
     /// Consume the parked batch answer for this primary, if one is still
     /// usable: under the primary itself for a LID, under its trusted
     /// reciprocal LID alias (carried as provenance) for a phone number.
-    async fn take_parked_account_identity(&self, primary: &Jid) -> Option<QueriedAccountIdentity> {
-        // Capture the generation before the alias await below. Reading
-        // the live generation at take time let a retired phone-number
-        // bootstrap consume a key parked by a replacement connection's
-        // group refresh while it waited; a changed generation now
-        // returns None without taking anything.
-        let generation = self.connection_generation.load(Ordering::Acquire);
+    /// `generation` is the caller's captured scope generation: the
+    /// entry comparison runs against it, never against a live reload,
+    /// so a bootstrap whose connection retired before this call (or
+    /// while the alias await below waited) cannot consume a key
+    /// parked by the replacement connection.
+    async fn take_parked_account_identity(
+        &self,
+        primary: &Jid,
+        generation: u64,
+    ) -> Option<QueriedAccountIdentity> {
         if primary.is_lid() {
             let (key, epoch) =
                 self.take_unchanged_parked_identity_key(&primary.to_non_ad(), None, generation)?;
@@ -1479,7 +1491,9 @@ impl Client {
         for primary in primaries {
             let primary = wacore::types::jid::adv_account_jid(primary);
             if seen.insert(primary.clone())
-                && let Some(queried) = self.take_parked_account_identity(&primary).await
+                && let Some(queried) = self
+                    .take_parked_account_identity(&primary, generation)
+                    .await
             {
                 entries.push((primary, queried));
             }
@@ -1509,6 +1523,10 @@ impl Client {
         // A retired scope refuses before the parked key is consumed,
         // so the entry stays parked for a live caller. A live scope
         // (or none) keeps the parked fast path below, with no IQ.
+        // The take compares against the scope generation captured
+        // here at entry, never a live reload after the liveness
+        // check, so a connection change in between cannot let this
+        // retired query consume the replacement's entry.
         let generation = scope.map_or_else(
             || self.connection_generation.load(Ordering::Acquire),
             |scope| scope.generation(),
