@@ -504,13 +504,22 @@ impl NoiseSocket {
         if plaintext.len() <= INLINE_ENCRYPT_THRESHOLD {
             frame_encoder::encode_inline(write_key, write_counter, &plaintext, out_buf)
         } else {
+            // Seal straight into the batch buffer on the blocking thread.
+            // Encrypting into a fresh Vec and copying it in held plaintext,
+            // ciphertext and batch capacity for one frame at the same time.
             let write_key = write_key.clone();
-            let ciphertext = crate::runtime::blocking(&**runtime, move || {
-                write_key.encrypt_with_counter(counter, &plaintext)
+            let mut buf = std::mem::take(out_buf);
+            let mut counter = counter;
+            let (sealed, counter, result) = crate::runtime::blocking(&**runtime, move || {
+                let result =
+                    frame_encoder::encode_inline(&write_key, &mut counter, &plaintext, &mut buf);
+                (buf, counter, result)
             })
-            .await
-            .map_err(EncryptSendError::crypto)?;
-            frame_encoder::append_ciphertext(write_counter, &ciphertext, out_buf)
+            .await;
+            *out_buf = sealed;
+            let wire_len = result?;
+            *write_counter = counter;
+            Ok(wire_len)
         }
     }
 
@@ -524,13 +533,19 @@ impl NoiseSocket {
             encoder.encode_into(&plaintext, out)
         } else {
             encoder.check_ready()?;
-            let (key, counter) = encoder.encryption_inputs();
-            let ciphertext = crate::runtime::blocking(&**runtime, move || {
-                key.encrypt_with_counter(counter, &plaintext)
+            let (key, mut counter) = encoder.encryption_inputs();
+            // Seal straight into the batch buffer on the blocking thread, as
+            // in `encrypt_frame_into`, instead of staging a ciphertext Vec.
+            let mut buf = std::mem::take(out);
+            let (sealed, result) = crate::runtime::blocking(&**runtime, move || {
+                let result = frame_encoder::encode_inline(&key, &mut counter, &plaintext, &mut buf);
+                (buf, result)
             })
-            .await
-            .map_err(EncryptSendError::crypto)?;
-            encoder.append_ciphertext(&ciphertext, out)
+            .await;
+            *out = sealed;
+            let wire_len = result?;
+            encoder.commit_offloaded_frame();
+            Ok(wire_len)
         }
     }
 
@@ -791,6 +806,9 @@ mod tests {
         }
         let bytes = bytes(NoiseSocket::sender_task);
         // Measured test-build baseline on x86_64 with nightly-2026-06-16.
-        assert!(bytes <= 736, "sender future grew to {bytes} bytes");
+        // Sealing large frames in place in the batch buffer on the blocking
+        // thread cost 8 B here and removed a ciphertext-sized staging
+        // allocation per large frame.
+        assert!(bytes <= 744, "sender future grew to {bytes} bytes");
     }
 }

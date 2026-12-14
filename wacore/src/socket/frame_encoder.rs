@@ -82,13 +82,12 @@ impl FrameEncoder {
         (Arc::clone(&self.key), self.counter)
     }
 
-    pub(crate) fn append_ciphertext(
-        &mut self,
-        ciphertext: &[u8],
-        out: &mut BytesMut,
-    ) -> Result<usize, EncryptSendError> {
-        self.check_ready()?;
-        append_ciphertext(&mut self.counter, ciphertext, out)
+    /// Advance past a frame sealed off-thread from `encryption_inputs`.
+    /// Readiness was checked before the inputs were handed out, and the caller
+    /// commits only after the sealed buffer is back, so a failed seal burns
+    /// no counter.
+    pub(crate) fn commit_offloaded_frame(&mut self) {
+        self.counter += 1;
     }
 }
 
@@ -117,17 +116,6 @@ pub(crate) fn encode_inline(
             crate::libsignal::crypto::CryptoProviderError::BackendFailed,
         )));
     }
-    *counter += 1;
-    Ok(out.len() - before)
-}
-
-pub(crate) fn append_ciphertext(
-    counter: &mut u32,
-    ciphertext: &[u8],
-    out: &mut BytesMut,
-) -> Result<usize, EncryptSendError> {
-    let before = out.len();
-    crate::framing::append_frame_into(ciphertext, None, out).map_err(EncryptSendError::framing)?;
     *counter += 1;
     Ok(out.len() - before)
 }
@@ -185,9 +173,13 @@ mod tests {
         let mut a = BytesMut::new();
         let mut b = BytesMut::new();
         inline.encode_into(&text, &mut a).unwrap();
-        let (key, counter) = offloaded.encryption_inputs();
-        let encrypted = key.encrypt_with_counter(counter, &text).unwrap();
-        offloaded.append_ciphertext(&encrypted, &mut b).unwrap();
+        let (key, mut counter) = offloaded.encryption_inputs();
+        encode_inline(&key, &mut counter, &text, &mut b).unwrap();
+        assert_eq!(
+            offloaded.counter, 0,
+            "the seal alone must not burn a counter"
+        );
+        offloaded.commit_offloaded_frame();
         assert_eq!(a, b);
         assert_eq!(inline.counter, offloaded.counter);
     }

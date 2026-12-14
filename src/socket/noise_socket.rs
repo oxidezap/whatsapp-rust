@@ -347,6 +347,52 @@ mod tests {
         assert_eq!(&body[..], &second_plain[..]);
     }
 
+    /// A frame past the inline threshold takes the blocking path, which seals
+    /// into the batch buffer itself. The frame staged before it must survive
+    /// byte for byte and the offloaded frame must burn exactly one counter,
+    /// proven by decrypting it under counter 1.
+    #[tokio::test]
+    async fn a_large_frame_is_sealed_off_thread_behind_the_one_before_it() {
+        let key = [0x24u8; 32];
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::runtime_impl::TokioRuntime);
+        let write_key = Arc::new(NoiseCipher::new(&key).expect("32-byte key"));
+        let mut write_counter: u32 = 0;
+        let mut out_buf = BytesMut::new();
+
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(vec![0xA1u8; 40]),
+            &mut out_buf,
+        )
+        .await
+        .expect("first frame");
+        let first_frame = out_buf.to_vec();
+
+        let second_plain = vec![0xB2u8; INLINE_ENCRYPT_THRESHOLD + 1];
+        let wire_len = NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(second_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("offloaded frame");
+        assert_eq!(write_counter, 2, "the offloaded frame burns one counter");
+        assert_eq!(&out_buf[..first_frame.len()], &first_frame[..]);
+        assert_eq!(wire_len, frame_wire_len(second_plain.len()));
+
+        let second = &out_buf[first_frame.len()..];
+        let read_key = NoiseCipher::new(&key).expect("32-byte key");
+        let mut body = BytesMut::from(&second[FRAME_LENGTH_SIZE..]);
+        read_key
+            .decrypt_in_place_with_counter(1, &mut body)
+            .expect("the offloaded body must authenticate under its own counter");
+        assert_eq!(&body[..], &second_plain[..]);
+    }
+
     /// The AEAD grows and shrinks the buffer through this view, so every one of
     /// its operations has to be relative to the frame's own start. An absolute
     /// `resize` or `truncate` here would silently eat the frames already staged
