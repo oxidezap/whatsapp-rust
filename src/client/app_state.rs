@@ -599,18 +599,40 @@ type SplitSettlementAttach = Arc<SplitSettlement>;
 fn attach_settlement(
     obligation: &mut Option<SplitSettlementAttach>,
     pending: SplitSettlementAttach,
-) {
+) -> bool {
     match obligation {
-        None => *obligation = Some(pending),
-        Some(current) if pending.generation() > current.generation() => *obligation = Some(pending),
-        Some(_) => {}
+        None => {
+            *obligation = Some(pending);
+            true
+        }
+        Some(current) if pending.generation() > current.generation() => {
+            *obligation = Some(pending);
+            true
+        }
+        Some(_) => false,
     }
 }
 
+/// Decision from the scheduler admission step, taken after holders were
+/// waited out and reservations held, immediately before the fetch starts.
+#[derive(Debug)]
+pub(crate) enum AdmissionStep {
+    /// Start the fetch with the reserved names.
+    Admitted,
+    /// A merged floor still stands. Nothing was sent or sealed.
+    Floored,
+    /// New names joined during the holder wait. Release the reservations,
+    /// wait those holders out guard-free, and admit again.
+    Joined(Vec<WAPatchName>),
+    /// Nothing is sendable and nothing new joined. Seal nothing.
+    HeldOnly,
+}
+
 /// Outcome of trying to start a fetch attempt under the owner lock.
+#[derive(Debug)]
 enum BeginAttempt {
-    /// The attempt starts now, carrying these merged names.
-    Started(Vec<WAPatchName>),
+    /// The attempt starts now. Merged extras were taken with it.
+    Started,
     /// A merged floor still stands. Nothing was marked or taken.
     Floored,
 }
@@ -687,6 +709,24 @@ struct RetryMergeState {
     /// Split-settlement participation waiting for the owner to attach it at
     /// its next completed round.
     settlement: Option<SplitSettlementAttach>,
+    /// Names this owner's pending settlement slice covers, recorded
+    /// with the obligation. Closure coverage is decided against these,
+    /// never by generation alone.
+    settlement_mask: CollectionSet,
+    /// Names the pending settles upgrade covers, accumulated per
+    /// generation in apply_merge.
+    settles_mask: CollectionSet,
+    /// Last settles upgrade taken by a drain, kept so the next
+    /// admission can fold authority absorbed after the previous seal
+    /// into the admitted snapshot instead of losing sight of it.
+    drained_settles: Option<(SyncSettles, u64)>,
+    drained_settles_mask: CollectionSet,
+    /// Last settlement taken by a drain, kept likewise.
+    drained_settlement: Option<u64>,
+    /// Authority admissions have actually covered, folded at each seal
+    /// from pending and drained slots. Authority arriving after a seal
+    /// is absent here until a later admission covers it.
+    admitted: AdmittedAuthority,
     /// Generation of the obligation this owner most recently attached, so a
     /// replacement from a newer generation can take the slot while an older
     /// report arriving late cannot displace it.
@@ -701,6 +741,26 @@ struct RetrySchedulerShared {
     state: std::sync::Mutex<RetryMergeState>,
 }
 
+/// Upgrades taken by one drain, including the names the drained
+/// settlement slice covers.
+struct DrainedUpgrades {
+    stranded_generation: Option<u64>,
+    settles: Option<(SyncSettles, u64)>,
+    settlement: Option<SplitSettlementAttach>,
+    settlement_mask: CollectionSet,
+    admitted: AdmittedAuthority,
+    drained_settles_mask: CollectionSet,
+}
+
+/// Authority an admission seal has covered, with the exact name set
+/// each slot covered at the seals that folded it in.
+#[derive(Clone, Copy, Debug, Default)]
+struct AdmittedAuthority {
+    settles: Option<(SyncSettles, u64)>,
+    settles_mask: CollectionSet,
+    settlement: Option<u64>,
+}
+
 impl RetrySchedulerShared {
     fn new() -> Arc<Self> {
         Arc::new(Self {
@@ -712,6 +772,12 @@ impl RetrySchedulerShared {
                 not_before: None,
                 attempted: false,
                 settlement: None,
+                settlement_mask: CollectionSet::default(),
+                settles_mask: CollectionSet::default(),
+                drained_settles: None,
+                drained_settles_mask: CollectionSet::default(),
+                drained_settlement: None,
+                admitted: AdmittedAuthority::default(),
                 obligation_attached: None,
             }),
         })
@@ -747,7 +813,14 @@ impl RetrySchedulerShared {
                 None => true,
             }
         {
+            let same_authority = state.settles == settles;
             state.settles = settles;
+            let merged_mask: CollectionSet = extra.iter().copied().collect();
+            if same_authority {
+                state.settles_mask = state.settles_mask.union(merged_mask);
+            } else {
+                state.settles_mask = merged_mask;
+            }
         }
         if let Some(not_before) = not_before {
             state.not_before = Some(match state.not_before {
@@ -793,12 +866,11 @@ impl RetrySchedulerShared {
         true
     }
 
-    /// Start one fetch attempt: test the merged floor against `now`, and
-    /// only then mark the attempt started and take the merged extras, all
-    /// in the same lock acquisition. A floor raised after any preliminary
-    /// read defers here with state untouched, and a fold either lands in
-    /// the taken set or finds the attempt started and takes its own owner,
-    /// so no name or floor slips between the checks and the send decision.
+    /// Prepare one fetch attempt: test the merged floor against `now` and
+    /// take the merged extras in the same lock acquisition. Marking the
+    /// attempt started is separate, at the point the fetch actually
+    /// reaches the server, so a name joining while this owner waits out a
+    /// holder still finds the fold window open.
     fn begin_attempt(&self, now: wacore::time::Instant) -> BeginAttempt {
         let mut state = self.lock_state();
         if let Some(deadline) = state.not_before
@@ -806,8 +878,102 @@ impl RetrySchedulerShared {
         {
             return BeginAttempt::Floored;
         }
+        let _ = std::mem::take(&mut state.extra);
+        BeginAttempt::Started
+    }
+
+    /// The scheduler's admission step, taken under this lock with the
+    /// reservations already held: validate the final floor against the
+    /// full set under consideration, and seal only when a fetch is
+    /// actually going to start. New names go back as Joined for the caller
+    /// to wait and reserve before admitting again, with the attempt still
+    /// unmarked and the extras still recorded here, so an error return or
+    /// a dropped round re-offers them on the next attempt instead of
+    /// losing them inside the failed fetch.
+    fn admit_for_fetch(
+        &self,
+        collections: &[WAPatchName],
+        sendable: bool,
+        now: wacore::time::Instant,
+    ) -> AdmissionStep {
+        let mut state = self.lock_state();
+        if let Some(deadline) = state.not_before
+            && deadline > now
+        {
+            return AdmissionStep::Floored;
+        }
+        let new_names: Vec<WAPatchName> = state
+            .extra
+            .iter()
+            .filter(|name| !collections.contains(name))
+            .copied()
+            .collect();
+        if !new_names.is_empty() {
+            return AdmissionStep::Joined(new_names);
+        }
+        if !sendable {
+            return AdmissionStep::HeldOnly;
+        }
+        // Fold the authority this admission covers into the admitted
+        // snapshot, under the same lock. Pending and drained slots both
+        // fold, unioned per generation, so authority absorbed after an
+        // earlier seal is seen by this covering admission and an older
+        // pending slot never replaces newer coverage. Authority
+        // arriving after this seal stays distinguishable.
+        let mut best_settles: Option<(SyncSettles, u64)> = None;
+        let mut best_settles_mask = CollectionSet::default();
+        for (slot, mask) in [
+            (state.settles, state.settles_mask),
+            (state.drained_settles, state.drained_settles_mask),
+        ] {
+            if let Some((settles_kind, generation)) = slot {
+                match best_settles {
+                    None => {
+                        best_settles = Some((settles_kind, generation));
+                        best_settles_mask = mask;
+                    }
+                    Some((_, best_generation)) if generation > best_generation => {
+                        best_settles = Some((settles_kind, generation));
+                        best_settles_mask = mask;
+                    }
+                    Some((_, best_generation)) if generation == best_generation => {
+                        best_settles_mask = best_settles_mask.union(mask);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(best) = best_settles {
+            match state.admitted.settles {
+                Some((_, admitted_generation)) if admitted_generation > best.1 => {}
+                Some((_, admitted_generation)) if admitted_generation == best.1 => {
+                    state.admitted.settles_mask =
+                        state.admitted.settles_mask.union(best_settles_mask);
+                }
+                _ => {
+                    state.admitted.settles = Some(best);
+                    state.admitted.settles_mask = best_settles_mask;
+                }
+            }
+        }
+        let best_settlement_generation = [
+            state.settlement.as_ref().map(|arc| arc.generation()),
+            state.drained_settlement,
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        if let Some(generation) = best_settlement_generation
+            && state
+                .admitted
+                .settlement
+                .is_none_or(|admitted| generation >= admitted)
+        {
+            state.admitted.settlement = Some(generation);
+        }
+        state.extra.clear();
         state.attempted = true;
-        BeginAttempt::Started(std::mem::take(&mut state.extra))
+        AdmissionStep::Admitted
     }
 
     /// Register split-settlement participation. Returns false when this
@@ -816,7 +982,7 @@ impl RetrySchedulerShared {
     /// displacing it. A newer generation replaces the pending slot and
     /// clears the attachment record, leaving the retired obligation
     /// unresolved behind it.
-    fn merge_settlement(&self, obligation: Arc<SplitSettlement>) -> bool {
+    fn merge_settlement(&self, obligation: Arc<SplitSettlement>, names: CollectionSet) -> bool {
         let generation = obligation.generation();
         let mut state = self.lock_state();
         if !state.accepting {
@@ -833,6 +999,7 @@ impl RetrySchedulerShared {
             return false;
         }
         state.settlement = Some(obligation);
+        state.settlement_mask = names;
         state.obligation_attached = None;
         true
     }
@@ -840,57 +1007,79 @@ impl RetrySchedulerShared {
     /// Take the pending settlement only when it is not newer than the
     /// consuming generation. A newer obligation stays pending for the
     /// drain that runs on its own generation.
-    fn take_settlement(&self, generation: u64) -> Option<SplitSettlementAttach> {
+    fn take_settlement(&self, generation: u64) -> Option<(SplitSettlementAttach, CollectionSet)> {
         let mut state = self.lock_state();
         if let Some(pending) = &state.settlement
             && pending.generation() > generation
         {
             return None;
         }
-        let settlement = state.settlement.take();
-        if let Some(arc) = &settlement {
-            state.obligation_attached = Some(arc.generation());
-        }
-        settlement
+        let settlement = state.settlement.take()?;
+        let mask = std::mem::take(&mut state.settlement_mask);
+        state.obligation_attached = Some(settlement.generation());
+        Some((settlement, mask))
     }
 
     fn is_accepting(&self) -> bool {
         self.lock_state().accepting
     }
 
-    fn drain_extra(&self) -> Vec<WAPatchName> {
-        std::mem::take(&mut self.lock_state().extra)
+    /// Fold merged extras into the caller's authoritative set, in place
+    /// and under this lock, so no cloned snapshot is taken before the
+    /// holder waits. Extras stay recorded here until admission seals.
+    fn merge_extra_into(&self, collections: &mut Vec<WAPatchName>) {
+        let state = self.lock_state();
+        for &name in &state.extra {
+            if !collections.contains(&name) {
+                collections.push(name);
+            }
+        }
     }
 
     /// Take merged upgrades at or before `generation`, preserving newer
     /// ones in place for the drain that runs on their generation. Taking
     /// and filtering them here would spend a fresh report's authority and
     /// stranded evidence on a round from the generation before it.
-    fn drain_upgrades(
-        &self,
-        generation: u64,
-    ) -> (
-        Option<u64>,
-        Option<(SyncSettles, u64)>,
-        Option<SplitSettlementAttach>,
-    ) {
+    fn drain_upgrades(&self, generation: u64) -> DrainedUpgrades {
         let mut state = self.lock_state();
         let stranded_generation = match state.stranded_generation {
             Some(seen) if seen <= generation => state.stranded_generation.take(),
             _ => None,
         };
         let settles = match state.settles {
-            Some((_, seen)) if seen <= generation => state.settles.take(),
+            Some((_, seen)) if seen <= generation => {
+                let taken = state.settles.take();
+                state.drained_settles = taken;
+                state.drained_settles_mask = std::mem::take(&mut state.settles_mask);
+                taken
+            }
             _ => None,
         };
         let settlement = match &state.settlement {
             Some(pending) if pending.generation() <= generation => state.settlement.take(),
             _ => None,
         };
-        if let Some(arc) = &settlement {
+        let settlement_mask = if let Some(arc) = &settlement {
             state.obligation_attached = Some(arc.generation());
+            state.drained_settlement = Some(arc.generation());
+            let mask = state.settlement_mask;
+            state.settlement_mask = CollectionSet::default();
+            mask
+        } else {
+            CollectionSet::default()
+        };
+        DrainedUpgrades {
+            stranded_generation,
+            settles,
+            settlement,
+            settlement_mask,
+            admitted: state.admitted,
+            drained_settles_mask: state.drained_settles_mask,
         }
-        (stranded_generation, settles, settlement)
+    }
+
+    fn admitted_snapshot(&self) -> AdmittedAuthority {
+        self.lock_state().admitted
     }
 
     fn not_before(&self) -> Option<wacore::time::Instant> {
@@ -1307,6 +1496,27 @@ impl SyncInFlight {
     }
 }
 
+/// Output of the atomic closure. The successor shared state, when
+/// present, already carries its claims, floor, undrained authority, and
+/// exact split obligation. `pending_obligation` is set only when no
+/// successor took it, for the tail to resolve. `live_generation` is the
+/// single snapshot sampled under the registry lock, and
+/// `stranded_generation` surfaces that snapshot's undrained stranded
+/// fact, if any, for the tail's evidence.
+struct PreparedClosure {
+    late_names: Vec<WAPatchName>,
+    pending_obligation: Option<SplitSettlementAttach>,
+    local_obligation: Option<SplitSettlementAttach>,
+    successor_shared: Option<Arc<RetrySchedulerShared>>,
+    successor_settles: SyncSettles,
+    successor_seed: bool,
+    live_generation: u64,
+    stranded_generation: Option<u64>,
+    authority_transferred: bool,
+    omitted_owed: bool,
+    admitted_authority: bool,
+}
+
 pub(crate) struct SyncInFlightGuard {
     registry: Arc<SyncInFlight>,
     name: WAPatchName,
@@ -1527,7 +1737,7 @@ async fn wait_for_connection_scope<T>(
     Ok(value)
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 struct CollectionSet(u8);
 
 impl CollectionSet {
@@ -1540,6 +1750,30 @@ impl CollectionSet {
 
     fn contains(self, name: WAPatchName) -> bool {
         self.0 & (1 << name.reservation_rank()) != 0
+    }
+
+    fn remove(&mut self, name: WAPatchName) {
+        self.0 &= !(1 << name.reservation_rank());
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    fn intersection(self, other: Self) -> Self {
+        Self(self.0 & other.0)
+    }
+
+    fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    fn is_subset_of(self, other: Self) -> bool {
+        self.0 & !other.0 == 0
+    }
+
+    fn is_empty(self) -> bool {
+        self.0 == 0
     }
 }
 
@@ -2138,7 +2372,7 @@ impl Client {
         settles: SyncSettles,
         requested: &[WAPatchName],
         attempt: (BatchedSyncOutcome, Option<AppStateSyncFailure>),
-    ) {
+    ) -> bool {
         self.report_background_attempt_stranded(label, scope, settles, requested, false, attempt)
     }
 
@@ -2148,6 +2382,9 @@ impl Client {
     /// A collection the server refused is not in `requested` — retrying it is
     /// pointless — but it is still why the bootstrap is unfinished, and a later
     /// clean round would otherwise settle the gate on its behalf.
+    /// Returns whether the outcome was admitted at all. A caller retiring
+    /// marks on the assumption that this report registered retry work must
+    /// only discharge when this returns true.
     pub(crate) fn report_background_attempt_stranded(
         self: &Arc<Self>,
         label: &str,
@@ -2156,17 +2393,17 @@ impl Client {
         requested: &[WAPatchName],
         stranded_elsewhere: bool,
         attempt: (BatchedSyncOutcome, Option<AppStateSyncFailure>),
-    ) {
+    ) -> bool {
         let (outcome, error) = attempt;
         if let Err(lost) = self.admits(scope) {
             debug!(target: "Client/AppState", "{label}: outcome dropped ({lost:?})");
-            return;
+            return false;
         }
         // Finished on this generation mid-flight: publish and schedule
         // nothing, whatever shape the outcome took.
         if self.is_terminal() {
             debug!(target: "Client/AppState", "{label}: outcome dropped (client finished)");
-            return;
+            return false;
         }
         let Some(error) = error else {
             if !outcome.all_synced() {
@@ -2188,7 +2425,7 @@ impl Client {
                     stranded_elsewhere || !outcome.fatal.is_empty() || !outcome.skipped.is_empty();
                 self.schedule_app_state_retry(outcome.retryable, scope, settles, already_stranded);
             }
-            return;
+            return true;
         };
 
         self.log_sync_error(label, &error);
@@ -2258,6 +2495,58 @@ impl Client {
                 );
             }
         }
+        true
+    }
+
+    /// Register owed retry work without publishing a failure event for it.
+    /// For a report whose scope retired or whose connection signal fired
+    /// while its fetch was in flight: the work still hands over to the
+    /// scheduler under the live scope and waits there for the replacement
+    /// connection, but nothing is dispatched to consumers about the
+    /// retired socket's outcome. Returns whether the work was admitted.
+    pub(crate) fn retain_background_retry_quiet(
+        self: &Arc<Self>,
+        scope: SyncScope,
+        settles: SyncSettles,
+        requested: &[WAPatchName],
+        outcome: &BatchedSyncOutcome,
+        error: &Option<AppStateSyncFailure>,
+    ) -> bool {
+        if self.admits(scope).is_err() {
+            return false;
+        }
+        // Skipped names are still owed here. The equivalent sync that
+        // covered them belonged to the retired scope, so unlike a live
+        // report they cannot be left to it. Hand them over beside the
+        // retryable names, deduped. Only a refusal stays behind as
+        // stranded evidence, since everything skipped now has a scheduler
+        // round of its own. A classified refusal from the retired socket
+        // proves nothing on this generation: its names carry beside the
+        // retryable ones, with no floor. An unclassified failure keeps
+        // the whole-batch fallback.
+        let classified = error
+            .as_ref()
+            .is_some_and(|error| global_iq_outcome(error).is_some());
+        if error.is_none() || classified {
+            let mut owed = outcome.retryable.clone();
+            if classified {
+                for &name in &outcome.fatal {
+                    if !owed.contains(&name) {
+                        owed.push(name);
+                    }
+                }
+            }
+            for &name in &outcome.skipped {
+                if !owed.contains(&name) {
+                    owed.push(name);
+                }
+            }
+            let already_stranded = !outcome.fatal.is_empty();
+            self.schedule_app_state_retry(owed, scope, settles, already_stranded);
+        } else {
+            self.schedule_app_state_retry(requested.to_vec(), scope, settles, false);
+        }
+        true
     }
 
     /// Wait until there is a connection to work on, or the client is finished.
@@ -2597,18 +2886,20 @@ impl Client {
             let mut budget = RetryBudget::default();
             while let Some(delay) = budget.next_delay() {
                 runtime.sleep(delay).await;
-                // Duplicates merged before this round are covered by it: the
-                // collection is the one this loop fetches. Draining here is
-                // what makes the close handshake below see only merges that
-                // landed during the round itself.
-                let _ = shared.drain_extra();
-                // Settle the round's preconditions without holding the client
-                // through a floor wait: wait the floor out, take the client,
-                // wait for a connection, rebind, and if a floor landed during
-                // the connection wait, release the client and settle again.
-                // Scope and reachability are therefore rechecked after the
-                // last awaited floor, on the generation that floor expired on.
-                let client = loop {
+                // Settle and admit without holding the client through a floor
+                // wait, and without spending a round on deferrals: wait the
+                // floor out, take the client, wait for a connection, rebind,
+                // reserve, then start the attempt in one transition that
+                // retests the floor and takes merged duplicates. Scope and
+                // reachability are rechecked after the last awaited floor.
+                // Draining only there is what makes the close handshake below
+                // see only merges that landed during the fetch itself, so a
+                // duplicate arriving during any wait is covered by this fetch.
+                enum Admission {
+                    Ready(Arc<Client>, SyncInFlightGuard),
+                    RetryRound,
+                }
+                let admission = loop {
                     wait_for_retry_floor(&runtime, &shared).await;
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state task retry cancelled: client is gone");
@@ -2641,54 +2932,55 @@ impl Client {
                     // connection re-issues a consumer's task, and a `full_sync` one
                     // is the snapshot request this scheduler exists to keep alive.
                     scope.rebind(client.connection_generation.load(Ordering::SeqCst));
-                    if !retry_floor_remaining(&runtime, &shared).is_zero() {
-                        drop(client);
-                        continue;
-                    }
-                    break client;
-                };
 
-                let guard = match client
-                    .reserve_for_sync(name, ReservationWait::Always, scope)
-                    .await
-                {
-                    Ok(guard) => guard,
-                    // Someone equivalent picked it up, so the request is covered,
-                    // unless a duplicate merged during the wait for the holder:
-                    // that request predates the equivalent fetch landing and
-                    // gets its own round instead of being settled over.
-                    Err(ReservationSkip::EquivalentSyncInFlight) => {
-                        if client
-                            .app_state_syncing
-                            .close_retry_scheduler(&shared)
-                        {
-                            return;
+                    let guard = match client
+                        .reserve_for_sync(name, ReservationWait::Always, scope)
+                        .await
+                    {
+                        Ok(guard) => guard,
+                        // Someone equivalent picked it up, so the request is covered,
+                        // unless a duplicate merged during the wait for the holder:
+                        // that request predates the equivalent fetch landing and
+                        // gets its own round instead of being settled over.
+                        Err(ReservationSkip::EquivalentSyncInFlight) => {
+                            if client
+                                .app_state_syncing
+                                .close_retry_scheduler(&shared)
+                            {
+                                return;
+                            }
+                            drop(client);
+                            break Admission::RetryRound;
                         }
+                        Err(ReservationSkip::WaitTimedOut) => {
+                            warn!(target: "Client/AppState", "Still waiting on the writer holding {name:?}");
+                            drop(client);
+                            break Admission::RetryRound;
+                        }
+                    };
+                    // The reservation wait is itself an await, so the connection can
+                    // go inside it and the answer above is already stale. Asked
+                    // again before an attempt is counted, so a round spent waiting
+                    // is not charged as one spent asking.
+                    if !client.can_reach_server() || client.admits(scope).is_err() {
+                        debug!(target: "Client/AppState", "Dropping the {name:?} attempt: state moved while reserving");
+                        drop(guard);
                         drop(client);
-                        continue;
+                        break Admission::RetryRound;
                     }
-                    Err(ReservationSkip::WaitTimedOut) => {
-                        warn!(target: "Client/AppState", "Still waiting on the writer holding {name:?}");
-                        continue;
+                    match shared.begin_attempt(runtime.monotonic_time()) {
+                        BeginAttempt::Floored => {
+                            drop(guard);
+                            drop(client);
+                            continue;
+                        }
+                        BeginAttempt::Started => break Admission::Ready(client, guard),
                     }
                 };
-                // The reservation wait is itself an await, so the connection can
-                // go inside it and the answer above is already stale. Asked
-                // again before an attempt is counted, so a round spent waiting
-                // is not charged as one spent asking.
-                if !client.can_reach_server() || client.admits(scope).is_err() {
-                    debug!(target: "Client/AppState", "Dropping the {name:?} attempt: state moved while reserving");
-                    drop(guard);
-                    continue;
-                }
-                // A floor that landed during the reservation wait is honoured
-                // the same way: release everything, wait it out client-free
-                // at the next round's settle loop, and spend no attempt here.
-                if !retry_floor_remaining(&runtime, &shared).is_zero() {
-                    drop(guard);
-                    drop(client);
-                    continue;
-                }
+                let (client, guard) = match admission {
+                    Admission::Ready(client, guard) => (client, guard),
+                    Admission::RetryRound => continue,
+                };
                 budget.record_attempt();
                 let outcome = client.process_app_state_sync_task(name, full_sync).await;
                 if let Err(e) = &outcome {
@@ -2745,21 +3037,23 @@ impl Client {
                 }
                 debug!(target: "Client/AppState", "The {name:?} attempt did not settle it; keeping it queued");
             }
+            // Duplicates that merged during the final fetch were never
+            // fetched by this owner. They get a successor with their own
+            // budget under the same identity, carrying whatever floor is
+            // still owed. A quiet exhaustion respawns nothing, and a
+            // terminal or gone client rearms nothing either.
             let extras = registry.close_retry_and_take_extra(&shared);
-            let attempts = budget.attempts();
-            warn!(
-                target: "Client/AppState",
-                "App state task for {name:?} still unsynced after {attempts} attempts"
-            );
-            // Extras merged after the last drain are new requests, not this
-            // trigger's retries. Hand them to a fresh schedule, floor kept,
-            // unless the client finished meanwhile.
             if !extras.is_empty()
                 && let Some(client) = weak_client.upgrade()
                 && !client.is_terminal()
             {
-                let floor = retry_floor_remaining(&runtime, &shared);
-                client.schedule_app_state_task_retry_with_delay_floor(name, full_sync, floor);
+                let remaining_floor = retry_floor_remaining(&runtime, &shared);
+                debug!(target: "Client/AppState", "App state task for {name:?} exhausted with a late duplicate pending; scheduling its successor");
+                client.schedule_app_state_task_retry_with_delay_floor(
+                    name,
+                    full_sync,
+                    remaining_floor,
+                );
             }
         }));
     }
@@ -2781,7 +3075,8 @@ impl Client {
     /// `already_stranded` carries forward what the originating outcome left
     /// behind but did not hand over: a refusal, or a collection another writer
     /// held. Those are not in `collections`, so without it a later clean round
-    /// would look like everything recovered.
+    /// would look like everything recovered. Only a bootstrap-settling
+    /// report records that evidence, on new owners and merged ones alike.
     pub(crate) fn schedule_app_state_retry(
         self: &Arc<Self>,
         collections: Vec<WAPatchName>,
@@ -2816,7 +3111,14 @@ impl Client {
         }
         let settles_upgrade =
             (settles == SyncSettles::InitialSync).then_some((settles, scope.generation));
-        let stranded_fact = already_stranded.then_some(scope.generation);
+        // Stranded evidence belongs to the bootstrap obligation that
+        // produced it. A plain report merging into a settling owner, or
+        // seeding a plain owner a later InitialSync report upgrades,
+        // contributes work and floors but no stranded fact, so a skipped
+        // or refused sibling in its outcome cannot arm a gate it does
+        // not settle. The same scoping seeds a new owner at creation.
+        let bootstrap_stranded = already_stranded && settles == SyncSettles::InitialSync;
+        let stranded_fact = bootstrap_stranded.then_some(scope.generation);
         let not_before = retry_not_before(&self.runtime, delay_floor);
         let (new_shared, owned, stranded) = {
             let mut claims = self
@@ -2862,8 +3164,10 @@ impl Client {
                     .find_map(|(_, owner)| owner.clone())
                     .expect("one distinct owner was counted");
                 let mut new_names: Vec<WAPatchName> = Vec::new();
+                let mut owner_names = CollectionSet::default();
                 for (name, peek_owner) in &peeked {
                     if peek_owner.is_some() {
+                        owner_names.insert(*name);
                         let _ = owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
                     } else if owner.merge_if_unattempted(
                         &[*name],
@@ -2871,6 +3175,7 @@ impl Client {
                         settles_upgrade,
                         not_before,
                     ) {
+                        owner_names.insert(*name);
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(*name));
                         claims
                             .entries
@@ -2880,16 +3185,19 @@ impl Client {
                     }
                 }
                 if new_names.is_empty() {
-                    (None, Vec::new(), already_stranded)
+                    (None, Vec::new(), bootstrap_stranded)
                 } else {
                     let shared = RetrySchedulerShared::new();
                     shared.merge(&[], stranded_fact, settles_upgrade, not_before);
                     if settles == SyncSettles::InitialSync {
+                        shared.lock_state().settles_mask = new_names.iter().copied().collect();
                         let obligation = SplitSettlement::new(scope.generation, 2);
-                        if !owner.merge_settlement(Arc::clone(&obligation)) {
+                        if !owner.merge_settlement(Arc::clone(&obligation), owner_names) {
                             obligation.exclude();
                         }
-                        shared.lock_state().settlement = Some(obligation);
+                        let mut state = shared.lock_state();
+                        state.settlement = Some(obligation);
+                        state.settlement_mask = new_names.iter().copied().collect();
                     }
                     for &name in &new_names {
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
@@ -2897,18 +3205,21 @@ impl Client {
                             .entries
                             .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
                     }
-                    (Some(shared), new_names, already_stranded)
+                    (Some(shared), new_names, bootstrap_stranded)
                 }
             } else if distinct_owners == 0 {
                 let shared = RetrySchedulerShared::new();
                 shared.merge(&[], stranded_fact, settles_upgrade, not_before);
+                if settles == SyncSettles::InitialSync {
+                    shared.lock_state().settles_mask = collections.iter().copied().collect();
+                }
                 for &name in &collections {
                     let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
                     claims
                         .entries
                         .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
                 }
-                (Some(shared), collections.clone(), already_stranded)
+                (Some(shared), collections.clone(), bootstrap_stranded)
             } else {
                 // The report spans several live owners. An InitialSync
                 // report creates one shared settlement obligation: every
@@ -2932,6 +3243,9 @@ impl Client {
                 } else {
                     let shared = RetrySchedulerShared::new();
                     shared.merge(&[], stranded_fact, settles_upgrade, not_before);
+                    if settles == SyncSettles::InitialSync {
+                        shared.lock_state().settles_mask = unclaimed.iter().copied().collect();
+                    }
                     for &name in &unclaimed {
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
                         claims
@@ -2952,21 +3266,230 @@ impl Client {
                                 .as_ref()
                                 .is_some_and(|previous| Arc::ptr_eq(previous, owner))
                         });
-                        if !already_seen && !owner.merge_settlement(Arc::clone(&obligation)) {
-                            obligation.exclude();
+                        if !already_seen {
+                            let slice_mask: CollectionSet = peeked
+                                .iter()
+                                .filter(|(_, peek_owner)| {
+                                    peek_owner
+                                        .as_ref()
+                                        .is_some_and(|previous| Arc::ptr_eq(previous, owner))
+                                })
+                                .map(|(name, _)| *name)
+                                .collect();
+                            if !owner.merge_settlement(Arc::clone(&obligation), slice_mask) {
+                                obligation.exclude();
+                            }
                         }
                     }
                     if let Some(shared) = &new_shared {
-                        shared.lock_state().settlement = Some(Arc::clone(&obligation));
+                        let mut state = shared.lock_state();
+                        state.settlement = Some(Arc::clone(&obligation));
+                        state.settlement_mask = unclaimed.iter().copied().collect();
                     }
                 }
-                (new_shared, unclaimed, already_stranded)
+                (new_shared, unclaimed, bootstrap_stranded)
             }
         };
         let Some(shared) = new_shared else {
             return;
         };
         self.spawn_app_state_retry(owned, scope, settles, stranded, shared);
+    }
+
+    /// Close a batched scheduler and prepare its successor in the same
+    /// atomic step, under the registry lock then the old shared lock.
+    /// The live generation is sampled once after the registry lock is
+    /// held and before the old state is taken, so a rotation and its
+    /// merged report that publish before closure are both seen. Late
+    /// names, undrained authority, and the exact pending split
+    /// obligation are installed on a fresh successor shared state
+    /// before its claims are published. The caller spawns the successor
+    /// task after this returns and the locks are released. With no late
+    /// names, or when terminal, no successor state is allocated and the
+    /// pending obligation comes back for the tail to resolve.
+    fn close_retry_and_prepare_successor(
+        &self,
+        shared: &RetrySchedulerShared,
+        absorbed_generation: Option<u64>,
+        local_stranded_generation: Option<u64>,
+        pending_names: &[WAPatchName],
+        local_obligation: Option<SplitSettlementAttach>,
+        local_obligation_mask: CollectionSet,
+    ) -> PreparedClosure {
+        let mut entries = self
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let live_generation = self.connection_generation.load(Ordering::SeqCst);
+        // Atomic reads only, so safe to ask under the registry lock. A
+        // terminal flip after this point still leaves a prepared
+        // successor whose task exits at its reachability wait.
+        let respawn = !self.is_terminal();
+        let (
+            names,
+            settles,
+            settles_mask,
+            stranded_generation,
+            settlement,
+            settlement_mask,
+            not_before,
+            admitted,
+            drained_settles,
+            drained_settles_mask,
+        ) = {
+            let mut state = shared.lock_state();
+            state.accepting = false;
+            (
+                std::mem::take(&mut state.extra),
+                state.settles.take(),
+                std::mem::take(&mut state.settles_mask),
+                state.stranded_generation.take(),
+                state.settlement.take(),
+                std::mem::take(&mut state.settlement_mask),
+                state.not_before.take(),
+                state.admitted,
+                state.drained_settles,
+                state.drained_settles_mask,
+            )
+        };
+        let can_respawn = respawn && !names.is_empty();
+        let pending_mask: CollectionSet = pending_names.iter().copied().collect();
+        let late_mask: CollectionSet = names.iter().copied().collect();
+        let omitted_owed = !pending_mask.difference(late_mask).is_empty();
+        let pending_omitted = settlement.as_ref().is_some_and(|arc| {
+            arc.generation() == live_generation
+                && pending_names
+                    .iter()
+                    .any(|name| settlement_mask.contains(*name) && !late_mask.contains(*name))
+        });
+        let transfer_pending_obligation = can_respawn
+            && settlement
+                .as_ref()
+                .is_some_and(|arc| arc.generation() == live_generation)
+            && !pending_omitted;
+        let local_post_admission = local_obligation.as_ref().is_some_and(|arc| {
+            arc.generation() == live_generation && admitted.settlement != Some(arc.generation())
+        });
+        let local_omitted = local_obligation.as_ref().is_some_and(|arc| {
+            arc.generation() == live_generation
+                && pending_names
+                    .iter()
+                    .any(|name| local_obligation_mask.contains(*name) && !late_mask.contains(*name))
+        });
+        let transfer_local_obligation = can_respawn && local_post_admission && !local_omitted;
+        let (transfer_obligation, transferred_mask) = if transfer_pending_obligation {
+            (settlement.clone(), settlement_mask)
+        } else if transfer_local_obligation {
+            (local_obligation.clone(), local_obligation_mask)
+        } else {
+            (None, CollectionSet::default())
+        };
+        let admitted_settles_mask =
+            if admitted.settles == Some((SyncSettles::InitialSync, live_generation)) {
+                admitted.settles_mask
+            } else {
+                CollectionSet::default()
+            };
+        let settles_diff = if matches!(
+            settles,
+            Some((SyncSettles::InitialSync, generation)) if generation == live_generation
+        ) {
+            settles_mask.difference(admitted_settles_mask)
+        } else {
+            CollectionSet::default()
+        };
+        let drained_diff = if drained_settles == Some((SyncSettles::InitialSync, live_generation)) {
+            drained_settles_mask.difference(admitted_settles_mask)
+        } else {
+            CollectionSet::default()
+        };
+        // A transfer must carry the whole live authorized debt still
+        // owed, admitted and late alike. Admitted names the final
+        // outcome already completed are no longer debt. Names outside
+        // the successor set stay with the dying slice, which resolves
+        // them dirty from actual pending work instead of letting the
+        // successor clear them on the same generation.
+        let live_debt_mask = admitted_settles_mask
+            .intersection(pending_mask)
+            .union(settles_diff)
+            .union(drained_diff);
+        let debt_covered = live_debt_mask.is_subset_of(late_mask);
+        // A still-pending settles slot has never been drained, so no
+        // completed round consumed it, admitted or not. It transfers
+        // whenever the successor covers the full live debt.
+        let transfer_settles = matches!(
+            settles,
+            Some((SyncSettles::InitialSync, generation)) if generation == live_generation
+        ) && debt_covered;
+        let post_admission_absorbed = absorbed_generation == Some(live_generation)
+            && !drained_diff.is_empty()
+            && debt_covered;
+        let authority_transferred = can_respawn
+            && (transfer_settles || post_admission_absorbed || transfer_obligation.is_some());
+        let successor_settles = if authority_transferred {
+            SyncSettles::InitialSync
+        } else {
+            SyncSettles::JustTheCollections
+        };
+        // Local fatal and absorbed evidence counts only at the
+        // generation it was observed on. Evidence from a retired scope
+        // never seeds or dirties the live generation's settlement.
+        let stranded_live = (stranded_generation == Some(live_generation)
+            || local_stranded_generation == Some(live_generation))
+        .then_some(live_generation);
+        let successor_seed =
+            successor_settles == SyncSettles::InitialSync && stranded_live.is_some();
+        let pending_obligation = if transfer_pending_obligation {
+            None
+        } else {
+            settlement
+        };
+        let local_obligation = if transfer_local_obligation {
+            None
+        } else {
+            local_obligation
+        };
+        let successor_shared = if can_respawn {
+            let successor = RetrySchedulerShared::new();
+            {
+                let mut state = successor.lock_state();
+                state.settles = (successor_settles == SyncSettles::InitialSync)
+                    .then_some((SyncSettles::InitialSync, live_generation));
+                if successor_settles == SyncSettles::InitialSync {
+                    state.settles_mask = late_mask;
+                }
+                if successor_seed {
+                    state.stranded_generation = Some(live_generation);
+                }
+                state.not_before = not_before;
+                state.settlement = transfer_obligation;
+                state.settlement_mask = transferred_mask;
+            }
+            for &name in &names {
+                let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
+                entries
+                    .entries
+                    .insert(key, SyncRegistryEntry::Claim(Arc::clone(&successor)));
+            }
+            Some(successor)
+        } else {
+            None
+        };
+        PreparedClosure {
+            late_names: names,
+            pending_obligation,
+            local_obligation,
+            successor_shared,
+            successor_settles,
+            successor_seed,
+            live_generation,
+            stranded_generation: stranded_live,
+            authority_transferred,
+            omitted_owed,
+            admitted_authority: admitted.settles
+                == Some((SyncSettles::InitialSync, live_generation)),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2997,10 +3520,24 @@ impl Client {
             let mut pending = collections;
             // Split-settlement attachment for this owner, once taken.
             let mut obligation: Option<SplitSettlementAttach> = None;
+            // Names the attached obligation slice covers, recorded with
+            // it at attach time for the closure coverage decision.
+            let mut obligation_mask = CollectionSet::default();
             // This slice's stranded evidence for the current generation
-            // only. Reset when the scope rebinds, so facts from a retired
-            // generation cannot poison a replacement settlement.
-            let mut slice_stranded = already_stranded;
+            // only, split by source: collection refusals observed here, and
+            // stranded facts absorbed from merged reports. Both reset when
+            // the scope rebinds, so retired-generation facts cannot poison
+            // a replacement settlement. A transient skip is in neither set:
+            // it stays pending and clears when a later fetch lands it.
+            // Eligible fatal names under the per-name rule below.
+            let mut gen_fatal_mask = CollectionSet::default();
+            let mut gen_absorbed_stranded = already_stranded;
+            // Generation whose settles authority this owner has absorbed
+            // by draining an upgrade, or was created with. Rebinds clear
+            // it with the evidence above. The tail resolves authority
+            // only from this, never from a retired scope it rebound from.
+            let mut absorbed_generation: Option<u64> =
+                (settles == SyncSettles::InitialSync).then_some(scope.generation());
             // Attempts and rounds are counted separately. A round spent waiting
             // for a socket never reached the server, and the reconnect backoff
             // runs far longer than these delays do, so charging it as an attempt
@@ -3014,7 +3551,7 @@ impl Client {
                 // last awaited floor. A floor landing during the connection
                 // wait releases the client and settles again, so no strong
                 // reference is held through the long delay.
-                let client = loop {
+                let result = 'attempts: loop {
                     wait_for_retry_floor(&runtime, &shared).await;
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state retry cancelled: client is gone");
@@ -3032,7 +3569,9 @@ impl Client {
                     // arrives is the one this attempt belongs to.
                     if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst))
                     {
-                        slice_stranded = false;
+                        gen_fatal_mask = CollectionSet::default();
+                        gen_absorbed_stranded = false;
+                        absorbed_generation = None;
                     }
                     // The same guard the task retry makes, and for the same reason:
                     // the wait can resolve just as a planned reconnect begins, and
@@ -3042,52 +3581,42 @@ impl Client {
                     if !client.can_reach_server() {
                         debug!(target: "Client/AppState", "Dropping the batched {pending:?} attempt: the connection is retiring");
                         drop(client);
-                        break None;
+                        break 'attempts None;
                     }
-                    // The floor is tested against a sampled instant inside
-                    // the same transition that marks the attempt and takes
-                    // the merged extras. A floor raised after the
-                    // preliminary wait defers here, client-free at the top
-                    // of this loop, with no budget round consumed and no
-                    // state marked or taken.
-                    match shared.begin_attempt(runtime.monotonic_time()) {
-                        BeginAttempt::Floored => {
-                            drop(client);
-                            continue;
-                        }
-                        BeginAttempt::Started(extras) => {
-                            for name in extras {
-                                if !pending.contains(&name) {
-                                    pending.push(name);
-                                }
-                            }
-                            break Some(client);
-                        }
+
+                    debug!(
+                        target: "Client/AppState",
+                        "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
+                        budget.attempts() + 1
+                    );
+                    // The fetch waits holders guard-free and runs the
+                    // admission step against `&mut pending` directly, so
+                    // names joining during the wait are recorded in this
+                    // authoritative set before the send and survive an
+                    // error return, a rebind drop, or a floor deferral.
+                    let (outcome, error) = client
+                        .sync_collections_batched_impl_outcome(
+                            &mut pending,
+                            scope,
+                            BatchedSyncRequest {
+                                rebuild: false,
+                                wait_for_holder: true,
+                            },
+                            Some(shared.as_ref()),
+                        )
+                        .await;
+                    if error.is_none()
+                        && !outcome.reached_server()
+                        && !retry_floor_remaining(&runtime, &shared).is_zero()
+                    {
+                        drop(client);
+                        continue 'attempts;
                     }
+                    break 'attempts Some((client, outcome, error));
                 };
-                let Some(client) = client else {
+                let Some((client, outcome, error)) = result else {
                     continue;
                 };
-
-                debug!(
-                    target: "Client/AppState",
-                    "Retrying app state {pending:?} (attempt {}/{APP_STATE_RETRY_MAX_ROUNDS})",
-                    budget.attempts() + 1
-                );
-                // Wait out an equivalent holder instead of skipping behind
-                // it. A skipped outcome has no retryable names, so the
-                // recovery state would complete and drop the owed work
-                // when the holder retires without applying anything.
-                let (outcome, error) = client
-                    .sync_collections_batched_with_outcome(
-                        pending.clone(),
-                        scope,
-                        BatchedSyncRequest {
-                            rebuild: false,
-                            wait_for_holder: true,
-                        },
-                    )
-                    .await;
                 // Charged after the call, for what reached the server. A round
                 // where every collection was held by another writer sent no IQ;
                 // eight of those in a row would otherwise spend the whole budget
@@ -3101,7 +3630,9 @@ impl Client {
                 // retired socket's refusal could have a consumer log out the
                 // live session, while abandoning the names would strand them.
                 if recovery.rebind(&mut scope, client.connection_generation.load(Ordering::SeqCst)) {
-                    slice_stranded = false;
+                    gen_fatal_mask = CollectionSet::default();
+                    gen_absorbed_stranded = false;
+                    absorbed_generation = None;
                     debug!(target: "Client/AppState", "App state retry outcome dropped; rebound");
                     continue;
                 }
@@ -3113,6 +3644,7 @@ impl Client {
                 }
 
                 let mut floor_to_merge: Option<Duration> = None;
+                let mut classified_retry_after = false;
                 if let Some(e) = &error {
                     client.log_sync_error("app state retry", e);
                     match global_iq_outcome(e) {
@@ -3134,11 +3666,11 @@ impl Client {
                                 );
                             }
                             floor_to_merge = Some(next_floor);
+                            classified_retry_after = true;
                         }
                         None => {
-                            // A failure with no buckets to act on: the pending
-                            // names stay queued for the next round, exactly as
-                            // an unclassified error always behaved here.
+                            // No buckets to act on: pending stays queued
+                            // for the next round, exactly as before.
                             continue;
                         }
                     }
@@ -3157,30 +3689,98 @@ impl Client {
                         retry_not_before(&runtime, next_floor),
                     );
                 }
-                // Absorb merges that landed during the round before
-                // deciding completion. The settles upgrade is tagged
-                // with its report's generation and only counts while
-                // this scope is still that generation, mirroring the
-                // authority `rebind` revokes on a reconnect.
-                let (stranded_generation, merged_settles, settlement_pending) =
-                    shared.drain_upgrades(scope.generation);
-                let merged_stranded = stranded_generation == Some(scope.generation);
-                if let Some(pending) = settlement_pending {
-                    attach_settlement(&mut obligation, pending);
-                }
-                let settles_upgrade = match merged_settles {
-                    Some((settles, generation)) if generation == scope.generation => {
-                        settles
+                // Absorb merges landed during the round, then decide completion.
+                // The settles upgrade is tagged with its report's generation
+                // and only counts while this scope is still that generation,
+                // mirroring the authority `rebind` revokes on a reconnect.
+                // A classified global refusal is the exception. Parent
+                // closure transfers undrained authority and obligations by
+                // admitted and late masks, and draining here would spend
+                // pre-admission authority that closure then cannot move.
+                // Observe and retain still run below, so owed names and
+                // fatal evidence keep their buckets.
+                let absorbed_before_round = absorbed_generation;
+                let (settles_upgrade, admitted_then, drained_mask) = if classified_retry_after {
+                    (
+                        SyncSettles::JustTheCollections,
+                        shared.admitted_snapshot(),
+                        CollectionSet::default(),
+                    )
+                } else {
+                    let DrainedUpgrades {
+                        stranded_generation,
+                        settles: merged_settles,
+                        settlement: settlement_pending,
+                        settlement_mask,
+                        admitted: admitted_then,
+                        drained_settles_mask: drained_mask,
+                    } = shared.drain_upgrades(scope.generation);
+                    let merged_stranded = stranded_generation == Some(scope.generation);
+                    if let Some(pending) = settlement_pending
+                        && attach_settlement(&mut obligation, pending)
+                    {
+                        obligation_mask = settlement_mask;
                     }
-                    _ => SyncSettles::JustTheCollections,
+                    let settles_upgrade = match merged_settles {
+                        Some((settles, generation)) if generation == scope.generation => {
+                            if settles == SyncSettles::InitialSync {
+                                absorbed_generation = Some(generation);
+                            }
+                            settles
+                        }
+                        _ => SyncSettles::JustTheCollections,
+                    };
+                    recovery.absorb(settles_upgrade, merged_stranded);
+                    gen_absorbed_stranded |= merged_stranded;
+                    (settles_upgrade, admitted_then, drained_mask)
                 };
-                recovery.absorb(settles_upgrade, merged_stranded);
-                slice_stranded |= merged_stranded
-                    || !outcome.fatal.is_empty()
-                    || !outcome.skipped.is_empty();
+                // Fatal evidence is eligible per name. A refusal
+                // counts when an admitted authority covered that
+                // name at this fetch's seal, or when no authority
+                // had been absorbed yet. A same-round arrival
+                // supersedes only the names it covers, and a
+                // covering clean answer supersedes earlier
+                // refusals for the names it actually synced.
+                if !outcome.fatal.is_empty() || !outcome.synced.is_empty() {
+                    let admitted_now = admitted_then.settles
+                        == Some((SyncSettles::InitialSync, scope.generation));
+                    let arrived_this_round = settles_upgrade
+                        == SyncSettles::InitialSync
+                        && absorbed_before_round != Some(scope.generation)
+                        && !admitted_now;
+                    for &name in &outcome.synced {
+                        if (admitted_now
+                            && admitted_then.settles_mask.contains(name))
+                            || (arrived_this_round && drained_mask.contains(name))
+                        {
+                            gen_fatal_mask.remove(name);
+                        }
+                    }
+                    for &name in &outcome.fatal {
+                        let eligible = if admitted_now {
+                            admitted_then.settles_mask.contains(name)
+                        } else if arrived_this_round {
+                            !drained_mask.contains(name)
+                        } else {
+                            absorbed_before_round.is_none()
+                        };
+                        if eligible {
+                            gen_fatal_mask.insert(name);
+                        }
+                    }
+                }
                 let progress = recovery.observe(&outcome);
-                pending = outcome.retryable;
-                if let RetryProgress::Complete { bootstrap_outstanding } = progress {
+                // Skipped names stay owed: a holder retaken in the
+                // gap after the admission wait must not complete
+                // the recovery state and drop its collection.
+                // Retain only what this outcome left owed, in
+                // place in the authoritative set.
+                pending.retain(|name| {
+                    outcome.retryable.contains(name) || outcome.skipped.contains(name)
+                });
+                if pending.is_empty()
+                    && let RetryProgress::Complete { bootstrap_outstanding } = progress
+                {
                     // Close before settling: a merge that landed
                     // during the round must be fetched by another
                     // round here, not settled over and dropped.
@@ -3188,7 +3788,9 @@ impl Client {
                         debug!(target: "Client/AppState", "App state retry completed its round with merged work pending; continuing");
                         continue;
                     }
-                    if let Some(pending) = shared.take_settlement(scope.generation) {
+                    if let Some((pending, _names)) =
+                        shared.take_settlement(scope.generation)
+                    {
                         attach_settlement(&mut obligation, pending);
                     }
                     match obligation.take() {
@@ -3198,8 +3800,10 @@ impl Client {
                             // split attached. A since-attachment flag
                             // would open the gate over a collection
                             // stranded earlier on this generation.
-                            if let Some(outstanding) =
-                                arc.report(slice_stranded, scope.generation)
+                            if let Some(outstanding) = arc.report(
+                                !gen_fatal_mask.is_empty() || gen_absorbed_stranded,
+                                scope.generation,
+                            )
                             {
                                 client.settle_bootstrap(scope, outstanding);
                             }
@@ -3212,48 +3816,102 @@ impl Client {
                         // is this generation's own stranded evidence.
                         _ => {
                             if bootstrap_outstanding.is_some() {
-                                client.settle_bootstrap(scope, slice_stranded);
+                                client.settle_bootstrap(
+                                    scope,
+                                    !gen_fatal_mask.is_empty() || gen_absorbed_stranded,
+                                );
                             }
                         }
                     }
                     return;
-                }
+                        }
             }
-            // Fold anything merged in after the last drain into the exhausted
-            // report below, closing atomically against concurrent merges.
-            for name in registry.close_retry_and_take_extra(&shared) {
-                if !pending.contains(&name) {
-                    pending.push(name);
-                }
-            }
+            // Names merged in after the last admission were never fetched
+            // by this owner. They are new requests, not part of this
+            // exhausted report, so they keep their own successor below
+            // instead of being folded into it and lost. Closing takes
+            // them, with any undrained authority, atomically against
+            // concurrent merges.
+            // Nobody to report to if the client is gone; the strong reference
+            // the rounds held was released with the last of them.
+            let Some(client) = weak_client.upgrade() else {
+                return;
+            };
+            let mut prepared = client.close_retry_and_prepare_successor(
+                &shared,
+                absorbed_generation,
+                (gen_absorbed_stranded || !gen_fatal_mask.is_empty())
+                    .then_some(scope.generation()),
+                &pending,
+                obligation.take(),
+                obligation_mask,
+            );
+            let live_generation = prepared.live_generation;
+            let settle_scope = SyncScope {
+                generation: live_generation,
+                deadline: scope.deadline,
+            };
             let attempts = budget.attempts();
             warn!(
                 target: "Client/AppState",
                 "App state {pending:?} still unsynced after {attempts} attempts; \
                  leaving them to the next sync trigger"
             );
-            // Consumers heard about every round that produced buckets, but a
-            // sequence that ends here — or one whose rounds all failed before
-            // producing any — would otherwise finish in silence, with the
-            // collections still stale. `retryable` is exactly what these are:
-            // not synced, and a later trigger can still fix them.
-            //
-            // Nobody to report to if the client is gone; the strong reference
-            // the rounds held was released with the last of them.
-            if let Some(pending) = shared.take_settlement(scope.generation) {
-                attach_settlement(&mut obligation, pending);
-            }
-            let Some(client) = weak_client.upgrade() else {
-                return;
-            };
-            if client.admits(scope).is_ok() {
-                if let Some(arc) = obligation.take()
-                    && let Some(outstanding) = arc.report(true, scope.generation)
-                {
-                    client.settle_bootstrap(scope, outstanding);
+            // Resolve this slice from its actual pending work and this
+            // generation's fatal and absorbed facts, as the completion
+            // block does, plus any live stranded fact closure surfaced
+            // undrained. The filtered set below is only for the
+            // exhausted report, so late duplicates are not re-reported.
+            let owed_names: Vec<WAPatchName> = pending
+                .iter()
+                .filter(|name| !prepared.late_names.contains(name))
+                .copied()
+                .collect();
+            let slice_dirty = prepared.stranded_generation.is_some() || !pending.is_empty();
+            let mut resolved_obligation = false;
+            let mut resolve_obligation = |arc: SplitSettlementAttach| {
+                if arc.generation() == live_generation {
+                    if let Some(outstanding) = arc.report(slice_dirty, live_generation) {
+                        client.settle_bootstrap(settle_scope, outstanding);
+                    }
+                    resolved_obligation = true;
                 }
+            };
+            if let Some(arc) = prepared.local_obligation.take() {
+                resolve_obligation(arc);
+            }
+            if let Some(arc) = prepared.pending_obligation.take() {
+                resolve_obligation(arc);
+            }
+            if !resolved_obligation
+                && absorbed_generation == Some(live_generation)
+                && prepared.admitted_authority
+                && (!prepared.authority_transferred || prepared.omitted_owed)
+            {
+                client.settle_bootstrap(settle_scope, slice_dirty);
+            }
+            // Spawn the prepared successor before the exhausted
+            // dispatch, so a duplicate reported synchronously by a
+            // failure handler folds into it. Its claims were installed
+            // atomically at closure, before this spawn.
+            if let Some(successor_shared) = prepared.successor_shared.take() {
+                debug!(target: "Client/AppState", "App state retry exhausted with a late duplicate pending; scheduling its successor for {:?}", prepared.late_names);
+                client.spawn_app_state_retry(
+                    prepared.late_names,
+                    settle_scope,
+                    prepared.successor_settles,
+                    prepared.successor_seed,
+                    successor_shared,
+                );
+            }
+            if client.admits(scope).is_ok() && !owed_names.is_empty() {
+                // Consumers heard about every round that produced buckets,
+                // but a sequence that ends here would otherwise finish in
+                // silence with the collections still stale. `retryable`
+                // is exactly what these are: not synced, and a later
+                // trigger can still fix them.
                 let exhausted = BatchedSyncOutcome {
-                    retryable: pending,
+                    retryable: owed_names,
                     ..Default::default()
                 };
                 client.dispatch_app_state_sync_failed(
@@ -3394,6 +4052,20 @@ impl Client {
         }
     }
 
+    /// Insert `name` in `reservation_rank` order, skipping duplicates.
+    /// Placed one by one rather than sorted: the set is at most six
+    /// elements, and a generic sort over them monomorphizes to kilobytes.
+    fn insert_by_reservation_rank(collections: &mut Vec<WAPatchName>, name: WAPatchName) {
+        if collections.contains(&name) {
+            return;
+        }
+        let at = collections
+            .iter()
+            .position(|placed| placed.reservation_rank() > name.reservation_rank())
+            .unwrap_or(collections.len());
+        collections.insert(at, name);
+    }
+
     /// Sync multiple collections in a single IQ request, re-fetching those with `has_more_patches`.
     /// Mirrors WA Web's `serverSync()` outer loop (`WAWebSyncdServerSync`).
     ///
@@ -3494,18 +4166,18 @@ impl Client {
         }
     }
 
-    /// [`Self::sync_collections_batched_with`] keeping the outcome on failure.
-    ///
-    /// When the failing IQ carried a global refusal, the collections on
-    /// that page are already bucketed by the refusal's disposition.
-    /// Everything else keeps the bucket it earned, so a fatal page cannot
-    /// relabel a collection that synced on an earlier page or was never
-    /// asked about because another sync held it.
-    pub(crate) async fn sync_collections_batched_with_outcome(
+    /// Shared batched fetch keeping its outcome on failure. `collections`
+    /// is the caller's authoritative set, taken by mutable borrow so names
+    /// joining through the scheduler admission step are recorded in it
+    /// before the fetch starts. When `scheduler` is present, its admission
+    /// step runs after holders were waited out and reservations taken,
+    /// under the scheduler's own lock, immediately before the fetch starts.
+    async fn sync_collections_batched_impl_outcome(
         &self,
-        collections: Vec<WAPatchName>,
+        collections: &mut Vec<WAPatchName>,
         scope: SyncScope,
         request: BatchedSyncRequest,
+        scheduler: Option<&RetrySchedulerShared>,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
         let mut outcome = BatchedSyncOutcome::default();
         let authoritative = match self.authoritative_app_state() {
@@ -3518,45 +4190,27 @@ impl Client {
                 Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
             );
         }
+        // Initial extras merged before the first attempt, or during the
+        // floor and connection waits that precede this call, join the
+        // authoritative set here, under the scheduler lock.
+        if let Some(scheduler) = scheduler {
+            scheduler.merge_extra_into(collections);
+        }
         if collections.is_empty() {
             return (outcome, None);
         }
 
-        // In-flight dedup. The guards release on every exit path, including
-        // cancellation. A collection we could not reserve is reported skipped
-        // rather than silently dropped: this call did nothing for it, and only
-        // the caller knows whether that is acceptable.
-        // A caller can name the same collection twice — a `server_sync`
-        // notification may repeat a `<collection>` child. Reserving it once and
-        // then hitting our own reservation on the second pass would file one
-        // collection under both `synced` and `skipped`, making `all_synced()`
-        // false and publishing a failure that blames a writer who never existed.
-        let mut seen = HashSet::with_capacity(collections.len());
-        let collections: Vec<WAPatchName> = collections
-            .into_iter()
-            .filter(|name| seen.insert(*name))
-            .collect();
-
-        // Reserved in a fixed order, because the loop below holds every guard it
-        // has taken while waiting for the next one. Two batches that wait —
-        // `ReservationWait::Always` — and name overlapping collections in
-        // opposite orders would otherwise each hold the other's next collection
-        // and make no progress until both waits time out, minutes later, for
-        // work neither was slow at. A single order over a shared set is what
-        // makes that cycle unconstructible, and `reservation_rank` is where that
-        // order lives, as a property of the collection rather than a list a new
-        // variant can be left out of. Placed one by one rather than sorted,
-        // because the set is at most six elements and a generic sort over them
-        // monomorphizes to kilobytes of code.
+        // Dedup and order in place. A caller can name a collection twice
+        // (a `server_sync` may repeat a child); reserving it twice would
+        // file it under both synced and skipped. Reservation follows the
+        // fixed `reservation_rank` order so two waiting batches naming
+        // overlapping sets in opposite orders cannot deadlock each
+        // holding the other's next collection.
         let mut ordered: Vec<WAPatchName> = Vec::with_capacity(collections.len());
-        for name in collections {
-            let at = ordered
-                .iter()
-                .position(|placed| placed.reservation_rank() > name.reservation_rank())
-                .unwrap_or(ordered.len());
-            ordered.insert(at, name);
+        for &name in collections.iter() {
+            Self::insert_by_reservation_rank(&mut ordered, name);
         }
-        let collections = ordered;
+        *collections = ordered;
 
         // The bootstrap cannot skip: it has to know the collection is synced
         // before it dispatches Connected, and an equivalent sync in flight only
@@ -3566,11 +4220,9 @@ impl Client {
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
         let wait = if request.wait_for_holder {
-            // The waiting already happened, above, holding nothing. Waiting again
-            // here would do it holding every collection reserved before this one
-            // — and a collection taken back in the gap between the two passes is
-            // the one case that gap can produce, so it is reported rather than
-            // waited on.
+            // Holders were waited out guard-free below, so reserving does
+            // not wait again holding earlier guards. A collection taken
+            // back in the gap is reported rather than waited on.
             ReservationWait::TryOnce
         } else if scope.is_bootstrap() {
             ReservationWait::Always
@@ -3578,58 +4230,85 @@ impl Client {
             ReservationWait::SkipBehindSync
         };
 
-        // A caller that waits does not wait *holding*. The loop below keeps every
-        // guard it has taken while it waits for the next collection, which for a
-        // wait of [`APP_STATE_RESERVATION_WAIT`] blocks writers to a collection
-        // this call is not even asking about yet — and `send_app_state_patch`
-        // takes the global send lock before it waits for its own reservation, so
-        // one held collection stalls patch sends to all of them. Clearing the way
-        // first costs a pass over an at-most-five-element set and leaves the wait
-        // holding nothing. It is not atomic — a collection can be taken again in
-        // the gap between the two passes — which is why the pass below does not
-        // wait: it reports what it cannot get, so the gap costs a retry rather
-        // than reopening the blocking this exists to prevent.
+        // Wait holding nothing: the reservation loop keeps every guard it
+        // has taken, and waiting while holding one blocks writers to the
+        // other collections (a patch send takes the global send lock
+        // before waiting for its own reservation). Admission may then
+        // join names that arrived during the wait; those wait on their
+        // own, guard-free, and re-admit. Each join adds a name from a
+        // six-name universe, so the loop is bounded.
         if request.wait_for_holder {
-            self.wait_for_contended(&collections, scope).await;
+            self.wait_for_contended(collections.as_slice(), scope).await;
         }
-
-        let mut guards = Vec::with_capacity(collections.len());
-        let mut pending = Vec::with_capacity(collections.len());
-        for name in collections {
-            // Asked per reservation, not once for the batch: each wait can burn
-            // the remaining deadline, and the watchdog fires on wall-clock
-            // regardless of which collection the batch is stuck on.
-            if let Err(lost) = self.admits(scope) {
-                warn!(target: "Client/AppState", "Not reserving {name:?}: {lost:?}");
-                outcome.retryable.push(name);
-                continue;
-            }
-            match self.reserve_for_sync(name, wait, scope).await {
-                Ok(guard) => {
-                    guards.push(guard);
-                    pending.push(name);
-                }
-                // An equivalent sync in flight is doing this work, so the
-                // collection is covered and only worth reporting. A wait that ran
-                // out is not covered by anyone, so it belongs with the misses
-                // that deserve another attempt.
-                Err(ReservationSkip::EquivalentSyncInFlight) => {
-                    debug!(target: "Client/AppState", "Skipping {name:?} in batch: an equivalent sync holds it");
-                    outcome.skipped.push(name);
-                }
-                Err(ReservationSkip::WaitTimedOut) => {
-                    warn!(target: "Client/AppState", "Gave up waiting for the writer holding {name:?}");
+        let mut guards = Vec::new();
+        let mut reserved = Vec::new();
+        loop {
+            outcome = BatchedSyncOutcome::default();
+            guards.clear();
+            reserved.clear();
+            for &name in collections.iter() {
+                // Asked per reservation, not once for the batch: each wait can burn
+                // the remaining deadline, and the watchdog fires on wall-clock
+                // regardless of which collection the batch is stuck on.
+                if let Err(lost) = self.admits(scope) {
+                    warn!(target: "Client/AppState", "Not reserving {name:?}: {lost:?}");
                     outcome.retryable.push(name);
+                    continue;
+                }
+                match self.reserve_for_sync(name, wait, scope).await {
+                    Ok(guard) => {
+                        guards.push(guard);
+                        reserved.push(name);
+                    }
+                    // An equivalent sync in flight is doing this work, so the
+                    // collection is covered and only worth reporting. A wait that ran
+                    // out is not covered by anyone, so it belongs with the misses
+                    // that deserve another attempt.
+                    Err(ReservationSkip::EquivalentSyncInFlight) => {
+                        debug!(target: "Client/AppState", "Skipping {name:?} in batch: an equivalent sync holds it");
+                        outcome.skipped.push(name);
+                    }
+                    Err(ReservationSkip::WaitTimedOut) => {
+                        warn!(target: "Client/AppState", "Gave up waiting for the writer holding {name:?}");
+                        outcome.retryable.push(name);
+                    }
                 }
             }
-        }
 
-        if pending.is_empty() {
-            return (outcome, None);
+            if let Some(scheduler) = scheduler {
+                match scheduler.admit_for_fetch(
+                    collections,
+                    !reserved.is_empty(),
+                    self.runtime.monotonic_time(),
+                ) {
+                    AdmissionStep::Floored => {
+                        drop(guards);
+                        outcome.retryable.extend(reserved.iter().copied());
+                        return (outcome, None);
+                    }
+                    AdmissionStep::HeldOnly => {
+                        return (outcome, None);
+                    }
+                    AdmissionStep::Joined(new_names) => {
+                        guards.clear();
+                        self.wait_for_contended(&new_names, scope).await;
+                        for &name in &new_names {
+                            Self::insert_by_reservation_rank(collections, name);
+                        }
+                        continue;
+                    }
+                    AdmissionStep::Admitted => {}
+                }
+            }
+
+            if reserved.is_empty() {
+                return (outcome, None);
+            }
+            break;
         }
 
         let inner_result = Box::pin(self.sync_collections_batched_inner(
-            pending,
+            reserved,
             scope,
             request.rebuild,
             &mut outcome,
@@ -3660,6 +4339,24 @@ impl Client {
         }
 
         (outcome, None)
+    }
+
+    /// [`Self::sync_collections_batched_with`] keeping the outcome on failure.
+    ///
+    /// When the failing IQ carried a global refusal, the collections on
+    /// that page are already bucketed by the refusal's disposition.
+    /// Everything else keeps the bucket it earned, so a fatal page cannot
+    /// relabel a collection that synced on an earlier page or was never
+    /// asked about because another sync held it.
+    pub(crate) async fn sync_collections_batched_with_outcome(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+        request: BatchedSyncRequest,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
+        let mut collections = collections;
+        self.sync_collections_batched_impl_outcome(&mut collections, scope, request, None)
+            .await
     }
 
     /// A default batched sync that keeps its outcome when it fails.
@@ -9185,9 +9882,15 @@ mod sync_in_flight_tests {
         assert!(shared.merge(&[], Some(7), Some((SyncSettles::InitialSync, 7)), None));
         assert!(shared.merge(&[], Some(3), Some((SyncSettles::InitialSync, 3)), None));
         let obligation = SplitSettlement::new(7, 1);
-        assert!(shared.merge_settlement(Arc::clone(&obligation)));
+        assert!(shared.merge_settlement(
+            Arc::clone(&obligation),
+            [WAPatchName::Regular].into_iter().collect()
+        ));
 
-        let (stranded_generation, settles, settlement) = shared.drain_upgrades(3);
+        let drained = shared.drain_upgrades(3);
+        let stranded_generation = drained.stranded_generation;
+        let settles = drained.settles;
+        let settlement = drained.settlement;
         assert_eq!(
             stranded_generation, None,
             "newer stranded evidence is preserved"
@@ -9195,7 +9898,10 @@ mod sync_in_flight_tests {
         assert_eq!(settles, None, "newer authority is preserved");
         assert!(settlement.is_none(), "newer attachment is preserved");
 
-        let (stranded_generation, settles, settlement) = shared.drain_upgrades(7);
+        let drained = shared.drain_upgrades(7);
+        let stranded_generation = drained.stranded_generation;
+        let settles = drained.settles;
+        let settlement = drained.settlement;
         assert_eq!(stranded_generation, Some(7));
         assert_eq!(settles, Some((SyncSettles::InitialSync, 7)));
         assert!(
@@ -9204,9 +9910,11 @@ mod sync_in_flight_tests {
         );
     }
 
-    /// The attempt boundary is one transition: extras merged before it are
-    /// taken by that attempt, and a fold attempted after it is refused so
-    /// the name takes its own owner instead of riding this budget.
+    /// The attempt boundary is one transition at the fetch itself: extras
+    /// merged before it are taken by that attempt, a fold before the fetch
+    /// reaches the server still lands (the holder-wait window), and a fold
+    /// after the attempt is marked takes its own owner instead of riding
+    /// this budget.
     #[test]
     fn begin_attempt_takes_extras_and_closes_the_fold_window() {
         let shared = RetrySchedulerShared::new();
@@ -9215,21 +9923,21 @@ mod sync_in_flight_tests {
             shared.merge_if_unattempted(&[WAPatchName::Regular], None, None, None),
             "a fold before the first attempt lands"
         );
-        match shared.begin_attempt(now) {
-            BeginAttempt::Started(extras) => assert_eq!(extras, [WAPatchName::Regular]),
-            BeginAttempt::Floored => panic!("no floor was merged"),
+        match shared.admit_for_fetch(&[WAPatchName::Regular], true, now) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission, got {other:?}"),
         }
         assert!(
             !shared.merge_if_unattempted(&[WAPatchName::RegularLow], None, None, None),
-            "a fold after the attempt started must take its own owner"
+            "a fold after admission must take its own owner"
         );
         assert!(
             shared.merge(&[WAPatchName::RegularLow], None, None, None),
             "already-claimed duplicates still merge after the attempt"
         );
-        match shared.begin_attempt(now) {
-            BeginAttempt::Started(extras) => assert_eq!(extras, [WAPatchName::RegularLow]),
-            BeginAttempt::Floored => panic!("no floor was merged"),
+        match shared.admit_for_fetch(&[WAPatchName::Regular, WAPatchName::RegularLow], true, now) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission, got {other:?}"),
         }
     }
 
@@ -9267,7 +9975,7 @@ mod sync_in_flight_tests {
                     "the later raised deadline stands"
                 )
             }
-            BeginAttempt::Started(_) => panic!("a raised floor must defer the attempt"),
+            BeginAttempt::Started => panic!("a raised floor must defer the attempt"),
         }
         assert!(
             shared.merge_if_unattempted(
@@ -9278,16 +9986,25 @@ mod sync_in_flight_tests {
             ),
             "deferral leaves the fold window open"
         );
-        match shared.begin_attempt(now + Duration::from_secs(10)) {
-            BeginAttempt::Started(extras) => assert_eq!(
-                extras,
-                [
-                    WAPatchName::Regular,
-                    WAPatchName::RegularLow,
-                    WAPatchName::RegularHigh
-                ]
+        match shared.admit_for_fetch(&[WAPatchName::Regular], true, now + Duration::from_secs(10)) {
+            AdmissionStep::Joined(new_names) => assert_eq!(
+                new_names,
+                [WAPatchName::RegularLow, WAPatchName::RegularHigh],
+                "extras taken by neither attempt survived the deferral"
             ),
-            BeginAttempt::Floored => panic!("the floor has expired"),
+            other => panic!("expected the preserved extras to join, got {other:?}"),
+        }
+        match shared.admit_for_fetch(
+            &[
+                WAPatchName::Regular,
+                WAPatchName::RegularLow,
+                WAPatchName::RegularHigh,
+            ],
+            true,
+            now + Duration::from_secs(10),
+        ) {
+            AdmissionStep::Admitted => {}
+            other => panic!("expected admission at expiry, got {other:?}"),
         }
     }
 
@@ -12093,11 +12810,6 @@ mod retry_scheduler_coalescing_tests {
         (client, transport)
     }
 
-    #[cfg(all(
-        feature = "instance-clock",
-        feature = "tokio-runtime",
-        not(target_arch = "wasm32")
-    ))]
     /// Answer the pending frame that asked about exactly `collection`, for
     /// the per-collection outcome in `code` (None means synced). Frames are
     /// matched by the collection they asked about, never by index, so the
@@ -12150,6 +12862,203 @@ mod retry_scheduler_coalescing_tests {
             .into_owned();
         let response = batch_result(&id, pairs);
         crate::test_utils::answer_iq(client, &id, &response).await;
+    }
+
+    /// Drives a Regular retry owner through seven refused rounds and
+    /// leaves the eighth frame unanswered, so each exhaustion scenario
+    /// chooses what lands during the final fetch.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    async fn drive_regular_owner_to_eighth_frame(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        clock: &Arc<SignalingClock>,
+        settles: SyncSettles,
+    ) {
+        report_retryable(client, &[WAPatchName::Regular], settles);
+        for frame in 0..8 {
+            await_sleep_registered(clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("an owner frame", || transport.sent().len() > frame)
+                .await;
+            assert_eq!(asked_collections(transport, frame).await, ["regular"]);
+            if frame < 7 {
+                answer_frame_at(client, transport, frame, &[("regular", Some("500"))]).await;
+            }
+        }
+    }
+
+    /// Witnesses the successor claim replacing the exhausted Regular
+    /// owner and then its first sleep registering, both at the frozen
+    /// virtual instant, so one advance fires the successor fetch.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    async fn witness_successor_sleep(
+        client: &Arc<Client>,
+        clock: &Arc<SignalingClock>,
+        dying: &Arc<RetrySchedulerShared>,
+    ) {
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor claim", || {
+            retry_shared(client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| !Arc::ptr_eq(&shared, dying))
+        })
+        .await;
+        crate::test_utils::poll_until("the successor sleep", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+    }
+
+    /// Counts failure events and, when armed, reports one duplicate for
+    /// Regular from inside the failure handler itself. The subscription
+    /// guard lives in the test.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    struct LateDuplicateHandler {
+        client: std::sync::Weak<Client>,
+        armed: AtomicBool,
+        failures: Arc<AtomicU64>,
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    impl crate::types::events::EventHandler for LateDuplicateHandler {
+        fn handle_event(&self, event: Arc<Event>) {
+            if !matches!(&*event, Event::AppStateSyncFailed(_)) {
+                return;
+            }
+            self.failures.fetch_add(1, Ordering::Relaxed);
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(client) = self.client.upgrade()
+            {
+                let outcome = BatchedSyncOutcome {
+                    retryable: vec![WAPatchName::Regular],
+                    ..Default::default()
+                };
+                client.report_background_attempt(
+                    "late duplicate handler test",
+                    client.sync_scope(None),
+                    SyncSettles::JustTheCollections,
+                    &[WAPatchName::Regular],
+                    (outcome, None),
+                );
+            }
+        }
+
+        fn interest(&self) -> crate::types::events::EventInterest {
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ])
+        }
+    }
+
+    /// Reports a first same-generation InitialSync for Regular from
+    /// inside the failure dispatch, once armed. The merge therefore
+    /// lands after the outcome was produced and before its drain.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    struct FirstInitialSyncOnFailure {
+        client: std::sync::Weak<Client>,
+        armed: AtomicBool,
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    impl crate::types::events::EventHandler for FirstInitialSyncOnFailure {
+        fn handle_event(&self, event: Arc<Event>) {
+            if !matches!(&*event, Event::AppStateSyncFailed(_)) {
+                return;
+            }
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(client) = self.client.upgrade()
+            {
+                let outcome = BatchedSyncOutcome {
+                    retryable: vec![WAPatchName::Regular],
+                    ..Default::default()
+                };
+                client.report_background_attempt(
+                    "callback first initial test",
+                    client.sync_scope(None),
+                    SyncSettles::InitialSync,
+                    &[WAPatchName::Regular],
+                    (outcome, None),
+                );
+            }
+        }
+
+        fn interest(&self) -> crate::types::events::EventInterest {
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ])
+        }
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn subscribe_first_initial_sync_on_failure(
+        client: &Arc<Client>,
+    ) -> (
+        Arc<FirstInitialSyncOnFailure>,
+        crate::types::events::Subscription,
+    ) {
+        let handler = Arc::new(FirstInitialSyncOnFailure {
+            client: Arc::downgrade(client),
+            armed: AtomicBool::new(false),
+        });
+        let guard = client.subscribe(
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ]),
+            Arc::clone(&handler) as Arc<dyn crate::types::events::EventHandler>,
+        );
+        (handler, guard)
+    }
+
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    fn subscribe_late_duplicate_handler(
+        client: &Arc<Client>,
+    ) -> (
+        Arc<LateDuplicateHandler>,
+        crate::types::events::Subscription,
+    ) {
+        let handler = Arc::new(LateDuplicateHandler {
+            client: Arc::downgrade(client),
+            armed: AtomicBool::new(false),
+            failures: Arc::new(AtomicU64::new(0)),
+        });
+        let guard = client.subscribe(
+            crate::types::events::EventInterest::of(&[
+                crate::types::events::EventKind::AppStateSyncFailed,
+            ]),
+            Arc::clone(&handler) as Arc<dyn crate::types::events::EventHandler>,
+        );
+        (handler, guard)
     }
 
     #[cfg(all(
@@ -12832,33 +13741,66 @@ mod retry_scheduler_coalescing_tests {
             !Arc::ptr_eq(&regular, &regular_low),
             "a name first covered during the last IQ must not ride the exhausted budget"
         );
+        // Witness the new owner sleep registration while the eighth IQ
+        // is still in flight. It is the only sleep that can register in
+        // this window, and the virtual clock has not moved, so its
+        // deadline is exactly one second out.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the new owner sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
 
         answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        // The same-name duplicate captured at close gets a successor
+        // instead of riding the exhausted report, and the new name keeps
+        // its own sequence beside it. Witness the successor claim and
+        // then its sleep registration before advancing, so both owners
+        // are provably parked on the same virtual deadline. Their frames
+        // are matched by collection, not by order.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor claim to replace the exhausted owner", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| !Arc::ptr_eq(&shared, &regular))
+        })
+        .await;
+        crate::test_utils::poll_until("the successor sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("both successor frames", || transport.sent().len() >= 10)
+            .await;
+        let mut successor_frames = [
+            asked_collections(&transport, 8).await,
+            asked_collections(&transport, 9).await,
+        ];
+        successor_frames.sort();
+        assert_eq!(
+            successor_frames,
+            [["regular"], ["regular_low"]],
+            "one successor fetch for the duplicate and one first fetch for the new name"
+        );
+        answer_frame_for_from(&client, &transport, 8, "regular", None).await;
         crate::test_utils::poll_until("the regular claim to be released", || {
             retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).is_none()
         })
         .await;
-
-        clock.inner.advance(Duration::from_secs(1)).unwrap();
-        crate::test_utils::poll_until("the regular_low first frame", || {
-            transport.sent().len() >= 9
-        })
-        .await;
-        assert_eq!(asked_collections(&transport, 8).await, ["regular_low"]);
-        answer_frame_at(&client, &transport, 8, &[("regular_low", Some("500"))]).await;
+        answer_frame_for_from(&client, &transport, 8, "regular_low", Some("500")).await;
         await_sleep_registered(&clock).await;
         clock.inner.advance(Duration::from_secs(2)).unwrap();
         crate::test_utils::poll_until("the regular_low second frame", || {
-            transport.sent().len() >= 10
+            transport.sent().len() >= 11
         })
         .await;
-        assert_eq!(asked_collections(&transport, 9).await, ["regular_low"]);
-        answer_frame_at(&client, &transport, 9, &[("regular_low", None)]).await;
+        assert_eq!(asked_collections(&transport, 10).await, ["regular_low"]);
+        answer_frame_at(&client, &transport, 10, &[("regular_low", None)]).await;
         crate::test_utils::poll_until("the regular_low claim to be released", || {
             retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
         })
         .await;
-        assert_eq!(transport.sent().len(), 10);
+        assert_eq!(transport.sent().len(), 11);
     }
 
     /// A split report must not open the gate over an owner already carrying
@@ -12943,6 +13885,230 @@ mod retry_scheduler_coalescing_tests {
             client.needs_initial_full_sync.is_armed(),
             "a collection stranded before the split keeps the gate armed"
         );
+    }
+
+    /// A plain JustTheCollections report whose sibling was merely skipped
+    /// behind a holder must not strand a settling InitialSync owner. The
+    /// skipped sibling was never the bootstrap's evidence, so a clean
+    /// round disarms the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_skipped_sibling_does_not_contaminate_a_settling_bootstrap_owner() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+        await_sleep_registered(&clock).await;
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let plain_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "plain sibling test",
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (plain_outcome, None),
+        );
+        drop(held_low);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the bootstrap fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "a plain skipped sibling must not keep the bootstrap gate armed"
+        );
+    }
+
+    /// The plain-owner twin. A plain owner created by a report with a
+    /// skipped sibling carries no stranded evidence of its own, so when a
+    /// later clean InitialSync report upgrades it, a clean round still
+    /// disarms the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_owners_skipped_sibling_does_not_arm_an_upgraded_bootstrap() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let plain_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "plain owner test",
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::Regular],
+            (plain_outcome, None),
+        );
+        drop(held_low);
+        await_sleep_registered(&clock).await;
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the upgraded fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the plain origin skipped sibling must not arm the upgraded gate"
+        );
+    }
+
+    /// Contrast for the two plain cases. When the bootstrap report itself
+    /// carries the skipped sibling, that is genuine stranded evidence for
+    /// its own obligation and the gate stays armed after a clean round.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_bootstrap_reports_own_skipped_sibling_keeps_the_gate_armed() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low first");
+        let bootstrap_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            skipped: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "bootstrap sibling test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (bootstrap_outcome, None),
+        );
+        drop(held_low);
+        await_sleep_registered(&clock).await;
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the bootstrap fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the bootstrap report skipped sibling keeps the gate armed"
+        );
+    }
+
+    /// The quiet retain path requeues names still owed as skipped behind
+    /// the retired scope equivalent sync, alone or beside a retryable
+    /// sibling. A skipped-only outcome registers a scheduler instead of
+    /// scheduling nothing.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_quiet_retain_requeues_skipped_names_still_owed() {
+        for (retryable, expected) in [
+            (
+                vec![WAPatchName::RegularLow],
+                vec!["regular", "regular_low"],
+            ),
+            (Vec::new(), vec!["regular"]),
+        ] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            rotate_generation(&client, scope);
+            let live_scope = client.sync_scope(None);
+            let outcome = BatchedSyncOutcome {
+                retryable,
+                skipped: vec![WAPatchName::Regular],
+                ..Default::default()
+            };
+            assert!(
+                client.retain_background_retry_quiet(
+                    live_scope,
+                    SyncSettles::JustTheCollections,
+                    &[],
+                    &outcome,
+                    &None,
+                ),
+                "the quiet retain registers under the live scope"
+            );
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the retained fetch frame", || {
+                !transport.sent().is_empty()
+            })
+            .await;
+            assert_eq!(asked_collections(&transport, 0).await, expected);
+            let answers: Vec<(&str, Option<&str>)> =
+                expected.iter().map(|name| (*name, None)).collect();
+            answer_frame_at(&client, &transport, 0, &answers).await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert_eq!(
+                transport.sent().len(),
+                1,
+                "no duplicate fetch for retained work"
+            );
+        }
     }
 
     /// A participating slice that exhausts its budget keeps the gate armed
@@ -13764,6 +14930,3258 @@ mod retry_scheduler_coalescing_tests {
             !client.needs_initial_full_sync.is_armed(),
             "the prior generation's fatal must not keep the new bootstrap armed"
         );
+    }
+
+    /// A duplicate task request arriving while the first waits for its
+    /// holder is covered by that first fetch. Draining before the waits
+    /// settles the duplicate over, then pays a second snapshot for it.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_task_duplicate_during_the_holder_wait_is_covered_by_the_first_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+
+        drop(held);
+        crate::test_utils::poll_until("the task fetch frame", || !transport.sent().is_empty())
+            .await;
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the task claim to be released", || {
+            retry_shared(
+                &client,
+                RetryClaimKey::Task {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                },
+            )
+            .is_none()
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        spin_yields(1000).await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "the duplicate covered by the first fetch must not pay a second fetch"
+        );
+    }
+
+    /// A duplicate arriving during an eighth fetch that fails globally is
+    /// new work the exhausted owner never fetched. It gets a successor
+    /// with its own budget, and the exhausted report does not re-report
+    /// the name the successor now owns.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_after_the_final_failed_fetch_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_late_duplicate_handler(&client);
+
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 7).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(
+            handler.failures.load(Ordering::Relaxed),
+            9,
+            "the initial report, seven refused rounds and the late duplicate report, \
+             with no exhausted re-report of the successor name"
+        );
+    }
+
+    /// The clean eighth fetch twin. The round itself completes, but a
+    /// duplicate landed during it, so the owner cannot finish and the
+    /// duplicate still gets its successor instead of an exhausted report.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_after_a_clean_final_fetch_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A consumer handler that reports a duplicate sync from inside the
+    /// final round failure dispatch merges synchronously, before the
+    /// round is even processed. That duplicate gets a successor too.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_duplicate_merged_by_a_failure_handler_in_the_final_round_gets_a_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_late_duplicate_handler(&client);
+
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        handler.armed.store(true, Ordering::SeqCst);
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A late duplicate carrying a directed floor keeps that floor in its
+    /// successor. The successor budget sleep elapses first, then the
+    /// floor wait holds it to the deadline the duplicate asked for.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_duplicate_with_a_floor_carries_the_floor_into_its_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the successor floor sleep", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 8, "the floor holds the successor");
+        clock.inner.advance(Duration::from_secs(8)).unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            8,
+            "just before the directed deadline"
+        );
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// Control for the successor cases. Exhaustion with no late duplicate
+    /// restarts nothing and sends nothing more.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_quiet_batched_exhaustion_does_not_restart_itself() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        assert_eq!(transport.sent().len(), 8);
+    }
+
+    /// A late InitialSync report on a fresh generation, arriving during
+    /// the old owner's eighth response, carries live settlement
+    /// authority the exhausted owner cannot use. The successor inherits
+    /// it and settles the new gate when its fetch lands clean. The old
+    /// owner's clean answer on the retired socket settles nothing.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_fresh_generation_late_initial_sync_settles_through_its_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock, SyncSettles::InitialSync)
+            .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+
+        rotate_generation(&client, client.sync_scope(None));
+        let live_scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(live_scope.generation(), true)
+        );
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "fresh late initial test",
+            live_scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the successor has not settled before its fetch lands"
+        );
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the inherited live authority settles the new gate"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// The stranded twin. A fresh late InitialSync carrying a fatal
+    /// sibling hands its stranded evidence to the successor with the
+    /// authority, so a clean successor fetch still leaves the gate armed.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_fresh_generation_late_stranded_fact_keeps_the_gate_armed() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock, SyncSettles::InitialSync)
+            .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+
+        rotate_generation(&client, client.sync_scope(None));
+        let live_scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(live_scope.generation(), true)
+        );
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            fatal: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "fresh late stranded test",
+            live_scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the transferred stranded fact keeps the new gate armed"
+        );
+    }
+
+    /// A late duplicate on the current generation, plain or settling,
+    /// does not move authority: the clean original slice settles the
+    /// gate at exhaustion and the successor fetches without settling
+    /// again. The gate is already disarmed when the successor frame
+    /// lands unanswered.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_current_generation_late_duplicate_settles_from_the_clean_original_slice() {
+        for late_settles in [SyncSettles::InitialSync, SyncSettles::JustTheCollections] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            assert!(
+                client
+                    .needs_initial_full_sync
+                    .settle(scope.generation(), true)
+            );
+            drive_regular_owner_to_eighth_frame(
+                &client,
+                &transport,
+                &clock,
+                SyncSettles::InitialSync,
+            )
+            .await;
+            let dying =
+                retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+            let late_outcome = BatchedSyncOutcome {
+                retryable: vec![WAPatchName::Regular],
+                ..Default::default()
+            };
+            client.report_background_attempt(
+                "current late duplicate test",
+                client.sync_scope(None),
+                late_settles,
+                &[WAPatchName::Regular],
+                (late_outcome, None),
+            );
+            answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+            witness_successor_sleep(&client, &clock, &dying).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9)
+                .await;
+            assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+            assert!(
+                !client.needs_initial_full_sync.is_armed(),
+                "the clean original slice settles before the successor lands"
+            );
+            answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert!(!client.needs_initial_full_sync.is_armed());
+            assert_eq!(transport.sent().len(), 9);
+        }
+    }
+
+    /// Split gate, sibling first. RegularLow resolves clean early. The
+    /// Regular slice then lands its eighth fetch clean with a plain
+    /// duplicate in flight, so close fails and the budget ends. That
+    /// slice resolves the shared obligation from its own clean evidence,
+    /// not dirty merely because the duplicate blocked the close.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_clean_final_slice_settles_a_split_gate_before_its_sibling() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_millis(400)).unwrap();
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::InitialSync,
+        );
+        clock.inner.advance(Duration::from_millis(600)).unwrap();
+        crate::test_utils::poll_until("both first frames", || transport.sent().len() >= 2).await;
+        answer_frame_for(&client, &transport, "regular_low", None).await;
+        crate::test_utils::poll_until("the regular_low claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "one slice outstanding keeps the gate armed"
+        );
+        let mut sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_for(&client, &transport, "regular", Some("500")).await;
+
+        for round in 0..7 {
+            crate::test_utils::poll_until("the regular owner to park", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            let frame = 2 + round;
+            crate::test_utils::poll_until("a regular frame", || transport.sent().len() > frame)
+                .await;
+            assert_eq!(asked_collections(&transport, frame).await, ["regular"]);
+            if round < 6 {
+                sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+                answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+            }
+        }
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 10).await;
+        assert_eq!(asked_collections(&transport, 9).await, ["regular"]);
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the clean final slice settles the split gate clean"
+        );
+        answer_frame_at(&client, &transport, 9, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 10);
+    }
+
+    /// Split gate, clean slice first. Both slices drive to their eighth
+    /// fetch in lockstep. Regular lands clean with a plain duplicate in
+    /// flight and resolves its share at exhaustion without poisoning.
+    /// RegularLow landing clean afterwards discharges the gate. The
+    /// successor fetch for the duplicate lands between the two.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_clean_final_slice_settles_a_split_gate_after_its_sibling() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_millis(400)).unwrap();
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::InitialSync,
+        );
+        clock.inner.advance(Duration::from_millis(600)).unwrap();
+        crate::test_utils::poll_until("both first frames", || transport.sent().len() >= 2).await;
+        // Capture the sleep count before answering each pair and require
+        // both owners registrations before advancing. Witnessing only
+        // the first registration lets the second owner register after
+        // the advance, past its own deadline.
+        for round in 0..7 {
+            let start = 2 * round;
+            crate::test_utils::poll_until("a lockstep round", || {
+                transport.sent().len() >= start + 2
+            })
+            .await;
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            answer_frame_for_from(&client, &transport, start, "regular", Some("500")).await;
+            answer_frame_for_from(&client, &transport, start, "regular_low", Some("500")).await;
+            crate::test_utils::poll_until("both owners to park", || {
+                clock.sleeps.load(Ordering::Relaxed) >= sleeps_before + 2
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        }
+        crate::test_utils::poll_until("both eighth frames", || transport.sent().len() >= 16).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_for_from(&client, &transport, 14, "regular", None).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 17).await;
+        assert_eq!(asked_collections(&transport, 16).await, ["regular"]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the regular_low slice is still outstanding"
+        );
+        answer_frame_for_from(&client, &transport, 14, "regular_low", None).await;
+        crate::test_utils::poll_until("the regular_low claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the clean sibling discharges the gate the clean final slice left"
+        );
+        answer_frame_at(&client, &transport, 16, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 17);
+    }
+
+    /// Stale control. Authority that was live when the late report
+    /// merged is retired by a second rotation before closure. It does
+    /// not transfer, and the live gate stays armed after the plain
+    /// successor lands clean.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_stale_generation_late_authority_does_not_transfer() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock, SyncSettles::InitialSync)
+            .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+
+        rotate_generation(&client, client.sync_scope(None));
+        let stale_scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(stale_scope.generation(), true)
+        );
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "stale late test",
+            stale_scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        rotate_generation(&client, client.sync_scope(None));
+        let live_scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(live_scope.generation(), true)
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "retired authority never settles the live gate"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Terminal control. A late duplicate at exhaustion on a terminal
+    /// client respawns nothing, whatever the final answer was.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_terminal_exhaustion_with_a_late_duplicate_respawns_nothing() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        client.signal_shutdown_sync();
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        assert_eq!(
+            transport.sent().len(),
+            8,
+            "no successor after terminal shutdown"
+        );
+    }
+
+    /// A failed eighth fetch with a plain duplicate in flight cannot
+    /// clear the bootstrap. The authoritative pending set still holds
+    /// Regular, so the slice resolves from that actual work, not from
+    /// the duplicate-filtered report set. The successor fetches the
+    /// duplicate and settles nothing.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_failed_final_fetch_with_a_plain_duplicate_keeps_the_gate_armed() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(&client, &transport, &clock, SyncSettles::InitialSync)
+            .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "no successful outcome means the gate stays armed"
+        );
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the plain successor cannot settle what the original slice failed"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Split twin of the failed final fetch. RegularLow already resolved
+    /// clean, and the Regular slice fails its eighth fetch with a plain
+    /// duplicate in flight. Its share resolves dirty from its actual
+    /// pending work, so the shared gate stays armed after the successor
+    /// lands clean.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_failed_final_slice_keeps_a_split_gate_armed_before_its_sibling() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_millis(400)).unwrap();
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::InitialSync,
+        );
+        clock.inner.advance(Duration::from_millis(600)).unwrap();
+        crate::test_utils::poll_until("both first frames", || transport.sent().len() >= 2).await;
+        answer_frame_for(&client, &transport, "regular_low", None).await;
+        crate::test_utils::poll_until("the regular_low claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+        })
+        .await;
+        let mut sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_for(&client, &transport, "regular", Some("500")).await;
+
+        for round in 0..7 {
+            crate::test_utils::poll_until("the regular owner to park", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            let frame = 2 + round;
+            crate::test_utils::poll_until("a regular frame", || transport.sent().len() > frame)
+                .await;
+            assert_eq!(asked_collections(&transport, frame).await, ["regular"]);
+            if round < 6 {
+                sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+                answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+            }
+        }
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 8, &[("regular", Some("500"))]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 10).await;
+        assert_eq!(asked_collections(&transport, 9).await, ["regular"]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the failed slice resolves dirty from its actual pending work"
+        );
+        answer_frame_at(&client, &transport, 9, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(client.needs_initial_full_sync.is_armed());
+        assert_eq!(transport.sent().len(), 10);
+    }
+
+    /// A plain owner receives a same-generation InitialSync duplicate
+    /// during its final fetch, which then fails globally. The error
+    /// round never drains upgrades, so the authority is still pending
+    /// at closure and rides the successor, which settles the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_owner_final_error_hands_live_initial_authority_to_its_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "plain final error late test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 7).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the undrained live authority settles through the successor"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A fresh-generation late split report arrives during the old
+    /// eighth flight. Its obligation participates exactly once across
+    /// the dying owner successor and the new sibling owner, in either
+    /// completion order, with no stranded participant and no early
+    /// settlement.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_fresh_generation_late_split_obligation_survives_both_completion_orders() {
+        for sibling_first in [true, false] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            assert!(
+                client
+                    .needs_initial_full_sync
+                    .settle(scope.generation(), true)
+            );
+            drive_regular_owner_to_eighth_frame(
+                &client,
+                &transport,
+                &clock,
+                SyncSettles::InitialSync,
+            )
+            .await;
+            let dying =
+                retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+
+            rotate_generation(&client, client.sync_scope(None));
+            let live_scope = client.sync_scope(None);
+            assert!(
+                client
+                    .needs_initial_full_sync
+                    .settle(live_scope.generation(), true)
+            );
+            let late_outcome = BatchedSyncOutcome {
+                retryable: vec![WAPatchName::Regular, WAPatchName::RegularLow],
+                ..Default::default()
+            };
+            client.report_background_attempt(
+                "fresh late split test",
+                live_scope,
+                SyncSettles::InitialSync,
+                &[WAPatchName::Regular, WAPatchName::RegularLow],
+                (late_outcome, None),
+            );
+            answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+            witness_successor_sleep(&client, &clock, &dying).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("both successor frames", || transport.sent().len() >= 10)
+                .await;
+            let mut successor_frames = [
+                asked_collections(&transport, 8).await,
+                asked_collections(&transport, 9).await,
+            ];
+            successor_frames.sort();
+            assert_eq!(successor_frames, [["regular"], ["regular_low"]]);
+
+            if sibling_first {
+                answer_frame_for_from(&client, &transport, 8, "regular_low", None).await;
+                crate::test_utils::poll_until("the sibling claim to be released", || {
+                    retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+                })
+                .await;
+                assert!(
+                    client.needs_initial_full_sync.is_armed(),
+                    "the successor slice is still outstanding"
+                );
+                answer_frame_for_from(&client, &transport, 8, "regular", None).await;
+            } else {
+                answer_frame_for_from(&client, &transport, 8, "regular", None).await;
+                crate::test_utils::poll_until("the successor claim to be released", || {
+                    retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).is_none()
+                })
+                .await;
+                assert!(
+                    client.needs_initial_full_sync.is_armed(),
+                    "the sibling slice is still outstanding"
+                );
+                answer_frame_for_from(&client, &transport, 8, "regular_low", None).await;
+            }
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert!(
+                !client.needs_initial_full_sync.is_armed(),
+                "both transferred slices resolved clean exactly once"
+            );
+            assert_eq!(transport.sent().len(), 10);
+        }
+    }
+
+    /// Helper level proof for the closure race. The generation advances
+    /// and a fresh InitialSync report merges into the old owner before
+    /// closure acquires the registry. Closure must sample the live
+    /// generation inside the lock and transfer that exact authority,
+    /// floor, and split obligation to the prepared successor.
+    #[tokio::test]
+    async fn a_closure_prepares_the_successor_from_the_generation_sampled_inside_the_lock() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let old = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::Regular)),
+                SyncRegistryEntry::Claim(Arc::clone(&old)),
+            );
+        }
+        let stale_generation = client.connection_generation.load(Ordering::SeqCst);
+        let live_generation = stale_generation + 1;
+        let floor = retry_not_before(&client.runtime, Duration::from_secs(10))
+            .expect("a nonzero floor has a deadline");
+        let obligation = SplitSettlement::new(live_generation, 2);
+
+        // Rotation and the fresh report publish before closure runs. A
+        // snapshot taken before this point would name the stale generation.
+        client
+            .connection_generation
+            .store(live_generation, Ordering::SeqCst);
+        old.merge(
+            &[WAPatchName::Regular],
+            Some(live_generation),
+            Some((SyncSettles::InitialSync, live_generation)),
+            Some(floor),
+        );
+        assert!(old.merge_settlement(
+            Arc::clone(&obligation),
+            [WAPatchName::Regular].into_iter().collect()
+        ));
+
+        let prepared = client.close_retry_and_prepare_successor(
+            &old,
+            None,
+            Some(stale_generation),
+            &[WAPatchName::Regular],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(
+            prepared.live_generation, live_generation,
+            "the closure sampled the generation inside the lock"
+        );
+        assert_eq!(prepared.successor_settles, SyncSettles::InitialSync);
+        assert!(prepared.successor_seed, "the live stranded fact seeds");
+        assert!(prepared.pending_obligation.is_none());
+        let successor = prepared.successor_shared.expect("successor prepared");
+        {
+            let state = successor.lock_state();
+            assert_eq!(
+                state.settles,
+                Some((SyncSettles::InitialSync, live_generation))
+            );
+            assert_eq!(state.stranded_generation, Some(live_generation));
+            assert_eq!(state.not_before, Some(floor));
+            assert!(
+                state
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &obligation)),
+                "the exact obligation Arc transfers"
+            );
+            assert!(state.extra.is_empty());
+            assert!(state.accepting);
+        }
+        assert!(!old.lock_state().accepting);
+        let claims = client
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        assert!(
+            claims.entries.values().any(|entry| {
+                matches!(entry, SyncRegistryEntry::Claim(shared) if Arc::ptr_eq(shared, &successor))
+            }),
+            "the successor claim is published before spawn"
+        );
+    }
+
+    /// A live stranded fact that lands after the drain but before
+    /// closure, while the settles authority was already absorbed, must
+    /// survive closure for the tail evidence. It does not seed the plain
+    /// successor, and a retired fact surfaces nothing.
+    #[tokio::test]
+    async fn a_closure_surfaces_an_undrained_live_stranded_fact_when_authority_was_absorbed() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let floor = retry_not_before(&client.runtime, Duration::from_secs(10))
+            .expect("a nonzero floor has a deadline");
+
+        let old = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::Regular)),
+                SyncRegistryEntry::Claim(Arc::clone(&old)),
+            );
+        }
+        old.merge(
+            &[],
+            Some(generation),
+            Some((SyncSettles::InitialSync, generation)),
+            Some(floor),
+        );
+        assert!(matches!(
+            old.admit_for_fetch(&[WAPatchName::Regular], true, floor),
+            AdmissionStep::Admitted
+        ));
+        let _drained = old.drain_upgrades(generation);
+        old.merge(&[WAPatchName::Regular], Some(generation), None, None);
+        let prepared = client.close_retry_and_prepare_successor(
+            &old,
+            Some(generation),
+            Some(generation),
+            &[WAPatchName::Regular],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation);
+        assert_eq!(
+            prepared.successor_settles,
+            SyncSettles::JustTheCollections,
+            "absorbed authority stays with the dying slice"
+        );
+        assert!(!prepared.successor_seed);
+        assert_eq!(
+            prepared.stranded_generation,
+            Some(generation),
+            "the undrained live fact surfaces for the tail evidence"
+        );
+        let successor = prepared.successor_shared.expect("plain successor prepared");
+        {
+            let state = successor.lock_state();
+            assert_eq!(
+                state.stranded_generation, None,
+                "not seeded into the plain successor"
+            );
+            assert_eq!(state.settles, None);
+            assert_eq!(state.not_before, Some(floor), "the floor still carries");
+        }
+
+        let retired = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::RegularLow)),
+                SyncRegistryEntry::Claim(Arc::clone(&retired)),
+            );
+        }
+        retired.merge(
+            &[WAPatchName::RegularLow],
+            Some(generation),
+            Some((SyncSettles::InitialSync, generation)),
+            None,
+        );
+        client
+            .connection_generation
+            .store(generation + 1, Ordering::SeqCst);
+        let prepared = client.close_retry_and_prepare_successor(
+            &retired,
+            Some(generation),
+            Some(generation),
+            &[WAPatchName::RegularLow],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation + 1);
+        assert_eq!(
+            prepared.stranded_generation, None,
+            "a retired fact surfaces nothing"
+        );
+        assert_eq!(prepared.successor_settles, SyncSettles::JustTheCollections);
+
+        // Fresh authority, old fatal evidence. The worker last rebound
+        // on the old generation, then a fresh report merged before
+        // closure sampled the new one. The old fatal boolean must not
+        // seed the fresh successor or its split obligation.
+        let fresh = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::Regular)),
+                SyncRegistryEntry::Claim(Arc::clone(&fresh)),
+            );
+        }
+        let fresh_obligation = SplitSettlement::new(generation + 1, 2);
+        fresh.merge(
+            &[WAPatchName::Regular],
+            None,
+            Some((SyncSettles::InitialSync, generation + 1)),
+            None,
+        );
+        assert!(fresh.merge_settlement(
+            Arc::clone(&fresh_obligation),
+            [WAPatchName::Regular].into_iter().collect()
+        ));
+        let prepared = client.close_retry_and_prepare_successor(
+            &fresh,
+            None,
+            Some(generation),
+            &[WAPatchName::Regular],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation + 1);
+        assert_eq!(prepared.successor_settles, SyncSettles::InitialSync);
+        assert!(
+            !prepared.successor_seed,
+            "old-generation fatal evidence cannot seed fresh authority"
+        );
+        assert_eq!(prepared.stranded_generation, None);
+        let successor = prepared.successor_shared.expect("fresh successor prepared");
+        {
+            let state = successor.lock_state();
+            assert!(
+                state
+                    .settlement
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, &fresh_obligation)),
+                "the exact fresh obligation transfers"
+            );
+            assert_eq!(state.stranded_generation, None);
+        }
+
+        // Same-generation control. Fatal evidence tagged with the live
+        // generation still seeds and surfaces.
+        let same_gen = RetrySchedulerShared::new();
+        {
+            let mut claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            claims.entries.insert(
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(WAPatchName::RegularLow)),
+                SyncRegistryEntry::Claim(Arc::clone(&same_gen)),
+            );
+        }
+        same_gen.merge(
+            &[WAPatchName::RegularLow],
+            None,
+            Some((SyncSettles::InitialSync, generation + 1)),
+            None,
+        );
+        let prepared = client.close_retry_and_prepare_successor(
+            &same_gen,
+            None,
+            Some(generation + 1),
+            &[WAPatchName::RegularLow],
+            None,
+            CollectionSet::default(),
+        );
+        assert_eq!(prepared.live_generation, generation + 1);
+        assert_eq!(prepared.successor_settles, SyncSettles::InitialSync);
+        assert!(
+            prepared.successor_seed,
+            "same-generation fatal evidence still seeds"
+        );
+        assert_eq!(prepared.stranded_generation, Some(generation + 1));
+    }
+
+    /// Drives a plain two-name carrier through seven refused rounds,
+    /// each asking both collections in one frame, and stops with the
+    /// final backoff sleep registered.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    async fn drive_two_name_carrier_to_final_backoff(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        clock: &Arc<SignalingClock>,
+    ) {
+        report_retryable(
+            client,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..7 {
+            await_sleep_registered(clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a carrier frame", || transport.sent().len() > frame)
+                .await;
+            let mut asked = asked_collections(transport, frame).await;
+            asked.sort();
+            assert_eq!(asked, ["regular", "regular_high"]);
+            answer_frame_at(
+                client,
+                transport,
+                frame,
+                &[("regular", Some("500")), ("regular_high", Some("500"))],
+            )
+            .await;
+        }
+        await_sleep_registered(clock).await;
+    }
+
+    /// Answers the carrier eighth frame, identified by asking about
+    /// regular_high, with a global IQ error.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    async fn answer_carrier_eighth_with_global_error(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        start: usize,
+    ) {
+        let mut index = start;
+        while !asked_collections(transport, index)
+            .await
+            .contains(&"regular_high".to_string())
+        {
+            index += 1;
+        }
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(client, &frame_id, &response).await;
+    }
+
+    /// Partial coverage at handoff. A plain carrier for Regular and
+    /// RegularHigh receives a bootstrap report for both plus a fresh
+    /// sibling during its final backoff, then a plain duplicate for
+    /// Regular only after admission. The eighth fetch fails globally,
+    /// so both names stay owed, but only Regular rides the successor.
+    /// The split obligation must resolve dirty over the omitted
+    /// RegularHigh instead of transferring whole to Regular alone.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_partial_late_coverage_resolves_the_split_obligation_dirty() {
+        for sibling_first in [true, false] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            assert!(
+                client
+                    .needs_initial_full_sync
+                    .settle(scope.generation(), true)
+            );
+            drive_two_name_carrier_to_final_backoff(&client, &transport, &clock).await;
+
+            let bootstrap_outcome = BatchedSyncOutcome {
+                retryable: vec![
+                    WAPatchName::Regular,
+                    WAPatchName::RegularHigh,
+                    WAPatchName::RegularLow,
+                ],
+                ..Default::default()
+            };
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            client.report_background_attempt(
+                "partial coverage bootstrap test",
+                client.sync_scope(None),
+                SyncSettles::InitialSync,
+                &[
+                    WAPatchName::Regular,
+                    WAPatchName::RegularHigh,
+                    WAPatchName::RegularLow,
+                ],
+                (bootstrap_outcome, None),
+            );
+            crate::test_utils::poll_until("the sibling sleep to register", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("the eighth frames", || transport.sent().len() >= 9)
+                .await;
+            let dying = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .expect("carrier owner");
+            report_retryable(
+                &client,
+                &[WAPatchName::Regular],
+                SyncSettles::JustTheCollections,
+            );
+            answer_carrier_eighth_with_global_error(&client, &transport, 7).await;
+
+            witness_successor_sleep(&client, &clock, &dying).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 10)
+                .await;
+            assert_eq!(asked_collections(&transport, 9).await, ["regular"]);
+
+            if sibling_first {
+                answer_frame_for_from(&client, &transport, 7, "regular_low", None).await;
+                crate::test_utils::poll_until("the sibling claim to be released", || {
+                    retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+                })
+                .await;
+                assert!(
+                    client.needs_initial_full_sync.is_armed(),
+                    "the carrier slice is still outstanding"
+                );
+                answer_frame_at(&client, &transport, 9, &[("regular", None)]).await;
+            } else {
+                answer_frame_at(&client, &transport, 9, &[("regular", None)]).await;
+                crate::test_utils::poll_until("the successor claim to be released", || {
+                    retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).is_none()
+                })
+                .await;
+                assert!(
+                    client.needs_initial_full_sync.is_armed(),
+                    "the sibling slice is still outstanding"
+                );
+                answer_frame_for_from(&client, &transport, 7, "regular_low", None).await;
+            }
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert!(
+                client.needs_initial_full_sync.is_armed(),
+                "the omitted RegularHigh keeps the gate armed"
+            );
+            assert_eq!(transport.sent().len(), 10);
+        }
+    }
+
+    /// Full coverage control. The late duplicate covers both carrier
+    /// names, so the exact obligation transfers to the successor and
+    /// resolves clean with its sibling.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_full_late_coverage_transfers_the_split_obligation_to_the_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_two_name_carrier_to_final_backoff(&client, &transport, &clock).await;
+
+        let bootstrap_outcome = BatchedSyncOutcome {
+            retryable: vec![
+                WAPatchName::Regular,
+                WAPatchName::RegularHigh,
+                WAPatchName::RegularLow,
+            ],
+            ..Default::default()
+        };
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        client.report_background_attempt(
+            "full coverage bootstrap test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[
+                WAPatchName::Regular,
+                WAPatchName::RegularHigh,
+                WAPatchName::RegularLow,
+            ],
+            (bootstrap_outcome, None),
+        );
+        crate::test_utils::poll_until("the sibling sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frames", || transport.sent().len() >= 9).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("carrier");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            SyncSettles::JustTheCollections,
+        );
+        answer_carrier_eighth_with_global_error(&client, &transport, 7).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 10).await;
+        let mut asked = asked_collections(&transport, 9).await;
+        asked.sort();
+        assert_eq!(asked, ["regular", "regular_high"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(
+            &client,
+            &transport,
+            9,
+            &[("regular", None), ("regular_high", None)],
+        )
+        .await;
+        answer_frame_for_from(&client, &transport, 7, "regular_low", None).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "full coverage settles clean through the transferred obligation"
+        );
+        assert_eq!(transport.sent().len(), 10);
+    }
+
+    /// Fresh-generation authority for Regular alone. The carrier also
+    /// owes RegularHigh from its retired plain generation, but that
+    /// unrelated older plain work is not G+1 bootstrap debt. The
+    /// successor inherits the G+1 authority for Regular and settles
+    /// the live gate when it lands clean.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_fresh_partial_late_authority_settles_only_its_own_name() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_two_name_carrier_to_final_backoff(&client, &transport, &clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("carrier");
+
+        rotate_generation(&client, client.sync_scope(None));
+        let live_scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(live_scope.generation(), true)
+        );
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "fresh partial test",
+            live_scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        answer_carrier_eighth_with_global_error(&client, &transport, 7).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "only the G+1 Regular authority settles; retired plain RegularHigh is not its debt"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Genuine unsplit partial coverage. The live bootstrap report
+    /// covers both carrier names before admission, the eighth fetch
+    /// fails globally, and only Regular is duplicated after admission.
+    /// RegularHigh really is owed by the live authority, so the gate
+    /// stays armed after the plain successor lands clean.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_genuine_unsplit_partial_coverage_keeps_the_gate_armed() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_two_name_carrier_to_final_backoff(&client, &transport, &clock).await;
+
+        let bootstrap_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular, WAPatchName::RegularHigh],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "genuine unsplit partial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (bootstrap_outcome, None),
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("carrier");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_carrier_eighth_with_global_error(&client, &transport, 7).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "RegularHigh is live bootstrap work and stays owed"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Across-admissions coverage, unsplit. The first InitialSync
+    /// arrives during the seventh flight and drains after it. The
+    /// eighth admission covers that work, so a plain duplicate during
+    /// the clean eighth flight settles from the original slice at
+    /// exhaustion, before the duplicate successor lands.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn an_initial_sync_absorbed_before_the_eighth_admission_settles_at_the_eighth_result() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..6 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the seventh frame", || transport.sent().len() >= 7).await;
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "seventh flight late test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 6, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the owner to park for the eighth round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the seventh result predates the authority"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the eighth admission covered the absorbed authority"
+        );
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(!client.needs_initial_full_sync.is_armed());
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Across-admissions coverage, split. The split authority arrives
+    /// during the seventh flights and drains on both owners. The
+    /// eighth admissions cover it, so the Regular slice resolves its
+    /// share at exhaustion before its plain duplicate successor lands.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_split_absorbed_before_the_eighth_admission_settles_at_the_eighth_result() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        for round in 0..6 {
+            let start = 2 * round;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a lockstep round", || {
+                transport.sent().len() >= start + 2
+            })
+            .await;
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            answer_frame_for_from(&client, &transport, start, "regular", Some("500")).await;
+            answer_frame_for_from(&client, &transport, start, "regular_low", Some("500")).await;
+            crate::test_utils::poll_until("both owners to park", || {
+                clock.sleeps.load(Ordering::Relaxed) >= sleeps_before + 2
+            })
+            .await;
+        }
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the seventh frames", || transport.sent().len() >= 14).await;
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular, WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "seventh flight split test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            (late_outcome, None),
+        );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_for_from(&client, &transport, 12, "regular", None).await;
+        answer_frame_for_from(&client, &transport, 12, "regular_low", None).await;
+        crate::test_utils::poll_until("both owners to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) >= sleeps_before + 2
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the seventh results predate the split authority"
+        );
+
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frames", || transport.sent().len() >= 16).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        answer_frame_for_from(&client, &transport, 14, "regular_low", None).await;
+        crate::test_utils::poll_until("the sibling claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+        })
+        .await;
+        answer_frame_for_from(&client, &transport, 14, "regular", None).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 17).await;
+        assert_eq!(asked_collections(&transport, 16).await, ["regular"]);
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the eighth admissions covered the drained split authority"
+        );
+        answer_frame_at(&client, &transport, 16, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 17);
+    }
+
+    /// First InitialSync authority arriving during the eighth flight of
+    /// a plain owner binds only to a covering attempt. The clean eighth
+    /// result does not settle it, a failed successor keeps the gate
+    /// armed, and the covering retry settles it.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_post_admission_first_initial_sync_waits_for_a_covering_attempt() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "post admission first initial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the eighth fetch predates the authority and cannot settle it"
+        );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 8, &[("regular", Some("500"))]).await;
+        crate::test_utils::poll_until("the successor to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(client.needs_initial_full_sync.is_armed());
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 10).await;
+        assert_eq!(asked_collections(&transport, 9).await, ["regular"]);
+        answer_frame_at(&client, &transport, 9, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the covering attempt settles the first bootstrap approval"
+        );
+        assert_eq!(transport.sent().len(), 10);
+    }
+
+    /// Earlier-round control for post-admission authority. The same
+    /// arrival during round three is covered by the next round of the
+    /// same owner, which then settles normally.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_post_admission_initial_sync_on_an_earlier_round_settles_on_the_next_round() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..2 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the third frame", || transport.sent().len() >= 3).await;
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "earlier round late test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 2, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "settlement waits for the covering round"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
+        assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
+        answer_frame_at(&client, &transport, 3, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(!client.needs_initial_full_sync.is_armed());
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    /// Same-generation fresh split arriving post-admission. The drained
+    /// obligation transfers to the successor only because it covers the
+    /// whole carrier slice, and it settles after the successor covering
+    /// fetch, not at the clean final result.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_post_admission_fresh_split_waits_for_the_covering_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular, WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "post admission fresh split test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            (late_outcome, None),
+        );
+        answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("both covering frames", || transport.sent().len() >= 10)
+            .await;
+        let mut covering_frames = [
+            asked_collections(&transport, 8).await,
+            asked_collections(&transport, 9).await,
+        ];
+        covering_frames.sort();
+        assert_eq!(covering_frames, [["regular"], ["regular_low"]]);
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the clean eighth result predates the split authority"
+        );
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_for_from(&client, &transport, 8, "regular", Some("500")).await;
+        crate::test_utils::poll_until("the successor to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        answer_frame_for_from(&client, &transport, 8, "regular_low", None).await;
+        crate::test_utils::poll_until("the sibling claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).is_none()
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the failed covering fetch keeps the gate armed"
+        );
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the covering retry frame", || transport.sent().len() >= 11)
+            .await;
+        assert_eq!(asked_collections(&transport, 10).await, ["regular"]);
+        answer_frame_at(&client, &transport, 10, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(!client.needs_initial_full_sync.is_armed());
+        assert_eq!(transport.sent().len(), 11);
+    }
+
+    /// Combined admitted-debt case. A plain two-name carrier receives
+    /// a same-generation InitialSync for RegularHigh before its final
+    /// admission, so that slice is live authorized debt. A second
+    /// same-generation InitialSync for Regular arrives after the seal.
+    /// The eighth answer leaves Regular only in the successor while
+    /// RegularHigh stays retryable or fatal, and the gate must stay
+    /// armed after the clean successor because the transfer must never
+    /// drop the already admitted slice. When RegularHigh answers clean
+    /// it is no longer debt, and only Regular's covering attempt
+    /// remains before the gate may clear.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_late_second_initial_sync_never_clears_admitted_regular_high_debt() {
+        for high_code in [Some("500"), Some("404"), None] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let scope = client.sync_scope(None);
+            assert!(
+                client
+                    .needs_initial_full_sync
+                    .settle(scope.generation(), true)
+            );
+            drive_two_name_carrier_to_final_backoff(&client, &transport, &clock).await;
+
+            let admitted_outcome = BatchedSyncOutcome {
+                retryable: vec![WAPatchName::RegularHigh],
+                ..Default::default()
+            };
+            client.report_background_attempt(
+                "admitted regular high test",
+                client.sync_scope(None),
+                SyncSettles::InitialSync,
+                &[WAPatchName::RegularHigh],
+                (admitted_outcome, None),
+            );
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+            let mut asked = asked_collections(&transport, 7).await;
+            asked.sort();
+            assert_eq!(asked, ["regular", "regular_high"]);
+            let dying = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .expect("carrier");
+
+            let late_outcome = BatchedSyncOutcome {
+                retryable: vec![WAPatchName::Regular],
+                ..Default::default()
+            };
+            client.report_background_attempt(
+                "late regular test",
+                client.sync_scope(None),
+                SyncSettles::InitialSync,
+                &[WAPatchName::Regular],
+                (late_outcome, None),
+            );
+            answer_frame_at(
+                &client,
+                &transport,
+                7,
+                &[("regular", None), ("regular_high", high_code)],
+            )
+            .await;
+
+            witness_successor_sleep(&client, &clock, &dying).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9)
+                .await;
+            assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+            assert!(
+                client.needs_initial_full_sync.is_armed(),
+                "admitted RegularHigh debt keeps the gate armed"
+            );
+            answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+            assert_eq!(
+                client.needs_initial_full_sync.is_armed(),
+                high_code.is_some(),
+                "only an uncompleted RegularHigh keeps admitted debt armed"
+            );
+            assert_eq!(transport.sent().len(), 9);
+        }
+    }
+
+    /// A first InitialSync merged during the final backoff is admitted
+    /// by the eighth seal but never drained when that fetch fails
+    /// globally. The still-undrained upgrade rides the successor when
+    /// the successor covers the full outstanding debt, and settles
+    /// there instead of leaving the gate armed forever.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_pre_admission_initial_sync_on_a_global_error_transfers_to_the_successor() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..7 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            assert_eq!(asked_collections(&transport, frame).await, ["regular"]);
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "pre admission initial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the eighth frame", || transport.sent().len() >= 8).await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 7).await;
+        let frame = frame.get().to_owned();
+        let frame_id = frame
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &frame_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "boom")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the undrained admitted upgrade settles through the successor"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// A final fatal refusal predates the first InitialSync, which a
+    /// synchronous failure callback merges during dispatch. The
+    /// refusal must not seed the successor covering the new authority,
+    /// so its clean fetch settles the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_first_initial_sync_after_a_final_fatal_does_not_inherit_the_refusal() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        drive_regular_owner_to_eighth_frame(
+            &client,
+            &transport,
+            &clock,
+            SyncSettles::JustTheCollections,
+        )
+        .await;
+        let dying =
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular)).expect("owner");
+        handler.armed.store(true, Ordering::SeqCst);
+        answer_frame_at(&client, &transport, 7, &[("regular", Some("404"))]).await;
+
+        witness_successor_sleep(&client, &clock, &dying).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert!(client.needs_initial_full_sync.is_armed());
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the pre-authority refusal does not seed the covering successor"
+        );
+        assert_eq!(transport.sent().len(), 9);
+    }
+
+    /// Earlier-round twin of the callback case. The fatal refusal and
+    /// the first InitialSync merge land in dispatch during round
+    /// three, and the covering round four fetch settles clean because
+    /// the refusal predates the authority it is charged against.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_first_initial_sync_after_an_early_fatal_settles_on_the_covering_round() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..2 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(&client, &transport, frame, &[("regular", Some("500"))]).await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the third frame", || transport.sent().len() >= 3).await;
+        handler.armed.store(true, Ordering::SeqCst);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 2, &[("regular", Some("404"))]).await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "settlement waits for the covering round"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
+        assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
+        answer_frame_at(&client, &transport, 3, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the pre-authority refusal does not poison the covering round"
+        );
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    /// A plain refusal superseded by a later covering attempt. Regular
+    /// is refused fatally while plain, RegularLow keeps the owner
+    /// alive, and the first InitialSync for Regular merges during the
+    /// next backoff. The covering clean round supersedes the refusal
+    /// for Regular without touching any other evidence.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_plain_refusal_superseded_by_a_later_covering_attempt_settles_clean() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the first frame", || !transport.sent().is_empty()).await;
+        let mut asked = asked_collections(&transport, 0).await;
+        asked.sort();
+        assert_eq!(asked, ["regular", "regular_low"]);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", Some("404")), ("regular_low", Some("500"))],
+        )
+        .await;
+        crate::test_utils::poll_until("the owner to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        let late_outcome = BatchedSyncOutcome {
+            retryable: vec![WAPatchName::Regular],
+            ..Default::default()
+        };
+        client.report_background_attempt(
+            "next backoff initial test",
+            client.sync_scope(None),
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular],
+            (late_outcome, None),
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 2).await;
+        let mut asked = asked_collections(&transport, 1).await;
+        asked.sort();
+        assert_eq!(asked, ["regular", "regular_low"]);
+        answer_frame_at(
+            &client,
+            &transport,
+            1,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the covering clean answer supersedes the plain Regular refusal"
+        );
+        assert_eq!(transport.sent().len(), 2);
+    }
+
+    /// Same-round callback with an unrelated fatal. Round three
+    /// refuses both names fatally while its dispatch merges the first
+    /// InitialSync for Regular only. Regular is superseded by the
+    /// covering fetch, RegularLow is not covered by that authority,
+    /// and its refusal keeps the gate armed after the clean cover.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_callback_upgrade_supersedes_only_the_names_it_covers() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let (handler, _subscription) = subscribe_first_initial_sync_on_failure(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        for frame in 0..2 {
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(3600)).unwrap();
+            crate::test_utils::poll_until("a plain frame", || transport.sent().len() > frame).await;
+            answer_frame_at(
+                &client,
+                &transport,
+                frame,
+                &[("regular", Some("500")), ("regular_low", Some("500"))],
+            )
+            .await;
+        }
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the third frame", || transport.sent().len() >= 3).await;
+        handler.armed.store(true, Ordering::SeqCst);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(
+            &client,
+            &transport,
+            2,
+            &[("regular", Some("404")), ("regular_low", Some("404"))],
+        )
+        .await;
+        crate::test_utils::poll_until("the owner to park for the covering round", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "settlement waits for the covering round"
+        );
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 4).await;
+        assert_eq!(asked_collections(&transport, 3).await, ["regular"]);
+        answer_frame_at(&client, &transport, 3, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the uncovered RegularLow refusal remains stranded"
+        );
+        assert_eq!(transport.sent().len(), 4);
+    }
+
+    /// A duplicate arriving during the eighth fetch is new work the
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_task_duplicate_during_the_eighth_fetch_gets_a_successor() {
+        for late_success in [false, true] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let key = RetryClaimKey::Task {
+                name: WAPatchName::Regular,
+                full_sync: false,
+            };
+            client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+            await_sleep_registered(&clock).await;
+            let mut delay = Duration::from_secs(1);
+            for index in 0..7usize {
+                clock.inner.advance(delay).unwrap();
+                crate::test_utils::poll_until("a task attempt frame", || {
+                    transport.sent().len() > index
+                })
+                .await;
+                let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+                answer_frame_at(&client, &transport, index, &[("regular", Some("500"))]).await;
+                crate::test_utils::poll_until("the owner to park again", || {
+                    clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+                })
+                .await;
+                delay *= 2;
+            }
+            clock.inner.advance(delay).unwrap();
+            crate::test_utils::poll_until("the eighth task frame", || transport.sent().len() >= 8)
+                .await;
+            client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+
+            if late_success {
+                answer_frame_at(&client, &transport, 7, &[("regular", None)]).await;
+            } else {
+                answer_frame_at(&client, &transport, 7, &[("regular", Some("500"))]).await;
+            }
+            crate::test_utils::poll_until("the successor to park", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            crate::test_utils::poll_until("the successor frame", || transport.sent().len() >= 9)
+                .await;
+            assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+            answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+            crate::test_utils::poll_until("the successor claim to be released", || {
+                retry_shared(&client, key).is_none()
+            })
+            .await;
+            assert_eq!(transport.sent().len(), 9);
+        }
+
+        // Control: no duplicate during the eighth fetch, no successor.
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        client.schedule_app_state_task_retry(WAPatchName::Regular, false);
+        await_sleep_registered(&clock).await;
+        let mut delay = Duration::from_secs(1);
+        for index in 0..8usize {
+            clock.inner.advance(delay).unwrap();
+            crate::test_utils::poll_until("a task attempt frame", || {
+                transport.sent().len() > index
+            })
+            .await;
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            answer_frame_at(&client, &transport, index, &[("regular", Some("500"))]).await;
+            if index < 7 {
+                crate::test_utils::poll_until("the owner to park again", || {
+                    clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+                })
+                .await;
+            }
+            delay *= 2;
+        }
+        crate::test_utils::poll_until("the claim to be released", || {
+            retry_shared(
+                &client,
+                RetryClaimKey::Task {
+                    name: WAPatchName::Regular,
+                    full_sync: false,
+                },
+            )
+            .is_none()
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(129)).unwrap();
+        spin_yields(1000).await;
+        assert_eq!(transport.sent().len(), 8, "a lone trigger rearms nothing");
+    }
+
+    /// A name joining while its owner waits out a holder, before any fetch
+    /// reached the server, joins that same owner. It must not start a
+    /// separate scheduler merely because the attempt boundary passed while
+    /// the holder wait was still running.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_name_joining_during_the_holder_wait_shares_the_owner() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_low = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+            .expect("regular_low owner");
+        assert!(
+            Arc::ptr_eq(&regular, &regular_low),
+            "a name joining before the first fetch shares the waiting owner"
+        );
+
+        drop(held);
+        crate::test_utils::poll_until("the first fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(
+            asked_collections(&transport, 0).await,
+            ["regular", "regular_low"],
+            "the joined name rides the same owner's first fetch"
+        );
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("the shared claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// A floor raised while the owner waits out a holder is honoured
+    /// after the wait, before any fetch. The deferred attempt spends no
+    /// server attempt, holds no reservation against free writers, and
+    /// sends exactly one covered frame once the floor expires.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_floor_raised_during_the_holder_wait_defers_the_first_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(9)).unwrap();
+        spin_yields(1000).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no frame may leave ahead of the raised floor"
+        );
+        let writer = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("a free writer proceeds while the retry is floored");
+        drop(writer);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the floored fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular"]);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A long-held collection must not starve its free sibling. The
+    /// holder wait runs out for the held name, the free name fetches in
+    /// the same round, and the held name recovers on a later round.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_long_held_name_does_not_starve_its_free_sibling() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        crate::test_utils::poll_until("the free sibling frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular_low"]);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 0, &[("regular_low", None)]).await;
+        crate::test_utils::poll_until("the owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the held name frame", || transport.sent().len() >= 2).await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular"]);
+        answer_frame_at(&client, &transport, 1, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// A floor raised while the owner waits out a later holder is honoured
+    /// after that wait, before any fetch. The deferred attempt spends no
+    /// server attempt and holds no reservation against free writers.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_floor_raised_during_the_later_holder_wait_defers_the_fetch() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held_regular = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+        let held_low = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::RegularLow, SyncHolder::PatchSend)
+            .expect("hold regular_low second");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_low = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+            .expect("regular_low owner");
+        assert!(
+            Arc::ptr_eq(&regular, &regular_low),
+            "a name joining during the holder wait shares the owner"
+        );
+        // Witness the second holder wait before raising the floor. The
+        // owner is parked in the Regular wait, so a new sleep registration
+        // after releasing Regular can only be the RegularLow wait that
+        // the joined admission opened.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        drop(held_regular);
+        crate::test_utils::poll_until("the second holder wait to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            client.sync_scope(None),
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(10),
+        );
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        drop(held_low);
+        crate::test_utils::poll_until("the floor sleep to register", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(9)).unwrap();
+        assert!(
+            transport.sent().is_empty(),
+            "no frame may leave ahead of the raised floor"
+        );
+        let writer = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("a free writer proceeds while the retry is floored");
+        drop(writer);
+
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the floored fetch frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(
+            asked_collections(&transport, 0).await,
+            ["regular", "regular_low"]
+        );
+        answer_frame_at(
+            &client,
+            &transport,
+            0,
+            &[("regular", None), ("regular_low", None)],
+        )
+        .await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 1);
+    }
+
+    /// A name first covered after the owner's first IQ is on the wire
+    /// takes its own scheduler, even while that IQ is still unanswered.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_name_added_after_the_first_iq_gets_independent_ownership() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the first fetch frame", || !transport.sent().is_empty())
+            .await;
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            SyncSettles::JustTheCollections,
+        );
+        let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+            .expect("regular owner");
+        let regular_high = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh))
+            .expect("regular_high owner");
+        assert!(
+            !Arc::ptr_eq(&regular, &regular_high),
+            "a name covered after the first IQ must not ride the sealed budget"
+        );
+        assert_eq!(batched_owner_count(&client), 2);
+
+        // Frame 0 stays unanswered while the independent owner runs its
+        // course, so the two owners' sleep registrations never alias.
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the independent owner to park", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the independent frame", || transport.sent().len() >= 2)
+            .await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular_high"]);
+        answer_frame_at(&client, &transport, 1, &[("regular_high", None)]).await;
+        crate::test_utils::poll_until("the independent claim to be released", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).is_none()
+        })
+        .await;
+        assert!(
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| shared.lock_state().extra.contains(&WAPatchName::Regular)),
+            "the original owner still carries the duplicate from its fetch"
+        );
+
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the original owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the original owner's second frame", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        assert_eq!(asked_collections(&transport, 2).await, ["regular"]);
+        answer_frame_at(&client, &transport, 2, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+    }
+
+    /// Initial bootstrap through retaken holders. The holder outlasts the
+    /// bounded wait twice, the name stays pending instead of being
+    /// dropped as skipped, and a later clean fetch settles the gate.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_bootstrap_retaken_holder_eventually_settles_cleanly() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(&client, &[WAPatchName::Regular], SyncSettles::InitialSync);
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        spin_yields(1000).await;
+        assert!(
+            transport.sent().is_empty(),
+            "no frame leaves while every name is held"
+        );
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        spin_yields(1000).await;
+        assert!(transport.sent().is_empty());
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "retaken holders keep the bootstrap owed"
+        );
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        crate::test_utils::poll_until("the recovered fetch frame", || !transport.sent().is_empty())
+            .await;
+        answer_frame_at(&client, &transport, 0, &[("regular", None)]).await;
+        crate::test_utils::poll_until("the claim to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "the eventual clean fetch settles the bootstrap"
+        );
+    }
+
+    /// Joined work must survive an error return and a rebind drop. B joins
+    /// during A's holder wait and rides the first A+B fetch; when that
+    /// fetch fails globally, the next attempt still carries both names.
+    /// The rebind variant drops the A+B outcome the same way.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn joined_work_survives_an_error_return_and_a_rebind_drop() {
+        for drop_outcome in [false, true] {
+            let clock = signaling_clock();
+            let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+            let held = client
+                .app_state_syncing
+                .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+                .expect("hold regular first");
+
+            report_retryable(
+                &client,
+                &[WAPatchName::Regular],
+                SyncSettles::JustTheCollections,
+            );
+            await_sleep_registered(&clock).await;
+            clock.inner.advance(Duration::from_secs(1)).unwrap();
+            await_sleep_registered(&clock).await;
+            report_retryable(
+                &client,
+                &[WAPatchName::Regular, WAPatchName::RegularLow],
+                SyncSettles::JustTheCollections,
+            );
+            let regular = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .expect("regular owner");
+            let regular_low =
+                retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+                    .expect("regular_low owner");
+            assert!(
+                Arc::ptr_eq(&regular, &regular_low),
+                "the joined name shares the waiting owner"
+            );
+
+            drop(held);
+            crate::test_utils::poll_until("the joined fetch frame", || {
+                !transport.sent().is_empty()
+            })
+            .await;
+            assert_eq!(
+                asked_collections(&transport, 0).await,
+                ["regular", "regular_low"]
+            );
+
+            let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+            if drop_outcome {
+                let scope = client.sync_scope(None);
+                rotate_generation(&client, scope);
+                answer_frame_at(
+                    &client,
+                    &transport,
+                    0,
+                    &[("regular", None), ("regular_low", None)],
+                )
+                .await;
+            } else {
+                let (_, frame_id) = {
+                    let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+                    let sent = sent.get().to_owned();
+                    let id = sent
+                        .attrs()
+                        .optional_string("id")
+                        .expect("every IQ carries an id")
+                        .into_owned();
+                    (sent, id)
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "error")
+                    .attr("id", &frame_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "500")
+                        .attr("text", "boom")
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &frame_id, &response).await;
+            }
+            crate::test_utils::poll_until("the owner to park again", || {
+                clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+            })
+            .await;
+
+            clock.inner.advance(Duration::from_secs(4)).unwrap();
+            crate::test_utils::poll_until("the recovery fetch frame", || {
+                transport.sent().len() >= 2
+            })
+            .await;
+            assert_eq!(
+                asked_collections(&transport, 1).await,
+                ["regular", "regular_low"],
+                "the next attempt still contains both joined names"
+            );
+            answer_frame_at(
+                &client,
+                &transport,
+                1,
+                &[("regular", None), ("regular_low", None)],
+            )
+            .await;
+            crate::test_utils::poll_until("all claims to be released", || {
+                batched_owner_count(&client) == 0
+            })
+            .await;
+        }
+    }
+
+    /// A free name joining while every initial name is held must progress
+    /// after one bounded holder wait, without sealing the held attempt.
+    /// The held name follows on a later round once released.
+    #[cfg(all(
+        feature = "instance-clock",
+        feature = "tokio-runtime",
+        not(target_arch = "wasm32")
+    ))]
+    #[tokio::test]
+    async fn a_free_name_joining_a_held_only_batch_progresses_without_sealing() {
+        let clock = signaling_clock();
+        let (client, transport) = virtual_coalescing_client(clock.clone()).await;
+        let held = client
+            .app_state_syncing
+            .try_begin_as(WAPatchName::Regular, SyncHolder::PatchSend)
+            .expect("hold regular first");
+
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular],
+            SyncSettles::JustTheCollections,
+        );
+        await_sleep_registered(&clock).await;
+        clock.inner.advance(Duration::from_secs(1)).unwrap();
+        await_sleep_registered(&clock).await;
+        report_retryable(
+            &client,
+            &[WAPatchName::Regular, WAPatchName::RegularLow],
+            SyncSettles::JustTheCollections,
+        );
+        assert_eq!(
+            batched_owner_count(&client),
+            1,
+            "the free name joins the waiting owner"
+        );
+
+        clock.inner.advance(Duration::from_secs(450)).unwrap();
+        crate::test_utils::poll_until("the free sibling frame", || !transport.sent().is_empty())
+            .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular_low"]);
+        answer_frame_at(&client, &transport, 0, &[("regular_low", None)]).await;
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        crate::test_utils::poll_until("the owner to park again", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before
+        })
+        .await;
+
+        drop(held);
+        clock.inner.advance(Duration::from_secs(2)).unwrap();
+        crate::test_utils::poll_until("the held name frame", || transport.sent().len() >= 2).await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular"]);
+        answer_frame_at(&client, &transport, 1, &[("regular", None)]).await;
+        crate::test_utils::poll_until("all claims to be released", || {
+            batched_owner_count(&client) == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 2, "no name was fetched twice");
     }
 
     /// A retryable server_sync recheck hands its mark to the retry
