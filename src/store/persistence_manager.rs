@@ -1542,8 +1542,18 @@ impl PersistenceManager {
         if !drive_idle {
             return true;
         }
+        self.read_receipts_pending_save_work()
+    }
+
+    /// Slow path of [`Self::read_receipts_save_work_pending`] after the
+    /// dirty and drive fast reads miss. Never waits: a held pending
+    /// lock counts as in-flight work. Under the acquired guard, a
+    /// failed save that emptied the slot and restored dirty while
+    /// holding that lock is still visible, so recheck dirty before
+    /// answering from the slot alone.
+    fn read_receipts_pending_save_work(&self) -> bool {
         match self.pending_save.try_lock() {
-            Some(pending) => pending.is_some(),
+            Some(pending) => pending.is_some() || self.dirty.load(Ordering::Acquire),
             None => true,
         }
     }
@@ -3302,6 +3312,66 @@ mod tests {
                 .unwrap()
                 .read_receipts_disabled,
             "the latest value persisted after the failed pending save"
+        );
+    }
+
+    /// Slow-path regression for the save-work decision. A failed save
+    /// empties the pending slot and restores dirty while still holding
+    /// the pending lock; the drive then goes idle. A caller whose
+    /// earlier dirty and drive reads already missed must still see the
+    /// restored dirty bit once it acquires the pending guard, or a
+    /// same-value confirmation arriving in that window is lost. A
+    /// clean empty slot still reads false.
+    #[tokio::test]
+    async fn pending_save_work_sees_dirty_restored_after_failed_save() {
+        use wacore::store::commands::DeviceCommand;
+
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        pm.flush().await.unwrap();
+        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(
+            !pm.read_receipts_pending_save_work(),
+            "a clean empty pending slot is no work"
+        );
+
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+            entered_tx.send(()).await.unwrap();
+            release_rx.recv().await.unwrap();
+            Err(StoreError::Io(std::io::Error::other(
+                "injected pending save failure",
+            )))
+        })));
+
+        let mut flush = Box::pin(pm.flush());
+        assert!(futures::poll!(flush.as_mut()).is_pending());
+        entered_rx.try_recv().unwrap();
+        release_tx.try_send(()).unwrap();
+        assert!(flush.await.is_err(), "the pending save really fails");
+        assert!(
+            pm.dirty.load(Ordering::Acquire),
+            "the failed save restored dirty under the pending lock"
+        );
+        assert!(pm.pending_save.lock().await.is_none());
+        assert!(
+            !pm.read_receipts_save_in_flight(),
+            "no drive is running in this window"
+        );
+
+        assert!(
+            pm.read_receipts_pending_save_work(),
+            "dirty restored under the emptied pending slot still counts as work"
+        );
+
+        pm.flush().await.unwrap();
+        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(
+            !pm.read_receipts_pending_save_work(),
+            "after the retry persists, the slow path is clean again"
         );
     }
 
