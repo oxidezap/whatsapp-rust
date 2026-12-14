@@ -868,45 +868,26 @@ impl RetrySchedulerShared {
         if !sendable {
             return AdmissionStep::HeldOnly;
         }
-        // Fold the authority this admission covers into the admitted
-        // snapshot, under the same lock. Pending and drained slots both
-        // fold, unioned per generation, so authority absorbed after an
-        // earlier seal is seen by this covering admission and an older
-        // pending slot never replaces newer coverage. Authority
-        // arriving after this seal stays distinguishable.
-        let mut best_settles: Option<(SyncSettles, u64)> = None;
-        let mut best_settles_mask = CollectionSet::default();
+        // Fold pending and drained authority into the admitted snapshot
+        // in one pass, under the same lock: newer generations replace,
+        // equal generations union masks, older slots are ignored.
+        // Authority absorbed after an earlier seal is seen by this
+        // covering admission; authority arriving after this seal stays
+        // distinguishable.
         for (slot, mask) in [
             (state.settles, state.settles_mask),
             (state.drained_settles, state.drained_settles_mask),
         ] {
             if let Some((settles_kind, generation)) = slot {
-                match best_settles {
-                    None => {
-                        best_settles = Some((settles_kind, generation));
-                        best_settles_mask = mask;
+                match state.admitted.settles {
+                    Some((_, admitted_generation)) if generation < admitted_generation => {}
+                    Some((_, admitted_generation)) if generation == admitted_generation => {
+                        state.admitted.settles_mask = state.admitted.settles_mask.union(mask);
                     }
-                    Some((_, best_generation)) if generation > best_generation => {
-                        best_settles = Some((settles_kind, generation));
-                        best_settles_mask = mask;
+                    _ => {
+                        state.admitted.settles = Some((settles_kind, generation));
+                        state.admitted.settles_mask = mask;
                     }
-                    Some((_, best_generation)) if generation == best_generation => {
-                        best_settles_mask = best_settles_mask.union(mask);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if let Some(best) = best_settles {
-            match state.admitted.settles {
-                Some((_, admitted_generation)) if admitted_generation > best.1 => {}
-                Some((_, admitted_generation)) if admitted_generation == best.1 => {
-                    state.admitted.settles_mask =
-                        state.admitted.settles_mask.union(best_settles_mask);
-                }
-                _ => {
-                    state.admitted.settles = Some(best);
-                    state.admitted.settles_mask = best_settles_mask;
                 }
             }
         }
@@ -1067,17 +1048,18 @@ impl Drop for RetryClaimGuard {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let mut any_claim_remaining = false;
         state.entries.retain(|_, entry| match entry {
-            SyncRegistryEntry::Claim(shared) => !Arc::ptr_eq(shared, &self.shared),
+            SyncRegistryEntry::Claim(shared) => {
+                let keep = !Arc::ptr_eq(shared, &self.shared);
+                any_claim_remaining |= keep;
+                keep
+            }
             SyncRegistryEntry::Reservation(..) => true,
         });
         if state.entries.is_empty() {
             state.entries = HashMap::new();
-        } else if !state
-            .entries
-            .values()
-            .any(|entry| matches!(entry, SyncRegistryEntry::Claim(_)))
-        {
+        } else if !any_claim_remaining {
             // That was the last claim. Hand back any bucket capacity the
             // claims forced beyond what the surviving reservations need, so
             // neither release order leaves claim-grown capacity retained.
@@ -1166,6 +1148,18 @@ struct SyncInFlightState {
     /// mark per collection. Duplicate announcements raise the mark and share
     /// the one active runner instead of each becoming a waiter that syncs.
     server_sync_marks: Option<Box<HashMap<WAPatchName, ServerSyncMark>>>,
+}
+
+#[inline(never)]
+fn insert_retry_claim(
+    entries: &mut HashMap<SyncRegistryKey, SyncRegistryEntry>,
+    name: WAPatchName,
+    shared: &Arc<RetrySchedulerShared>,
+) {
+    entries.insert(
+        SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
+        SyncRegistryEntry::Claim(Arc::clone(shared)),
+    );
 }
 
 /// Reservation tokens only have to differ within one registry, because that
@@ -2992,144 +2986,97 @@ impl Client {
                     distinct_owners += 1;
                 }
             }
+            // Merge every claimed name into its owner first. A name
+            // with no owner folds into the single live owner when that
+            // owner has not attempted yet; anything remaining gets a
+            // fresh owner. One scheduler, one budget (never renewed).
+            for (name, owner) in &peeked {
+                if let Some(owner) = owner {
+                    let _ = owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
+                }
+            }
+            let mut unclaimed: Vec<WAPatchName> = peeked
+                .iter()
+                .filter(|(_, owner)| owner.is_none())
+                .map(|(name, _)| *name)
+                .collect();
+            let mut folded_mask = CollectionSet::default();
             if distinct_owners == 1 {
-                // One live owner covers part of this report. Names it has
-                // not attempted yet fold into it under the same lock: one
-                // scheduler, one budget (not renewed), one settlement
-                // decision. A name first covered after its first attempt
-                // gets its own owner and budget instead, and the two slices
-                // settle through a shared obligation when this report
-                // settles the bootstrap.
                 let owner = peeked
                     .iter()
                     .find_map(|(_, owner)| owner.clone())
                     .expect("one distinct owner was counted");
-                let mut new_names: Vec<WAPatchName> = Vec::new();
-                let mut owner_names = CollectionSet::default();
-                for (name, peek_owner) in &peeked {
-                    if peek_owner.is_some() {
-                        owner_names.insert(*name);
-                        let _ = owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
-                    } else if owner.merge_if_unattempted(
-                        &[*name],
+                unclaimed.retain(|&name| {
+                    if owner.merge_if_unattempted(
+                        &[name],
                         stranded_fact,
                         settles_upgrade,
                         not_before,
                     ) {
-                        owner_names.insert(*name);
-                        let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(*name));
-                        claims
-                            .entries
-                            .insert(key, SyncRegistryEntry::Claim(Arc::clone(&owner)));
+                        folded_mask.insert(name);
+                        insert_retry_claim(&mut claims.entries, name, &owner);
+                        false
                     } else {
-                        new_names.push(*name);
+                        true
                     }
-                }
-                if new_names.is_empty() {
-                    (None, Vec::new(), bootstrap_stranded)
-                } else {
-                    let shared = RetrySchedulerShared::new();
-                    shared.merge(&[], stranded_fact, settles_upgrade, not_before);
-                    if settles == SyncSettles::InitialSync {
-                        shared.lock_state().settles_mask = new_names.iter().copied().collect();
-                        let obligation = SplitSettlement::new(scope.generation, 2);
-                        if !owner.merge_settlement(Arc::clone(&obligation), owner_names) {
-                            obligation.exclude();
-                        }
-                        let mut state = shared.lock_state();
-                        state.settlement = Some(obligation);
-                        state.settlement_mask = new_names.iter().copied().collect();
-                    }
-                    for &name in &new_names {
-                        let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
-                        claims
-                            .entries
-                            .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
-                    }
-                    (Some(shared), new_names, bootstrap_stranded)
-                }
-            } else if distinct_owners == 0 {
+                });
+            }
+            let new_shared = if unclaimed.is_empty() {
+                None
+            } else {
                 let shared = RetrySchedulerShared::new();
                 shared.merge(&[], stranded_fact, settles_upgrade, not_before);
                 if settles == SyncSettles::InitialSync {
-                    shared.lock_state().settles_mask = collections.iter().copied().collect();
+                    shared.lock_state().settles_mask = unclaimed.iter().copied().collect();
                 }
-                for &name in &collections {
-                    let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
-                    claims
-                        .entries
-                        .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
+                for &name in &unclaimed {
+                    insert_retry_claim(&mut claims.entries, name, &shared);
                 }
-                (Some(shared), collections.clone(), bootstrap_stranded)
-            } else {
-                // The report spans several live owners. An InitialSync
-                // report creates one shared settlement obligation: every
-                // slice resolves once, and the gate settles only when the
-                // last slice resolves cleanly on this generation. A plain
-                // report creates none and forces nothing, so it cannot
-                // poison an owner that was already settling; each owner
-                // keeps its own settlement identity.
-                let mut unclaimed: Vec<WAPatchName> = Vec::new();
-                for (name, owner) in &peeked {
-                    match owner {
-                        Some(owner) => {
-                            let _ =
-                                owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
-                        }
-                        None => unclaimed.push(*name),
-                    }
-                }
-                let new_shared = if unclaimed.is_empty() {
-                    None
-                } else {
-                    let shared = RetrySchedulerShared::new();
-                    shared.merge(&[], stranded_fact, settles_upgrade, not_before);
-                    if settles == SyncSettles::InitialSync {
-                        shared.lock_state().settles_mask = unclaimed.iter().copied().collect();
-                    }
-                    for &name in &unclaimed {
-                        let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
-                        claims
-                            .entries
-                            .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
-                    }
-                    Some(shared)
-                };
-                if settles == SyncSettles::InitialSync {
-                    let participants = distinct_owners + usize::from(new_shared.is_some());
-                    let obligation = SplitSettlement::new(scope.generation, participants);
-                    for (index, (_, owner)) in peeked.iter().enumerate() {
-                        let Some(owner) = owner else {
-                            continue;
-                        };
-                        let already_seen = peeked[..index].iter().any(|(_, previous)| {
-                            previous
-                                .as_ref()
-                                .is_some_and(|previous| Arc::ptr_eq(previous, owner))
-                        });
-                        if !already_seen {
-                            let slice_mask: CollectionSet = peeked
-                                .iter()
-                                .filter(|(_, peek_owner)| {
-                                    peek_owner
-                                        .as_ref()
-                                        .is_some_and(|previous| Arc::ptr_eq(previous, owner))
-                                })
-                                .map(|(name, _)| *name)
-                                .collect();
-                            if !owner.merge_settlement(Arc::clone(&obligation), slice_mask) {
-                                obligation.exclude();
-                            }
+                Some(shared)
+            };
+            // A bootstrap report spanning several owners, or one owner
+            // plus a fresh sibling, settles through one shared
+            // obligation: every slice resolves once, and the gate
+            // settles only when the last slice resolves cleanly on this
+            // generation. A plain report creates none and forces
+            // nothing, so it cannot poison a settling owner.
+            if settles == SyncSettles::InitialSync
+                && (distinct_owners >= 2 || (distinct_owners == 1 && new_shared.is_some()))
+            {
+                let participants = distinct_owners + usize::from(new_shared.is_some());
+                let obligation = SplitSettlement::new(scope.generation, participants);
+                for (index, (_, owner)) in peeked.iter().enumerate() {
+                    let Some(owner) = owner else {
+                        continue;
+                    };
+                    let already_seen = peeked[..index].iter().any(|(_, previous)| {
+                        previous
+                            .as_ref()
+                            .is_some_and(|previous| Arc::ptr_eq(previous, owner))
+                    });
+                    if !already_seen {
+                        let mut slice_mask: CollectionSet = peeked
+                            .iter()
+                            .filter(|(_, peek_owner)| {
+                                peek_owner
+                                    .as_ref()
+                                    .is_some_and(|previous| Arc::ptr_eq(previous, owner))
+                            })
+                            .map(|(name, _)| *name)
+                            .collect();
+                        slice_mask = slice_mask.union(folded_mask);
+                        if !owner.merge_settlement(Arc::clone(&obligation), slice_mask) {
+                            obligation.exclude();
                         }
                     }
-                    if let Some(shared) = &new_shared {
-                        let mut state = shared.lock_state();
-                        state.settlement = Some(Arc::clone(&obligation));
-                        state.settlement_mask = unclaimed.iter().copied().collect();
-                    }
                 }
-                (new_shared, unclaimed, bootstrap_stranded)
+                if let Some(shared) = &new_shared {
+                    let mut state = shared.lock_state();
+                    state.settlement = Some(Arc::clone(&obligation));
+                    state.settlement_mask = unclaimed.iter().copied().collect();
+                }
             }
+            (new_shared, unclaimed, bootstrap_stranded)
         };
         let Some(shared) = new_shared else {
             return;
@@ -3308,10 +3255,7 @@ impl Client {
                 state.settlement_mask = transferred_mask;
             }
             for &name in &names {
-                let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
-                entries
-                    .entries
-                    .insert(key, SyncRegistryEntry::Claim(Arc::clone(&successor)));
+                insert_retry_claim(&mut entries.entries, name, &successor);
             }
             Some(successor)
         } else {
