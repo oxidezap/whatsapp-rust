@@ -84,8 +84,8 @@ pub(crate) struct EncPayload {
     pub session_type: Option<String>,
     /// Declared `<enc count>` bucket for the diagnostic BadMac counters.
     /// Absent and malformed stay distinct here, unlike the production
-    /// `u8` count. Compiled out unless `diagnostic-telemetry` is enabled.
-    #[cfg(feature = "diagnostic-telemetry")]
+    /// `u8` count. Compiled out unless `metrics` is enabled.
+    #[cfg(feature = "metrics")]
     pub diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket,
 }
 
@@ -100,7 +100,7 @@ impl EncPayload {
         // remaining attributes are read here, through a single parser.
         let mut attrs = enc_node.attrs();
         let padding_version = attrs.optional_u64("v").unwrap_or(2) as u8;
-        #[cfg(feature = "diagnostic-telemetry")]
+        #[cfg(feature = "metrics")]
         let diag_enc_count = wacore::protocol::retry::classify_sender_retry_count(
             attrs.optional_string("count").as_deref(),
         );
@@ -113,7 +113,7 @@ impl EncPayload {
             session_type: attrs
                 .optional_string("session_type")
                 .map(|s| s.into_owned()),
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             diag_enc_count,
         })
     }

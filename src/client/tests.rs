@@ -3985,7 +3985,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
     }
-    #[cfg(feature = "diagnostic-telemetry")]
+    #[cfg(feature = "metrics")]
     {
         expected += size_of::<std::sync::OnceLock<crate::diag::RecoveryTracker>>();
     }

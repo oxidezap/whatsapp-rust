@@ -33,6 +33,7 @@ pub enum LiveAdmissionRefusal {
 }
 
 /// Pairwise enc kind on a received stanza, for the diagnostic BadMac counters.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagEncKind {
@@ -42,6 +43,7 @@ pub enum DiagEncKind {
     Pkmsg,
 }
 
+#[cfg(feature = "metrics")]
 impl DiagEncKind {
     pub fn label(self) -> &'static str {
         match self {
@@ -53,6 +55,7 @@ impl DiagEncKind {
 
 /// Outcome of the retry receipt for one final pairwise BadMac, counted from
 /// the actual send result rather than from intent.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagBadMacRetryOutcome {
@@ -72,6 +75,7 @@ pub enum DiagBadMacRetryOutcome {
     NotConnected,
 }
 
+#[cfg(feature = "metrics")]
 impl DiagBadMacRetryOutcome {
     pub fn label(self) -> &'static str {
         match self {
@@ -87,6 +91,7 @@ impl DiagBadMacRetryOutcome {
 }
 
 /// Outcome recorded by the bounded BadMac recovery tracker in the client.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagRecoveryOutcome {
@@ -105,6 +110,7 @@ pub enum DiagRecoveryOutcome {
     EvictedMessage,
 }
 
+#[cfg(feature = "metrics")]
 impl DiagRecoveryOutcome {
     pub fn label(self) -> &'static str {
         match self {
@@ -119,6 +125,7 @@ impl DiagRecoveryOutcome {
 }
 
 /// One timed stage of a device-list identity preparation, for #2265.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagPrepareStage {
@@ -143,6 +150,7 @@ pub enum DiagPrepareStage {
     GuardMapping,
 }
 
+#[cfg(feature = "metrics")]
 impl DiagPrepareStage {
     pub fn label(self) -> &'static str {
         match self {
@@ -159,6 +167,7 @@ impl DiagPrepareStage {
 }
 
 /// Outcome of one device-list identity preparation, for #2265.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DiagPrepareOutcome {
@@ -168,6 +177,7 @@ pub enum DiagPrepareOutcome {
     Cancelled,
 }
 
+#[cfg(feature = "metrics")]
 impl DiagPrepareOutcome {
     pub fn label(self) -> &'static str {
         match self {
@@ -210,7 +220,6 @@ mod imp {
     /// Counted once per enc delivery at the point the failure is final, so a
     /// message recovered by the PN to LID migration decrypt never reaches
     /// this and a multi-state decrypt trial counts once, not per state tried.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_pairwise_badmac(
         enc_kind: super::DiagEncKind,
         enc_count: crate::protocol::retry::SenderRetryCountBucket,
@@ -224,7 +233,6 @@ mod imp {
     }
     /// Actual retry receipt outcome for one final pairwise BadMac, with the
     /// same enc kind and enc count bucket labels as the failure itself.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_badmac_retry(
         enc_kind: super::DiagEncKind,
         enc_count: crate::protocol::retry::SenderRetryCountBucket,
@@ -241,7 +249,6 @@ mod imp {
     /// Bounded recovery tracker outcomes for a pairwise BadMac, as one
     /// fixed-size count batch. Callers aggregate expiry and eviction counts
     /// in a fixed array and emit them after the tracker lock is released.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_badmac_recovery(outcome: super::DiagRecoveryOutcome, count: u64) {
         if count > 0 {
             counter!("wa_diag_badmac_recovery_total", "outcome" => outcome.label())
@@ -251,14 +258,12 @@ mod imp {
     /// One timed device-list preparation stage duration in seconds.
     /// Per-account stages are summed by the recorder, so their sums overlap
     /// up to the preparation concurrency and are not wall time.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_prepare_stage(stage: super::DiagPrepareStage, duration: std::time::Duration) {
         histogram!("wa_diag_prepare_stage_seconds", "stage" => stage.label())
             .record(duration.as_secs_f64());
     }
     /// Guard acquisition sub-stages, split by whether the acquisition covered
     /// one account (`one`, the per-account preparation path) or several.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_guard_stage(
         stage: super::DiagPrepareStage,
         users: &'static str,
@@ -274,7 +279,6 @@ mod imp {
     /// One whole device-list identity preparation: a count by mode, closed
     /// size bucket and outcome, plus its wall duration in a histogram with
     /// the same mode and size labels. Emitted for fast refreshes too.
-    #[cfg(feature = "diagnostic-telemetry")]
     pub fn diag_prepare_total(
         mode: &'static str,
         size_bucket: &'static str,
@@ -298,7 +302,6 @@ mod imp {
     /// One slow device-list preparation summary. Every label is a closed
     /// duration bucket holding the per-refresh maximum of one stage, so the
     /// maxima in one series all come from the same refresh.
-    #[cfg(feature = "diagnostic-telemetry")]
     #[allow(clippy::too_many_arguments)]
     pub fn diag_prepare_slow(
         mode: &'static str,
@@ -435,47 +438,46 @@ mod imp {
             Unit::Count,
             "Live processing attempts refused before decrypt, by reason"
         );
-        #[cfg(feature = "diagnostic-telemetry")]
         {
             describe_counter!(
                 "wa_diag_pairwise_badmac_total",
                 Unit::Count,
-                "Final pairwise BadMac failures by enc kind and declared enc count bucket (diagnostic-telemetry)"
+                "Final pairwise BadMac failures by enc kind and declared enc count bucket"
             );
             describe_counter!(
                 "wa_diag_badmac_retry_total",
                 Unit::Count,
-                "Retry receipt outcomes for final pairwise BadMac failures (diagnostic-telemetry)"
+                "Retry receipt outcomes for final pairwise BadMac failures"
             );
             describe_counter!(
                 "wa_diag_badmac_recovery_total",
                 Unit::Count,
-                "Bounded BadMac recovery tracker outcomes (diagnostic-telemetry)"
+                "Bounded BadMac recovery tracker outcomes"
             );
             describe_counter!(
                 "wa_diag_prepare_total",
                 Unit::Count,
-                "Device-list identity preparations by mode, size bucket and outcome (diagnostic-telemetry)"
+                "Device-list identity preparations by mode, size bucket and outcome"
             );
             describe_counter!(
                 "wa_diag_prepare_slow_total",
                 Unit::Count,
-                "Slow device-list preparations by per-refresh maximum stage duration buckets (diagnostic-telemetry)"
+                "Slow device-list preparations by per-refresh maximum stage duration buckets"
             );
             describe_histogram!(
                 "wa_diag_prepare_seconds",
                 Unit::Seconds,
-                "Device-list identity preparation wall time by mode and size bucket (diagnostic-telemetry)"
+                "Device-list identity preparation wall time by mode and size bucket"
             );
             describe_histogram!(
                 "wa_diag_prepare_stage_seconds",
                 Unit::Seconds,
-                "Device-list preparation stage durations by stage (diagnostic-telemetry)"
+                "Device-list preparation stage durations by stage"
             );
             describe_histogram!(
                 "wa_diag_device_guard_stage_seconds",
                 Unit::Seconds,
-                "Device-list guard acquisition stage durations by stage and account count (diagnostic-telemetry)"
+                "Device-list guard acquisition stage durations by stage and account count"
             );
         }
         describe_counter!(

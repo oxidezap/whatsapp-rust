@@ -464,7 +464,7 @@ pub use waproto::protobuf;
 
 pub mod cache;
 pub use cache::Freshness;
-#[cfg(feature = "diagnostic-telemetry")]
+#[cfg(feature = "metrics")]
 pub(crate) mod diag;
 pub mod portable_cache;
 pub(crate) mod resend_rate_limiter;

@@ -208,11 +208,6 @@ tracing = ["dep:tracing", "wacore/tracing"]
 # default: no dependency, zero overhead. Emits only; the application installs a
 # recorder (e.g. metrics-exporter-prometheus). See examples/metrics.rs.
 metrics = ["wacore/metrics"]
-# Opt-in diagnostic telemetry for issue investigations (#2265, #2312).
-# Implies `metrics`. Off by default: every diagnostic call site, clock read,
-# field and piece of state is compiled out, including in plain `metrics`
-# builds. No default-feature change and no new dependency.
-diagnostic-telemetry = ["metrics", "wacore/diagnostic-telemetry"]
 # Render raw phone numbers in logs/tracing fields instead of the redacted `pn#<hash>`.
 # Local debugging only; never enable in production.
 tracing-pii = ["wacore/tracing-pii", "wacore-binary/tracing-pii"]

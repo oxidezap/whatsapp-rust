@@ -980,7 +980,7 @@ impl Client {
         let Ok((_sessions, _mapping)) = self
             .device_list_identity_guards(
                 users,
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 None,
             )
             .await

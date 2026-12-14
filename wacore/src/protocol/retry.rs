@@ -112,6 +112,7 @@ pub fn parse_sender_retry_count(raw: Option<&str>) -> u8 {
 /// production parser above folds absent, malformed and negative values into
 /// `0`, which is the right budget behaviour and useless for diagnosing one.
 /// This keeps those cases apart for the opt-in diagnostic counters only.
+#[cfg(feature = "metrics")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SenderRetryCountBucket {
     /// No `count` attribute on the enc node.
@@ -129,6 +130,7 @@ pub enum SenderRetryCountBucket {
     AtOrAboveCap,
 }
 
+#[cfg(feature = "metrics")]
 impl SenderRetryCountBucket {
     /// Stable, low-cardinality label for metrics.
     pub fn label(self) -> &'static str {
@@ -148,6 +150,7 @@ impl SenderRetryCountBucket {
 /// Classify a raw `<enc count>` attribute value for diagnostic reporting.
 /// Parsing follows [`parse_sender_retry_count`] exactly, except that absent
 /// and malformed stay distinct instead of collapsing to `0`.
+#[cfg(feature = "metrics")]
 pub fn classify_sender_retry_count(raw: Option<&str>) -> SenderRetryCountBucket {
     let Some(raw) = raw else {
         return SenderRetryCountBucket::Absent;
@@ -775,6 +778,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "metrics")]
     fn sender_retry_count_buckets_keep_absent_and_malformed_apart() {
         use SenderRetryCountBucket as B;
         for (raw, expected) in [

@@ -2224,7 +2224,7 @@ impl Client {
                 enc_index,
                 state,
                 session_type,
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 diag_enc_count,
             } = payload;
             let is_prekey = enc_type == EncType::PreKeyMessage;
@@ -2411,7 +2411,7 @@ impl Client {
                     // Decrypt succeeded (the ratchet advanced); defer the
                     // plaintext handling until the lock is dropped.
                     outcome.decrypted = true;
-                    #[cfg(feature = "diagnostic-telemetry")]
+                    #[cfg(feature = "metrics")]
                     self.diag_pairwise_success(info);
                     if deferred.is_empty() && payloads_iter.as_slice().is_empty() {
                         deferred.reserve_exact(1);
@@ -2693,7 +2693,7 @@ impl Client {
                                 // Decrypt succeeded after the identity retry;
                                 // defer plaintext handling until the lock drops.
                                 outcome.decrypted = true;
-                                #[cfg(feature = "diagnostic-telemetry")]
+                                #[cfg(feature = "metrics")]
                                 self.diag_pairwise_success(info);
                                 defer_plaintext(
                                     &mut deferred,
@@ -2767,7 +2767,7 @@ impl Client {
                                     match migration {
                                         MigrationDecryptResult::Decrypted => {
                                             outcome.decrypted = true;
-                                            #[cfg(feature = "diagnostic-telemetry")]
+                                            #[cfg(feature = "metrics")]
                                             self.diag_pairwise_success(info);
                                         }
                                         MigrationDecryptResult::Duplicate => {
@@ -2838,7 +2838,7 @@ impl Client {
                                         }
                                         reason => reason,
                                     };
-                                    #[cfg(feature = "diagnostic-telemetry")]
+                                    #[cfg(feature = "metrics")]
                                     let diag_badmac_ctx = (reported_reason
                                         == EncDecryptFailureReason::BadMac)
                                         .then_some(crate::diag::BadMacContext {
@@ -2849,7 +2849,7 @@ impl Client {
                                             },
                                             enc_count: diag_enc_count,
                                         });
-                                    #[cfg(feature = "diagnostic-telemetry")]
+                                    #[cfg(feature = "metrics")]
                                     if let Some(ctx) = diag_badmac_ctx {
                                         self.diag_badmac_final(ctx, info);
                                     }
@@ -2932,7 +2932,7 @@ impl Client {
                         let (terminal, retry_override) = match migration {
                             MigrationDecryptResult::Decrypted => {
                                 outcome.decrypted = true;
-                                #[cfg(feature = "diagnostic-telemetry")]
+                                #[cfg(feature = "metrics")]
                                 self.diag_pairwise_success(info);
                                 continue;
                             }
@@ -2977,7 +2977,7 @@ impl Client {
                         }
                         outcome.had_failure = true;
                         let reported_reason = terminal.unwrap_or_else(|| session_error_reason(&e));
-                        #[cfg(feature = "diagnostic-telemetry")]
+                        #[cfg(feature = "metrics")]
                         let diag_badmac_ctx = (reported_reason == EncDecryptFailureReason::BadMac)
                             .then_some(crate::diag::BadMacContext {
                                 enc_kind: if is_prekey {
@@ -2987,7 +2987,7 @@ impl Client {
                                 },
                                 enc_count: diag_enc_count,
                             });
-                        #[cfg(feature = "diagnostic-telemetry")]
+                        #[cfg(feature = "metrics")]
                         if let Some(ctx) = diag_badmac_ctx {
                             self.diag_badmac_final(ctx, info);
                         }
@@ -4176,7 +4176,7 @@ mod enc_bucket_tests {
             padding_version: 2,
             state: None,
             session_type: None,
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }
     }
@@ -4286,7 +4286,7 @@ mod adv_tests {
             enc_index: usize::from(enc_type != EncType::PreKeyMessage),
             state: None,
             session_type: None,
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         });
         for (id, failure, lane_generation, rejected) in [
@@ -4363,7 +4363,7 @@ mod adv_tests {
             enc_index: 0,
             state: None,
             session_type: None,
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }];
         let generation = client.connection_generation.load(Ordering::Acquire);
@@ -4418,7 +4418,7 @@ mod adv_tests {
                 enc_index: 0,
                 state: None,
                 session_type: None,
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
             }],
             certificate,

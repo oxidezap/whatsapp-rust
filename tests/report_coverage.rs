@@ -88,9 +88,10 @@ const EXEMPT: &[(&str, &str)] = &[
     ),
     (
         "diag_recovery",
-        "opt-in diagnostic tracker, built lazily on the first BadMac and hard-capped \
-         at 256 device and 1024 message fingerprints; its size is a compile-time \
-         bound of the feature, not a per-session workload question",
+        "`metrics`-gated diagnostic tracker, built lazily on the first BadMac and \
+         hard-capped at 256 device and 1024 message fingerprints; its size is a \
+         compile-time bound of the `metrics` build, not a per-session workload \
+         question",
     ),
     (
         "self_weak",

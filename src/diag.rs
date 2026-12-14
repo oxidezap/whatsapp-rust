@@ -1,8 +1,8 @@
-//! Opt-in diagnostic telemetry for the #2265 and #2312 investigations.
+//! Diagnostic telemetry for the #2265 and #2312 investigations.
 //!
-//! The whole module is compiled only under `diagnostic-telemetry`, which
-//! implies `metrics`. A plain `metrics` build carries none of this code,
-//! state or instrumentation. Nothing here changes a protocol decision,
+//! The whole module is compiled only under `metrics`, so a build without
+//! that feature carries none of this code, state or instrumentation.
+//! Nothing here changes a protocol decision,
 //! touches a session, or becomes a label. Every emitted value is a closed
 //! enum label, a closed bucket label or a duration.
 

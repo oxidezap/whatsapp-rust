@@ -17,15 +17,15 @@ emission is an inline no-op. The counter has no per-session or message labels.
 
 ## Diagnostic telemetry for #2265 and #2312
 
-The non-default `diagnostic-telemetry` feature implies `metrics` and adds the
-`wa_diag_*` counters and histograms below. It changes no protocol decision and
-adds no dependency. With the feature off, including in a plain `metrics` build,
-every diagnostic call site, clock read, field and piece of state is compiled
-out. Install a recorder as in `examples/metrics.rs` and call
+The existing `metrics` feature also enables the `wa_diag_*` counters and
+histograms below. It changes no protocol decision and adds no dependency
+beyond `metrics` itself. With `metrics` off, every diagnostic call site,
+clock read, field, label type and piece of state is compiled out, including
+in `wacore`. Install a recorder as in `examples/metrics.rs` and call
 `whatsapp_rust::telemetry::describe()` once at startup. All labels are closed
 sets. No JID, message id or key material is ever a label or leaves the process.
 
-To collect a report, build the application once with the feature on, run the
+To collect a report, build the application once with `metrics` on, run the
 same workload for a stated period, and scrape the recorder endpoint. Share
 only the `wa_diag_*` lines, plus the build SHA, the period, the process and
 account counts, and whether any private session policy was enabled.
@@ -100,10 +100,10 @@ A distinct success consumes the device mark once, while the original message
 marks of that device survive it. Marks lost to capacity are `evicted_device`
 or `evicted_message` and should be read as unknown, not as failures. A sender
 whose account moves between the PN and LID namespaces keys differently on
-each side, so no attribution crosses that move. In a diagnostic build the
+each side, so no attribution crosses that move. In a `metrics` build the
 tracker hashes each pairwise success after its first failure and each
 BadMac, and the preparation timers read the runtime monotonic clock, so keep
-the feature to investigation builds.
+`metrics` to investigation builds when that cost matters.
 
 Session wire I/O is recorded at the Noise socket send observers and read-loop
 transport boundary, after the handshake. Count successful transport writes there,

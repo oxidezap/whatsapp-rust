@@ -55,7 +55,7 @@ fn fixture(
             enc_index: 0,
             state: None,
             session_type: None,
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }],
         certificate,

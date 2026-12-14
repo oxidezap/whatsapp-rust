@@ -292,7 +292,7 @@ impl Client {
                 && !info.source.is_bot_authored_non_bot_chat()
                 && Self::should_send_delivery_receipt(&info)
             {
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 client.diag_retry_outcome(
                     &info,
                     wacore::telemetry::DiagBadMacRetryOutcome::Suppressed,
@@ -487,7 +487,7 @@ impl Client {
         // for it. The explicit API already refuses while disconnected; the
         // automatic path gets the same boundary here.
         if !self.is_socket_connected() || self.get_noise_socket().is_err() {
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             self.diag_retry_outcome(
                 info,
                 wacore::telemetry::DiagBadMacRetryOutcome::NotConnected,
@@ -535,7 +535,7 @@ impl Client {
         {
             RetryCountReservation::Charged(count) => count,
             RetryCountReservation::LimitReached => {
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 self.diag_retry_outcome(
                     info,
                     wacore::telemetry::DiagBadMacRetryOutcome::LimitReached,
@@ -551,7 +551,7 @@ impl Client {
                 return Ok(crate::features::RetryRequestOutcome::LimitReached);
             }
             RetryCountReservation::BlockedByIdentity { next_count, error } => {
-                #[cfg(feature = "diagnostic-telemetry")]
+                #[cfg(feature = "metrics")]
                 self.diag_retry_outcome(
                     info,
                     wacore::telemetry::DiagBadMacRetryOutcome::BlockedIdentity,
@@ -594,7 +594,7 @@ impl Client {
                 info.source.sender.observe(),
                 info.source.chat.observe()
             );
-            #[cfg(feature = "diagnostic-telemetry")]
+            #[cfg(feature = "metrics")]
             self.diag_retry_outcome(info, wacore::telemetry::DiagBadMacRetryOutcome::Suppressed);
             if retry_count == 1 {
                 self.run_pdo_request(info).await;
@@ -616,7 +616,7 @@ impl Client {
         // PDO cannot hide or delay a receipt that already went out. The
         // keys flag is the one from the stanza that was actually built and
         // sent in `send_retry_receipt`, not the intended one.
-        #[cfg(feature = "diagnostic-telemetry")]
+        #[cfg(feature = "metrics")]
         self.diag_retry_outcome(
             info,
             match &send_result {
