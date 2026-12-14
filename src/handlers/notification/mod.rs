@@ -961,6 +961,13 @@ mod tests {
         })
         .await;
         answer_privacy_fetch(&client, &transport, 0, "all").await;
+        // Witness the publication itself parked on the device lock, so
+        // the socket replacement below lands after the bound recheck
+        // point is entered, not merely after the answer was delivered.
+        poll_until("the publication waits on the device lock", || {
+            client.persistence_manager.read_receipts_publish_waiters() >= 1
+        })
+        .await;
 
         let factory = crate::transport::mock::CapturingMockTransportFactory::new();
         let transport2 = factory.transport();
@@ -1193,6 +1200,282 @@ mod tests {
         assert!(
             !read_receipts_disabled(&client),
             "the late older fetch must not close the gate again"
+        );
+    }
+
+    /// A set confirmed while an account_sync fetch is in flight makes
+    /// that fetch's disagreeing answer ambiguous: the server may have
+    /// produced it after the local set but before the other device's
+    /// newer change, or after both. The answer is discarded and exactly
+    /// one trailing re-fetch decides.
+    #[tokio::test]
+    async fn account_sync_answer_after_intervening_set_refetches_authoritative_value() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        assert!(read_receipts_disabled(&client));
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb1").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(
+            !read_receipts_disabled(&client),
+            "the confirmed local set applies first"
+        );
+
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("one trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "none").await;
+        poll_until("the re-fetch applies the other device value", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 3, "one set and two fetches total");
+    }
+
+    /// The same ambiguity with a notification burst during the first
+    /// fetch: the burst already queued one trailing refresh, and the
+    /// ambiguous discard must not queue a second one behind it.
+    #[tokio::test]
+    async fn account_sync_ambiguous_answer_with_burst_refetches_once() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb-b1").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        dispatch_privacy(&client, "acct-sync-priv-amb-b2").await;
+        dispatch_privacy(&client, "acct-sync-priv-amb-b3").await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("the single trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "none").await;
+        poll_until("the re-fetch applies", || read_receipts_disabled(&client)).await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "the burst and the ambiguous discard coalesce into one re-fetch"
+        );
+    }
+
+    /// Inverse direction: a confirmed local `none` set during the fetch
+    /// makes an answering `all` ambiguous the same way, and the trailing
+    /// re-fetch opens the gate.
+    #[tokio::test]
+    async fn account_sync_opening_answer_after_intervening_set_refetches() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+
+        let (client, transport) = account_sync_privacy_client().await;
+        assert!(!read_receipts_disabled(&client));
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::None)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb4").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(read_receipts_disabled(&client));
+
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("one trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "all").await;
+        poll_until("the re-fetch opens the gate", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 3, "one set and two fetches total");
+    }
+
+    /// An intervening set followed by a fetch answer that agrees with
+    /// the gate is not ambiguous in effect: it applies as a no-op and
+    /// owes no re-fetch.
+    #[tokio::test]
+    async fn account_sync_answer_matching_intervening_set_needs_no_refetch() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb5").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(!read_receipts_disabled(&client));
+
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(!read_receipts_disabled(&client));
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "an agreeing answer owes no re-fetch"
         );
     }
 

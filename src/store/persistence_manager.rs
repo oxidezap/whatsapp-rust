@@ -101,6 +101,8 @@ pub struct PersistenceManager {
     fail_sender_key_device_clears: AtomicBool,
     #[cfg(test)]
     fail_sender_key_device_status_writes: AtomicBool,
+    #[cfg(test)]
+    read_receipts_publish_waiters: AtomicU64,
     // Last: mutable/cached Devices and cancellation-retained saves must release
     // their raw backend references before the manager releases its lease.
     backend: BackendLease,
@@ -297,10 +299,34 @@ fn pref_create_scope<'a>(
     slot.scopes.last_mut().expect("scope just pushed")
 }
 
+/// Counts this manager's publications awaiting the device write
+/// lock. Test-only witness so a test can prove a publication on this
+/// exact client is parked on the lock before changing the conditions
+/// it revalidates under the lock. The guard decrements on drop, so
+/// cancelling the awaiting future cannot leak the count.
+#[cfg(test)]
+struct ReadReceiptsPublishWaiter<'a> {
+    counter: &'a AtomicU64,
+}
+
+#[cfg(test)]
+impl Drop for ReadReceiptsPublishWaiter<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What a publication attempt decided.
 pub(crate) enum ReadReceiptsPublishOutcome {
     Applied,
     Suppressed,
+    /// An account-sync fetch answered against a gate its own scope's
+    /// confirmed set had since moved. The server may have produced
+    /// the answer before or after that set relative to a newer change
+    /// from another device, so the answer proves nothing either way.
+    /// One trailing re-fetch was queued under the same lock; the
+    /// leader's next claim issues it against the moved stamp.
+    DiscardedAmbiguous,
     /// A fetch that would have opened the gate was suppressed by a
     /// pending set. Carries the scope token, the shared applied stamp
     /// at suppression time, and the scope generation, for the watcher.
@@ -335,6 +361,10 @@ pub(crate) struct ReadReceiptsPrefTicket {
     token: u64,
     ticket: u64,
     is_set: bool,
+    /// Account-sync refresh tickets carry the scope's sync lead, so an
+    /// ambiguous answer can queue its trailing re-fetch. Startup and
+    /// retry tickets do not: a stale startup answer is simply dropped.
+    account_sync: bool,
     generation: u64,
     pn: Option<wacore_binary::Jid>,
     lid: Option<wacore_binary::Jid>,
@@ -488,6 +518,8 @@ impl PersistenceManager {
             fail_sender_key_device_clears: AtomicBool::new(false),
             #[cfg(test)]
             fail_sender_key_device_status_writes: AtomicBool::new(false),
+            #[cfg(test)]
+            read_receipts_publish_waiters: AtomicU64::new(0),
         }
     }
 
@@ -1114,6 +1146,7 @@ impl PersistenceManager {
                 token,
                 ticket: ticket_no,
                 is_set,
+                account_sync: false,
                 generation,
                 pn: snapshot.pn.clone(),
                 lid: snapshot.lid.clone(),
@@ -1292,6 +1325,7 @@ impl PersistenceManager {
             token: state.token,
             ticket: state.next_ticket,
             is_set: false,
+            account_sync: true,
             generation: state.generation,
             pn: snapshot.pn.clone(),
             lid: snapshot.lid.clone(),
@@ -1421,6 +1455,7 @@ impl PersistenceManager {
             token: state.token,
             ticket: state.next_ticket,
             is_set: false,
+            account_sync: false,
             generation: state.generation,
             pn: snapshot.pn.clone(),
             lid: snapshot.lid.clone(),
@@ -1456,6 +1491,11 @@ impl PersistenceManager {
     }
 
     #[cfg(test)]
+    pub(crate) fn read_receipts_publish_waiters(&self) -> u64 {
+        self.read_receipts_publish_waiters.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
     pub(crate) fn read_receipts_save_in_flight(&self) -> bool {
         let state = self
             .read_receipts_save_drive
@@ -1481,6 +1521,30 @@ impl PersistenceManager {
                 false
             }
             SaveDriveState::Requested => false,
+        }
+    }
+
+    /// Whether confirmed work may still need a persistence drive even
+    /// when the dirty flag is clear: a drive is running, or a device
+    /// save is already initiated (the pending lock held by the saving
+    /// task, or its retained future present). The pending check never
+    /// waits: a held lock counts as in-flight work, a free lock answers
+    /// from the retained slot.
+    pub(crate) fn read_receipts_save_work_pending(&self) -> bool {
+        if self.dirty.load(Ordering::Acquire) {
+            return true;
+        }
+        let drive_idle = *self
+            .read_receipts_save_drive
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            == SaveDriveState::Idle;
+        if !drive_idle {
+            return true;
+        }
+        match self.pending_save.try_lock() {
+            Some(pending) => pending.is_some(),
+            None => true,
         }
     }
 
@@ -1519,7 +1583,8 @@ impl PersistenceManager {
     /// mutates. The ticket drops before any save work. The returned
     /// drive flag tells the caller to run the coalesced save drive:
     /// set for changed publications and confirmed no-op set retries
-    /// over dirty state, clear for clean no-ops and fetches.
+    /// over dirty or in-flight save work, clear for clean no-ops and
+    /// fetches.
     pub(crate) async fn publish_read_receipts(
         &self,
         ticket: ReadReceiptsPrefTicket,
@@ -1529,7 +1594,17 @@ impl PersistenceManager {
     ) -> (ReadReceiptsPublishOutcome, bool) {
         let was_set = ticket.is_set();
         let (changed, outcome) = {
+            #[cfg(test)]
+            let publish_waiter = {
+                self.read_receipts_publish_waiters
+                    .fetch_add(1, Ordering::SeqCst);
+                ReadReceiptsPublishWaiter {
+                    counter: &self.read_receipts_publish_waiters,
+                }
+            };
             let device = self.device.write().await;
+            #[cfg(test)]
+            drop(publish_waiter);
 
             let mut slot = self
                 .read_receipts_pref
@@ -1569,9 +1644,15 @@ impl PersistenceManager {
                     {
                         let decision = if ticket.is_set() {
                             ticket.ticket != 0 && ticket.ticket > state.last_applied_set_ticket
-                        } else if ticket.ticket <= state.last_applied_fetch_ticket
-                            || (shared_before != ticket.applied_at_start && value != gate)
-                        {
+                        } else if ticket.ticket <= state.last_applied_fetch_ticket {
+                            false
+                        } else if shared_before != ticket.applied_at_start && value != gate {
+                            if ticket.account_sync {
+                                outcome = ReadReceiptsPublishOutcome::DiscardedAmbiguous;
+                                if state.sync == SyncState::Running {
+                                    state.sync = SyncState::Trailing;
+                                }
+                            }
                             false
                         } else if any_pending && !value && gate {
                             if !state.retry_watch_scheduled {
@@ -1623,10 +1704,15 @@ impl PersistenceManager {
         };
 
         drop(ticket);
+        // A same-value set confirmation earns a drive over dirty state
+        // and over save work already in flight: a save that consumed
+        // the dirty flag and then fails restores it, and only a queued
+        // drive request makes the running (or pending) save retry the
+        // latest snapshot instead of stranding the confirmation.
         let drive_save = changed
             || (was_set
                 && matches!(outcome, ReadReceiptsPublishOutcome::Applied)
-                && self.dirty.load(Ordering::Acquire));
+                && self.read_receipts_save_work_pending());
         (outcome, drive_save)
     }
 
@@ -2738,25 +2824,62 @@ mod tests {
             }
         }
 
-        let (token, _stamp1, episode1) = suppress(&pm, &generation_b).await;
-        pm.clear_read_receipts_retry(token, episode1);
-        let (token2, stamp2, episode2) = suppress(&pm, &generation_b).await;
+        fn retry_watch_scheduled(pm: &PersistenceManager, token: u64) -> bool {
+            let slot = pm
+                .read_receipts_pref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.as_ref().is_some_and(|inner| {
+                inner
+                    .scopes
+                    .iter()
+                    .find(|state| state.token == token)
+                    .is_some_and(|state| state.retry_watch_scheduled)
+            })
+        }
 
+        // A live B ticket held across both suppressions keeps the B
+        // scope itself alive, so the second suppression joins the same
+        // scope instead of minting a fresh token after the first clear
+        // prunes an otherwise unreferenced scope.
+        let ticket_b_live = pm.begin_read_receipts_fetch(0, &generation_b);
+
+        let (token, _stamp1, episode1) = suppress(&pm, &generation_b).await;
+        assert!(
+            retry_watch_scheduled(&pm, token),
+            "the first suppression schedules its watcher"
+        );
         pm.clear_read_receipts_retry(token, episode1);
-        let expected_pn: wacore_binary::Jid = "12025550199@s.whatsapp.net".parse().unwrap();
-        let decision = pm.read_receipts_retry_decision(
-            token2,
-            stamp2,
-            &generation_b,
-            &(Some(&expected_pn), None),
+        assert!(
+            !retry_watch_scheduled(&pm, token),
+            "clearing the live episode unschedules it"
+        );
+
+        let (token2, _stamp2, episode2) = suppress(&pm, &generation_b).await;
+        assert_eq!(token2, token, "both suppressions share the B scope");
+        assert_eq!(
+            episode2,
+            episode1.wrapping_add(1),
+            "the second suppression is a distinct, newer episode"
         );
         assert!(
-            matches!(decision, ReadReceiptsRetryDecision::Wait(_)),
-            "the stale clear must not touch the newer episode"
+            retry_watch_scheduled(&pm, token2),
+            "the second suppression schedules its watcher"
+        );
+
+        pm.clear_read_receipts_retry(token, episode1);
+        assert!(
+            retry_watch_scheduled(&pm, token2),
+            "the stale clear must leave the newer episode scheduled"
         );
 
         pm.clear_read_receipts_retry(token2, episode2);
+        assert!(
+            !retry_watch_scheduled(&pm, token2),
+            "clearing the live episode unschedules it"
+        );
         drop(ticket_a);
+        drop(ticket_b_live);
         assert_eq!(
             pm.read_receipts_live_scope_count(),
             0,
@@ -2927,6 +3050,259 @@ mod tests {
 
         let reopened = PersistenceManager::new(backend).await.unwrap();
         assert!(reopened.get_device_snapshot().read_receipts_disabled);
+    }
+
+    /// An account-sync answer that disagrees with the gate after a
+    /// confirmed set moved the shared stamp is ambiguous and queues
+    /// exactly one trailing re-fetch, even when a burst already queued
+    /// one. The re-fetch is stamped after the set and applies.
+    #[tokio::test]
+    async fn account_sync_ambiguous_answer_queues_one_trailing_refetch() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+        let socket = std::sync::Weak::<crate::socket::NoiseSocket>::new();
+        let shutdown = wacore::runtime::ShutdownNotifier::new().subscribe();
+        let bound = crate::client::OwnedBoundConnection {
+            generation: 0,
+            socket: socket.clone(),
+            shutdown: shutdown.clone(),
+        };
+
+        let (fetch_ticket, token) = pm
+            .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
+            .expect("the first claim leads");
+        assert!(
+            pm.claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
+                .is_none(),
+            "a burst claim queues the trailing refresh"
+        );
+        assert!(
+            pm.claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
+                .is_none(),
+            "a further burst claim keeps the same single trailing refresh"
+        );
+
+        let mut set_ticket = pm.begin_read_receipts_set(0, &generation).0;
+        assert!(pm.assign_read_receipts_set_rank(&mut set_ticket, &generation));
+        let (outcome, _drive) = pm
+            .publish_read_receipts(set_ticket, &generation, true, None)
+            .await;
+        assert!(
+            matches!(outcome, ReadReceiptsPublishOutcome::Applied),
+            "the intervening set applies"
+        );
+        assert!(pm.get_device_snapshot().read_receipts_disabled);
+
+        let (outcome, drive) = pm
+            .publish_read_receipts(fetch_ticket, &generation, false, None)
+            .await;
+        assert!(
+            matches!(outcome, ReadReceiptsPublishOutcome::DiscardedAmbiguous),
+            "the stale disagreeing account-sync answer is discarded as ambiguous"
+        );
+        assert!(!drive, "a discarded fetch drives no save");
+
+        let refetch = pm
+            .next_account_sync_refresh(token, &generation, &socket, &shutdown)
+            .expect("exactly one trailing re-fetch is issued");
+        let (outcome, _drive) = pm
+            .publish_read_receipts(refetch, &generation, true, None)
+            .await;
+        assert!(
+            matches!(outcome, ReadReceiptsPublishOutcome::Applied),
+            "the re-fetch stamped after the set is unambiguous"
+        );
+        assert!(
+            pm.next_account_sync_refresh(token, &generation, &socket, &shutdown)
+                .is_none(),
+            "no second trailing refresh follows"
+        );
+        assert_eq!(pm.read_receipts_live_scope_count(), 0);
+    }
+
+    /// The trailing re-fetch queued by an ambiguous discard dies with
+    /// its scope: retiring the generation before the claim issues
+    /// nothing.
+    #[tokio::test]
+    async fn account_sync_ambiguous_trailing_dies_with_scope_retirement() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+        let socket = std::sync::Weak::<crate::socket::NoiseSocket>::new();
+        let shutdown = wacore::runtime::ShutdownNotifier::new().subscribe();
+        let bound = crate::client::OwnedBoundConnection {
+            generation: 0,
+            socket: socket.clone(),
+            shutdown: shutdown.clone(),
+        };
+
+        let (fetch_ticket, token) = pm
+            .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
+            .expect("the first claim leads");
+        let mut set_ticket = pm.begin_read_receipts_set(0, &generation).0;
+        assert!(pm.assign_read_receipts_set_rank(&mut set_ticket, &generation));
+        pm.publish_read_receipts(set_ticket, &generation, true, None)
+            .await;
+        let (outcome, _drive) = pm
+            .publish_read_receipts(fetch_ticket, &generation, false, None)
+            .await;
+        assert!(matches!(
+            outcome,
+            ReadReceiptsPublishOutcome::DiscardedAmbiguous
+        ));
+
+        generation.store(1, Ordering::SeqCst);
+        assert!(
+            pm.next_account_sync_refresh(token, &generation, &socket, &shutdown)
+                .is_none(),
+            "a retired scope issues no re-fetch"
+        );
+    }
+
+    /// A startup fetch answer in the same stamp-moved position is
+    /// simply dropped: it holds no sync lead, so nothing trails. A
+    /// later account-sync claim still leads immediately.
+    #[tokio::test]
+    async fn startup_fetch_after_set_is_dropped_without_trailing() {
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+
+        let fetch_ticket = pm.begin_read_receipts_fetch(0, &generation);
+        let mut set_ticket = pm.begin_read_receipts_set(0, &generation).0;
+        assert!(pm.assign_read_receipts_set_rank(&mut set_ticket, &generation));
+        pm.publish_read_receipts(set_ticket, &generation, true, None)
+            .await;
+
+        let (outcome, _drive) = pm
+            .publish_read_receipts(fetch_ticket, &generation, false, None)
+            .await;
+        assert!(
+            matches!(outcome, ReadReceiptsPublishOutcome::Suppressed),
+            "the stale startup answer is dropped, not treated as ambiguous account-sync work"
+        );
+
+        let socket = std::sync::Weak::<crate::socket::NoiseSocket>::new();
+        let shutdown = wacore::runtime::ShutdownNotifier::new().subscribe();
+        let bound = crate::client::OwnedBoundConnection {
+            generation: 0,
+            socket: socket.clone(),
+            shutdown,
+        };
+        let (ticket, token) = pm
+            .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)
+            .expect("no trailing refresh was queued behind the startup fetch");
+        drop(ticket);
+        pm.abandon_account_sync_refresh(token);
+        assert_eq!(pm.read_receipts_live_scope_count(), 0);
+    }
+
+    /// A same-value set confirmation while the save drive is running
+    /// queues behind it, even with the dirty flag clear, so a failed
+    /// parked save is retried by the live drive.
+    #[tokio::test]
+    async fn same_value_publish_requests_drive_while_drive_running() {
+        use wacore::store::commands::DeviceCommand;
+
+        let backend = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+        pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        pm.flush().await.unwrap();
+        assert!(!pm.dirty.load(Ordering::Acquire));
+
+        assert!(pm.claim_or_request_read_receipts_save_drive());
+        let mut ticket = pm.begin_read_receipts_set(0, &generation).0;
+        assert!(pm.assign_read_receipts_set_rank(&mut ticket, &generation));
+        let (outcome, drive) = pm
+            .publish_read_receipts(ticket, &generation, true, None)
+            .await;
+        assert!(matches!(outcome, ReadReceiptsPublishOutcome::Applied));
+        assert!(
+            drive,
+            "in-flight drive work counts even though dirty is clear"
+        );
+        assert!(
+            !pm.claim_or_request_read_receipts_save_drive(),
+            "the caller queues behind the running drive"
+        );
+        assert!(
+            pm.finish_read_receipts_save_drive(true),
+            "the queued request earns a retry after the parked save fails"
+        );
+        assert!(!pm.finish_read_receipts_save_drive(false));
+        assert!(!pm.read_receipts_save_in_flight());
+    }
+
+    /// The pending-save half of the same decision: a retained pending
+    /// save, and then the same save held by a live flush, both count
+    /// as in-flight work for a same-value confirmation. The failed
+    /// pending save restores dirty and the next flush persists.
+    #[tokio::test]
+    async fn same_value_publish_requests_drive_while_save_pending() {
+        use wacore::store::commands::DeviceCommand;
+
+        let backend: Arc<dyn Backend> = Arc::new(wacore::store::in_memory::InMemoryBackend::new());
+        let pm = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+        let generation = Arc::new(AtomicU64::new(0));
+        pm.process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        pm.flush().await.unwrap();
+        assert!(!pm.dirty.load(Ordering::Acquire));
+
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        *pm.pending_save.lock().await = Some(pending_device_save(Box::pin(async move {
+            entered_tx.send(()).await.unwrap();
+            release_rx.recv().await.unwrap();
+            Err(StoreError::Io(std::io::Error::other(
+                "injected pending save failure",
+            )))
+        })));
+
+        async fn confirm_same_value(
+            pm: &Arc<PersistenceManager>,
+            generation: &Arc<AtomicU64>,
+        ) -> bool {
+            let mut ticket = pm.begin_read_receipts_set(0, generation).0;
+            assert!(pm.assign_read_receipts_set_rank(&mut ticket, generation));
+            let (outcome, drive) = pm
+                .publish_read_receipts(ticket, generation, true, None)
+                .await;
+            assert!(matches!(outcome, ReadReceiptsPublishOutcome::Applied));
+            drive
+        }
+
+        assert!(
+            confirm_same_value(&pm, &generation).await,
+            "a retained pending save counts as in-flight work"
+        );
+
+        let mut flush = Box::pin(pm.flush());
+        assert!(futures::poll!(flush.as_mut()).is_pending());
+        entered_rx.try_recv().unwrap();
+        assert!(
+            confirm_same_value(&pm, &generation).await,
+            "a pending save held by a live flush counts as in-flight work"
+        );
+
+        release_tx.try_send(()).unwrap();
+        assert!(flush.await.is_err(), "the pending save really fails");
+        assert!(pm.dirty.load(Ordering::Acquire));
+
+        pm.flush().await.unwrap();
+        assert!(!pm.dirty.load(Ordering::Acquire));
+        assert!(
+            backend
+                .load()
+                .await
+                .unwrap()
+                .unwrap()
+                .read_receipts_disabled,
+            "the latest value persisted after the failed pending save"
+        );
     }
 
     #[tokio::test]
