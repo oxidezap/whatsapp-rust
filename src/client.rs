@@ -2452,6 +2452,13 @@ pub struct Client {
     pub(crate) message_retry_counts:
         Cache<String, (u8, Option<wacore::protocol::retry::RetryReason>)>,
 
+    /// Lazily built bounded BadMac recovery tracker for the opt-in
+    /// diagnostic counters. It stays empty, and costs one atomic load on
+    /// the success path, until the first recorded failure builds it.
+    /// Compiled out unless `metrics` is enabled.
+    #[cfg(feature = "metrics")]
+    pub(crate) diag_recovery: std::sync::OnceLock<crate::diag::RecoveryTracker>,
+
     /// Per-peer timestamp of the last forced session recreate via the
     /// "no keys + retry≥2 + >1h since last" path (whatsmeow parity).
     /// WA Web's updateLocalSignalSession only deletes on regId mismatch /

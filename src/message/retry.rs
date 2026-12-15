@@ -93,6 +93,8 @@ impl Client {
             options,
             (max_sender_retry_count > 0).then_some(max_sender_retry_count),
             false,
+            #[cfg(feature = "metrics")]
+            None,
         )
         .await
     }
@@ -269,6 +271,7 @@ impl Client {
         reason: RetryReason,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
         ack_recipient: Option<&Jid>,
+        #[cfg(feature = "metrics")] diag_badmac_ctx: Option<crate::diag::BadMacContext>,
     ) -> bool {
         self.dispatch_undecryptable_event(
             Arc::clone(info),
@@ -292,13 +295,24 @@ impl Client {
                 && !info.source.is_bot_authored_non_bot_chat()
                 && Self::should_send_delivery_receipt(&info)
             {
+                #[cfg(feature = "metrics")]
+                client.diag_retry_outcome(
+                    diag_badmac_ctx,
+                    wacore::telemetry::DiagBadMacRetryOutcome::Suppressed,
+                );
                 client.send_delivery_receipt(&info).await;
                 return;
             }
             // Failed sends stay queued. A sent status retry owns the response;
             // deliberately stopped retries still need a terminal ACK.
             let outcome = client
-                .run_retry_receipt_outcome(&info, reason, decrypt_fail_mode)
+                .run_retry_receipt_outcome(
+                    &info,
+                    reason,
+                    decrypt_fail_mode,
+                    #[cfg(feature = "metrics")]
+                    diag_badmac_ctx,
+                )
                 .await;
             if outcome.is_some()
                 && (!(info.is_status_stanza || info.source.chat.is_status_broadcast())
@@ -472,6 +486,7 @@ impl Client {
         options: crate::features::RetryRequestOptions,
         sender_retry_count: Option<u8>,
         automatic: bool,
+        #[cfg(feature = "metrics")] diag_badmac_ctx: Option<crate::diag::BadMacContext>,
     ) -> Result<crate::features::RetryRequestOutcome, crate::features::RetryRequestError> {
         let reason = options.reason();
         let cache_key = self
@@ -482,6 +497,11 @@ impl Client {
         // for it. The explicit API already refuses while disconnected; the
         // automatic path gets the same boundary here.
         if !self.is_socket_connected() || self.get_noise_socket().is_err() {
+            #[cfg(feature = "metrics")]
+            self.diag_retry_outcome(
+                diag_badmac_ctx,
+                wacore::telemetry::DiagBadMacRetryOutcome::NotConnected,
+            );
             return Err(crate::client::ClientError::NotConnected.into());
         }
 
@@ -525,6 +545,11 @@ impl Client {
         {
             RetryCountReservation::Charged(count) => count,
             RetryCountReservation::LimitReached => {
+                #[cfg(feature = "metrics")]
+                self.diag_retry_outcome(
+                    diag_badmac_ctx,
+                    wacore::telemetry::DiagBadMacRetryOutcome::LimitReached,
+                );
                 log::debug!(
                     "Max retries ({}) reached for message {} from {} [{:?}]. Requesting PDO fallback.",
                     MAX_DECRYPT_RETRIES,
@@ -536,6 +561,11 @@ impl Client {
                 return Ok(crate::features::RetryRequestOutcome::LimitReached);
             }
             RetryCountReservation::BlockedByIdentity { next_count, error } => {
+                #[cfg(feature = "metrics")]
+                self.diag_retry_outcome(
+                    diag_badmac_ctx,
+                    wacore::telemetry::DiagBadMacRetryOutcome::BlockedIdentity,
+                );
                 if next_count == 1 {
                     self.run_pdo_request(info).await;
                 }
@@ -574,6 +604,11 @@ impl Client {
                 info.source.sender.observe(),
                 info.source.chat.observe()
             );
+            #[cfg(feature = "metrics")]
+            self.diag_retry_outcome(
+                diag_badmac_ctx,
+                wacore::telemetry::DiagBadMacRetryOutcome::Suppressed,
+            );
             if retry_count == 1 {
                 self.run_pdo_request(info).await;
             }
@@ -589,6 +624,27 @@ impl Client {
                 options.decrypt_fail_mode(),
             )
             .await;
+
+        // Count the actual sent result before the PDO wait below, so a slow
+        // PDO cannot hide or delay a receipt that already went out. The
+        // keys flag is the one from the stanza that was actually built and
+        // sent in `send_retry_receipt`, not the intended one.
+        #[cfg(feature = "metrics")]
+        self.diag_retry_outcome(
+            diag_badmac_ctx,
+            match &send_result {
+                Ok(crate::retry::RetryReceiptSendOutcome::Sent {
+                    included_keys: true,
+                }) => wacore::telemetry::DiagBadMacRetryOutcome::SentKeys,
+                Ok(crate::retry::RetryReceiptSendOutcome::Sent {
+                    included_keys: false,
+                }) => wacore::telemetry::DiagBadMacRetryOutcome::SentNoKeys,
+                Ok(crate::retry::RetryReceiptSendOutcome::Suppressed) => {
+                    wacore::telemetry::DiagBadMacRetryOutcome::Suppressed
+                }
+                Err(_) => wacore::telemetry::DiagBadMacRetryOutcome::SendError,
+            },
+        );
 
         // PDO is an independent first-attempt recovery path. Preserve it even
         // when building or sending the retry receipt fails; the caller still
@@ -639,9 +695,15 @@ impl Client {
         reason: RetryReason,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
     ) -> bool {
-        self.run_retry_receipt_outcome(info, reason, decrypt_fail_mode)
-            .await
-            .is_some()
+        self.run_retry_receipt_outcome(
+            info,
+            reason,
+            decrypt_fail_mode,
+            #[cfg(feature = "metrics")]
+            None,
+        )
+        .await
+        .is_some()
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.retry_receipt", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id, reason = ?reason)))]
@@ -650,6 +712,7 @@ impl Client {
         info: &Arc<MessageInfo>,
         reason: RetryReason,
         decrypt_fail_mode: crate::types::events::DecryptFailMode,
+        #[cfg(feature = "metrics")] diag_badmac_ctx: Option<crate::diag::BadMacContext>,
     ) -> Option<crate::features::RetryRequestOutcome> {
         match self
             .request_retry_for_info(
@@ -659,6 +722,8 @@ impl Client {
                     .with_decrypt_fail_mode(decrypt_fail_mode),
                 None,
                 true,
+                #[cfg(feature = "metrics")]
+                diag_badmac_ctx,
             )
             .await
         {
