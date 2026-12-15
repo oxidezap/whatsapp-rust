@@ -8293,341 +8293,356 @@ impl Client {
     /// events came from a full sync — the base passed `false` there, and
     /// this PR is observability-only, so the events must keep saying
     /// `false` too. Separate names so the two can never be confused again.
-    #[inline(never)]
-    async fn dispatch_app_state_mutation_inner(
-        &self,
-        m: &mut crate::appstate_sync::Mutation,
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "the explicit async block keeps the dispatch state machine out of line"
+    )]
+    fn dispatch_app_state_mutation_inner<'a>(
+        &'a self,
+        m: &'a mut crate::appstate_sync::Mutation,
         event_full_sync: bool,
         log_full_sync: bool,
         ctx: Option<(WAPatchName, u64, usize, usize)>,
-    ) -> AppStateDispatchOutcome {
-        use crate::client::AppStateDispatchOutcome;
-        use wacore::types::events::Event;
+    ) -> impl Future<Output = AppStateDispatchOutcome> + 'a {
+        #[inline(never)]
+        async move {
+            use crate::client::AppStateDispatchOutcome;
+            use wacore::types::events::Event;
 
-        // Whether any per-mutation record can be emitted at all: without a
-        // cursor there is no line to write, and without the level there is no
-        // reader. Computed once, before dispatch, so the scalar capture below
-        // and the `format!`s inside the logger cost nothing when observability
-        // is off — a full-sync snapshot can carry thousands of mutations.
-        // Gated on the *logging* mode: a snapshot replayed at TRACE volume
-        // still carries `event_full_sync=false` on the event.
-        let wants_semantic_log = ctx.is_some()
-            && if log_full_sync {
-                log::log_enabled!(target: "Client/AppState", log::Level::Trace)
-            } else {
-                log::log_enabled!(target: "Client/AppState", log::Level::Debug)
-            };
-        // Capture the scalar detail BEFORE dispatch: the sub-dispatchers move
-        // the action out of the mutation with `take()`, so reading it inside
-        // the report closure would see an empty field on every successful
-        // mutation and drop the advertised `archived=`/`pinned=`/`read=`….
-        // A `Copy` enum rendered at the log site: no `String` is allocated
-        // unless a record is actually emitted.
-        let effect_detail = wants_semantic_log
-            .then(|| mutation_effect_detail(m))
-            .flatten();
-        // One small helper so every arm logs the same line shape. `handler`
-        // names the dispatcher that claimed the mutation.
-        let report = |handler: &'static str,
-                      m: &crate::appstate_sync::Mutation,
-                      outcome: AppStateDispatchOutcome,
-                      effect_detail: Option<MutationEffectDetail>| {
-            if let Some((collection, version, position, total)) = ctx {
-                let cursor = MutationLine {
-                    collection,
-                    version,
-                    position,
-                    total,
+            // Whether any per-mutation record can be emitted at all: without a
+            // cursor there is no line to write, and without the level there is no
+            // reader. Computed once, before dispatch, so the scalar capture below
+            // and the `format!`s inside the logger cost nothing when observability
+            // is off — a full-sync snapshot can carry thousands of mutations.
+            // Gated on the *logging* mode: a snapshot replayed at TRACE volume
+            // still carries `event_full_sync=false` on the event.
+            let wants_semantic_log = ctx.is_some()
+                && if log_full_sync {
+                    log::log_enabled!(target: "Client/AppState", log::Level::Trace)
+                } else {
+                    log::log_enabled!(target: "Client/AppState", log::Level::Debug)
                 };
-                // The level policy lives in `log_mutation_dispatched`: DEBUG
-                // per mutation for live sync, TRACE for full sync (DEBUG keeps
-                // only the processor aggregate). No gate here, so the helper
-                // cannot disagree with its caller about what "lowered to
-                // TRACE" means. Logging mode, not event provenance.
-                log_mutation_dispatched(cursor, log_full_sync, handler, m, outcome, effect_detail);
-            }
-            // Protocol drift: WARN names the command, DEBUG showed the line.
-            if let AppStateDispatchOutcome::Malformed(event) = outcome {
-                let command = m.index.first().map(String::as_str).unwrap_or("");
-                warn!(
-                    target: "Client/AppState",
-                    "{} mutation missing {event} payload; index has {} element(s)",
-                    render_command(command, outcome),
-                    m.index.len()
-                );
-            }
-            outcome
-        };
-
-        if m.index.is_empty() {
-            // No command to name and no dispatcher to try; still reported so
-            // the batch position is accounted for. Routes through the same
-            // level policy as every other mutation (TRACE in full sync).
-            if let Some((collection, version, position, total)) = ctx {
-                log_mutation_dispatched(
-                    MutationLine {
+            // Capture the scalar detail BEFORE dispatch: the sub-dispatchers move
+            // the action out of the mutation with `take()`, so reading it inside
+            // the report closure would see an empty field on every successful
+            // mutation and drop the advertised `archived=`/`pinned=`/`read=`….
+            // A `Copy` enum rendered at the log site: no `String` is allocated
+            // unless a record is actually emitted.
+            let effect_detail = wants_semantic_log
+                .then(|| mutation_effect_detail(m))
+                .flatten();
+            // One small helper so every arm logs the same line shape. `handler`
+            // names the dispatcher that claimed the mutation.
+            let report = |handler: &'static str,
+                          m: &crate::appstate_sync::Mutation,
+                          outcome: AppStateDispatchOutcome,
+                          effect_detail: Option<MutationEffectDetail>| {
+                if let Some((collection, version, position, total)) = ctx {
+                    let cursor = MutationLine {
                         collection,
                         version,
                         position,
                         total,
-                    },
-                    log_full_sync,
-                    "none",
-                    m,
-                    AppStateDispatchOutcome::EmptyIndex,
-                    None,
-                );
-            }
-            return AppStateDispatchOutcome::EmptyIndex;
-        }
+                    };
+                    // The level policy lives in `log_mutation_dispatched`: DEBUG
+                    // per mutation for live sync, TRACE for full sync (DEBUG keeps
+                    // only the processor aggregate). No gate here, so the helper
+                    // cannot disagree with its caller about what "lowered to
+                    // TRACE" means. Logging mode, not event provenance.
+                    log_mutation_dispatched(
+                        cursor,
+                        log_full_sync,
+                        handler,
+                        m,
+                        outcome,
+                        effect_detail,
+                    );
+                }
+                // Protocol drift: WARN names the command, DEBUG showed the line.
+                if let AppStateDispatchOutcome::Malformed(event) = outcome {
+                    let command = m.index.first().map(String::as_str).unwrap_or("");
+                    warn!(
+                        target: "Client/AppState",
+                        "{} mutation missing {event} payload; index has {} element(s)",
+                        render_command(command, outcome),
+                        m.index.len()
+                    );
+                }
+                outcome
+            };
 
-        // NCT salt sync — handles both "set" (store salt) and "remove" (clear salt).
-        // Source: WAWebNctSaltSync, syncd collection RegularHigh, action "nct_salt_sync".
-        // Only the byte count reaches the log; the salt itself never does.
-        if m.index[0] == "nct_salt_sync" {
-            let outcome = if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
-                debug!(target: "Client/AppState", "Removing NCT salt via app state sync");
-                Box::pin(
-                    self.persistence_manager
-                        .process_command(DeviceCommand::SetNctSalt(None)),
-                )
-                .await;
-                AppStateDispatchOutcome::Event("NctSaltCleared")
-            } else if let Some(val) = &m.action_value
-                && let Some(act) = val.nct_salt_sync_action.as_option()
-                && let Some(salt) = &act.salt
-            {
-                if salt.is_empty() {
-                    warn!(target: "Client/AppState", "nct_salt_sync mutation has empty salt, ignoring");
-                    AppStateDispatchOutcome::Skipped("empty-salt")
-                } else {
-                    debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
+            if m.index.is_empty() {
+                // No command to name and no dispatcher to try; still reported so
+                // the batch position is accounted for. Routes through the same
+                // level policy as every other mutation (TRACE in full sync).
+                if let Some((collection, version, position, total)) = ctx {
+                    log_mutation_dispatched(
+                        MutationLine {
+                            collection,
+                            version,
+                            position,
+                            total,
+                        },
+                        log_full_sync,
+                        "none",
+                        m,
+                        AppStateDispatchOutcome::EmptyIndex,
+                        None,
+                    );
+                }
+                return AppStateDispatchOutcome::EmptyIndex;
+            }
+
+            // NCT salt sync — handles both "set" (store salt) and "remove" (clear salt).
+            // Source: WAWebNctSaltSync, syncd collection RegularHigh, action "nct_salt_sync".
+            // Only the byte count reaches the log; the salt itself never does.
+            if m.index[0] == "nct_salt_sync" {
+                let outcome = if m.operation == wa::syncd_mutation::SyncdOperation::Remove {
+                    debug!(target: "Client/AppState", "Removing NCT salt via app state sync");
                     Box::pin(
                         self.persistence_manager
-                            .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
+                            .process_command(DeviceCommand::SetNctSalt(None)),
                     )
                     .await;
-                    AppStateDispatchOutcome::Event("NctSaltStored")
-                }
-            } else {
-                // Warned once centrally by `report` (Malformed authority).
-                AppStateDispatchOutcome::Malformed("NctSaltStored")
-            };
-            return report("nct_salt", m, outcome, effect_detail);
-        }
+                    AppStateDispatchOutcome::Event("NctSaltCleared")
+                } else if let Some(val) = &m.action_value
+                    && let Some(act) = val.nct_salt_sync_action.as_option()
+                    && let Some(salt) = &act.salt
+                {
+                    if salt.is_empty() {
+                        warn!(target: "Client/AppState", "nct_salt_sync mutation has empty salt, ignoring");
+                        AppStateDispatchOutcome::Skipped("empty-salt")
+                    } else {
+                        debug!(target: "Client/AppState", "Stored NCT salt via app state sync ({} bytes)", salt.len());
+                        Box::pin(
+                            self.persistence_manager
+                                .process_command(DeviceCommand::SetNctSalt(Some(salt.clone()))),
+                        )
+                        .await;
+                        AppStateDispatchOutcome::Event("NctSaltStored")
+                    }
+                } else {
+                    // Warned once centrally by `report` (Malformed authority).
+                    AppStateDispatchOutcome::Malformed("NctSaltStored")
+                };
+                return report("nct_salt", m, outcome, effect_detail);
+            }
 
-        // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
-        // Runs before the Set-only gate below because contact deletion arrives as
-        // a `Remove`; the handler claims nothing else on that operation.
-        // Event provenance, never the logging mode: what the event claims
-        // about `from_full_sync` must not change because the replay was
-        // logged at TRACE volume.
-        let chat_outcome = crate::features::chat_actions::dispatch_chat_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if chat_outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("chat_actions", m, chat_outcome, effect_detail);
-        }
+            // Delegate chat-related mutations (mute, pin, archive, star, contact, etc.).
+            // Runs before the Set-only gate below because contact deletion arrives as
+            // a `Remove`; the handler claims nothing else on that operation.
+            // Event provenance, never the logging mode: what the event claims
+            // about `from_full_sync` must not change because the replay was
+            // logged at TRACE volume.
+            let chat_outcome =
+                crate::features::chat_actions::dispatch_chat_mutation_outcome_with_clock(
+                    || self.runtime.wall_time_utc(),
+                    &self.core.event_bus,
+                    m,
+                    event_full_sync,
+                );
+            if chat_outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("chat_actions", m, chat_outcome, effect_detail);
+            }
 
-        // Labels have their own index shape. Sublist deletion is a Remove,
-        // so this handler must also run before the Set-only gate.
-        let outcome = crate::features::labels::dispatch_label_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("labels", m, outcome, effect_detail);
-        }
-
-        // All remaining mutations only care about Set operations
-        if m.operation != wa::syncd_mutation::SyncdOperation::Set {
-            return report("none", m, AppStateDispatchOutcome::Unclaimed, effect_detail);
-        }
-
-        if m.index[0] == wacore::appstate::schemas::PN_FOR_LID_CHAT.name {
-            // The processor's mutation hook already made these pairs durable
-            // before committing the cursor. Dispatch only reports their effect.
-            let outcome = if wacore::appstate_sync::pn_for_lid_chat_pair(m).is_some() {
-                AppStateDispatchOutcome::Event("LidPnMappingStored")
-            } else {
-                AppStateDispatchOutcome::Malformed("LidPnMappingStored")
-            };
-            return report("pn_for_lid_chat", m, outcome, effect_detail);
-        }
-
-        if m.index[0] == wacore::appstate::schemas::WASA_ROOT_SECRET.name {
-            // The processor's mutation hook already persisted valid WASA roots and
-            // updated active root selection before committing the cursor.
-            let outcome = if wacore::appstate_sync::wasa_root_secret_action(m).is_some() {
-                AppStateDispatchOutcome::Event("WasaRootSecretStored")
-            } else {
-                AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
-            };
-            return report("wasa_root_secret", m, outcome, effect_detail);
-        }
-
-        // WA Web's WAWebStatusPrivacySettingSync (whatspec .wa-cache,
-        // 1N0AcCuvvZU.js, build 2.3000.1044770897) applies only a single
-        // Set with a present mode. Keep the full action rather than guessing
-        // an audience from the three legacy status_setting wire values.
-        if m.index.len() == 1 && m.index[0] == wacore::appstate::schemas::STATUS_PRIVACY.name {
-            let outcome = if wacore::appstate_sync::status_privacy_action(m).is_some() {
-                let action_timestamp = m
-                    .action_value
-                    .as_ref()
-                    .and_then(|v| v.timestamp)
-                    .and_then(wacore::time::Timestamp::from_millis);
-                let action = m
-                    .action_value
-                    .as_mut()
-                    .and_then(|v| v.status_privacy.take())
-                    .expect("validated status privacy action");
-                self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
-                    wacore::types::events::StatusPrivacyUpdate::builder()
-                        .timestamp(action_timestamp.unwrap_or_else(|| {
-                            wacore::time::from_millis(self.runtime.wall_time_millis())
-                                .unwrap_or_else(|| self.runtime.wall_time_utc())
-                        }))
-                        .maybe_action_timestamp(action_timestamp)
-                        .action(Box::new(action))
-                        .from_full_sync(event_full_sync)
-                        .build(),
-                ));
-                AppStateDispatchOutcome::Event("StatusPrivacyUpdate")
-            } else {
-                AppStateDispatchOutcome::Malformed("StatusPrivacyUpdate")
-            };
-            return report("status_privacy", m, outcome, effect_detail);
-        }
-
-        // A call's direction is its creator compared against this account; the
-        // predicate is only consulted once the mutation is known to be a call
-        // log, so the other mutation kinds do not pay for the snapshot.
-        let outcome = crate::features::call_log::dispatch_call_log_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-            |jid| self.is_own_jid(jid),
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("call_log", m, outcome, effect_detail);
-        }
-
-        // Quick replies and account-level syncd settings key on their own index
-        // shapes (an opaque id, or no argument at all).
-        let outcome =
-            crate::features::quick_replies::dispatch_quick_reply_mutation_outcome_with_clock(
+            // Labels have their own index shape. Sublist deletion is a Remove,
+            // so this handler must also run before the Set-only gate.
+            let outcome = crate::features::labels::dispatch_label_mutation_outcome_with_clock(
                 || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
                 event_full_sync,
             );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("quick_replies", m, outcome, effect_detail);
-        }
-        let outcome = crate::features::notes::dispatch_note_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("notes", m, outcome, effect_detail);
-        }
-        let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("stickers", m, outcome, effect_detail);
-        }
-        let outcome = crate::features::favorites::dispatch_favorites_mutation_outcome_with_clock(
-            || self.runtime.wall_time_utc(),
-            &self.core.event_bus,
-            m,
-            event_full_sync,
-        );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("favorites", m, outcome, effect_detail);
-        }
-        let outcome =
-            crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("labels", m, outcome, effect_detail);
+            }
+
+            // All remaining mutations only care about Set operations
+            if m.operation != wa::syncd_mutation::SyncdOperation::Set {
+                return report("none", m, AppStateDispatchOutcome::Unclaimed, effect_detail);
+            }
+
+            if m.index[0] == wacore::appstate::schemas::PN_FOR_LID_CHAT.name {
+                // The processor's mutation hook already made these pairs durable
+                // before committing the cursor. Dispatch only reports their effect.
+                let outcome = if wacore::appstate_sync::pn_for_lid_chat_pair(m).is_some() {
+                    AppStateDispatchOutcome::Event("LidPnMappingStored")
+                } else {
+                    AppStateDispatchOutcome::Malformed("LidPnMappingStored")
+                };
+                return report("pn_for_lid_chat", m, outcome, effect_detail);
+            }
+
+            if m.index[0] == wacore::appstate::schemas::WASA_ROOT_SECRET.name {
+                // The processor's mutation hook already persisted valid WASA roots and
+                // updated active root selection before committing the cursor.
+                let outcome = if wacore::appstate_sync::wasa_root_secret_action(m).is_some() {
+                    AppStateDispatchOutcome::Event("WasaRootSecretStored")
+                } else {
+                    AppStateDispatchOutcome::Malformed("WasaRootSecretStored")
+                };
+                return report("wasa_root_secret", m, outcome, effect_detail);
+            }
+
+            // WA Web's WAWebStatusPrivacySettingSync (whatspec .wa-cache,
+            // 1N0AcCuvvZU.js, build 2.3000.1044770897) applies only a single
+            // Set with a present mode. Keep the full action rather than guessing
+            // an audience from the three legacy status_setting wire values.
+            if m.index.len() == 1 && m.index[0] == wacore::appstate::schemas::STATUS_PRIVACY.name {
+                let outcome = if wacore::appstate_sync::status_privacy_action(m).is_some() {
+                    let action_timestamp = m
+                        .action_value
+                        .as_ref()
+                        .and_then(|v| v.timestamp)
+                        .and_then(wacore::time::Timestamp::from_millis);
+                    let action = m
+                        .action_value
+                        .as_mut()
+                        .and_then(|v| v.status_privacy.take())
+                        .expect("validated status privacy action");
+                    self.core.event_bus.dispatch(Event::StatusPrivacyUpdate(
+                        wacore::types::events::StatusPrivacyUpdate::builder()
+                            .timestamp(action_timestamp.unwrap_or_else(|| {
+                                wacore::time::from_millis(self.runtime.wall_time_millis())
+                                    .unwrap_or_else(|| self.runtime.wall_time_utc())
+                            }))
+                            .maybe_action_timestamp(action_timestamp)
+                            .action(Box::new(action))
+                            .from_full_sync(event_full_sync)
+                            .build(),
+                    ));
+                    AppStateDispatchOutcome::Event("StatusPrivacyUpdate")
+                } else {
+                    AppStateDispatchOutcome::Malformed("StatusPrivacyUpdate")
+                };
+                return report("status_privacy", m, outcome, effect_detail);
+            }
+
+            // A call's direction is its creator compared against this account; the
+            // predicate is only consulted once the mutation is known to be a call
+            // log, so the other mutation kinds do not pay for the snapshot.
+            let outcome = crate::features::call_log::dispatch_call_log_mutation_outcome_with_clock(
+                || self.runtime.wall_time_utc(),
+                &self.core.event_bus,
+                m,
+                event_full_sync,
+                |jid| self.is_own_jid(jid),
+            );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("call_log", m, outcome, effect_detail);
+            }
+
+            // Quick replies and account-level syncd settings key on their own index
+            // shapes (an opaque id, or no argument at all).
+            let outcome =
+                crate::features::quick_replies::dispatch_quick_reply_mutation_outcome_with_clock(
+                    || self.runtime.wall_time_utc(),
+                    &self.core.event_bus,
+                    m,
+                    event_full_sync,
+                );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("quick_replies", m, outcome, effect_detail);
+            }
+            let outcome = crate::features::notes::dispatch_note_mutation_outcome_with_clock(
+                || self.runtime.wall_time_utc(),
                 &self.core.event_bus,
                 m,
                 event_full_sync,
             );
-        if outcome != AppStateDispatchOutcome::Unclaimed {
-            return report("app_state_settings", m, outcome, effect_detail);
-        }
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("notes", m, outcome, effect_detail);
+            }
+            let outcome = crate::features::stickers::dispatch_sticker_mutation_outcome_with_clock(
+                || self.runtime.wall_time_utc(),
+                &self.core.event_bus,
+                m,
+                event_full_sync,
+            );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("stickers", m, outcome, effect_detail);
+            }
+            let outcome =
+                crate::features::favorites::dispatch_favorites_mutation_outcome_with_clock(
+                    || self.runtime.wall_time_utc(),
+                    &self.core.event_bus,
+                    m,
+                    event_full_sync,
+                );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("favorites", m, outcome, effect_detail);
+            }
+            let outcome =
+                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
+                    &self.core.event_bus,
+                    m,
+                    event_full_sync,
+                );
+            if outcome != AppStateDispatchOutcome::Unclaimed {
+                return report("app_state_settings", m, outcome, effect_detail);
+            }
 
-        // Handle client-internal mutations that need persistence/presence access.
-        // The name itself never reaches the log: it is account PII, and the
-        // pre-existing DEBUG lines below already say only whether it changed.
-        if m.index[0] == "setting_pushName" {
-            let outcome = if let Some(val) = &m.action_value
-                && let Some(act) = val.push_name_setting.as_option()
-                && let Some(new_name) = &act.name
-            {
-                let new_name = new_name.clone();
-                let bus = self.core.event_bus.clone();
+            // Handle client-internal mutations that need persistence/presence access.
+            // The name itself never reaches the log: it is account PII, and the
+            // pre-existing DEBUG lines below already say only whether it changed.
+            if m.index[0] == "setting_pushName" {
+                let outcome = if let Some(val) = &m.action_value
+                    && let Some(act) = val.push_name_setting.as_option()
+                    && let Some(new_name) = &act.name
+                {
+                    let new_name = new_name.clone();
+                    let bus = self.core.event_bus.clone();
 
-                let snapshot = self.persistence_manager.get_device_snapshot();
-                let old = snapshot.push_name.clone();
-                let outcome = if old != new_name {
-                    debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
-                    Box::pin(
-                        self.persistence_manager
-                            .process_command(DeviceCommand::SetPushName(new_name.clone())),
-                    )
-                    .await;
-                    bus.dispatch(Event::SelfPushNameUpdated(
-                        crate::types::events::SelfPushNameUpdated::builder()
-                            .from_server(true)
-                            .old_name(old.clone())
-                            .new_name(new_name.clone())
-                            .build(),
-                    ));
+                    let snapshot = self.persistence_manager.get_device_snapshot();
+                    let old = snapshot.push_name.clone();
+                    let outcome = if old != new_name {
+                        debug!(target: "Client/AppState", "Persisting changed push name from app state mutation");
+                        Box::pin(
+                            self.persistence_manager
+                                .process_command(DeviceCommand::SetPushName(new_name.clone())),
+                        )
+                        .await;
+                        bus.dispatch(Event::SelfPushNameUpdated(
+                            crate::types::events::SelfPushNameUpdated::builder()
+                                .from_server(true)
+                                .old_name(old.clone())
+                                .new_name(new_name.clone())
+                                .build(),
+                        ));
 
-                    // WhatsApp Web sends presence immediately when receiving pushname
-                    if old.is_empty() && !new_name.is_empty() {
-                        match Box::pin(self.send_automatic_available()).await {
-                            Ok(true) => {
-                                debug!(target: "Client/AppState", "Sent presence after receiving initial pushname from app state sync");
-                            }
-                            Ok(false) => {}
-                            Err(e) => {
-                                warn!(target: "Client/AppState", "Failed to send presence after pushname sync: {e:?}");
+                        // WhatsApp Web sends presence immediately when receiving pushname
+                        if old.is_empty() && !new_name.is_empty() {
+                            match Box::pin(self.send_automatic_available()).await {
+                                Ok(true) => {
+                                    debug!(target: "Client/AppState", "Sent presence after receiving initial pushname from app state sync");
+                                }
+                                Ok(false) => {}
+                                Err(e) => {
+                                    warn!(target: "Client/AppState", "Failed to send presence after pushname sync: {e:?}");
+                                }
                             }
                         }
-                    }
-                    AppStateDispatchOutcome::Event("SelfPushNameUpdated")
+                        AppStateDispatchOutcome::Event("SelfPushNameUpdated")
+                    } else {
+                        debug!(target: "Client/AppState", "Push name mutation received but name unchanged");
+                        // No event dispatched, nothing persisted: a no-op. `Event`
+                        // would report a `SelfPushNameUpdated` that never existed;
+                        // `Skipped` says exactly what happened.
+                        AppStateDispatchOutcome::Skipped("unchanged-push-name")
+                    };
+                    // `report` borrows `m` while the outcome is already owned;
+                    // hoist the return out of the `if let` so the borrow ends first.
+                    let owned = outcome;
+                    return report("push_name", m, owned, effect_detail);
                 } else {
-                    debug!(target: "Client/AppState", "Push name mutation received but name unchanged");
-                    // No event dispatched, nothing persisted: a no-op. `Event`
-                    // would report a `SelfPushNameUpdated` that never existed;
-                    // `Skipped` says exactly what happened.
-                    AppStateDispatchOutcome::Skipped("unchanged-push-name")
+                    // Warned once centrally by `report` (Malformed authority).
+                    AppStateDispatchOutcome::Malformed("SelfPushNameUpdated")
                 };
-                // `report` borrows `m` while the outcome is already owned;
-                // hoist the return out of the `if let` so the borrow ends first.
-                let owned = outcome;
-                return report("push_name", m, owned, effect_detail);
-            } else {
-                // Warned once centrally by `report` (Malformed authority).
-                AppStateDispatchOutcome::Malformed("SelfPushNameUpdated")
-            };
-            return report("push_name", m, outcome, effect_detail);
-        }
+                return report("push_name", m, outcome, effect_detail);
+            }
 
-        report("none", m, AppStateDispatchOutcome::Unclaimed, effect_detail)
+            report("none", m, AppStateDispatchOutcome::Unclaimed, effect_detail)
+        }
     }
 
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.appstate.clean_dirty", level = "debug", skip_all, fields(bit = ?bit), err(Debug)))]
