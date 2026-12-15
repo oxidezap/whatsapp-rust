@@ -80,6 +80,27 @@ pub(crate) fn same_device_record(
         && left.raw_id == right.raw_id
 }
 
+/// Whether the canonical row wins registry migration over the PN
+/// row. Signed bounds and wall-clock stamps are different domains:
+/// a row stamped by verified signed evidence outranks an unverified
+/// wall-clock row however large its stamp, and two signed rows
+/// order by their bounds. Only two unverified rows compare wall
+/// time, with canonical preferred on ties.
+fn migration_canonical_wins(
+    canonical: &wacore::store::traits::DeviceListRecord,
+    pn: &wacore::store::traits::DeviceListRecord,
+) -> bool {
+    match (
+        crate::usync::signed_timestamp_bound(canonical),
+        crate::usync::signed_timestamp_bound(pn),
+    ) {
+        (Some(canonical_bound), Some(pn_bound)) => canonical_bound >= pn_bound,
+        (Some(_), None) => true,
+        (None, Some(_)) => false,
+        (None, None) => canonical.timestamp >= pn.timestamp,
+    }
+}
+
 /// Outcome of one batched durable-row selection over owned rows.
 /// `selected[position]` indexes `rows` for the durable row chosen
 /// for that record, when one exists under any alias.
@@ -111,7 +132,15 @@ struct DurableSourceSelection {
 
 #[derive(Clone, Copy)]
 enum RegistryReadKind {
-    Single { include_empty: bool },
+    /// First row in key order. `checked` propagates a read error
+    /// instead of falling through to the next alias: a patch caller
+    /// must not edit (or acknowledge) against a base it could not
+    /// prove, and a failed canonical read does not make the alias
+    /// row authoritative.
+    Single {
+        include_empty: bool,
+        checked: bool,
+    },
     Batch,
 }
 
@@ -153,7 +182,10 @@ impl Client {
         let backend = self.persistence_manager.backend();
         let rows = match kind {
             RegistryReadKind::Batch => backend.get_devices_batch(keys).await?,
-            RegistryReadKind::Single { include_empty } => {
+            RegistryReadKind::Single {
+                include_empty,
+                checked,
+            } => {
                 let mut selected = Vec::new();
                 for key in keys {
                     match backend.get_devices(key).await {
@@ -162,9 +194,11 @@ impl Client {
                             break;
                         }
                         Ok(_) => {}
+                        Err(error) if checked => return Err(error),
                         Err(error) => warn!(
-                            "device registry DB lookup failed for {}: {error}",
-                            wacore_binary::jid::ObservedJid::from(*key)
+                            "device registry DB lookup failed for {}: {}",
+                            wacore_binary::jid::ObservedJid::from(*key),
+                            store_error_classification(&error)
                         ),
                     }
                 }
@@ -174,7 +208,8 @@ impl Client {
         let include_empty = matches!(
             kind,
             RegistryReadKind::Single {
-                include_empty: true
+                include_empty: true,
+                ..
             }
         );
         let records: Vec<_> = rows
@@ -1042,6 +1077,7 @@ impl Client {
                 &keys,
                 RegistryReadKind::Single {
                     include_empty: true,
+                    checked: false,
                 },
                 None,
             )
@@ -2621,6 +2657,9 @@ impl Client {
                     return false;
                 }
             };
+            // Mapping before Registry, as in Add and Update: the
+            // durable base selection below must not race a remap.
+            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
             let guard = self.device_topology.lock_registry().await;
             let loaded = match self.load_device_record_guarded(user, &guard).await {
                 Ok(record) => record,
@@ -2634,9 +2673,35 @@ impl Client {
                 }
             };
             if let Some(mut record) = loaded {
-                let before = record.devices.len();
-                record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
-                if record.devices.len() != before {
+                // Edit the durable canonical roster, not whichever
+                // alias row happened to be warm: a stale PN row left
+                // by a failed flip delete must not replace the
+                // verified canonical roster or, through the flip
+                // carry, its account type. The cleanup union still
+                // names companions only the stale row held, so their
+                // sessions and sender-key marks retire too.
+                let (base_snapshot, stale_alias_key, cleanup_record) =
+                    match self.durable_patch_base(&mut record, user, true).await {
+                        Ok(base) => base,
+                        Err(error) => {
+                            warn!(
+                                "patch_device_remove: stored record read failed for {}: {}",
+                                wacore_binary::jid::ObservedJid::from(user),
+                                store_error_classification(&error)
+                            );
+                            return false;
+                        }
+                    };
+                let present = record
+                    .devices
+                    .iter()
+                    .chain(
+                        cleanup_record
+                            .iter()
+                            .flat_map(|cleanup| cleanup.devices.iter()),
+                    )
+                    .any(|device| device.device_id() == device_id);
+                if present {
                     // WA Web's `updateGroupParticipantsInTransaction` deletes the
                     // device JID from each affected group's senderKey Map. Skip
                     // the registry update on failure: a half-applied state where
@@ -2659,18 +2724,20 @@ impl Client {
                         warn!("patch_device_remove: cannot persist session retirement: {error}");
                         return false;
                     }
-                    if let Err(e) = self.update_device_list_guarded(record, &guard).await {
-                        warn!("patch_device_remove: failed to persist: {e}");
-                        return false;
-                    }
-                    // As in phased publication, the guarded write only
-                    // touches the selected row's own resolution; carry
-                    // the notification user's aliases (including a PN
-                    // alias a forward-only LID row cannot see) so
-                    // PN-addressed memos recompute.
-                    let lookup = self.resolve_lookup_keys(user).await;
-                    self.device_topology
-                        .record_registry(&guard, lookup.all_keys());
+                    record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
+                    let notification_lookup = self.resolve_lookup_keys(user).await;
+                    return self
+                        .publish_record_phased(
+                            record,
+                            wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+                            stale_alias_key,
+                            user,
+                            &notification_lookup,
+                            base_snapshot,
+                            mapping_guard,
+                            guard,
+                        )
+                        .await;
                 }
             }
             true
@@ -2739,6 +2806,68 @@ impl Client {
         })
     }
 
+    /// Durable editing base for a device patch: replace the loaded
+    /// record with the canonical durable row when one exists (a warm
+    /// alias row must not supply the roster or, through the flip
+    /// carry, the account type), and derive the stale alias deletion
+    /// and the revalidation snapshot phased publication compares
+    /// against. Legacy adapters skip durable selection, so their
+    /// base is read directly, canonical first.
+    async fn durable_patch_base(
+        &self,
+        record: &mut wacore::store::traits::DeviceListRecord,
+        user: &str,
+        want_cleanup: bool,
+    ) -> Result<
+        (
+            Option<wacore::store::traits::DeviceListRecord>,
+            Option<Arc<str>>,
+            Option<wacore::store::traits::DeviceListRecord>,
+        ),
+        wacore::store::error::StoreError,
+    > {
+        let mut selection = self
+            .select_durable_source(record, user, want_cleanup)
+            .await?;
+        let supports_types = self
+            .persistence_manager
+            .backend_ref()
+            .supports_device_account_types();
+        if selection.stale_alias_key.is_none() && !supports_types {
+            // Legacy adapters derive no stale alias from durable
+            // selection. Detect the owed deletion directly so a
+            // replay after a failed flip delete still converges.
+            let lookup = self.resolve_lookup_keys(user).await;
+            selection.stale_alias_key = self.outstanding_alias_key(&lookup).await?;
+        }
+        let base_snapshot = if supports_types {
+            selection.selected.then(|| record.clone())
+        } else {
+            let lookup = self.resolve_lookup_keys(user).await;
+            let batch_keys: Vec<&str> = lookup.all_keys().collect();
+            let backend = self.persistence_manager.backend();
+            let rows = backend.get_devices_batch(&batch_keys).await?;
+            let selected_row = rows
+                .iter()
+                .find(|row| row.user.as_ref() == lookup.canonical_key())
+                .or_else(|| {
+                    lookup
+                        .all_keys()
+                        .find_map(|key| rows.iter().find(|row| row.user.as_ref() == key))
+                })
+                .cloned();
+            if let Some(row) = &selected_row {
+                *record = row.clone();
+            }
+            selected_row
+        };
+        Ok((
+            base_snapshot,
+            selection.stale_alias_key,
+            selection.cleanup_record,
+        ))
+    }
+
     /// Update key_index for a device in the registry.
     #[cfg_attr(
         feature = "tracing",
@@ -2771,67 +2900,9 @@ impl Client {
             // mapping, so a replay after a failed flip carries the
             // original row's type and alias cleanup instead of
             // publishing from the warm cache row's key.
-            let mut selection = match self.select_durable_source(&mut record, user, false).await {
-                Ok(selection) => selection,
-                Err(error) => {
-                    warn!(
-                        "patch_device_update: stored record read failed for {}: {}",
-                        wacore_binary::jid::ObservedJid::from(user),
-                        store_error_classification(&error)
-                    );
-                    return false;
-                }
-            };
-            let supports_types = self
-                .persistence_manager
-                .backend_ref()
-                .supports_device_account_types();
-            if selection.stale_alias_key.is_none() && !supports_types {
-                // Legacy adapters derive no stale alias from durable
-                // selection. Detect the owed deletion directly so a
-                // replay after a failed flip delete still converges.
-                let lookup = self.resolve_lookup_keys(user).await;
-                match self.outstanding_alias_key(&lookup).await {
-                    Ok(key) => selection.stale_alias_key = key,
-                    Err(error) => {
-                        warn!(
-                            "patch_device_update: stored alias read failed for {}: {}",
-                            wacore_binary::jid::ObservedJid::from(user),
-                            store_error_classification(&error)
-                        );
-                        return false;
-                    }
-                }
-            }
-            // Legacy adapters skip durable selection, so
-            // `selection.selected` stays false and the loaded record
-            // may be a warm cache lead. Load the durable roster
-            // (canonical first, then alias order, as in Add) as both
-            // the editing base and the revalidation snapshot;
-            // otherwise custom-cache publication compares against
-            // `None` and rejects every existing-device update.
-            let base_snapshot = if supports_types {
-                selection.selected.then(|| record.clone())
-            } else {
-                let lookup = self.resolve_lookup_keys(user).await;
-                let batch_keys: Vec<&str> = lookup.all_keys().collect();
-                let backend = self.persistence_manager.backend();
-                match backend.get_devices_batch(&batch_keys).await {
-                    Ok(rows) => {
-                        let selected_row = rows
-                            .iter()
-                            .find(|row| row.user.as_ref() == lookup.canonical_key())
-                            .or_else(|| {
-                                lookup.all_keys().find_map(|key| {
-                                    rows.iter().find(|row| row.user.as_ref() == key)
-                                })
-                            })
-                            .cloned();
-                        if let Some(row) = &selected_row {
-                            record = row.clone();
-                        }
-                        selected_row
-                    }
+            let (base_snapshot, stale_alias_key, _) =
+                match self.durable_patch_base(&mut record, user, false).await {
+                    Ok(base) => base,
                     Err(error) => {
                         warn!(
                             "patch_device_update: stored record read failed for {}: {}",
@@ -2840,8 +2911,7 @@ impl Client {
                         );
                         return false;
                     }
-                }
-            };
+                };
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -2856,7 +2926,7 @@ impl Client {
                     .publish_record_phased(
                         record,
                         wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
-                        selection.stale_alias_key.clone(),
+                        stale_alias_key,
                         user,
                         &notification_lookup,
                         base_snapshot,
@@ -2944,6 +3014,7 @@ impl Client {
         let keys: Vec<_> = lookup.all_keys().collect();
         let kind = RegistryReadKind::Single {
             include_empty: true,
+            checked: patch.is_some(),
         };
         let result = if let Some(guard) = patch {
             self.read_device_registry_rows_guarded(&keys, kind, guard, false)
@@ -3261,6 +3332,7 @@ impl Client {
                 &keys,
                 RegistryReadKind::Single {
                     include_empty: false,
+                    checked: false,
                 },
                 None,
             )
@@ -3395,7 +3467,7 @@ impl Client {
                 let mut canonical_won = false;
                 if let Some(current) = canonical
                     && !current.devices.is_empty()
-                    && (record.devices.is_empty() || current.timestamp >= record.timestamp)
+                    && (record.devices.is_empty() || migration_canonical_wins(&current, &record))
                 {
                     record = current;
                     canonical_won = true;
@@ -3424,10 +3496,21 @@ impl Client {
                     }
                 };
 
-                if let Err(e) = backend
-                    .update_device_list_with_account_type(record.clone(), update)
-                    .await
-                {
+                // Preserve routes through the plain writer, as in
+                // the guarded writer: adapters without typed storage
+                // reject the typed call before writing, which would
+                // strand the PN row on every retry.
+                let write_result = match update {
+                    wacore::store::traits::DeviceAccountTypeUpdate::Preserve => {
+                        backend.update_device_list(record.clone()).await
+                    }
+                    other => {
+                        backend
+                            .update_device_list_with_account_type(record.clone(), other)
+                            .await
+                    }
+                };
+                if let Err(e) = write_result {
                     // The backend row may have changed even on error, so the
                     // change is recorded before the early return; the success
                     // path records once via the fused cache insert below.
@@ -6087,7 +6170,19 @@ mod tests {
         );
 
         let elem = make_device_element(3, Some(7));
-        crate::test_utils::signed_device_add(&client, "15551234567", &elem).await;
+        let (elem, signed) =
+            crate::test_utils::signed_device_add_parts(&client, "15551234567", &elem).await;
+        assert!(
+            client
+                .device_registry_cache
+                .get("15551234567")
+                .await
+                .is_none(),
+            "the fixture must not warm the cache the patch falls back from"
+        );
+        client
+            .patch_device_add("15551234567", &elem, signed.as_ref())
+            .await;
 
         // Verify patch was applied to DB (not silently dropped)
         let updated = client
@@ -6369,6 +6464,176 @@ mod tests {
                 client.signal_shutdown_sync();
             }
         }
+    }
+
+    /// A Remove edits the durable canonical roster: a warm stale PN
+    /// row left by a failed flip delete must not replace the
+    /// verified HOSTED roster or carry its E2EE type over it.
+    #[tokio::test]
+    async fn remove_edits_durable_canonical_roster_and_keeps_its_type() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = "12025550142";
+        let lid = "100000000000142";
+        setup_lid_pn(&client, lid, pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: lid.into(),
+                    devices: [
+                        DeviceInfo::new(0, None),
+                        DeviceInfo::new(7, Some(1)),
+                        DeviceInfo::new(8, Some(2)),
+                    ]
+                    .into(),
+                    timestamp: 300,
+                    phash: Some(crate::usync::mark_signed_phash(None)),
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        let stale_pn = DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        };
+        backend
+            .update_device_list_with_account_type(
+                stale_pn.clone(),
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(pn.into(), Arc::new(stale_pn))
+            .await;
+
+        assert!(client.patch_device_remove(pn, 7).await);
+        let record = backend.get_devices(lid).await.unwrap().unwrap();
+        assert_eq!(
+            record
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            [0, 8],
+            "the canonical roster loses only the removed companion"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED),
+            "the stale PN type must not replace the verified type"
+        );
+        assert!(
+            backend.get_devices(pn).await.unwrap().is_none(),
+            "the stale PN row is deleted by the same patch"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// Signed ordering and wall-clock ordering are separate domains:
+    /// a canonical row stamped by signed evidence at 200 survives a
+    /// detached migration carrying a wall-clock PN row stamped 1000.
+    #[tokio::test]
+    async fn migration_keeps_signed_canonical_over_wall_clock_pn() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = "12025550143";
+        let lid = "100000000000143";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                timestamp: 1000,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: lid.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(8, Some(2))].into(),
+                    timestamp: 200,
+                    phash: Some(crate::usync::mark_signed_phash(None)),
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        setup_lid_pn(&client, lid, pn).await;
+        assert!(
+            client
+                .migrate_device_registry_on_lid_discovery(pn, lid)
+                .await
+        );
+        let record = backend.get_devices(lid).await.unwrap().unwrap();
+        assert_eq!(
+            record
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            [0, 8],
+            "the verified canonical roster survives migration"
+        );
+        assert_eq!(record.timestamp, 200);
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        assert!(backend.get_devices(pn).await.unwrap().is_none());
+        client.signal_shutdown_sync();
+    }
+
+    /// Legacy adapters reject typed writes: migration with Preserve
+    /// must take the plain writer or the PN row strands forever.
+    #[tokio::test]
+    async fn legacy_migration_uses_plain_writer_and_moves_the_row() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.force_no_device_account_types = true;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let pn = "12025550144";
+        let lid = "100000000000144";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: pn.into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+        setup_lid_pn(&client, lid, pn).await;
+        assert!(
+            client
+                .migrate_device_registry_on_lid_discovery(pn, lid)
+                .await,
+            "legacy migration must not fail on the typed writer"
+        );
+        assert!(backend.get_devices(pn).await.unwrap().is_none());
+        let record = backend.get_devices(lid).await.unwrap().unwrap();
+        assert_eq!(record.devices.len(), 2);
+        client.signal_shutdown_sync();
     }
 
     #[tokio::test]

@@ -896,7 +896,10 @@ pub(crate) async fn handle_account_sync_devices(
             })
             .collect(),
         timestamp,
-        phash: dhash.map(Box::<str>::from),
+        // The dhash is wire input stored beside an unverified
+        // timestamp; it must not carry the internal signed-bound
+        // marker (see `sanitize_wire_phash`).
+        phash: crate::usync::sanitize_wire_phash(dhash.as_deref()),
         raw_id: existing_raw_id,
     };
 

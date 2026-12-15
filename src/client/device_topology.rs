@@ -138,6 +138,38 @@ impl DeviceTopology {
         }
     }
 
+    /// Non-blocking [`lock_registry`](Self::lock_registry) for a
+    /// caller already holding the mapping guard: waiting there could
+    /// deadlock against a registry writer paused in a host cache
+    /// callback that reenters a mapping learn, so contention is
+    /// reported and the caller degrades conservatively instead.
+    pub(crate) fn try_lock_registry(&self) -> Option<DeviceRegistryMutationGuard<'_>> {
+        let lease = {
+            let mut slot = self
+                .registry_mutation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mutex = slot.upgrade().unwrap_or_else(|| {
+                let mutex = Arc::new(async_lock::Mutex::new(()));
+                *slot = Arc::downgrade(&mutex);
+                mutex
+            });
+            RegistryMutexLease {
+                slot: &self.registry_mutation,
+                mutex: Some(mutex),
+            }
+        };
+        let guard = lease
+            .mutex
+            .as_ref()
+            .expect("registry lease owns its mutex until release")
+            .try_lock_arc()?;
+        Some(DeviceRegistryMutationGuard {
+            _guard: guard,
+            _lease: lease,
+        })
+    }
+
     /// Record one topology change touching the given users (pass BOTH
     /// namespaces of an identity when known: a mapping change alters which
     /// canonical record either key resolves to).
@@ -369,14 +401,16 @@ impl DeviceRegistryCache {
     ) -> bool {
         let confirmed = match self.cache.try_insert(Arc::clone(&key), record).await {
             Ok(()) => true,
-            Err(error) => {
+            Err(_) => {
+                // Host error text is arbitrary and can carry the key;
+                // the observed key is the only identifier logged.
                 log::warn!(
-                    "device registry cache set failed for {}: {error}",
+                    "device registry cache set failed for {}",
                     wacore_binary::jid::ObservedJid::from(key.as_ref())
                 );
-                if let Err(evict_error) = self.cache.try_invalidate(key.as_ref()).await {
+                if self.cache.try_invalidate(key.as_ref()).await.is_err() {
                     log::warn!(
-                        "device registry cache eviction after failed set failed for {}: {evict_error}",
+                        "device registry cache eviction after failed set failed for {}",
                         wacore_binary::jid::ObservedJid::from(key.as_ref())
                     );
                     // The old entry is still in the host store and
@@ -397,9 +431,9 @@ impl DeviceRegistryCache {
     pub(crate) async fn invalidate_published(&self, key: &str) -> bool {
         let confirmed = match self.cache.try_invalidate(key).await {
             Ok(()) => true,
-            Err(error) => {
+            Err(_) => {
                 log::warn!(
-                    "device registry cache delete failed for {}: {error}",
+                    "device registry cache delete failed for {}",
                     wacore_binary::jid::ObservedJid::from(key)
                 );
                 // The undeleted entry must not be served as current
@@ -827,6 +861,12 @@ mod tests {
             crate::cache_store::TypedCache::from_store(store.clone(), "device_registry", None),
             DeviceTopology::new(),
         );
+        // A second client over the same host store and namespace
+        // serves the same bytes through its own wrapper.
+        let other = super::DeviceRegistryCache::new(
+            crate::cache_store::TypedCache::from_store(store.clone(), "device_registry", None),
+            DeviceTopology::new(),
+        );
         let key: Arc<str> = Arc::from("15551234567");
         let record = |timestamp: i64| {
             Arc::new(DeviceListRecord {
@@ -851,6 +891,10 @@ mod tests {
             cache.get(key.as_ref()).await.is_none(),
             "a failed repair delete must not leave the row readable"
         );
+        assert!(
+            other.get(key.as_ref()).await.is_none(),
+            "suppression is scoped to the shared store, not the wrapper"
+        );
 
         store.fail_delete.store(false, Ordering::Release);
         assert!(
@@ -862,6 +906,11 @@ mod tests {
             cache.get(key.as_ref()).await.unwrap().timestamp,
             2,
             "a confirmed replacement clears the suppression"
+        );
+        assert_eq!(
+            other.get(key.as_ref()).await.unwrap().timestamp,
+            2,
+            "the confirmed replacement is readable through every wrapper"
         );
     }
 }

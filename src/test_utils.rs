@@ -135,10 +135,42 @@ pub(crate) async fn signed_device_add(
     user: &str,
     device: &wacore::stanza::devices::DeviceElement,
 ) {
+    let (device, signed) = signed_device_add_parts(client, user, device).await;
+    client
+        .patch_device_add(user, &device, signed.as_ref())
+        .await;
+}
+
+/// Sign a device-add fixture without publishing it, so a test can
+/// assert the registry cache state the patch itself starts from.
+/// The durable row is read and rewritten through the backend only:
+/// loading or publishing through the client would warm the cache
+/// and let the patch pass without its durable fallback.
+#[cfg(test)]
+pub(crate) async fn signed_device_add_parts(
+    client: &Client,
+    user: &str,
+    device: &wacore::stanza::devices::DeviceElement,
+) -> (
+    wacore::stanza::devices::DeviceElement,
+    Option<wacore::stanza::devices::KeyIndexInfo>,
+) {
     seed_adv_primary(client, &device.jid).await;
-    let Some(mut record) = client.load_device_record(user).await else {
-        client.patch_device_add(user, device, None).await;
-        return;
+    let backend = client.persistence_manager.backend();
+    let canonical = client.canonical_device_record_key(user).await;
+    let keys: Vec<&str> = if canonical.as_str() == user {
+        vec![user]
+    } else {
+        vec![canonical.as_str(), user]
+    };
+    let rows = backend.get_devices_batch(&keys).await.unwrap();
+    let Some(mut record) = rows
+        .iter()
+        .find(|row| row.user.as_ref() == canonical.as_str())
+        .or_else(|| rows.first())
+        .cloned()
+    else {
+        return (device.clone(), None);
     };
     record.edit_devices(|devices| {
         for old in devices {
@@ -151,7 +183,7 @@ pub(crate) async fn signed_device_add(
             }
         }
     });
-    client.update_device_list(record.clone()).await.unwrap();
+    backend.update_device_list(record.clone()).await.unwrap();
     let mut device = device.clone();
     let index = *device.key_index.get_or_insert(u32::from(device.jid.device));
     let mut details = waproto::whatsapp::ADVKeyIndexList::default();
@@ -170,7 +202,7 @@ pub(crate) async fn signed_device_add(
             waproto::codec::adv_key_index_list_to_vec(&details),
         )),
     };
-    client.patch_device_add(user, &device, Some(&signed)).await;
+    (device, Some(signed))
 }
 
 /// Marshal a `Node` into an `Arc<OwnedNodeRef>` for use in tests, through the

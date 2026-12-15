@@ -255,12 +255,37 @@ impl Client {
             .await;
         // The evidence above predates the install, whose custom-cache
         // writes can park while a concurrent writer recreates a PN
-        // roster. Re-read under the mapping guard (never Registry, so
-        // no registry lock spans the backend read) and demote any pair
-        // that now shows an unmoved PN row back to registry-pending
-        // instead of leaving a false Persisted marker behind.
+        // roster. Re-read under Mapping, ordered after pending
+        // registry writes: a writer that resolved its key before the
+        // install holds Registry through its durable write, so the
+        // re-read either sees that PN row or the writer resolves
+        // after the install and lands under LID. Registry is only
+        // try-locked — waiting under Mapping could deadlock against
+        // a writer paused in a host cache callback that reenters a
+        // mapping learn — and contention demotes every pair to
+        // registry-pending instead of leaving a false Persisted
+        // marker behind.
         if !read_failed {
             let guard = self.lid_pn_cache.lock_mutation().await;
+            let Some(_registry_guard) = self.device_topology.try_lock_registry() else {
+                for (phone, lid) in &pairs {
+                    self.lid_pn_cache
+                        .transition_persisted_pair_state_guarded(
+                            &guard,
+                            phone,
+                            lid,
+                            crate::lid_pn_cache::PersistedPairState::Persisted,
+                            crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                        )
+                        .await;
+                }
+                debug!(
+                    "LID-PN cache warmed up with {} entries in {:?}",
+                    count,
+                    self.runtime.monotonic_time() - start
+                );
+                return Ok(());
+            };
             for chunk in pairs.chunks(256) {
                 let phones: Vec<&str> = chunk.iter().map(|(phone, _)| phone.as_str()).collect();
                 let present: std::collections::HashSet<Arc<str>> =

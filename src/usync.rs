@@ -197,19 +197,38 @@ pub(crate) fn signed_timestamp_bound(
 }
 
 /// Stamp signed provenance onto the phash stored with a signed record.
+/// Any marker already present is stripped first: it may be wire
+/// input rather than our own stamp, and exactly one marker, added
+/// here, is what proves the timestamp beside it was verified.
 pub(crate) fn mark_signed_phash(phash: Option<&str>) -> Box<str> {
-    match phash {
-        Some(existing) if existing.ends_with(SIGNED_BOUND_PHASH_MARKER) => Box::from(existing),
-        Some(existing) => format!("{existing}{SIGNED_BOUND_PHASH_MARKER}").into_boxed_str(),
-        None => Box::from(SIGNED_BOUND_PHASH_MARKER),
+    match phash.map(unmark_signed_phash) {
+        Some(existing) if !existing.is_empty() => {
+            format!("{existing}{SIGNED_BOUND_PHASH_MARKER}").into_boxed_str()
+        }
+        _ => Box::from(SIGNED_BOUND_PHASH_MARKER),
     }
 }
 
 /// The server-issued phash inside a stored value, marker removed.
+/// Repeated markers strip together so a crafted value cannot hide
+/// one behind another.
 pub(crate) fn unmark_signed_phash(phash: &str) -> &str {
+    let mut unmarked = phash;
+    while let Some(stripped) = unmarked.strip_suffix(SIGNED_BOUND_PHASH_MARKER) {
+        unmarked = stripped;
+    }
+    unmarked
+}
+
+/// A wire phash safe to store beside an unverified timestamp: the
+/// signed-bound marker is internal provenance, so an incoming hash
+/// carrying it must not mint a bound the next signed refresh would
+/// be rejected against. The server hash hint itself is preserved.
+pub(crate) fn sanitize_wire_phash(phash: Option<&str>) -> Option<Box<str>> {
     phash
-        .strip_suffix(SIGNED_BOUND_PHASH_MARKER)
-        .unwrap_or(phash)
+        .map(unmark_signed_phash)
+        .filter(|unmarked| !unmarked.is_empty())
+        .map(Box::<str>::from)
 }
 
 fn project_adv_devices(
@@ -294,6 +313,20 @@ fn projection_requires_maintenance(
         .devices
         .iter()
         .any(|device| device_requires_cleanup(device, current, decoded, retained))
+}
+
+/// The one unsigned transition: a valid primary-only reply flips a
+/// stored (or earlier-in-batch) HOSTED type to E2EE. Staging,
+/// replan and final planning share this rule so metadata-only
+/// admission cannot pass a row the planner would retire companions
+/// for. Empty and companion rows carry no downgrade evidence.
+fn unsigned_hosted_flip(
+    base_type: Option<waproto::whatsapp::ADVEncryptionType>,
+    list: &wacore::usync::UserDeviceList,
+) -> bool {
+    base_type == Some(waproto::whatsapp::ADVEncryptionType::HOSTED)
+        && !list.devices.is_empty()
+        && list.devices.iter().all(|device| device.device == 0)
 }
 
 /// Group partial success applies only to trust conflicts, never storage faults.
@@ -1661,6 +1694,10 @@ impl Client {
                 }
                 if !complete {
                     let mut epoch_users: Vec<String> = Vec::new();
+                    for mapping in &response.lid_mappings {
+                        epoch_users.push(mapping.phone_number.to_string());
+                        epoch_users.push(mapping.lid.to_string());
+                    }
                     for list in &response.device_lists {
                         epoch_users.push(list.user.user.to_string());
                         if let Some(phone) = self
@@ -1726,7 +1763,18 @@ impl Client {
                                 break;
                             }
                         }
-                        if replay_signed {
+                        // A mapping no device row in this reply
+                        // speaks for has no row staging can
+                        // terminal-protect: replaying would learn it
+                        // past the topology rejection that already
+                        // fired. Those replies refetch instead.
+                        let mapping_covered = response.lid_mappings.iter().all(|mapping| {
+                            response.device_lists.iter().any(|list| {
+                                list.user.user.as_str() == mapping.phone_number.as_str()
+                                    || list.user.user.as_str() == mapping.lid.as_str()
+                            })
+                        });
+                        if replay_signed && mapping_covered {
                             for list in &response.device_lists {
                                 if list.key_index_bytes.is_some() {
                                     continue;
@@ -2808,6 +2856,11 @@ impl Client {
             .await?;
         let mut projection_records = projection_records_vec.into_iter();
         let mut proofs = vec![None; response.device_lists.len()];
+        // Effective type per account from rows already staged in
+        // this batch, so an unsigned flip after a signed HOSTED row
+        // is admitted exactly as final planning would retire it.
+        // Metadata-only staging is the only consumer.
+        let mut running_types: HashMap<Jid, waproto::whatsapp::ADVEncryptionType> = HashMap::new();
         let mut retained = std::collections::HashSet::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
@@ -2832,16 +2885,35 @@ impl Client {
                     continue;
                 }
                 if metadata_only && previous_record.is_some() {
+                    let base_type = running_types
+                        .get(&unsigned_user)
+                        .or_else(|| {
+                            alias_for(&unsigned_user).and_then(|alias| running_types.get(alias))
+                        })
+                        .copied()
+                        .or(stored_types[position]);
+                    let account_type_changed =
+                        supports_types && unsigned_hosted_flip(base_type, list);
                     let devices = project_adv_devices(list, None, previous_record.as_ref());
                     let index = accounts.track(&list.user.with_device(0));
                     accounts.rows[index].requires_maintenance |= projection_requires_maintenance(
                         previous_record.as_ref(),
                         &devices,
                         None,
-                        false,
+                        account_type_changed,
                         mode,
                         &mut retained,
                     );
+                    if account_type_changed {
+                        for address in
+                            std::iter::once(&unsigned_user).chain(alias_for(&unsigned_user))
+                        {
+                            running_types.insert(
+                                address.clone(),
+                                waproto::whatsapp::ADVEncryptionType::E2EE,
+                            );
+                        }
+                    }
                 }
                 if list.devices.iter().any(|device| device.device != 0) {
                     if !mode.is_group() {
@@ -2942,17 +3014,14 @@ impl Client {
             // stored signed timestamp is stale however it verifies.
             // Only a timestamp stamped by a signed write bounds later
             // evidence (see `signed_timestamp_bound`); legacy
-            // wall-clock rows carry no marker and never block. Staging
-            // rejects group contacts here. For non-group calls the row
-            // stays for the planner's prior-roster fallback; the bound
-            // reaches the planner on the proof envelope, and mapping
-            // acceptance is decided per row below.
+            // wall-clock rows carry no marker and never block.
+            // Staleness is per row, not per account: the row stays
+            // for the planner's prior-roster fallback with the bound
+            // on its proof envelope, mapping acceptance is decided
+            // per row below, and a fresh duplicate row for the same
+            // account still publishes in either order.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
-                if mode.is_group() {
-                    accounts.reject(&user);
-                    continue;
-                }
                 proofs[position] = Some(VerifiedDeviceListEnvelope {
                     verified,
                     key,
@@ -3021,6 +3090,14 @@ impl Client {
                     accounts.reject(&user);
                 }
                 continue;
+            }
+            if metadata_only && supports_types {
+                for address in std::iter::once(&user).chain(alias_for(&user)) {
+                    running_types.insert(
+                        address.clone(),
+                        wacore::adv::effective_adv_account_type(verified.account_type()),
+                    );
+                }
             }
             proofs[position] = Some(VerifiedDeviceListEnvelope {
                 verified,
@@ -3122,6 +3199,7 @@ impl Client {
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
                 }
+                running_types.clear();
                 let mut records = self
                     .load_device_records_batch_projected_checked(
                         &projection_users,
@@ -3148,14 +3226,26 @@ impl Client {
                     }
                     let verified_ref = proof.as_ref().map(|proof| &proof.verified);
                     let decoded = verified_ref.map(|verified| verified.decoded());
+                    // Inline rather than `alias_for`: the retain above
+                    // mutated `proposed`, which the closure borrows.
+                    let base_type = running_types
+                        .get(&user)
+                        .or_else(|| {
+                            staged_mapping(&proposed, &user)
+                                .or_else(|| staged_mapping(&current, &user))
+                                .and_then(|alias| running_types.get(alias))
+                        })
+                        .copied()
+                        .or(replan_stored_types[position]);
                     let account_type_changed = supports_types
                         && previous.is_some()
-                        && verified_ref.is_some_and(|verified| {
-                            wacore::adv::usync_adv_account_type_changed(
+                        && match verified_ref {
+                            Some(verified) => wacore::adv::usync_adv_account_type_changed(
                                 replan_stored_types[position],
                                 verified.account_type(),
-                            )
-                        });
+                            ),
+                            None => unsigned_hosted_flip(base_type, list),
+                        };
                     let raw_changed = previous
                         .as_ref()
                         .and_then(|previous| previous.raw_id)
@@ -3175,6 +3265,27 @@ impl Client {
                         mode,
                         &mut retained,
                     );
+                    if supports_types {
+                        let effective = match verified_ref {
+                            Some(verified) => Some(wacore::adv::effective_adv_account_type(
+                                verified.account_type(),
+                            )),
+                            None if account_type_changed => {
+                                Some(waproto::whatsapp::ADVEncryptionType::E2EE)
+                            }
+                            None => None,
+                        };
+                        if let Some(effective) = effective
+                            && !devices.is_empty()
+                        {
+                            for address in std::iter::once(&user).chain(
+                                staged_mapping(&proposed, &user)
+                                    .or_else(|| staged_mapping(&current, &user)),
+                            ) {
+                                running_types.insert(address.clone(), effective);
+                            }
+                        }
+                    }
                 }
             }
             if accounts
@@ -3797,6 +3908,16 @@ impl Client {
         }
         let mut device_records: Vec<wacore::store::traits::DeviceListRecord> =
             Vec::with_capacity(response.device_lists.len());
+        // Prior rosters a stale signed row fell back to, keyed by
+        // canonical account. They are return values, never writes:
+        // republishing one could fail the whole batch on a backend
+        // error or flip a remaining alias row the reply did not
+        // authorize. A current row for the account supersedes it.
+        let mut stale_fallbacks: Vec<(
+            wacore_binary::CompactString,
+            &Jid,
+            wacore::store::traits::DeviceListRecord,
+        )> = Vec::new();
         let track_subjects = !mode.is_group() && response.device_lists.len() > 1;
         let mut accepted_subjects = Vec::new();
         let mut accepted_stored_types: Vec<Option<waproto::whatsapp::ADVEncryptionType>> =
@@ -4068,25 +4189,15 @@ impl Client {
                     // the accepted row's.
                     continue;
                 }
-                if let Some(prior) = existing_record.clone()
+                if !mode.is_group()
+                    && let Some(prior) = existing_record.clone()
                     && !prior.devices.is_empty()
                 {
-                    if !mode.is_group() {
-                        for device in &prior.devices {
-                            fetched_devices.push(
-                                user_list
-                                    .user
-                                    .with_device_hosting(device.device_id(), device.is_hosted()),
-                            );
-                        }
-                    }
-                    device_records.push(prior);
-                    account_type_updates
-                        .push(wacore::store::traits::DeviceAccountTypeUpdate::Preserve);
-                    accepted_stored_types.push(stored_types[position]);
-                    if track_subjects {
-                        accepted_subjects.push(Some(&user_list.user));
-                    }
+                    stale_fallbacks.push((
+                        batch_canonical_keys[position].clone(),
+                        &user_list.user,
+                        prior,
+                    ));
                 }
                 continue;
             }
@@ -4232,10 +4343,7 @@ impl Client {
                     // An empty unsigned row carries no downgrade
                     // evidence. Only a valid primary-only reply
                     // flips HOSTED to E2EE.
-                    None => {
-                        base_type == Some(waproto::whatsapp::ADVEncryptionType::HOSTED)
-                            && user_list.devices.iter().any(|device| device.device == 0)
-                    }
+                    None => unsigned_hosted_flip(base_type, user_list),
                 };
             let mut account_type_update = wacore::store::traits::DeviceAccountTypeUpdate::Preserve;
             if supports_types {
@@ -4510,7 +4618,7 @@ impl Client {
                 phash: if signed_provenance {
                     Some(mark_signed_phash(user_list.phash.as_deref()))
                 } else {
-                    user_list.phash.clone().map(Box::<str>::from)
+                    sanitize_wire_phash(user_list.phash.as_deref())
                 },
                 raw_id: final_raw_id,
             });
@@ -4696,6 +4804,22 @@ impl Client {
                         }));
                     }
                 }
+            }
+        }
+
+        // Return each stale fallback only when no current row for
+        // its account won the batch; the accepted row's devices are
+        // already in `fetched_devices`.
+        if !stale_fallbacks.is_empty() {
+            let mut returned: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            for (canonical, subject, prior) in &stale_fallbacks {
+                if batch_accepted_users.contains(canonical) || !returned.insert(canonical.as_str())
+                {
+                    continue;
+                }
+                fetched_devices.extend(prior.devices.iter().map(|device| {
+                    subject.with_device_hosting(device.device_id(), device.is_hosted())
+                }));
             }
         }
 
@@ -6825,6 +6949,236 @@ mod tests {
                 Some(Type::HOSTED),
                 "the older signed duplicate must not change the type"
             );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    #[test]
+    fn wire_phash_cannot_mint_signed_bound() {
+        assert_eq!(
+            sanitize_wire_phash(Some("2:abc:signed-bound-v1")).as_deref(),
+            Some("2:abc")
+        );
+        assert_eq!(sanitize_wire_phash(Some(":signed-bound-v1")), None);
+        assert_eq!(
+            sanitize_wire_phash(Some("2:abc")).as_deref(),
+            Some("2:abc"),
+            "valid server hash hints survive"
+        );
+        assert_eq!(
+            mark_signed_phash(Some("2:abc:signed-bound-v1:signed-bound-v1")).as_ref(),
+            "2:abc:signed-bound-v1",
+            "marking normalizes to exactly one internal marker"
+        );
+    }
+
+    #[test]
+    fn unsigned_flip_requires_primary_only_hosted() {
+        use waproto::whatsapp::ADVEncryptionType as Type;
+        let row = |devices: Vec<u16>| wacore::usync::UserDeviceList {
+            user: Jid::pn("12025550160"),
+            devices: devices
+                .into_iter()
+                .map(|device| wacore::usync::UsyncDevice::new(device, None))
+                .collect(),
+            phash: None,
+            key_index_bytes: None,
+        };
+        assert!(unsigned_hosted_flip(Some(Type::HOSTED), &row(vec![0])));
+        assert!(!unsigned_hosted_flip(Some(Type::HOSTED), &row(vec![])));
+        assert!(!unsigned_hosted_flip(Some(Type::HOSTED), &row(vec![0, 7])));
+        assert!(!unsigned_hosted_flip(Some(Type::E2EE), &row(vec![0])));
+        assert!(!unsigned_hosted_flip(None, &row(vec![0])));
+    }
+
+    /// A stale signed row falls back to the prior roster for the
+    /// caller without republishing it: the write batch must not
+    /// carry the fallback, and a fresh duplicate still publishes.
+    #[tokio::test]
+    async fn stale_signed_fallback_returns_prior_without_writing_it() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let signed_row = |user: &Jid, device: u16, ts: u64| {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(ts);
+            details.current_index = Some(1);
+            details.valid_indexes = vec![1];
+            details.account_type = Some(Type::E2EE);
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(device, Some(1)),
+                ],
+                phash: None,
+                key_index_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            }
+        };
+
+        // Only the stale row: prior devices return even though every
+        // backend write would fail, proving no fallback write runs.
+        {
+            let failing = Arc::new(AtomicBool::new(false));
+            let (mut probe, _dropped) = ProbeBackend::new();
+            probe.fail_before_method =
+                Some(("update_device_lists_with_account_types", failing.clone()));
+            let (client, _transport) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            let user = Jid::pn("12025550164");
+            crate::test_utils::seed_adv_primary(&client, &user).await;
+            client
+                .process_device_list_response(
+                    &DeviceListResponse {
+                        device_lists: vec![signed_row(&user, 7, 200)],
+                        lid_mappings: Vec::new(),
+                    },
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            failing.store(true, Ordering::SeqCst);
+            let devices = client
+                .process_device_list_response(
+                    &DeviceListResponse {
+                        device_lists: vec![signed_row(&user, 8, 100)],
+                        lid_mappings: Vec::new(),
+                    },
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                devices,
+                vec![user.clone(), user.with_device(7)],
+                "the prior roster returns without a fallback write"
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Stale first, fresh duplicate second: the fresh row wins
+        // and the fallback devices do not ride along.
+        {
+            let client = create_test_client().await;
+            let user = Jid::pn("12025550165");
+            crate::test_utils::seed_adv_primary(&client, &user).await;
+            client
+                .process_device_list_response(
+                    &DeviceListResponse {
+                        device_lists: vec![signed_row(&user, 7, 200)],
+                        lid_mappings: Vec::new(),
+                    },
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            let devices = client
+                .process_device_list_response(
+                    &DeviceListResponse {
+                        device_lists: vec![signed_row(&user, 8, 100), signed_row(&user, 9, 300)],
+                        lid_mappings: Vec::new(),
+                    },
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            assert_eq!(devices, vec![user.clone(), user.with_device(9)]);
+            let record = client.load_device_record_for_jid(&user).await.unwrap();
+            assert_eq!(record.timestamp, 300);
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// Group staleness is per row: a mapped reply with a fresh row
+    /// and a stale duplicate publishes the fresh row and its mapping
+    /// in either order instead of rejecting the whole account.
+    #[tokio::test]
+    async fn group_stale_duplicate_row_does_not_reject_fresh_row() {
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let signed_row = |user: &Jid, device: u16, ts: u64| {
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(1);
+            details.timestamp = Some(ts);
+            details.current_index = Some(1);
+            details.valid_indexes = vec![1];
+            details.account_type = Some(Type::E2EE);
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(device, Some(1)),
+                ],
+                phash: None,
+                key_index_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            }
+        };
+        for (pn_user, lid_user, stale_first) in [
+            ("12025550166", "100000000000166", true),
+            ("12025550167", "100000000000167", false),
+        ] {
+            let client = create_test_client().await;
+            let pn = Jid::pn(pn_user);
+            let lid = Jid::lid(lid_user);
+            crate::test_utils::seed_adv_primary(&client, &pn).await;
+            crate::test_utils::seed_adv_primary(&client, &lid).await;
+            // Stored signed bound 200 under the canonical LID row.
+            client
+                .add_lid_pn_mapping(
+                    &lid.user,
+                    &pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            client
+                .process_device_list_response(
+                    &DeviceListResponse {
+                        device_lists: vec![signed_row(&lid, 7, 200)],
+                        lid_mappings: Vec::new(),
+                    },
+                    Freshness::Refresh,
+                )
+                .await
+                .unwrap();
+            let fresh = signed_row(&pn, 9, 300);
+            let stale = signed_row(&lid, 8, 100);
+            let response = DeviceListResponse {
+                device_lists: if stale_first {
+                    vec![stale, fresh]
+                } else {
+                    vec![fresh, stale]
+                },
+                lid_mappings: vec![wacore::usync::UsyncLidMapping {
+                    phone_number: pn.user.clone(),
+                    lid: lid.user.clone(),
+                }],
+            };
+            let devices = client
+                .try_process_group_device_list_response(
+                    &response,
+                    std::slice::from_ref(&pn),
+                    client.device_topology.current(),
+                )
+                .await
+                .unwrap()
+                .expect("group reply applies");
+            assert!(
+                devices.contains(&pn.with_device(9)),
+                "the fresh row publishes (stale_first={stale_first}): {devices:?}"
+            );
+            assert!(
+                !devices.contains(&pn.with_device(8)) && !devices.contains(&lid.with_device(8)),
+                "the stale row does not publish (stale_first={stale_first})"
+            );
+            let record = client.load_device_record_for_jid(&lid).await.unwrap();
+            assert_eq!(record.timestamp, 300);
             client.signal_shutdown_sync();
         }
     }

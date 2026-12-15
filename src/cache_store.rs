@@ -16,47 +16,102 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use wacore::store::cache::{CacheError, CacheResult, CacheStore};
 
-/// Lazily allocated suppression set for a custom cache (see
-/// [`Inner::Custom`]). Allocates only on the first suppressed key;
-/// clearing the last key drops the inner set again.
-type SuppressedCell =
-    std::sync::OnceLock<Arc<std::sync::Mutex<Option<std::collections::HashSet<String>>>>>;
+/// Keys whose stored bytes are known unconfirmed (a checked set and
+/// its fallback eviction both failed), scoped to the shared storage
+/// rather than to one wrapper: every wrapper over the same store and
+/// namespace serves the same bytes, so a suppression recorded by one
+/// client must make the entry miss for the others too, until a
+/// confirmed set or delete for the key lands through any of them.
+/// Keyed by weak store identity so allocation identity decides
+/// matches and entries for dropped stores prune on the next
+/// operation instead of leaking or transferring to a reused address.
+/// `None` until the first suppression, so an idle cache retains
+/// nothing for it; the atomic keeps the common read off the lock.
+type SuppressedEntries = Vec<(Weak<dyn CacheStore>, &'static str, String)>;
 
-fn suppressed_is_suppressed(cell: &SuppressedCell, key: &str) -> bool {
-    cell.get().is_some_and(|set| {
-        set.lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()
-            .is_some_and(|keys| keys.contains(key))
+static SUPPRESSED: std::sync::Mutex<Option<SuppressedEntries>> = std::sync::Mutex::new(None);
+static ANY_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn suppressed_with<R>(f: impl FnOnce(&mut Option<SuppressedEntries>) -> R) -> R {
+    let mut guard = SUPPRESSED.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(entries) = guard.as_mut() {
+        entries.retain(|(store, _, _)| store.strong_count() > 0);
+        if entries.is_empty() {
+            *guard = None;
+        }
+    }
+    let result = f(&mut guard);
+    ANY_SUPPRESSED.store(
+        guard.as_ref().is_some_and(|entries| !entries.is_empty()),
+        std::sync::atomic::Ordering::Release,
+    );
+    result
+}
+
+fn suppressed_is_suppressed(store: &Arc<dyn CacheStore>, namespace: &str, key: &str) -> bool {
+    if !ANY_SUPPRESSED.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
+    let weak = Arc::downgrade(store);
+    suppressed_with(|entries| {
+        entries.as_ref().is_some_and(|entries| {
+            entries
+                .iter()
+                .any(|(entry_store, entry_namespace, entry_key)| {
+                    *entry_namespace == namespace && entry_key == key && entry_store.ptr_eq(&weak)
+                })
+        })
     })
 }
 
-fn suppressed_insert(cell: &SuppressedCell, key: &str) {
-    let set = cell.get_or_init(|| Arc::new(std::sync::Mutex::new(None)));
-    set.lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get_or_insert_with(std::collections::HashSet::new)
-        .insert(key.to_string());
+fn suppressed_insert(store: &Arc<dyn CacheStore>, namespace: &'static str, key: &str) {
+    let weak = Arc::downgrade(store);
+    suppressed_with(|entries| {
+        let entries = entries.get_or_insert_with(Vec::new);
+        if !entries
+            .iter()
+            .any(|(entry_store, entry_namespace, entry_key)| {
+                *entry_namespace == namespace && entry_key == key && entry_store.ptr_eq(&weak)
+            })
+        {
+            entries.push((weak, namespace, key.to_string()));
+        }
+    });
 }
 
-fn suppressed_clear(cell: &SuppressedCell, key: &str) {
-    if let Some(set) = cell.get() {
-        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(keys) = guard.as_mut() {
-            keys.remove(key);
-            if keys.is_empty() {
-                *guard = None;
+fn suppressed_clear(store: &Arc<dyn CacheStore>, namespace: &str, key: Option<&str>) {
+    if !ANY_SUPPRESSED.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let weak = Arc::downgrade(store);
+    suppressed_with(|entries| {
+        if let Some(entries) = entries.as_mut() {
+            entries.retain(|(entry_store, entry_namespace, entry_key)| {
+                !(*entry_namespace == namespace
+                    && key.is_none_or(|key| entry_key == key)
+                    && entry_store.ptr_eq(&weak))
+            });
+            if entries.is_empty() {
+                *entries = Vec::new();
             }
         }
-    }
+        if entries.as_ref().is_some_and(|entries| entries.is_empty()) {
+            *entries = None;
+        }
+    });
 }
 
 // Share JSON decoding independently of the cache's key and borrowed-key types.
 #[inline(never)]
 fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &[u8]) -> Option<V> {
+    // Keys are identifiers and host error text is arbitrary: log the
+    // observed key only, never the raw key or the error payload.
     serde_json::from_slice(bytes)
-        .inspect_err(|e| {
-            log::warn!("TypedCache[{namespace}]: deserialise failed for {key}: {e}");
+        .inspect_err(|_| {
+            log::warn!(
+                "TypedCache[{namespace}]: deserialise failed for {}",
+                wacore_binary::jid::ObservedJid::from(key)
+            );
         })
         .ok()
 }
@@ -69,13 +124,6 @@ enum Inner<K, V> {
         store: Arc<dyn CacheStore>,
         namespace: &'static str,
         ttl: Option<Duration>,
-        /// Keys whose stored bytes are known unconfirmed (a checked
-        /// set and its fallback eviction both failed). Reads treat
-        /// them as misses until a confirmed set or delete clears the
-        /// entry. Lazily allocated on first suppression, so an idle
-        /// cache retains nothing for it; the field itself rides in
-        /// this variant's existing padding beside `Local`.
-        suppressed: SuppressedCell,
         _marker: PhantomData<fn(K, V)>,
     },
 }
@@ -171,7 +219,6 @@ where
                 store,
                 namespace,
                 ttl,
-                suppressed: std::sync::OnceLock::new(),
                 _marker: PhantomData,
             },
         }
@@ -192,20 +239,20 @@ where
         match &self.inner {
             Inner::Local(cache) => cache.get(key).await,
             Inner::Custom {
-                store,
-                namespace,
-                suppressed,
-                ..
+                store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                if suppressed_is_suppressed(suppressed, &key_str) {
+                if suppressed_is_suppressed(store, namespace, &key_str) {
                     return None;
                 }
                 match store.get(namespace, &key_str).await {
                     Ok(Some(bytes)) => decode_cached_value(namespace, &key_str, &bytes),
                     Ok(None) => None,
-                    Err(e) => {
-                        log::warn!("TypedCache[{namespace}]: get({key_str}) error: {e}");
+                    Err(_) => {
+                        log::warn!(
+                            "TypedCache[{namespace}]: get failed for {}",
+                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
+                        );
                         None
                     }
                 }
@@ -247,21 +294,26 @@ where
                 store,
                 namespace,
                 ttl,
-                suppressed,
                 ..
             } => {
                 let key_str = key.to_string();
                 match serde_json::to_vec(&value) {
                     Ok(bytes) => {
                         if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
-                            log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
+                            log::warn!(
+                                "TypedCache[{namespace}]: set failed for {}",
+                                wacore_binary::jid::ObservedJid::from(key_str.as_str())
+                            );
                             return Err(e);
                         }
-                        suppressed_clear(suppressed, &key_str);
+                        suppressed_clear(store, namespace, Some(&key_str));
                         Ok(())
                     }
                     Err(e) => {
-                        log::warn!("TypedCache[{namespace}]: serialise failed for {key_str}: {e}");
+                        log::warn!(
+                            "TypedCache[{namespace}]: serialise failed for {}",
+                            wacore_binary::jid::ObservedJid::from(key_str.as_str())
+                        );
                         Err(CacheError::new(e))
                     }
                 }
@@ -289,17 +341,17 @@ where
         match &self.inner {
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
-                store,
-                namespace,
-                suppressed,
-                ..
+                store, namespace, ..
             } => {
                 let key_str = key.to_string();
                 if let Err(error) = store.delete(namespace, &key_str).await {
-                    log::warn!("TypedCache[{namespace}]: delete({key_str}) error: {error}");
+                    log::warn!(
+                        "TypedCache[{namespace}]: delete failed for {}",
+                        wacore_binary::jid::ObservedJid::from(key_str.as_str())
+                    );
                     return Err(error);
                 }
-                suppressed_clear(suppressed, &key_str);
+                suppressed_clear(store, namespace, Some(&key_str));
             }
         }
         Ok(())
@@ -311,11 +363,12 @@ where
             Inner::Local(cache) => cache.clear().await,
             Inner::Custom {
                 store, namespace, ..
-            } => {
-                if let Err(e) = store.clear(namespace).await {
-                    log::warn!("TypedCache[{namespace}]: clear() error: {e}");
+            } => match store.clear(namespace).await {
+                Ok(()) => suppressed_clear(store, namespace, None),
+                Err(_) => {
+                    log::warn!("TypedCache[{namespace}]: clear failed");
                 }
-            }
+            },
         }
     }
 
@@ -371,8 +424,11 @@ impl<K, V> TypedCache<K, V> {
     /// The caller passes the key's string form (the `Display` form
     /// custom keys are stored under).
     pub(crate) fn suppress_key(&self, key: &str) {
-        if let Inner::Custom { suppressed, .. } = &self.inner {
-            suppressed_insert(suppressed, key);
+        if let Inner::Custom {
+            store, namespace, ..
+        } = &self.inner
+        {
+            suppressed_insert(store, namespace, key);
         }
     }
 
