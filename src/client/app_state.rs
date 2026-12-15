@@ -860,6 +860,11 @@ struct RetryMergeState {
     /// floor any merged report carried. A fixed deadline, never a duration
     /// restarted at each wake: successive merges can only push it out.
     not_before: Option<wacore::time::Instant>,
+    /// Per-collection floors: a refusal that named only some of this
+    /// owner's collections delays those, never an ordinary sibling the
+    /// same owner also holds. Merges that name their collections record
+    /// here; only an unnamed merge raises the owner-wide floor above.
+    floors: Vec<(WAPatchName, wacore::time::Instant)>,
     /// Whether this owner has already made a fetch attempt. A name first
     /// covered after that point must not ride the older budget.
     attempted: bool,
@@ -931,6 +936,7 @@ impl RetrySchedulerShared {
                 stranded_generation: None,
                 settles: None,
                 not_before: None,
+                floors: Vec::new(),
                 attempted: false,
                 settlement: None,
                 settlement_mask: CollectionSet::default(),
@@ -985,10 +991,23 @@ impl RetrySchedulerShared {
             }
         }
         if let Some(not_before) = not_before {
-            state.not_before = Some(match state.not_before {
-                Some(existing) => existing.max(not_before),
-                None => not_before,
-            });
+            if extra.is_empty() {
+                state.not_before = Some(match state.not_before {
+                    Some(existing) => existing.max(not_before),
+                    None => not_before,
+                });
+            } else {
+                for &name in extra {
+                    match state
+                        .floors
+                        .iter_mut()
+                        .find(|(floored, _)| *floored == name)
+                    {
+                        Some((_, deadline)) => *deadline = (*deadline).max(not_before),
+                        None => state.floors.push((name, not_before)),
+                    }
+                }
+            }
         }
     }
 
@@ -1033,11 +1052,9 @@ impl RetrySchedulerShared {
     /// attempt started is separate, at the point the fetch actually
     /// reaches the server, so a name joining while this owner waits out a
     /// holder still finds the fold window open.
-    fn begin_attempt(&self, now: wacore::time::Instant) -> BeginAttempt {
+    fn begin_attempt(&self, name: WAPatchName, now: wacore::time::Instant) -> BeginAttempt {
         let mut state = self.lock_state();
-        if let Some(deadline) = state.not_before
-            && deadline > now
-        {
+        if Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now) {
             return BeginAttempt::Floored;
         }
         let _ = std::mem::take(&mut state.extra);
@@ -1059,8 +1076,9 @@ impl RetrySchedulerShared {
         now: wacore::time::Instant,
     ) -> AdmissionStep {
         let mut state = self.lock_state();
-        if let Some(deadline) = state.not_before
-            && deadline > now
+        if collections
+            .iter()
+            .any(|&name| Self::floor_deadline(&state, name).is_some_and(|d| d > now))
         {
             return AdmissionStep::Floored;
         }
@@ -1244,8 +1262,38 @@ impl RetrySchedulerShared {
         self.lock_state().admitted
     }
 
+    /// The latest floor deadline this owner carries, owner-wide or
+    /// per-collection.
     fn not_before(&self) -> Option<wacore::time::Instant> {
+        let state = self.lock_state();
+        state
+            .floors
+            .iter()
+            .fold(state.not_before, |latest, (_, deadline)| {
+                later_floor(latest, Some(*deadline))
+            })
+    }
+
+    /// Only the owner-wide floor, which binds every collection alike.
+    fn owner_not_before(&self) -> Option<wacore::time::Instant> {
         self.lock_state().not_before
+    }
+
+    /// The floor deadline binding `name`: the later of the owner-wide
+    /// floor and any floor recorded for this collection alone.
+    fn floor_deadline(state: &RetryMergeState, name: WAPatchName) -> Option<wacore::time::Instant> {
+        later_floor(
+            state.not_before,
+            state
+                .floors
+                .iter()
+                .find(|(floored, _)| *floored == name)
+                .map(|(_, deadline)| *deadline),
+        )
+    }
+
+    fn not_before_for(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
+        Self::floor_deadline(&self.lock_state(), name)
     }
 
     /// Whether this owner carries bootstrap settlement authority for
@@ -1340,7 +1388,7 @@ enum SyncRegistryEntry {
 /// How much of the merged floor is still owed at this instant.
 fn retry_floor_remaining(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShared) -> Duration {
     shared
-        .not_before()
+        .owner_not_before()
         .map(|deadline| deadline.saturating_duration_since(runtime.monotonic_time()))
         .unwrap_or(Duration::ZERO)
 }
@@ -3242,7 +3290,7 @@ impl Client {
                 }),
             ] {
                 if let Some(SyncRegistryEntry::Claim(sibling)) = claims.entries.get(&sibling_key) {
-                    let _ = sibling.merge(&[], None, None, Some(not_before));
+                    let _ = sibling.merge(&[name], None, None, Some(not_before));
                 }
             }
         }
@@ -3263,7 +3311,7 @@ impl Client {
             }),
         ] {
             if let Some(SyncRegistryEntry::Claim(sibling)) = claims.entries.get(&sibling_key) {
-                sibling_floor = later_floor(sibling_floor, sibling.not_before());
+                sibling_floor = later_floor(sibling_floor, sibling.not_before_for(name));
             }
         }
         let not_before = later_floor(not_before, sibling_floor);
@@ -3318,7 +3366,7 @@ impl Client {
                 }),
             ] {
                 if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
-                    let _ = owner.merge(&[], None, None, not_before);
+                    let _ = owner.merge(&[name], None, None, not_before);
                 }
             }
         }
@@ -3355,7 +3403,7 @@ impl Client {
             }),
         ] {
             if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
-                deadline = later_floor(deadline, owner.not_before());
+                deadline = later_floor(deadline, owner.not_before_for(name));
             }
         }
         deadline
@@ -3451,7 +3499,7 @@ impl Client {
                     if let Some(deadline) = client.collection_retry_floor_deadline(name)
                         && deadline > runtime.monotonic_time()
                     {
-                        let _ = shared.merge(&[], None, None, Some(deadline));
+                        let _ = shared.merge(&[name], None, None, Some(deadline));
                         drop(client);
                         continue;
                     }
@@ -3503,7 +3551,7 @@ impl Client {
                         drop(client);
                         break Admission::RetryRound;
                     }
-                    match shared.begin_attempt(runtime.monotonic_time()) {
+                    match shared.begin_attempt(name, runtime.monotonic_time()) {
                         BeginAttempt::Floored => {
                             drop(guard);
                             drop(client);
@@ -3749,7 +3797,7 @@ impl Client {
                     if let Some(SyncRegistryEntry::Claim(task_owner)) =
                         claims.entries.get(&task_key)
                     {
-                        sibling_floor = later_floor(sibling_floor, task_owner.not_before());
+                        sibling_floor = later_floor(sibling_floor, task_owner.not_before_for(name));
                     }
                 }
                 sibling_floors.push(sibling_floor);
@@ -3789,7 +3837,7 @@ impl Client {
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Task { name, full_sync });
                         if let Some(SyncRegistryEntry::Claim(task_owner)) = claims.entries.get(&key)
                         {
-                            let _ = task_owner.merge(&[], None, None, not_before);
+                            let _ = task_owner.merge(&[name], None, None, not_before);
                         }
                     }
                 }
@@ -3828,14 +3876,18 @@ impl Client {
                 None
             } else {
                 let shared = RetrySchedulerShared::new();
-                let mut floor = not_before;
+                shared.merge(&[], stranded_fact, settles_upgrade, None);
+                // Each unclaimed name carries only its own floor: a
+                // sibling task's deadline for one name must not delay
+                // the ordinary names sharing this fresh owner.
                 for &name in &unclaimed {
-                    if let Some(index) = collections.iter().position(|&candidate| candidate == name)
-                    {
-                        floor = later_floor(floor, sibling_floors[index]);
-                    }
+                    let sibling_floor = collections
+                        .iter()
+                        .position(|&candidate| candidate == name)
+                        .and_then(|index| sibling_floors[index]);
+                    let _ =
+                        shared.merge(&[name], None, None, later_floor(not_before, sibling_floor));
                 }
-                shared.merge(&[], stranded_fact, settles_upgrade, floor);
                 if settles == SyncSettles::InitialSync {
                     shared.lock_state().settles_mask = unclaimed.iter().copied().collect();
                 }
@@ -4059,6 +4111,7 @@ impl Client {
             settlement,
             settlement_mask,
             not_before,
+            floors,
             admitted,
             drained_settles,
             drained_settles_mask,
@@ -4073,6 +4126,7 @@ impl Client {
                 state.settlement.take(),
                 std::mem::take(&mut state.settlement_mask),
                 state.not_before.take(),
+                std::mem::take(&mut state.floors),
                 state.admitted,
                 state.drained_settles,
                 state.drained_settles_mask,
@@ -4188,6 +4242,7 @@ impl Client {
                     state.stranded_generation = Some(live_generation);
                 }
                 state.not_before = not_before;
+                state.floors = floors;
                 state.settlement = transfer_obligation;
                 state.settlement_mask = transferred_mask;
             }
@@ -4267,6 +4322,11 @@ impl Client {
             // only from this, never from a retired scope it rebound from.
             let mut absorbed_generation: Option<u64> =
                 (settles == SyncSettles::InitialSync).then_some(scope.generation());
+            // Names held out of a round by their own floor while an
+            // ordinary sibling fetches. Reunited with `pending` before
+            // every partition and after every fetch, so outcome
+            // processing always sees the whole owed set.
+            let mut held: Vec<WAPatchName> = Vec::new();
             // Attempts and rounds are counted separately. A round spent waiting
             // for a socket never reached the server, and the reconnect backoff
             // runs far longer than these delays do, so charging it as an attempt
@@ -4282,6 +4342,38 @@ impl Client {
                 // reference is held through the long delay.
                 let result = 'attempts: loop {
                     wait_for_retry_floor(&runtime, &shared).await;
+                    for name in held.drain(..) {
+                        if !pending.contains(&name) {
+                            pending.push(name);
+                        }
+                    }
+                    // A floor recorded for one collection holds only
+                    // that collection: ordinary siblings fetch on their
+                    // own schedule in this round, and the held names
+                    // rejoin `pending` after it. When every owed name
+                    // is held, wait client-free for the earliest floor
+                    // instead of spending a round deferring.
+                    let now = runtime.monotonic_time();
+                    pending.retain(|&name| {
+                        let floored = shared
+                            .not_before_for(name)
+                            .is_some_and(|deadline| deadline > now);
+                        if floored {
+                            held.push(name);
+                        }
+                        !floored
+                    });
+                    if pending.is_empty() && !held.is_empty() {
+                        let earliest = held
+                            .iter()
+                            .filter_map(|&name| shared.not_before_for(name))
+                            .min()
+                            .expect("held names carry a floor deadline");
+                        runtime
+                            .sleep(earliest.saturating_duration_since(now))
+                            .await;
+                        continue 'attempts;
+                    }
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state retry cancelled: client is gone");
                         return;
@@ -4349,9 +4441,22 @@ impl Client {
                             Some(&attempt_bound),
                         )
                         .await;
+                    // Held names rejoin the owed set for outcome
+                    // processing; `held` itself stays as the record
+                    // of which names this round never fetched.
+                    for &name in &held {
+                        if !pending.contains(&name) {
+                            pending.push(name);
+                        }
+                    }
                     if error.is_none()
                         && !outcome.reached_server()
-                        && !retry_floor_remaining(&runtime, &shared).is_zero()
+                        && (!retry_floor_remaining(&runtime, &shared).is_zero()
+                            || pending.iter().any(|&name| {
+                                shared
+                                    .not_before_for(name)
+                                    .is_some_and(|d| d > runtime.monotonic_time())
+                            }))
                     {
                         drop(client);
                         continue 'attempts;
@@ -4593,8 +4698,11 @@ impl Client {
                 // Retain only what this outcome left owed, in
                 // place in the authoritative set.
                 pending.retain(|name| {
-                    outcome.retryable.contains(name) || outcome.skipped.contains(name)
+                    outcome.retryable.contains(name)
+                        || outcome.skipped.contains(name)
+                        || held.contains(name)
                 });
+                held.clear();
                 // Names this round settled keep no claim on this
                 // scheduler, whether or not siblings remain owed.
                 // Releasing each synced or fatally refused name's claim
@@ -11047,13 +11155,23 @@ mod sync_in_flight_tests {
             ),
             "a later merge raises the floor before admission"
         );
-        match shared.begin_attempt(now) {
+        match shared.begin_attempt(WAPatchName::Regular, now) {
             BeginAttempt::Floored => {
                 assert_eq!(
-                    shared.not_before(),
+                    shared.not_before_for(WAPatchName::Regular),
+                    Some(now + Duration::from_secs(5)),
+                    "the floor binds only the collection it named"
+                );
+                assert_eq!(
+                    shared.not_before_for(WAPatchName::RegularLow),
                     Some(now + Duration::from_secs(10)),
-                    "the later raised deadline stands"
-                )
+                    "the sibling keeps its own later deadline"
+                );
+                assert_eq!(
+                    shared.not_before_for(WAPatchName::RegularHigh),
+                    None,
+                    "an unnamed sibling is not floored at all"
+                );
             }
             BeginAttempt::Started => panic!("a raised floor must defer the attempt"),
         }

@@ -2430,6 +2430,10 @@ impl Client {
         // The deadline lets the missing-key fallback recover a late/never-shared
         // key on this connection instead of stalling to the watchdog.
         check_generation!();
+        // Captured before the fetch: a shutdown firing during it can
+        // leave the generation unchanged, and the scope check below
+        // cannot see that retirement.
+        let critical_signal = self.connection_shutdown_signal();
         let critical_scope = self.sync_scope(Some(critical_deadline));
         let result = self
             .sync_collections_batched_attempt(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
@@ -2519,6 +2523,17 @@ impl Client {
         // A result from a retired generation must not floor the
         // surviving owners: their claims outlive cleanup, and the
         // publication check below cannot take a stored deadline back.
+        // The captured signal covers the retirement the generation
+        // check cannot see; a fired signal also withholds the whole
+        // publication below, so a retired fatal never dispatches and
+        // the unfinished work stays with its surviving claims.
+        if critical_signal.is_fired() {
+            debug!(
+                target: "Client/AppState",
+                "Critical app state sync answered after shutdown; retaining unfinished work"
+            );
+            return;
+        }
         if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
             self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
         }
