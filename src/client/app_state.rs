@@ -3361,6 +3361,7 @@ impl Client {
         deadline
     }
 
+    #[inline(never)]
     fn spawn_app_state_task_retry(
         self: &Arc<Self>,
         name: WAPatchName,
@@ -3686,6 +3687,9 @@ impl Client {
     /// partition. All of it is decided under the one registry lock,
     /// before any scheduler spawns, so no slice can resolve between
     /// the partition and the background participant joining it.
+    // Outlined: one copy for the eight scheduling call sites, none of
+    // them hot (a retry is being armed, not sent).
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn schedule_app_state_retry_with_floor_and_obligation(
         self: &Arc<Self>,
@@ -4210,6 +4214,7 @@ impl Client {
         }
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn spawn_app_state_retry(
         self: &Arc<Self>,
@@ -11583,6 +11588,7 @@ mod duplicate_collection_tests {
 
 #[cfg(test)]
 mod global_iq_tests {
+    use super::retry_scheduler_coalescing_tests::retry_shared;
     use super::*;
     use crate::test_utils::GatedSleepRuntime;
     use crate::types::events::Subscription;
@@ -13026,7 +13032,10 @@ mod global_iq_tests {
         await_sleeps(&runtime, 9).await;
         runtime.release(1);
         await_frames(&transport, 9).await;
-        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        assert_eq!(
+            crate::test_utils::asked_collections(&transport, 8).await,
+            ["regular"]
+        );
         let sent = crate::test_utils::decode_sent_iq(&transport, 8).await;
         let id = sent
             .get()
@@ -15164,12 +15173,10 @@ mod retry_scheduler_coalescing_tests {
         panic!("no frame from {start} asking about {collection}");
     }
 
-    #[cfg(all(
-        feature = "instance-clock",
-        feature = "tokio-runtime",
-        not(target_arch = "wasm32")
-    ))]
-    fn retry_shared(client: &Arc<Client>, key: RetryClaimKey) -> Option<Arc<RetrySchedulerShared>> {
+    pub(super) fn retry_shared(
+        client: &Arc<Client>,
+        key: RetryClaimKey,
+    ) -> Option<Arc<RetrySchedulerShared>> {
         let claims = client
             .app_state_syncing
             .state
