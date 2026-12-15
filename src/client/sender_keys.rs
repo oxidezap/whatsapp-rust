@@ -285,11 +285,30 @@ impl Client {
                                 .mark_forgotten(&group_jid, owed.iter())
                                 .await;
                             let _guard = client.group_distribution_lock(&group).await;
+                            // A newer send may have redistributed and
+                            // settled this debt while the continuation
+                            // queued: only devices still owed get the
+                            // cold write, never erasing a replacement
+                            // delivery's confirmed marks.
+                            let still_owed: Vec<Jid> = client
+                                .owed_sender_key_cold(&group_jid)
+                                .into_iter()
+                                .map(|(device, _)| device)
+                                .filter(|device| owed.contains(device))
+                                .collect();
+                            if still_owed.is_empty() {
+                                return;
+                            }
                             match client
-                                .set_sender_key_status_for_devices(&group_jid, &owed, false, true)
+                                .set_sender_key_status_for_devices(
+                                    &group_jid,
+                                    &still_owed,
+                                    false,
+                                    true,
+                                )
                                 .await
                             {
-                                Ok(()) => client.confirm_sender_key_cold(&group_jid, &owed),
+                                Ok(()) => client.confirm_sender_key_cold(&group_jid, &still_owed),
                                 Err(error) => {
                                     log::warn!("deferred sender-key cold mark failed: {error:?}")
                                 }
