@@ -351,7 +351,7 @@ pub async fn wait_for_notifier_listeners(notifier: &event_listener::Event, count
     .await;
 }
 
-/// A runtime whose next sleep is a barrier the test releases by permit.
+/// A runtime whose next sleep waits on a semaphore permit the test releases.
 ///
 /// Arming is one-shot by design. Other work on the same runtime sleeps too,
 /// most importantly the IQ deadline that races every request, and those calls
