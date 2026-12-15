@@ -2701,7 +2701,11 @@ impl Client {
                             .flat_map(|cleanup| cleanup.devices.iter()),
                     )
                     .any(|device| device.device_id() == device_id);
-                if present {
+                // A redelivery after the canonical edit landed but
+                // the stale-alias delete failed finds the device
+                // already absent; the owed alias deletion must still
+                // finish instead of acknowledging over the old row.
+                if present || stale_alias_key.is_some() {
                     // WA Web's `updateGroupParticipantsInTransaction` deletes the
                     // device JID from each affected group's senderKey Map. Skip
                     // the registry update on failure: a half-applied state where
@@ -2856,6 +2860,16 @@ impl Client {
                         .find_map(|key| rows.iter().find(|row| row.user.as_ref() == key))
                 })
                 .cloned();
+            if want_cleanup && selection.cleanup_record.is_none() {
+                // Legacy selection derives no cleanup union, so the
+                // roster the caller loaded (which may be the cached
+                // one a failed cache-first write left ahead of
+                // storage) is the only record of companions storage
+                // no longer names. Keep it as the cleanup union or
+                // a Remove for such a device acknowledges without
+                // retiring it.
+                selection.cleanup_record = Some(record.clone());
+            }
             if let Some(row) = &selected_row {
                 *record = row.clone();
             }
@@ -6535,6 +6549,33 @@ mod tests {
         assert!(
             backend.get_devices(pn).await.unwrap().is_none(),
             "the stale PN row is deleted by the same patch"
+        );
+
+        // Redelivery shape: the canonical edit landed, the stale
+        // alias delete did not, and the removed device is already
+        // absent from both rows. The retry must finish the alias
+        // deletion, not ack over it.
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: pn.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        assert!(client.patch_device_remove(pn, 9).await);
+        assert!(
+            backend.get_devices(pn).await.unwrap().is_none(),
+            "a remove retry finishes the owed stale-alias deletion"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
         );
         client.signal_shutdown_sync();
     }
