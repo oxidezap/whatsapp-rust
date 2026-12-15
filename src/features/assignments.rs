@@ -218,17 +218,28 @@ impl Directory {
     /// Move one dispatched owner announcement to the end of every
     /// pending comparison order, under the announced JID itself.
     /// The entry comparison already holds for that form is updated
-    /// in place, or inserted at the new rank when absent. The other
-    /// alias form's entry stays untouched: recording the rank there
-    /// instead would let a later clear of that form, dispatched
-    /// after the alias expired, leave this form absent from the
-    /// comparison, and a merge would then insert it after the clear
-    /// tombstone and emit a duplicate clear. Recording under the
-    /// announced form keeps this announcement ahead of that later
-    /// tombstone in either direction, so the tombstone settles it.
+    /// in place, or inserted at the new rank when absent. Recording
+    /// the rank under the other form instead would let a later clear
+    /// of that form, dispatched after the alias expired, leave this
+    /// form absent from the comparison, and a merge would then
+    /// insert it after the clear tombstone and emit a duplicate
+    /// clear. Recording under the announced form keeps this
+    /// announcement ahead of that later tombstone in either
+    /// direction, so the tombstone settles it.
+    ///
+    /// When the caller knows the alias (`alternate`), a non-empty
+    /// owner under that other form is superseded by this
+    /// announcement and retires from the comparison. Leaving it
+    /// would let finalization treat the superseded form as a
+    /// separate omitted chat once the alias expires. Empty entries
+    /// stay: a tombstone there is delivery evidence an older
+    /// dispatched clear left behind, and it never queues a clear of
+    /// its own. With no known alias the other form stays untouched,
+    /// which is what keeps the later-clear case above working.
     /// Callers run this only for an announcement that actually
-    /// dispatched. Returns whether any comparison order changed.
-    fn refresh_announced_owner(&mut self, key: &str, owner: &str) -> bool {
+    /// dispatched, never for a preparation or publication copy.
+    /// Returns whether any comparison order changed.
+    fn refresh_announced_owner(&mut self, key: &str, owner: &str, alternate: Option<&str>) -> bool {
         if self.previous.is_none() && self.pending.is_none() {
             return false;
         }
@@ -261,6 +272,15 @@ impl Directory {
                     );
                     changed = true;
                 }
+            }
+            if let Some(other) = alternate
+                && other != key
+                && comparison
+                    .entry(other)
+                    .is_some_and(|entry| !entry.agent.is_empty())
+            {
+                comparison.forget(other);
+                changed = true;
             }
         }
         changed
@@ -1605,6 +1625,15 @@ impl ChatAssignments<'_> {
         slot_mutex.lock().await.incomplete
     }
 
+    #[cfg(test)]
+    pub(crate) async fn operation_lock_held_for_test(&self) -> bool {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return false;
+        };
+        let operation = slot_mutex.lock().await.operation.clone();
+        operation.try_lock_arc().is_none()
+    }
+
     pub(crate) async fn snapshot_attempt(&self) -> Option<u64> {
         // Observation only: a client that never ran a regular operation
         // must not allocate the slot (or touch storage) to answer this.
@@ -1754,6 +1783,12 @@ impl ChatAssignments<'_> {
                     }
                     pairs.sort_unstable();
                     pairs.dedup();
+                    // Edges the grouping step proved, kept so the
+                    // live-owner check below can refuse to follow a
+                    // rejected edge. A set keeps that lookup cheap
+                    // instead of rescanning the pairs per candidate.
+                    let mut verified_edges: HashSet<(usize, usize)> =
+                        HashSet::with_capacity(pairs.len());
                     let mut parent: Vec<usize> = Vec::new();
                     let mut grouped = false;
                     let mut any_confirm = false;
@@ -1778,6 +1813,7 @@ impl ChatAssignments<'_> {
                             false
                         };
                         if proved {
+                            verified_edges.insert((first, second));
                             if parent.is_empty() {
                                 parent = (0..scanned.len()).collect();
                             }
@@ -1864,7 +1900,26 @@ impl ChatAssignments<'_> {
                                 }
                             }
                         }
-                        if let Some(other) = scanned[candidate].alternate.as_deref()
+                        // Follow the candidate alternate into the
+                        // live view only when no grouping decision
+                        // rejected that edge. An alternate outside
+                        // the comparison has no such decision and
+                        // still counts, so a chat retained under its
+                        // other form emits no false clear. An edge
+                        // inside the comparison counts only when the
+                        // grouping step proved it.
+                        let follow_alternate = match scanned[candidate].alternate.as_deref() {
+                            None => false,
+                            Some(other) => match index_of.get(other) {
+                                None => true,
+                                Some(&other_index) => verified_edges.contains(&(
+                                    candidate.min(other_index),
+                                    candidate.max(other_index),
+                                )),
+                            },
+                        };
+                        if follow_alternate
+                            && let Some(other) = scanned[candidate].alternate.as_deref()
                             && let Some(entry) = live.entry(other)
                         {
                             let named = (entry.sequence & !LIVE_ORDER_TAG, other, entry);
@@ -2223,19 +2278,20 @@ impl ChatAssignments<'_> {
                         // so this dispatch is its first announcement
                         // and must refresh its comparison rank.
                         let has_comparison = d.previous.is_some() || d.pending.is_some();
-                        let mut announce: Vec<(Option<String>, Jid)> = Vec::new();
+                        let mut announce: Vec<(Option<String>, Option<String>, Jid)> = Vec::new();
                         for key in d.keys_for_agent(&id) {
                             if let Ok(chat) = key.parse::<Jid>() {
                                 let alternate = self.alternate(&chat).await;
                                 if Self::is_current_with_alternate(d, key, alternate.as_deref()) {
                                     let key = has_comparison.then(|| key.clone());
-                                    announce.push((key, chat));
+                                    announce.push((key, alternate, chat));
                                 }
                             }
                         }
-                        for (key, chat) in announce {
+                        for (key, alternate, chat) in announce {
                             if let Some(key) = &key {
-                                rank_changed |= d.refresh_announced_owner(key, &id);
+                                rank_changed |=
+                                    d.refresh_announced_owner(key, &id, alternate.as_deref());
                             }
                             self.emit_chat(chat, Some(id.clone()), full);
                         }
@@ -2331,7 +2387,7 @@ impl ChatAssignments<'_> {
                     // Preparation copies (emit None) never advance
                     // the rank. Only this dispatched announcement
                     // does, even when the owner is unchanged.
-                    rank_changed = d.refresh_announced_owner(&key, owner);
+                    rank_changed = d.refresh_announced_owner(&key, owner, alt.as_deref());
                 }
                 if let Some(full) = emit {
                     self.emit_chat(chat, id, full);
@@ -3409,6 +3465,158 @@ mod tests {
         }
     }
 
+    /// Regression: within one replacement, a linked LID announcement
+    /// followed by the same-owner PN announcement supersedes the LID
+    /// owner in the comparison. When both alias directions expire
+    /// before finalization, finalization must not clear the LID form
+    /// of a chat the replacement kept assigned under PN.
+    #[tokio::test]
+    async fn superseded_lid_owner_retired_when_pn_announced_over_it() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(lid, Some("a")),
+                chat(pn, Some("a")),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:a")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:peer@s.whatsapp.net:a"),
+            "both forms announced at dispatch: {:?}",
+            recorded_events(&recorder)
+        );
+        api.flush_pending_prune().await;
+        let stored = api.load().await.unwrap();
+        let pending = stored.pending.expect("pruned comparison persists");
+        assert!(
+            pending.entry(pn).is_some(),
+            "retained PN owner persists in the comparison"
+        );
+        assert!(
+            pending.entry(lid).is_none(),
+            "superseded LID owner retired from the persisted comparison: {:?}",
+            pending.chats.keys().collect::<Vec<_>>()
+        );
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        recorder.0.lock().unwrap().clear();
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            Vec::<String>::new(),
+            "expired alias must not clear a chat retained under PN"
+        );
+        assert_eq!(
+            api.assigned_agent(&pn.parse::<Jid>().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "a"
+        );
+    }
+
+    /// Regression (agent-triggered mirror): a linked announcement
+    /// released when its agent arrives retires the seeded owner under
+    /// the other alias form, so expiry before finalization cannot
+    /// clear the form the replacement kept.
+    #[tokio::test]
+    async fn superseded_pn_owner_retired_when_agent_announces_lid() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(lid, Some("c")),
+                agent("c", None, false),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:c"),
+            "agent-triggered LID assignment announced: {:?}",
+            recorded_events(&recorder)
+        );
+        api.flush_pending_prune().await;
+        let stored = api.load().await.unwrap();
+        let pending = stored.pending.expect("pruned comparison persists");
+        assert!(
+            pending.entry(lid).is_some(),
+            "announced LID owner persists in the comparison"
+        );
+        assert!(
+            pending.entry(pn).is_none(),
+            "superseded PN owner retired from the persisted comparison: {:?}",
+            pending.chats.keys().collect::<Vec<_>>()
+        );
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        recorder.0.lock().unwrap().clear();
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            Vec::<String>::new(),
+            "expired alias must not clear a chat retained under LID"
+        );
+        assert_eq!(
+            api.assigned_agent(&lid.parse::<Jid>().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "c"
+        );
+    }
+
     /// Regression (agent-triggered mirror): a chat stored while its
     /// agent is unknown takes its first announcement when the agent
     /// arrives. That release must record the rank in the open
@@ -3833,6 +4041,113 @@ mod tests {
             0,
             "a conflicting direction needs no storage proof"
         );
+    }
+
+    /// Regression: the rejected alias edge above must not suppress
+    /// the old LID clear through the live-owner check either. The
+    /// live directory retains PN, but PN resolves to a newer LID, so
+    /// the pair stays separate and only the old LID queues a clear.
+    /// The reciprocal control keeps suppressing through the group.
+    #[tokio::test]
+    async fn rejected_alias_edge_does_not_suppress_old_lid_clear_when_pn_retained() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let previous = Directory {
+            agents: Default::default(),
+            chats: [
+                (
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 1,
+                    },
+                ),
+                (
+                    lid.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 2,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            sequence: 2,
+            pending: None,
+            previous: None,
+        };
+        let live = Directory {
+            agents: Default::default(),
+            chats: [(
+                pn.to_owned(),
+                ChatEntry {
+                    agent: "b".to_owned(),
+                    sequence: 1,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            sequence: 1,
+            pending: None,
+            previous: None,
+        };
+        let confirmations = Rc::new(Cell::new(0usize));
+        let counter = confirmations.clone();
+        let (clears, removals) = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            |jid: Jid| {
+                let form = jid.to_non_ad().to_string();
+                let alt = if form == lid {
+                    Some(pn.to_owned())
+                } else {
+                    Some("other@lid".to_owned())
+                };
+                std::future::ready(alt)
+            },
+            move |_, _| {
+                counter.set(counter.get() + 1);
+                std::future::ready(true)
+            },
+        )
+        .await
+        .expect("conflicting directions collect with a retained PN");
+        assert_eq!(
+            clears,
+            vec![lid.parse::<Jid>().unwrap()],
+            "retained PN survives and only the old LID queues a clear"
+        );
+        assert!(removals.is_empty());
+        assert_eq!(
+            confirmations.get(),
+            0,
+            "a conflicting direction needs no storage proof"
+        );
+        let (clears, removals) = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            |jid: Jid| {
+                let form = jid.to_non_ad().to_string();
+                let alt = if form == lid {
+                    Some(pn.to_owned())
+                } else {
+                    Some(lid.to_owned())
+                };
+                std::future::ready(alt)
+            },
+            |_, _| std::future::ready(false),
+        )
+        .await
+        .expect("reciprocal directions collect");
+        assert!(
+            clears.is_empty(),
+            "verified reciprocal pair retained under PN emits no clear: {clears:?}"
+        );
+        assert!(removals.is_empty());
     }
 
     /// Regression: dispatch must apply the alias resolution that

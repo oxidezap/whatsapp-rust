@@ -4412,7 +4412,23 @@ impl Client {
                 .iter()
                 .any(|pl| pl.list().name == WAPatchName::Regular)
             {
-                Some(self.chat_assignments().begin_operation().await)
+                // Nothing in this round has applied yet, so a scope
+                // retired while waiting for the previous writer's
+                // commit lease leaves every pending collection
+                // retryable, exactly like a response dropped above.
+                match wait_for_connection_scope(guard, self.chat_assignments().begin_operation())
+                    .await
+                {
+                    Ok(operation) => Some(operation),
+                    Err(lost) => {
+                        warn!(
+                            target: "Client/AppState",
+                            "Batched sync: stopping before applying {pending:?} ({lost:?})"
+                        );
+                        outcome.retryable.extend(pending);
+                        return Ok(());
+                    }
+                }
             } else {
                 None
             };
@@ -4859,11 +4875,16 @@ impl Client {
             // Serialize this page's process and dispatch against other
             // assignments operations. Only the regular collection
             // carries assignments; other collections never take the
-            // lock. Waiting for the lock can outlive the scope checked
-            // above, so revalidate again before uncommitted work;
-            // once this page commits, its dispatch is owed regardless.
+            // lock. The wait itself runs under the connection scope,
+            // so a retired scope ends it instead of outliving the
+            // check above; revalidate again before uncommitted work,
+            // and once this page commits, its dispatch is owed
+            // regardless.
             page_operation = if name == WAPatchName::Regular {
-                Some(self.chat_assignments().begin_operation().await)
+                Some(
+                    wait_for_connection_scope(guard, self.chat_assignments().begin_operation())
+                        .await?,
+                )
             } else {
                 None
             };
@@ -5036,10 +5057,25 @@ impl Client {
         if name == WAPatchName::Regular {
             if matches!(outcome, SyncOutcome::Completed) {
                 if page_operation.is_none() {
-                    page_operation = Some(self.chat_assignments().begin_operation().await);
-                    snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                    // Pages already committed and dispatched above, so
+                    // a scope retired during this reacquisition defers
+                    // finalization instead of discarding their delivery.
+                    match wait_for_connection_scope(
+                        guard,
+                        self.chat_assignments().begin_operation(),
+                    )
+                    .await
+                    {
+                        Ok(operation) => {
+                            page_operation = Some(operation);
+                            snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                        }
+                        Err(_) => outcome = SyncOutcome::Deferred,
+                    }
                 }
-                if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
+                if page_operation.is_some()
+                    && !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await
+                {
                     outcome = SyncOutcome::Deferred;
                 }
             }
@@ -5660,14 +5696,22 @@ impl Client {
             if guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
+            // The wait runs under the connection scope, so shutdown
+            // ends it while this send still holds the send lock
+            // instead of waiting out the previous writer's lease.
+            // Nothing has committed yet, so stale maps to the same
+            // failed recovery as the surrounding scope checks.
             let _operation = if collection_name == WAPatchName::Regular.as_str() {
-                Some(self.chat_assignments().begin_operation().await)
+                match wait_for_connection_scope(guard, self.chat_assignments().begin_operation())
+                    .await
+                {
+                    Ok(operation) => Some(operation),
+                    Err(lost) => return Recovery::Failed(lost),
+                }
             } else {
                 None
             };
-            // The guard check above ran before the operation wait, which
-            // can outlive the connection scope. Revalidate before the
-            // process commits anything.
+            // Revalidate before the process commits anything.
             if _operation.is_some() && guard.is_some_and(|guard| guard.ensure_current().is_err()) {
                 return Recovery::Failed(AppStateSyncFailureKind::StaleConnection.into());
             }
@@ -6012,6 +6056,9 @@ impl Client {
         // apply below fails — defaulting to 0 keeps the log honest about what
         // was observed.
         let recovery_version = offered;
+        // Deliberately not scope-bound: this detached recovery has no
+        // connection guard and applies under the reservation's current
+        // generation, with `still_current` retiring a superseded apply.
         let _operation = if name == WAPatchName::Regular.as_str() {
             Some(self.chat_assignments().begin_operation().await)
         } else {
