@@ -1479,9 +1479,11 @@ impl Client {
         guard: &DeviceRegistryMutationGuard<'_>,
     ) -> Result<(), wacore::store::error::StoreError> {
         if records.len() != updates.len() {
-            return Err(wacore::store::error::StoreError::Validation(
-                "device list and account type counts differ".to_string(),
-            ));
+            return Err(wacore::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
         }
         self.update_device_lists_guarded_inner(records, Some(updates), guard)
             .await
@@ -3702,17 +3704,7 @@ impl Client {
         pn: &str,
         lid: &str,
     ) -> bool {
-        self.migrate_device_registry_on_lid_discovery_in_hook(pn, lid, false)
-            .await
-    }
-
-    pub(crate) async fn migrate_device_registry_on_lid_discovery_in_hook(
-        &self,
-        pn: &str,
-        lid: &str,
-        in_hook: bool,
-    ) -> bool {
-        self.migrate_device_registry_on_lid_discovery_in_hook_scoped(pn, lid, in_hook, None)
+        self.migrate_device_registry_on_lid_discovery_in_hook_scoped(pn, lid, false, None)
             .await
     }
 
@@ -6464,6 +6456,39 @@ mod tests {
         assert_eq!(backend.get_device_account_type(pn_b).await.unwrap(), None);
         let moved_b = backend.get_devices(lid_b).await.unwrap().unwrap();
         assert_eq!(moved_b.timestamp, 2000);
+    }
+
+    #[tokio::test]
+    async fn typed_batch_count_mismatch_reports_counts_without_user() {
+        use wacore::store::error::StoreError;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let client = create_test_client().await;
+        let guard = client.device_topology.lock_registry().await;
+        let user = "15550109999";
+        let mismatch = client
+            .update_device_lists_guarded_with_account_types(
+                vec![DeviceListRecord {
+                    user: user.into(),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: 1,
+                    phash: None,
+                    raw_id: Some(1),
+                }],
+                vec![],
+                &guard,
+            )
+            .await
+            .expect_err("a count mismatch must fail before writing");
+        let StoreError::Validation(message) = mismatch else {
+            panic!("a count mismatch must fail validation");
+        };
+        assert!(message.contains("records: 1"), "{message}");
+        assert!(message.contains("updates: 0"), "{message}");
+        assert!(
+            !message.contains(user),
+            "the error carries counts only, never user ids: {message}"
+        );
     }
 
     #[tokio::test]

@@ -3282,7 +3282,7 @@ mod tests {
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
         assert_eq!(durable.entries.len(), 1);
-        assert_eq!(durable.migration_work, vec![MigrationWork::RegistryOnly]);
+        assert_eq!(durable.migration_work, vec![MigrationWork::Full]);
     }
 
     /// A transient type-read failure during registry migration must
@@ -3363,7 +3363,7 @@ mod tests {
             .await;
         assert_eq!(
             cache.persisted_pair_state(phone, lid_a).await,
-            PersistedPairState::RegistryPending
+            PersistedPairState::Persisted
         );
         {
             let _guard = cache.lock_mutation().await;

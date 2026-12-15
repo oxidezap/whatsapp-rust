@@ -1942,9 +1942,11 @@ impl ProtocolStore for InMemoryBackend {
         updates: Vec<DeviceAccountTypeUpdate>,
     ) -> Result<()> {
         if records.len() != updates.len() {
-            return Err(crate::store::error::StoreError::Validation(
-                "device list and account type counts differ".to_string(),
-            ));
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
         }
         let mut state = self.state.lock().await;
         for (record, update) in records.into_iter().zip(updates) {
@@ -3194,12 +3196,18 @@ mod tests {
             );
         }
 
+        let mismatch = backend
+            .update_device_lists_with_account_types(vec![record(20)], vec![])
+            .await
+            .expect_err("a count mismatch must fail before writing");
+        let crate::store::error::StoreError::Validation(message) = mismatch else {
+            panic!("a count mismatch must fail validation");
+        };
+        assert!(message.contains("records: 1"), "{message}");
+        assert!(message.contains("updates: 0"), "{message}");
         assert!(
-            backend
-                .update_device_lists_with_account_types(vec![record(20)], vec![])
-                .await
-                .is_err(),
-            "a count mismatch must fail before writing"
+            !message.contains("15550000001"),
+            "the error carries counts only, never user ids: {message}"
         );
         assert_eq!(
             backend

@@ -1491,9 +1491,11 @@ pub trait ProtocolStore: Send + Sync {
         updates: Vec<DeviceAccountTypeUpdate>,
     ) -> Result<()> {
         if records.len() != updates.len() {
-            return Err(crate::store::error::StoreError::Validation(
-                "device list and account type counts differ".to_string(),
-            ));
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
         }
         self.update_device_lists(records).await
     }

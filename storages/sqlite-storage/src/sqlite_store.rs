@@ -1666,10 +1666,13 @@ impl SqliteStore {
         updates: impl ExactSizeIterator<Item = DeviceAccountTypeUpdate>,
         label: &'static str,
     ) -> Result<()> {
-        if records.len() != updates.len() {
-            return Err(StoreError::Validation(
-                "device list and account type counts differ".to_string(),
-            ));
+        let updates_count = updates.len();
+        if records.len() != updates_count {
+            return Err(StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates_count
+            )));
         }
         if records.is_empty() {
             return Ok(());
@@ -9963,7 +9966,15 @@ mod tests {
                 "update_device_lists",
             )
             .await;
-        assert!(matches!(result, Err(StoreError::Validation(_))));
+        let Err(StoreError::Validation(message)) = result else {
+            panic!("a short updates iterator must fail validation");
+        };
+        assert!(message.contains("records: 2"), "{message}");
+        assert!(message.contains("updates: 1"), "{message}");
+        assert!(
+            !message.contains("user_a") && !message.contains("user_b"),
+            "the error carries counts only, never user ids: {message}"
+        );
         for user in ["user_a", "user_b"] {
             assert!(store.get_devices(user).await.unwrap().is_none());
         }

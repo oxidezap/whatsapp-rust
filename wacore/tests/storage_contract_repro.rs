@@ -857,12 +857,18 @@ async fn legacy_backend_typed_batch_forwards_one_plain_batch_and_reports_unsuppo
         "unsupported stays distinguishable from a supported untyped row"
     );
 
+    let mismatch = probe
+        .update_device_lists_with_account_types(vec![record("15550000001")], vec![])
+        .await
+        .expect_err("a count mismatch must fail before writing");
+    let StoreError::Validation(message) = mismatch else {
+        panic!("a count mismatch must fail validation");
+    };
+    assert!(message.contains("records: 1"), "{message}");
+    assert!(message.contains("updates: 0"), "{message}");
     assert!(
-        probe
-            .update_device_lists_with_account_types(vec![record("15550000001")], vec![])
-            .await
-            .is_err(),
-        "a count mismatch must fail before writing"
+        !message.contains("15550000001"),
+        "the error carries counts only, never user ids: {message}"
     );
     assert_eq!(probe.device_batch_calls.load(Ordering::SeqCst), 1);
 }

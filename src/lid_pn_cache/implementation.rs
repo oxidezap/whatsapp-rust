@@ -58,12 +58,18 @@ fn contact_hash_key(user: &str) -> u32 {
 
 const STATE_UNPERSISTED: u8 = 0;
 const STATE_PERSISTED: u8 = FLAG_PERSISTED;
-const STATE_REGISTRY_PENDING: u8 = FLAG_PERSISTED | FLAG_MIGRATION_PENDING;
+const STATE_REGISTRY_PENDING: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
+/// The persisted and registry bits of the flags byte. The discovery
+/// migration bit sits outside this mask so a registry transition can
+/// preserve it instead of clearing it with a whole byte store.
+const STATE_MASK: u8 = FLAG_PERSISTED | FLAG_REGISTRY_PENDING;
 
 /// Durable-pair status tracked on the existing persisted marker.
 /// `RegistryPending` means the mapping persisted but its registry
 /// move did not, so the next same-pair observation retries only
-/// that move.
+/// that move. Discovery migration pending is a separate dimension
+/// tracked by `FLAG_MIGRATION_PENDING` locally and by the marker key
+/// in the bounded cache, so the two pending states can coexist.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PersistedPairState {
     Unpersisted,
@@ -75,7 +81,7 @@ impl PersistedPairState {
     fn from_u8(flags: u8) -> Self {
         if flags & FLAG_PERSISTED == 0 {
             Self::Unpersisted
-        } else if flags & FLAG_MIGRATION_PENDING != 0 {
+        } else if flags & FLAG_REGISTRY_PENDING != 0 {
             Self::RegistryPending
         } else {
             Self::Persisted
@@ -118,8 +124,13 @@ struct CachedMapping {
     /// has not completed. Tracked apart from durability: a durable
     /// mapping whose registry/Signal migration was skipped by scope
     /// retirement or failed transiently stays pending so a later
-    /// send or re-learn resumes it. One byte for both flags keeps
-    /// the entry's existing padding; the layout test pins the size.
+    /// send or re-learn resumes it.
+    /// `FLAG_REGISTRY_PENDING`: the mapping persisted but its
+    /// registry move has not confirmed. It is its own bit because a
+    /// pair can owe the registry move and the discovery migration
+    /// at the same time, and finishing one must not clear the other.
+    /// One byte for all flags keeps the entry's existing padding;
+    /// the layout test pins the size.
     #[serde(skip)]
     flags: AtomicU8,
     #[cfg(target_pointer_width = "64")]
@@ -153,6 +164,7 @@ impl From<LidPnEntry> for CachedMapping {
 
 const FLAG_PERSISTED: u8 = 1;
 const FLAG_MIGRATION_PENDING: u8 = 2;
+const FLAG_REGISTRY_PENDING: u8 = 4;
 
 impl CachedMapping {
     fn is_persisted(&self) -> bool {
@@ -609,9 +621,10 @@ impl LidPnCache {
     }
 
     /// Current LID, whether the pair is durably persisted, and
-    /// whether its discovery migration is still pending. The two
-    /// are tracked apart so the send path can resume unfinished
-    /// migration without rewriting a durable mapping.
+    /// whether any owed work is still pending. Pending covers the
+    /// registry move and the discovery migration apart from each
+    /// other, so the send path can resume either one without
+    /// rewriting a durable mapping.
     pub(crate) async fn get_current_lid_and_persisted(
         &self,
         phone: &str,
@@ -625,7 +638,11 @@ impl LidPnCache {
                     matches && stored.state == PersistedPairState::RegistryPending,
                 )
             }),
-            None => (entry.is_persisted(), false),
+            None => (
+                entry.is_persisted(),
+                PersistedPairState::from_u8(entry.flags.load(Ordering::Acquire))
+                    == PersistedPairState::RegistryPending,
+            ),
         };
         let pending = value_pending
             || entry.is_migration_pending()
@@ -1059,9 +1076,15 @@ impl LidPnCache {
             None => {
                 if let Some(entry) = self.pn_to_entry.get(phone).await
                     && &*entry.lid == lid
-                    && entry.flags.load(Ordering::Acquire) == from.to_u8()
                 {
-                    entry.flags.store(to.to_u8(), Ordering::Release);
+                    let from_mask = from.to_u8();
+                    let to_mask = to.to_u8();
+                    let _ = entry
+                        .flags
+                        .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                            (flags & STATE_MASK == from_mask)
+                                .then_some((flags & FLAG_MIGRATION_PENDING) | to_mask)
+                        });
                 }
             }
         }
@@ -2056,6 +2079,118 @@ mod tests {
             PersistedPairState::Persisted
         );
         assert_eq!(cache.memory_stats().await.persisted.entries, 1);
+    }
+
+    async fn assert_registry_and_migration_pending_are_independent(cache: &LidPnCache) {
+        let pn = "559980000097";
+        let lid = "100000000000097";
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                pn,
+                1,
+                LearningSource::Usync,
+            ))
+            .await;
+        cache.set_migration_pending(pn, lid, true).await;
+        cache.mark_persisted(&Arc::from(pn), &Arc::from(lid)).await;
+        assert_eq!(
+            cache.persisted_pair_state(pn, lid).await,
+            PersistedPairState::Persisted,
+            "migration pending must not masquerade as registry pending"
+        );
+        async fn pending_now(cache: &LidPnCache, pn: &str) -> bool {
+            cache
+                .get_current_lid_and_persisted(pn)
+                .await
+                .expect("the pair is cached")
+                .2
+        }
+        assert!(cache.is_persisted(pn, lid).await);
+        assert!(pending_now(cache, pn).await);
+        assert!(!cache.can_skip_relearn(pn, lid).await);
+        {
+            let guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &guard,
+                    pn,
+                    lid,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(pn, lid).await,
+            PersistedPairState::RegistryPending
+        );
+        {
+            let guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &guard,
+                    pn,
+                    lid,
+                    PersistedPairState::RegistryPending,
+                    PersistedPairState::Persisted,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(pn, lid).await,
+            PersistedPairState::Persisted
+        );
+        assert!(
+            pending_now(cache, pn).await,
+            "registry completion must not clear migration pending"
+        );
+        assert!(!cache.can_skip_relearn(pn, lid).await);
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                lid,
+                pn,
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        assert!(
+            pending_now(cache, pn).await,
+            "a same pair relearn keeps migration pending"
+        );
+        cache.set_migration_pending(pn, lid, false).await;
+        assert!(!pending_now(cache, pn).await);
+        assert!(cache.can_skip_relearn(pn, lid).await);
+        {
+            let guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &guard,
+                    pn,
+                    lid,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+        }
+        assert!(
+            pending_now(cache, pn).await,
+            "registry pending alone stays pending"
+        );
+        assert!(!cache.can_skip_relearn(pn, lid).await);
+    }
+
+    #[tokio::test]
+    async fn registry_completion_preserves_migration_pending_inline() {
+        assert_registry_and_migration_pending_are_independent(&LidPnCache::new()).await;
+    }
+
+    #[tokio::test]
+    async fn registry_completion_preserves_migration_pending_in_custom_store() {
+        let store = Arc::new(SharedCacheStore::default());
+        let cache = LidPnCache::with_config(&CacheConfig::default().lid_pn_cache, Some(store));
+        assert!(cache.persisted.is_some());
+        assert_registry_and_migration_pending_are_independent(&cache).await;
     }
 
     #[tokio::test]
