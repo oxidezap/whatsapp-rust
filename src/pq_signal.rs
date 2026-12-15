@@ -1449,7 +1449,7 @@ mod tests {
             chat,
             wire_requester: peer.clone(),
             encryption_jid: peer,
-            message: std::sync::Arc::new(message),
+            message: Arc::new(message),
             message_id: "RETRY001".into(),
             retry_count: 1,
             recipient: None,

@@ -8924,7 +8924,7 @@ mod tests {
             .retransmit_status_message(
                 chat.clone(),
                 requester.clone(),
-                wa::Message::text("status retry"),
+                Arc::new(wa::Message::text("status retry")),
                 "STATUS-RETRY-CLEAR-1".to_string(),
                 None,
             )
@@ -8957,7 +8957,7 @@ mod tests {
             .retransmit_status_message(
                 chat.clone(),
                 requester.clone(),
-                wa::Message::text("status retry"),
+                Arc::new(wa::Message::text("status retry")),
                 "STATUS-RETRY-CLEAR-2".to_string(),
                 None,
             )

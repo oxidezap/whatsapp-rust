@@ -454,6 +454,19 @@ impl DeviceRegistryCache {
         self.topology.record_registry(guard, [key]);
     }
 
+    /// Batched [`invalidate`](Self::invalidate): every key is evicted
+    /// before the batch is logged as ONE topology change.
+    pub(crate) async fn invalidate_batch(
+        &self,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        keys: &[&str],
+    ) {
+        for key in keys {
+            self.cache.invalidate(*key).await;
+        }
+        self.topology.record_registry(guard, keys.iter().copied());
+    }
+
     /// The publication worker releases all guards before invoking host code,
     /// then revalidates cache absence and records the eviction under Registry.
     pub(crate) async fn evict_before_identity_update(
