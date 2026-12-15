@@ -2902,7 +2902,7 @@ mod tests {
         let failing_token = Arc::new(AtomicBool::new(false));
         let (mut probe, _dropped) = ProbeBackend::new();
         probe.fail_before_method = Some(("get_device_account_type", failing_registry.clone()));
-        probe.fail_before_method_second = Some(("store_received_tc_token", failing_token.clone()));
+        probe.fail_before_method_2 = Some(("store_received_tc_token", failing_token.clone()));
         let (client, _transport) =
             crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let phone = "5511900000090";

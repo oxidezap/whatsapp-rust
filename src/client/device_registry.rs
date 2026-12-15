@@ -1834,6 +1834,15 @@ impl Client {
                 );
                 return false;
             }
+            // The inner write touches only the selected row's own
+            // resolution. With a forward-only PN->LID mapping, a PN
+            // notification writing a LID-only row cannot see the PN
+            // alias from the LID row, so carry the notification's
+            // resolved keys into the touch set as the custom phased
+            // path does; otherwise PN-addressed memos keep stale
+            // fanout.
+            self.device_topology
+                .record_registry(&guard, notification_lookup.all_keys());
             if let Some(key) = &stale_alias_key
                 && key.as_ref() != original_before.as_ref()
             {
@@ -2637,6 +2646,14 @@ impl Client {
                         warn!("patch_device_remove: failed to persist: {e}");
                         return false;
                     }
+                    // As in phased publication, the guarded write only
+                    // touches the selected row's own resolution; carry
+                    // the notification user's aliases (including a PN
+                    // alias a forward-only LID row cannot see) so
+                    // PN-addressed memos recompute.
+                    let lookup = self.resolve_lookup_keys(user).await;
+                    self.device_topology
+                        .record_registry(&guard, lookup.all_keys());
                 }
             }
             true
@@ -7257,6 +7274,118 @@ mod tests {
         );
         let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
         assert!(record.devices.iter().any(|device| device.device_id() == 9));
+        client.signal_shutdown_sync();
+    }
+
+    /// With only the forward PN->LID mapping cached, a PN Add that
+    /// writes the LID-only row must still touch the PN alias, or a
+    /// PN-addressed group memo keeps its old fanout.
+    #[tokio::test]
+    async fn pn_add_touches_pn_alias_with_forward_only_mapping() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("15551234588");
+        let lid = Jid::lid("100000000000131");
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: lid.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::E2EE),
+            )
+            .await
+            .unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_current_lid(&pn.user)
+                .await
+                .as_deref(),
+            Some(lid.user.as_str()),
+            "setup: forward PN to LID resolution must remain"
+        );
+
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(9);
+        details.valid_indexes = vec![9];
+        details.account_type = Some(Type::HOSTED);
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = wacore::stanza::devices::DeviceElement {
+            jid: pn.with_device(9),
+            key_index: Some(9),
+            lid: None,
+        };
+        let generation = client.device_topology.current();
+        assert!(client.patch_device_add(&pn.user, &elem, Some(&info)).await);
+        assert!(
+            !client
+                .device_topology
+                .unchanged_for(generation, &MemberIndex::from_users([pn.user.as_str()])),
+            "the PN alias must be in the touch set for a PN notification writing a LID row"
+        );
+        let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+        assert!(record.devices.iter().any(|device| device.device_id() == 9));
+        client.signal_shutdown_sync();
+    }
+
+    /// Same touch requirement on the Remove path: a PN remove that
+    /// persists against the LID row must invalidate PN-addressed
+    /// memos even when only the forward mapping is cached.
+    #[tokio::test]
+    async fn pn_remove_touches_pn_alias_with_forward_only_mapping() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("15551234589");
+        let lid = Jid::lid("100000000000132");
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list(DeviceListRecord {
+                user: lid.user.clone().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests(&lid.user).await;
+
+        let generation = client.device_topology.current();
+        assert!(client.patch_device_remove(&pn.user, 7).await);
+        assert!(
+            !client
+                .device_topology
+                .unchanged_for(generation, &MemberIndex::from_users([pn.user.as_str()])),
+            "the PN alias must be in the touch set for a PN remove against a LID row"
+        );
+        let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+        assert_eq!(
+            record
+                .devices
+                .iter()
+                .map(|device| device.device_id())
+                .collect::<Vec<_>>(),
+            vec![0]
+        );
         client.signal_shutdown_sync();
     }
 

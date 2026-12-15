@@ -750,4 +750,118 @@ mod tests {
             [false]
         );
     }
+
+    /// A published row whose repair delete fails must stop being
+    /// served until a confirmed replacement lands, even though the
+    /// host store still holds its bytes.
+    #[tokio::test]
+    async fn failed_repair_delete_suppresses_until_confirmed_replacement() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        struct FailingDeleteStore {
+            rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+            fail_delete: AtomicBool,
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl wacore::store::cache::CacheStore for FailingDeleteStore {
+            async fn get(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.into(), key.into()))
+                    .cloned())
+            }
+
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _: Option<std::time::Duration>,
+            ) -> crate::cache_store::CacheResult<()> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.into(), key.into()), value.to_vec());
+                Ok(())
+            }
+
+            async fn delete(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<()> {
+                if self.fail_delete.load(Ordering::Acquire) {
+                    return Err(std::io::Error::other("synthetic delete failure").into());
+                }
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.into(), key.into()));
+                Ok(())
+            }
+
+            async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .retain(|(stored, _), _| stored != namespace);
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(FailingDeleteStore {
+            rows: std::sync::Mutex::new(Default::default()),
+            fail_delete: AtomicBool::new(false),
+        });
+        let cache = super::DeviceRegistryCache::new(
+            crate::cache_store::TypedCache::from_store(store.clone(), "device_registry", None),
+            DeviceTopology::new(),
+        );
+        let key: Arc<str> = Arc::from("15551234567");
+        let record = |timestamp: i64| {
+            Arc::new(DeviceListRecord {
+                user: Arc::clone(&key),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp,
+                phash: None,
+                raw_id: None,
+            })
+        };
+
+        assert!(
+            cache
+                .insert_published(key.clone(), record(1), [key.as_ref()])
+                .await
+        );
+        assert!(cache.get(key.as_ref()).await.is_some());
+
+        store.fail_delete.store(true, Ordering::Release);
+        assert!(!cache.invalidate_published(key.as_ref()).await);
+        assert!(
+            cache.get(key.as_ref()).await.is_none(),
+            "a failed repair delete must not leave the row readable"
+        );
+
+        store.fail_delete.store(false, Ordering::Release);
+        assert!(
+            cache
+                .insert_published(key.clone(), record(2), [key.as_ref()])
+                .await
+        );
+        assert_eq!(
+            cache.get(key.as_ref()).await.unwrap().timestamp,
+            2,
+            "a confirmed replacement clears the suppression"
+        );
+    }
 }
