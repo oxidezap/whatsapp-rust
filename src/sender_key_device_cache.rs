@@ -548,8 +548,16 @@ impl PendingColdState {
                 return;
             };
             let entry = &mut entries[pos].1;
+            // The pending subset is usually a handful of devices, so
+            // the linear scan wins; only a group-sized settle pays
+            // for a set instead of a quadratic scan under the lock.
+            let done_set = (done.len() > 32 && entry.devices.len() > 32)
+                .then(|| done.iter().collect::<std::collections::HashSet<_>>());
             for pending in &mut entry.devices {
-                if done.contains(&pending.jid) {
+                if done_set.as_ref().map_or_else(
+                    || done.contains(&pending.jid),
+                    |set| set.contains(&pending.jid),
+                ) {
                     match settle {
                         PendingSettle::ColdWrite => {
                             pending.owed = false;

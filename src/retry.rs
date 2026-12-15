@@ -2311,15 +2311,18 @@ impl Client {
                 let generation = self
                     .connection_generation
                     .load(std::sync::atomic::Ordering::Acquire);
+                let shutdown = self.connection_shutdown_signal();
                 let runtime = Arc::clone(&self.runtime);
                 runtime.spawn_detached(Box::pin(async move {
                     // Each iteration already waits out the bounded
-                    // lane timeout; a reconnect ends the deferral
-                    // instead of retrying a stale preparation.
-                    while client
-                        .connection_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        == generation
+                    // lane timeout; a reconnect or shutdown ends the
+                    // deferral instead of retrying a stale preparation
+                    // or pinning the deferred entry past teardown.
+                    while !shutdown.is_fired()
+                        && client
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == generation
                     {
                         match client
                             .retransmit_message_prepared_inner(continuation.clone())
