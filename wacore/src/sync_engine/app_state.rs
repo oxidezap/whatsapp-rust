@@ -330,6 +330,28 @@ impl CollectionRetryState {
         }
     }
 
+    /// Merge a duplicate report that was coalesced into this scheduler
+    /// instead of spawning a second one. A bootstrap-settling report still
+    /// owes settlement after the merge, so `InitialSync` dominates, and a
+    /// stranded fact stays stranded. Nothing here grants settlement
+    /// authority back: `rebind` still revokes it on a generation move, and
+    /// callers that tag an upgrade with its scope generation only pass
+    /// `InitialSync` while that generation is still the live one.
+    #[inline]
+    pub fn absorb(&mut self, settles: SyncSettles, stranded: bool) {
+        if settles == SyncSettles::InitialSync {
+            self.settles = SyncSettles::InitialSync;
+        }
+        self.stranded |= stranded;
+    }
+
+    /// Whether any observed or absorbed outcome has stranded a collection.
+    /// Sticky across rebinds, like the work it describes.
+    #[inline]
+    pub fn stranded(&self) -> bool {
+        self.stranded
+    }
+
     #[inline]
     pub fn observe(&mut self, outcome: &BatchedSyncOutcome) -> RetryProgress {
         self.stranded |= !outcome.fatal.is_empty() || !outcome.skipped.is_empty();

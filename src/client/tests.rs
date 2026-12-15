@@ -3837,7 +3837,7 @@ async fn runtime_cache_config_propagates_nondefault_settings() {
     );
     // Lazy init must reuse the retained store, not build a local cache.
     let _ = client.get_group_cache();
-    assert!(client.group_cache.get().is_some());
+    assert!(client.initialized_group_cache().is_some());
 }
 
 #[tokio::test]
@@ -3984,6 +3984,10 @@ fn client_size_pins_runtime_cache_config_saving() {
     #[cfg(feature = "instance-clock")]
     {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
+    }
+    #[cfg(feature = "metrics")]
+    {
+        expected += size_of::<std::sync::OnceLock<crate::diag::RecoveryTracker>>();
     }
 
     // The static-media allowlist is an empty boxed slice by default. Its two
@@ -6555,7 +6559,7 @@ async fn reconnect_cleanup_leaves_the_write_once_cells_installed() {
         "cleanup clears the processor's key cache in place, it does not replace it"
     );
     assert!(
-        client.group_cache.get().is_some() && client.app_state_processor.get().is_some(),
+        client.initialized_group_cache().is_some() && client.app_state_processor.get().is_some(),
         "and neither cell may fall back to uninitialized"
     );
 }

@@ -1009,7 +1009,14 @@ impl Client {
         // identity read, and dropping the raced future releases the
         // guards it holds.
         let check = async {
-            let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
+            let Ok((_sessions, _mapping)) = self
+                .device_list_identity_guards(
+                    users,
+                    #[cfg(feature = "metrics")]
+                    None,
+                )
+                .await
+            else {
                 return false;
             };
             let mut checked: Vec<(

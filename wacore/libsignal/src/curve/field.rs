@@ -98,6 +98,27 @@ impl FieldElement {
         }
     }
 
+    /// Slice counterpart of [`Self::invert_batch`] for batches whose size is
+    /// known only at runtime. One compiled body serves every batch size; the
+    /// prefix products take a heap buffer sized to the batch.
+    pub(super) fn invert_batch_slice(inputs: &mut [Self]) {
+        let mut prefix = Zeroizing::new(vec![Self::ONE; inputs.len()]);
+        let mut product = Zeroizing::new(Self::ONE);
+        for (input, previous) in inputs.iter().zip(prefix.iter_mut()) {
+            *previous = *product;
+            let next = &*product * input;
+            product.conditional_assign(&next, !input.is_zero());
+        }
+
+        *product = product.invert();
+        for (input, previous) in inputs.iter_mut().zip(prefix.iter()).rev() {
+            let nonzero = !input.is_zero();
+            let next = &*product * input;
+            input.conditional_assign(&(&*product * previous), nonzero);
+            product.conditional_assign(&next, nonzero);
+        }
+    }
+
     pub(crate) fn invert(&self) -> FieldElement {
         #[cfg(all(target_arch = "x86_64", target_pointer_width = "64"))]
         if std::is_x86_feature_detected!("bmi2") {

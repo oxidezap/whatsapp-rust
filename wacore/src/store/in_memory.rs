@@ -487,6 +487,12 @@ struct InMemoryKyberState {
 }
 
 #[derive(Default)]
+struct GroupMetadataEntry {
+    blob: Option<Vec<u8>>,
+    retirement_token: Option<[u8; 16]>,
+}
+
+#[derive(Default)]
 struct InMemoryState {
     // --- Signal ---
     identities: HashMap<String, [u8; 32]>,
@@ -523,7 +529,10 @@ struct InMemoryState {
     base_keys: HbHashMap<BaseKeyKey, (Vec<u8>, i64), RandomState>,
     /// Keyed by `Arc<str>`, shared with each record's own `user`.
     device_lists: HashMap<Arc<str>, DeviceListRecord>,
-    group_metadata: HashMap<String, Vec<u8>>,
+    /// Group metadata blobs plus typed retirement-intent state in one
+    /// entry per group. Entries drop when both parts are empty, and blob
+    /// and intent clearing stay independent.
+    group_metadata: HashMap<String, GroupMetadataEntry>,
     tc_tokens: HashMap<String, TcTokenEntry>,
     sent_messages: HashMap<SentMessageKey, SentMessageEntry>,
     /// Pending inbound durability buffer keyed by (chat, sender, id).
@@ -1849,21 +1858,67 @@ impl ProtocolStore for InMemoryBackend {
             .await
             .group_metadata
             .get(group_jid)
-            .cloned())
+            .and_then(|entry| entry.blob.clone()))
     }
 
     async fn put_group_metadata(&self, group_jid: &str, blob: &[u8]) -> Result<()> {
-        self.state
-            .lock()
-            .await
+        let mut state = self.state.lock().await;
+        state
             .group_metadata
-            .insert(group_jid.to_string(), blob.to_vec());
+            .entry(group_jid.to_string())
+            .or_default()
+            .blob = Some(blob.to_vec());
         Ok(())
     }
 
     async fn delete_group_metadata(&self, group_jid: &str) -> Result<()> {
-        self.state.lock().await.group_metadata.remove(group_jid);
+        let mut state = self.state.lock().await;
+        if let Some(entry) = state.group_metadata.get_mut(group_jid) {
+            entry.blob = None;
+            if entry.retirement_token.is_none() {
+                state.group_metadata.remove(group_jid);
+            }
+        }
         Ok(())
+    }
+
+    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+        let mut state = self.state.lock().await;
+        state
+            .group_metadata
+            .entry(group_jid.to_string())
+            .or_default()
+            .retirement_token = Some(*token);
+        Ok(())
+    }
+
+    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .group_metadata
+            .get(group_jid)
+            .and_then(|entry| entry.retirement_token))
+    }
+
+    async fn clear_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &[u8; 16],
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        let Some(entry) = state.group_metadata.get_mut(group_jid) else {
+            return Ok(false);
+        };
+        if entry.retirement_token != Some(*token) {
+            return Ok(false);
+        }
+        entry.retirement_token = None;
+        if entry.blob.is_none() {
+            state.group_metadata.remove(group_jid);
+        }
+        Ok(true)
     }
 
     // --- TcToken Storage ---
@@ -2662,8 +2717,11 @@ impl DeviceStore for InMemoryBackend {
                 + v.devices.len() * size_of::<DeviceInfo>()
                 + v.phash.as_ref().map_or(0, |p| p.len())
         });
-        account!(state.group_metadata, |k: &String, v: &Vec<u8>| k.capacity()
-            + v.capacity());
+        account!(
+            state.group_metadata,
+            |k: &String, v: &GroupMetadataEntry| k.capacity()
+                + v.blob.as_ref().map_or(0, Vec::capacity)
+        );
         account!(state.tc_tokens, |k: &String, v: &TcTokenEntry| k.capacity()
             + v.token.capacity());
         account!(
@@ -3704,6 +3762,53 @@ mod tests {
         // Delete drops the blob so the next query re-fetches in full.
         backend.delete_group_metadata(jid).await.unwrap();
         assert!(backend.get_group_metadata(jid).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn retirement_intent_is_independent_of_the_blob() {
+        use crate::store::traits::ProtocolStore;
+
+        let backend = InMemoryBackend::new();
+        let jid = "120363000000000001@g.us";
+        let other = "120363000000000099@g.us";
+
+        assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
+        backend
+            .put_group_retirement_intent(jid, &[7u8; 16])
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16])
+        );
+        assert_eq!(backend.group_retirement_intent(other).await.unwrap(), None);
+
+        backend.put_group_metadata(jid, b"blob").await.unwrap();
+        backend.delete_group_metadata(jid).await.unwrap();
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16]),
+            "deleting the blob must not clear the intent"
+        );
+
+        assert!(
+            !backend
+                .clear_group_retirement_intent(jid, &[9u8; 16])
+                .await
+                .unwrap(),
+            "a stale token must not clear a newer intent"
+        );
+        assert_eq!(
+            backend.group_retirement_intent(jid).await.unwrap(),
+            Some([7u8; 16])
+        );
+        assert!(
+            backend
+                .clear_group_retirement_intent(jid, &[7u8; 16])
+                .await
+                .unwrap()
+        );
+        assert_eq!(backend.group_retirement_intent(jid).await.unwrap(), None);
     }
 
     #[tokio::test]

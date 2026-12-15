@@ -17,10 +17,7 @@ macro_rules! forward_methods {
         where $($lt: 'async_trait,)+ Self: 'async_trait {
             Box::pin(async move {
                 self.before_call(stringify!($method)).await;
-                if let Some((method, failing)) = &self.fail_before_method
-                    && *method == stringify!($method)
-                    && failing.load(std::sync::atomic::Ordering::Relaxed)
-                {
+                if self.should_fail_before(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
                 }
                 let result = self.backend.$method($($arg),*).await;
@@ -159,6 +156,33 @@ macro_rules! forward_domains {
             fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
                 self.backend.clock()
             }
+            fn put_group_metadata<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                group_jid: &'a str,
+                blob: &'b [u8],
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("put_group_metadata").await;
+                    if self.should_fail_before("put_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
+                    }
+                    if self.noop_group_metadata_put {
+                        return Ok(());
+                    }
+                    let result = self.backend.put_group_metadata(group_jid, blob).await;
+                    self.before_call("after:put_group_metadata").await;
+                    if self.fail_after_method == Some("put_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
+                    }
+                    result
+                })
+            }
             forward_methods! {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;
                 fn set_sender_key_status<'s, 'a, 'b, 'c>(this: &'s Self, group_jid: &'a str, entries: &'b [(&'c str, bool)]) -> Result<()>;
@@ -180,8 +204,10 @@ macro_rules! forward_domains {
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
                 fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
-                fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;
                 fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
+                fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
+                fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
+                fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
                 fn get_tc_token<'s, 'a>(this: &'s Self, jid: &'a str) -> Result<Option<TcTokenEntry>>;
                 fn get_tc_tokens<'s, 'a>(this: &'s Self, jids: &'a [String]) -> Result<Vec<Option<TcTokenEntry>>>;
                 fn put_tc_token<'s, 'a, 'b>(this: &'s Self, jid: &'a str, entry: &'b TcTokenEntry) -> Result<()>;

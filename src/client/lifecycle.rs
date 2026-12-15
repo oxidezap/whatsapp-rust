@@ -723,7 +723,7 @@ impl Client {
             )),
             pending_call_offers: crate::handlers::call::pending_offers::PendingOffers::default(),
             ab_props: Arc::new(wacore::store::ab_props::AbPropsCache::new()),
-            group_cache: std::sync::OnceLock::new(),
+            lazy_caches: std::sync::OnceLock::new(),
 
             connection_generation: Arc::new(AtomicU64::new(0)),
             #[cfg(feature = "bench-harness")]
@@ -754,6 +754,9 @@ impl Client {
             message_retry_counts: cache_config
                 .message_retry_counts
                 .build_with_ttl_on(&runtime),
+
+            #[cfg(feature = "metrics")]
+            diag_recovery: std::sync::OnceLock::new(),
 
             session_recreate_history: cache_config
                 .session_recreate_history
