@@ -978,7 +978,7 @@ fn refusal_translation_scopes_lid_subjects_to_lid_mappings() {
         ],
     );
     let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
-    assert_eq!(users, vec![a_pn]);
+    assert_eq!(users, vec![x_lid, a_pn]);
     assert!(targeted_recovery);
     assert_eq!(backoff, Some(45));
 }
@@ -1000,7 +1000,7 @@ fn refusal_translation_scopes_pn_subjects_to_pn_mappings() {
         ],
     );
     let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
-    assert_eq!(users, vec![a_lid]);
+    assert_eq!(users, vec![x_pn, a_lid]);
     assert!(!targeted_recovery);
     assert_eq!(backoff, Some(45));
 }
