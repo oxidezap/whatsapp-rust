@@ -925,20 +925,29 @@ impl Client {
         cached: &mut Vec<Jid>,
         fetched: &[Jid],
     ) {
+        use std::borrow::Cow;
+
+        fn account_key(device: &Jid) -> (Cow<'_, wacore_binary::CompactString>, Server, u16) {
+            (
+                Cow::Borrowed(&device.user),
+                device.server.user_server(),
+                device.integrator,
+            )
+        }
+
         if cached.is_empty() || fetched.is_empty() {
             return;
         }
         // A response may teach a mapping after the caller's initial cache read.
         // Resolve each fetched identity once against one published mapping view.
         let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        // Hosted devices belong to the same account as their ordinary
-        // peers. Only a known mapping connects a PN to a LID.
+        // Device keys borrow the fetched slice. Only aliases need owned strings.
         let mut refreshed = HashSet::new();
         for device in fetched {
-            let account = device.to_user_jid();
-            if refreshed.contains(&account) {
+            if !refreshed.insert(account_key(device)) {
                 continue;
             }
+            let account = device.to_user_jid();
             if matches!(account.server, Server::Pn | Server::Lid)
                 && let Some(alias) = self.device_list_identity_alias(&account).await
                 // Only a reciprocal pair prunes across namespaces: a
@@ -948,11 +957,10 @@ impl Client {
                     .await
                     .is_some_and(|back| back == account)
             {
-                refreshed.insert(alias);
+                refreshed.insert((Cow::Owned(alias.user), alias.server, alias.integrator));
             }
-            refreshed.insert(account);
         }
-        cached.retain(|device| !refreshed.contains(&device.to_user_jid()));
+        cached.retain(|device| !refreshed.contains(&account_key(device)));
     }
 
     /// Owned-key variant of `resolve_lookup_keys`. Test-only: production callers
@@ -2344,6 +2352,37 @@ mod tests {
                 .is_some(),
             "unmapped PN must resolve via its own record"
         );
+    }
+
+    #[tokio::test]
+    async fn supersession_allocations_stay_flat_for_more_devices_of_the_same_accounts() {
+        use futures::FutureExt as _;
+
+        let client = create_test_client().await;
+        // Force the heap-backed representation that a normal LID can use on 32-bit targets.
+        let digits = "1".repeat(size_of::<String>() + 1);
+        let lid = Jid::lid(digits.as_str());
+        let phone = Jid::pn(digits.as_str());
+        let measure = |count: u16| {
+            let mut cached: Vec<_> = (0..count)
+                .flat_map(|id| [lid.with_device(id), phone.with_device(id)])
+                .collect();
+            let fetched: Vec<_> = (0..count)
+                .map(|id| lid.with_device_hosting(id, id != 0))
+                .collect();
+            let (heap, result) = crate::test_alloc::heap_sample(|| {
+                client
+                    .remove_superseded_cached_devices(&mut cached, &fetched)
+                    .now_or_never()
+            });
+            result.expect("uncontended local lookups finish in one poll");
+            assert_eq!(cached.len(), usize::from(count));
+            assert!(cached.iter().all(|device| device.server == Server::Pn));
+            heap.allocations
+        };
+        measure(1);
+        let single = measure(1);
+        assert_eq!(measure(64), single);
     }
 
     #[tokio::test]
