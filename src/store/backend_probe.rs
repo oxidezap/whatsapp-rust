@@ -17,12 +17,36 @@ macro_rules! forward_methods {
         where $($lt: 'async_trait,)+ Self: 'async_trait {
             Box::pin(async move {
                 self.before_call(stringify!($method)).await;
+                if self.force_no_device_account_types
+                    && matches!(
+                        stringify!($method),
+                        "get_device_account_type"
+                            | "get_device_account_types"
+                            | "update_device_list_with_account_type"
+                            | "update_device_lists_with_account_types"
+                    )
+                {
+                    self.typed_account_type_calls
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Err(wacore::store::error::StoreError::Validation(
+                        "typed account-type call on unsupported backend probe".into(),
+                    ));
+                }
                 if self.should_fail_before(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
                 }
                 let result = self.backend.$method($($arg),*).await;
                 self.before_call(concat!("after:", stringify!($method))).await;
-                if self.fail_after_method == Some(stringify!($method)) {
+                if self.gate_method == concat!("after:", stringify!($method)) {
+                    self.after_gate_exits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                if self.fail_after_method == Some(stringify!($method))
+                    && self
+                        .fail_after_enabled
+                        .as_ref()
+                        .is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
+                {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }
                 result
@@ -156,6 +180,14 @@ macro_rules! forward_domains {
             fn clock(&self) -> Option<&Arc<dyn wacore::time::Clock>> {
                 self.backend.clock()
             }
+            fn supports_device_account_types(&self) -> bool {
+                self.backend.supports_device_account_types()
+                    && !self.force_no_device_account_types
+            }
+            fn supports_signal_address_enumeration(&self) -> bool {
+                self.backend.supports_signal_address_enumeration()
+                    && !self.force_no_signal_enumeration
+            }
             fn put_group_metadata<'s, 'a, 'b, 'async_trait>(
                 &'s self,
                 group_jid: &'a str,
@@ -200,6 +232,9 @@ macro_rules! forward_domains {
                 fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
+                fn get_device_account_type<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<waproto::whatsapp::ADVEncryptionType>>;
+                fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
+                fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
                 fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
@@ -343,7 +378,77 @@ macro_rules! forward_domains {
                         self.backend.update_device_lists(records).await
                     };
                     self.before_call("after:update_device_lists").await;
+                    if self.gate_method == "after:update_device_lists" {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     if self.fail_after_method == Some("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn update_device_lists_with_account_types<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+                updates: Vec<DeviceAccountTypeUpdate>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.force_no_device_account_types {
+                        self.typed_account_type_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(wacore::store::error::StoreError::Validation(
+                            "typed account-type call on unsupported backend probe".into(),
+                        ));
+                    }
+                    if records.len() != updates.len() {
+                        return Err(wacore::store::error::StoreError::Validation(format!(
+                            "device list and account type counts differ (records: {}, updates: {})",
+                            records.len(), updates.len()
+                        )));
+                    }
+                    self.before_call("update_device_lists").await;
+                    self.before_call("update_device_lists_with_account_types").await;
+                    if self.should_fail_before("update_device_lists")
+                        || self.should_fail_before("update_device_lists_with_account_types")
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let after = self.fail_device_lists_after_limit.as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    let result = if let Some(after) = after {
+                        let mut result = Ok(());
+                        for (index, (record, update)) in records.into_iter().zip(updates).enumerate() {
+                            if index == after {
+                                result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                                    "synthetic partial device-list failure",
+                                )));
+                                break;
+                            }
+                            if let Err(error) = self.backend.update_device_list_with_account_type(record, update).await {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        self.backend.update_device_lists_with_account_types(records, updates).await
+                    };
+                    self.before_call("after:update_device_lists").await;
+                    self.before_call("after:update_device_lists_with_account_types").await;
+                    if matches!(self.gate_method, "after:update_device_lists" | "after:update_device_lists_with_account_types") {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if matches!(self.fail_after_method, Some("update_device_lists" | "update_device_lists_with_account_types"))
+                        && self.fail_after_enabled.as_ref().is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
+                    {
                         return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                             "synthetic failure after commit",
                         )));
