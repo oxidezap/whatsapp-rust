@@ -1677,6 +1677,11 @@ impl Client {
                     &self.device_topology,
                 );
             claimed_any = true;
+            // The joined publisher may need the permit held by the hook.
+            // Reject a mixed claim before it issues a partial fetch.
+            if !wait.is_empty() {
+                self.ensure_signal_maintenance_context()?;
+            }
             if uncovered.is_empty() {
                 let (still_missing, seq) = self
                     .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, group, &wait)
@@ -1810,12 +1815,6 @@ impl Client {
         group: bool,
         wait: &[std::sync::Arc<DeviceListFlight>],
     ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
-        // A durability hook holds the message-processing permit the
-        // joined leader's publication may need; waiting here would
-        // deadlock both. Refuse the join instead.
-        if !wait.is_empty() {
-            self.ensure_signal_maintenance_context()?;
-        }
         if !wait_device_list_flights(wait, &scope.shutdown).await || !scope.is_current(self) {
             return Err(not_connected_error());
         }

@@ -1,6 +1,6 @@
 use super::tests::{
     RefusedIdentityAnswer, adv_wire_response, adv_wire_response_with_device,
-    answer_refused_contact_iq, signed_key_index_bytes,
+    adv_wire_response_with_hosting, answer_refused_contact_iq, signed_key_index_bytes,
 };
 use super::*;
 use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq, seed_adv_primary};
@@ -1393,6 +1393,178 @@ async fn cold_resolve_fetches_only_users_no_flight_covers() {
     assert!(leader_complete && waiter_complete);
     assert_devices_for(&leader_devices, &[&a, &b]);
     assert_devices_for(&waiter_devices, &[&b, &c]);
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+fn hosted_wire_response(user: &Jid) -> wacore_binary::Node {
+    let mut signed =
+        waproto::codec::adv_signed_key_index_list_decode(&signed_key_index_bytes(vec![1], 1))
+            .unwrap();
+    signed.account_signature_key = Some(
+        crate::test_utils::adv_test_account()
+            .public_key
+            .public_key_bytes()
+            .to_vec(),
+    );
+    let bytes = waproto::codec::adv_signed_key_index_list_to_vec(&signed);
+    assert!(wacore::adv::verify_hosted_key_index_list(&bytes).is_some());
+    adv_wire_response_with_hosting(user, bytes, 2, true)
+}
+
+/// A lookup inside the durability hook joins an outside hosted flight. The
+/// leader needs the processing permit the hook caller holds, so the hook
+/// lookup must fail fast. It must not wait for the leader, and the leader
+/// publishes only after the hook task has released the permit.
+#[tokio::test]
+async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_leader() {
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::pn("12025550911");
+    seed_adv_primary(&client, &user).await;
+    client.enter_drain_mode_for_tests();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let hook = tokio::spawn({
+        let running = client.clone();
+        let hook_user = user.clone();
+        async move {
+            let _permit = running.acquire_message_processing_permit().await;
+            crate::message::commit_batch::poll_as_inbound_durability_hook_for_tests(
+                &running,
+                running.get_user_devices_owned(vec![hook_user]),
+            )
+            .await
+        }
+    });
+    wait_for_flight_join(&client, &user).await;
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&user)).await;
+    let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must return instead of waiting on the leader")
+        .unwrap();
+    let error = hook_result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot run inside an inbound durability hook"),
+        "{error}"
+    );
+    let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must publish after the hook releases the permit")
+        .unwrap()
+        .unwrap();
+    assert!(leader_devices.contains(&user.with_device(0)));
+    assert!(
+        leader_devices
+            .iter()
+            .any(|device| device.user == user.user && device.device == 2 && device.is_hosted())
+    );
+    assert_eq!(transport.sent_count(), 1);
+    client.signal_shutdown_sync();
+}
+
+/// A mixed claim inside the hook covers one outside user and leads another.
+/// The lookup must reject before it fetches the uncovered user. That keeps
+/// the failed call free of partial registry effects, and dropping the
+/// claim must retire the uncovered flight so a later call can lead it.
+#[tokio::test]
+async fn inbound_hook_lookup_rejects_a_mixed_claim_before_fetching_uncovered_users() {
+    let (client, transport) = create_iq_test_client().await;
+    let covered_user = Jid::pn("12025550912");
+    let uncovered_user = Jid::pn("12025550913");
+    for user in [&covered_user, &uncovered_user] {
+        seed_adv_primary(&client, user).await;
+    }
+    client.enter_drain_mode_for_tests();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![covered_user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let hook = tokio::spawn({
+        let running = client.clone();
+        let users = vec![covered_user.clone(), uncovered_user.clone()];
+        async move {
+            let _permit = running.acquire_message_processing_permit().await;
+            crate::message::commit_batch::poll_as_inbound_durability_hook_for_tests(
+                &running,
+                running.get_user_devices_owned(users),
+            )
+            .await
+        }
+    });
+    wait_for_flight_join(&client, &covered_user).await;
+    let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must reject a mixed claim before waiting")
+        .unwrap();
+    let error = hook_result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot run inside an inbound durability hook"),
+        "{error}"
+    );
+    assert_eq!(
+        transport.sent_count(),
+        1,
+        "the rejected mixed claim must not fetch the uncovered user"
+    );
+    assert!(
+        client
+            .load_device_record_for_jid(&uncovered_user)
+            .await
+            .is_none(),
+        "the rejected mixed claim must not publish the uncovered user"
+    );
+    wait_for_flight_entries(&client, 1).await;
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&covered_user)).await;
+    let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must publish after the hook releases the permit")
+        .unwrap()
+        .unwrap();
+    assert!(leader_devices.contains(&covered_user.with_device(0)));
+    assert!(
+        leader_devices
+            .iter()
+            .any(|device| device.user == covered_user.user
+                && device.device == 2
+                && device.is_hosted())
+    );
+
+    let outside = tokio::spawn({
+        let running = client.clone();
+        let users = vec![uncovered_user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let second = decode_sent_iq(&transport, 1).await;
+    let requested = answer_usync_request(&client, &second).await;
+    assert_eq!(requested, vec![uncovered_user.clone()]);
+    let outside_devices = tokio::time::timeout(Duration::from_secs(5), outside)
+        .await
+        .expect("outside lookup must lead the user the hook claim dropped")
+        .unwrap()
+        .unwrap();
+    assert_devices_for(&outside_devices, &[&uncovered_user]);
     assert_eq!(transport.sent_count(), 2);
     client.signal_shutdown_sync();
 }
