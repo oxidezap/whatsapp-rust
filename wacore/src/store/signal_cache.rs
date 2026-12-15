@@ -2249,19 +2249,22 @@ impl SignalStoreCache {
     }
 
     /// Move a checked-out session to another address under one sessions-lock
-    /// acquisition, destination put and donor delete together. `is_valid`
-    /// runs synchronously after that lock is held and before any entry
-    /// changes, so a caller that retired while waiting for the lock changes
-    /// nothing and the donor checkout is restored in place. Dropping the
-    /// future before the move lands restores the checkout the same way.
+    /// acquisition, destination put and donor delete together. `admit`
+    /// runs synchronously after that lock is held; the guard it returns
+    /// is held until the mutation lands, so admission and mutation
+    /// cannot straddle whatever the guard fences (a paired-identity
+    /// publication, for the cold-LID caller). A caller that retired
+    /// while waiting for the lock changes nothing and the donor
+    /// checkout is restored in place. Dropping the future before the
+    /// move lands restores the checkout the same way.
     #[doc(hidden)]
-    pub async fn move_checked_out_session_guarded(
+    pub async fn move_checked_out_session_guarded<G>(
         &self,
         from: &ProtocolAddress,
         to: &ProtocolAddress,
         record: SessionRecord,
         checkout: SessionCheckoutKey,
-        is_valid: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Option<G>,
     ) -> bool {
         let mut held = CheckedOutSessionRestore {
             cache: self,
@@ -2285,7 +2288,8 @@ impl SignalStoreCache {
             drop(held.record.take());
             return false;
         }
-        let valid = is_valid();
+        let admission = admit();
+        let valid = admission.is_some();
         if !valid || from == to {
             let record = held
                 .record
@@ -2309,6 +2313,7 @@ impl SignalStoreCache {
         state.put(to.as_str(), record);
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
+        drop(admission);
         true
     }
 
@@ -3484,27 +3489,29 @@ impl SignalStoreCache {
         expected: &[u8; 32],
     ) -> bool {
         matches!(
-            self.move_identity_to_known_alias_guarded(from, to, expected, || true)
+            self.move_identity_to_known_alias_guarded(from, to, expected, || Some(()))
                 .await,
             GuardedIdentityMove::Moved
         )
     }
 
-    /// Guarded form of [`Self::move_identity_to_known_alias`]: `is_valid`
-    /// runs synchronously after the identities lock is held and before any
-    /// entry changes.
+    /// Guarded form of [`Self::move_identity_to_known_alias`]: `admit`
+    /// runs synchronously after the identities lock is held and the
+    /// guard it returns is held until both entry changes land, so
+    /// admission and mutation cannot straddle whatever the guard
+    /// fences (a paired-identity publication, for the cold-LID caller).
     #[doc(hidden)]
-    pub async fn move_identity_to_known_alias_guarded(
+    pub async fn move_identity_to_known_alias_guarded<G>(
         &self,
         from: &ProtocolAddress,
         to: &ProtocolAddress,
         expected: &[u8; 32],
-        is_valid: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Option<G>,
     ) -> GuardedIdentityMove {
         let mut state = self.identities.lock().await;
-        if !is_valid() {
+        let Some(admission) = admit() else {
             return GuardedIdentityMove::NotApplied;
-        }
+        };
         if from == to
             || state.cache.get(from.as_str()).and_then(Option::as_deref)
                 != Some(expected.as_slice())
@@ -3524,28 +3531,31 @@ impl SignalStoreCache {
         state.put_dedup(to.as_str(), expected);
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
+        drop(admission);
         GuardedIdentityMove::Moved
     }
 
     /// Fallback identity move under one identities-lock acquisition:
     /// destination put (only when `destination` was absent at the caller's
     /// read and no conflicting entry is cached now) and donor delete land
-    /// together, after `is_valid` passes under the lock. A destination the
-    /// caller already saw, or a conflicting entry cached by now, wins and
-    /// only the donor is deleted.
+    /// together, after `admit` passes under the lock; its guard is held
+    /// until both changes land, so admission and mutation cannot
+    /// straddle whatever the guard fences. A destination the caller
+    /// already saw, or a conflicting entry cached by now, wins and only
+    /// the donor is deleted.
     #[doc(hidden)]
-    pub async fn move_identity_guarded(
+    pub async fn move_identity_guarded<G>(
         &self,
         from: &ProtocolAddress,
         to: &ProtocolAddress,
         data: &[u8],
         destination: Option<&[u8]>,
-        is_valid: impl FnOnce() -> bool,
+        admit: impl FnOnce() -> Option<G>,
     ) -> GuardedIdentityMove {
         let mut state = self.identities.lock().await;
-        if !is_valid() {
+        let Some(admission) = admit() else {
             return GuardedIdentityMove::NotApplied;
-        }
+        };
         if from == to {
             return GuardedIdentityMove::Discarded;
         }
@@ -3565,6 +3575,7 @@ impl SignalStoreCache {
         }
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
+        drop(admission);
         if destination_conflicts {
             GuardedIdentityMove::Discarded
         } else {
@@ -12539,7 +12550,7 @@ mod identity_continuity_tests {
             let mut helper =
                 Box::pin(
                     cache.move_identity_guarded(&from, &to, &[1; 32], None, move || {
-                        valid_in_helper.load(Ordering::SeqCst)
+                        valid_in_helper.load(Ordering::SeqCst).then_some(())
                     }),
                 );
             assert!(
@@ -12591,7 +12602,7 @@ mod identity_continuity_tests {
                 &from,
                 &to,
                 &[1; 32],
-                move || valid_in_helper.load(Ordering::SeqCst),
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
             ));
             assert!(futures::poll!(helper.as_mut()).is_pending());
             if retire_in_lock_wait {
@@ -12640,7 +12651,7 @@ mod identity_continuity_tests {
         // The caller read no destination, but the live cached destination
         // conflicts now. The helper must discard, not migrate over it.
         let outcome = cache
-            .move_identity_guarded(&from, &to, &[1; 32], None, || true)
+            .move_identity_guarded(&from, &to, &[1; 32], None, || Some(()))
             .await;
         assert_eq!(outcome, GuardedIdentityMove::Discarded);
         assert_eq!(
@@ -12669,7 +12680,7 @@ mod identity_continuity_tests {
                 &to,
                 record,
                 checkout,
-                move || valid_in_helper.load(Ordering::SeqCst),
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
             ));
             assert!(
                 futures::poll!(helper.as_mut()).is_pending(),
@@ -12717,7 +12728,9 @@ mod identity_continuity_tests {
         let record = record.expect("seeded donor session");
         let held = cache.sessions.lock().await;
         let mut helper =
-            Box::pin(cache.move_checked_out_session_guarded(&from, &to, record, checkout, || true));
+            Box::pin(
+                cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())),
+            );
         assert!(futures::poll!(helper.as_mut()).is_pending());
         drop(helper);
         drop(held);

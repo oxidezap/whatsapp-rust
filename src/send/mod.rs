@@ -1857,6 +1857,15 @@ struct ColdLidScopeRef<'a> {
     shutdown: wacore::runtime::ShutdownSignal,
 }
 
+/// Admission token for one synchronous migration mutation. `Scoped`
+/// holds the published snapshot against the next paired-identity
+/// publication until the mutation lands; `Unscoped` is the unrelated
+/// learning path, which has no account scope to retire.
+pub(crate) enum ColdLidAdmission<'a> {
+    Unscoped,
+    Scoped(crate::store::persistence_manager::PublishedSnapshot<'a>),
+}
+
 impl ColdLidScopeRef<'_> {
     fn to_owned(&self) -> ColdLidScope {
         ColdLidScope {
@@ -4707,6 +4716,40 @@ impl Client {
             flight,
             _release: release,
         })
+    }
+
+    /// Admission for a synchronous cache mutation: validates the scope
+    /// against the published snapshot and returns the snapshot guard,
+    /// which the mutation holds until it lands so a paired-identity
+    /// publication cannot straddle check and mutation. An absent scope
+    /// (unrelated learning callers) admits unguarded. Generation and
+    /// shutdown are point checks: a same-account reconnect landing
+    /// during the synchronous mutation does not change which account
+    /// the entries belong to.
+    pub(crate) fn cold_lid_scope_admission<'a>(
+        &'a self,
+        scope: Option<&ColdLidScope>,
+    ) -> Option<ColdLidAdmission<'a>> {
+        let Some(scope) = scope else {
+            return Some(ColdLidAdmission::Unscoped);
+        };
+        if scope.shutdown.is_fired()
+            || self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != scope.generation
+        {
+            return None;
+        }
+        let published = self.persistence_manager.lock_published_snapshot();
+        (published.account_revision() == scope.account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
+                scope.account_pn.as_ref(),
+                scope.account_lid.as_ref(),
+                published.device().pn.as_ref(),
+                published.device().lid.as_ref(),
+            ))
+        .then_some(ColdLidAdmission::Scoped(published))
     }
 
     /// Validity predicate for migration mutation points. An absent

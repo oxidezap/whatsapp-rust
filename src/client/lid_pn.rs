@@ -1549,10 +1549,12 @@ impl Client {
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).
             match self.signal_cache.checkout_session(&pn_proto, backend).await {
                 Ok((Some(session), checkout)) => {
-                    // One sessions-lock acquisition moves the session. The
-                    // guard rechecks scope inside that lock, so retirement
-                    // during the wait restores the donor checkout untouched
-                    // and writes no LID session.
+                    // One sessions-lock acquisition moves the session.
+                    // Admission runs inside that lock and its snapshot
+                    // guard is held through the move, so retirement
+                    // during the wait restores the donor checkout
+                    // untouched and a paired publication cannot land
+                    // between the scope check and the mutation.
                     let applied = self
                         .signal_cache
                         .move_checked_out_session_guarded(
@@ -1560,7 +1562,7 @@ impl Client {
                             &lid_proto,
                             session,
                             checkout,
-                            || self.cold_lid_scope_valid(scope),
+                            || self.cold_lid_scope_admission(scope),
                         )
                         .await;
                     if !applied {
@@ -1621,10 +1623,12 @@ impl Client {
                     match self.signal_cache.get_identity(&lid_proto, backend).await {
                         Ok(destination) => {
                             use wacore::store::signal_cache::GuardedIdentityMove;
-                            // Both moves recheck scope under the identities
-                            // lock, after the reads above and before any
-                            // entry changes, so a retirement during the
-                            // lock wait writes neither side.
+                            // Both moves admit under the identities lock,
+                            // after the reads above, and hold the snapshot
+                            // guard through both entry changes, so a
+                            // retirement during the lock wait writes
+                            // neither side and a paired publication
+                            // cannot land between check and mutation.
                             let expected: Option<&[u8; 32]> =
                                 identity_data.as_ref().try_into().ok();
                             enum Disposition {
@@ -1647,7 +1651,7 @@ impl Client {
                                         &pn_proto,
                                         &lid_proto,
                                         expected,
-                                        || self.cold_lid_scope_valid(scope),
+                                        || self.cold_lid_scope_admission(scope),
                                     )
                                     .await
                                 {
@@ -1673,7 +1677,7 @@ impl Client {
                                         &lid_proto,
                                         &identity_data,
                                         destination.as_deref(),
-                                        || self.cold_lid_scope_valid(scope),
+                                        || self.cold_lid_scope_admission(scope),
                                     )
                                     .await
                                 {

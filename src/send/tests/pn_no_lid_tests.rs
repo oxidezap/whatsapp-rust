@@ -1105,6 +1105,33 @@ impl wacore::runtime::Runtime for SpawnCountingRuntime {
     }
 }
 
+fn counting_runtime() -> (
+    Arc<dyn wacore::runtime::Runtime>,
+    Arc<portable_atomic::AtomicU64>,
+    Arc<portable_atomic::AtomicU64>,
+) {
+    let detached = Arc::new(portable_atomic::AtomicU64::new(0));
+    let completed = Arc::new(portable_atomic::AtomicU64::new(0));
+    let runtime = Arc::new(SpawnCountingRuntime {
+        inner: Arc::new(crate::TokioRuntime),
+        detached: detached.clone(),
+        completed: completed.clone(),
+    });
+    (runtime, detached, completed)
+}
+
+/// Worker-completion barrier: `finish_send` only proves the send
+/// stopped, not that the detached learn worker resumed past its gate
+/// and reached the mutation point under test. Capture `baseline`
+/// after the worker is parked, then wait for its completion before
+/// asserting what it did or did not write.
+async fn wait_learn_worker_completed(completed: &Arc<portable_atomic::AtomicU64>, baseline: u64) {
+    crate::test_utils::poll_until("lid learn worker completed", || {
+        completed.load(std::sync::atomic::Ordering::SeqCst) > baseline
+    })
+    .await;
+}
+
 /// The mapping learn behind a resolving cold lookup runs in a detached
 /// worker that queues on the mapping mutation lock. Holding that lock
 /// across the answer stops the worker at admission. Releasing it after
@@ -1566,7 +1593,12 @@ async fn admitted_lid_put_serializes_identity_change_until_persist_lands() {
 #[tokio::test]
 async fn delayed_migration_stops_at_mutation_point_after_account_move() {
     for hold_session_lock in [false, true] {
-        let (client, transport, peer_pn) = pn_recipient_client(true).await;
+        let (runtime, _detached, completed) = counting_runtime();
+        let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
+            Arc::new(wacore::store::InMemoryBackend::new()),
+            runtime,
+        )
+        .await;
         let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
         let backend = client.persistence_manager.backend();
 
@@ -1617,6 +1649,7 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
         })
         .await
         .expect("migration must park behind the held lock after the put");
+        let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
 
         let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
         let other_lid: Jid = "100000000000109@lid".parse().unwrap();
@@ -1632,6 +1665,7 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
         drop(session_guard);
 
         let first = finish_send(send1).await;
+        wait_learn_worker_completed(&completed, completed_baseline).await;
         assert!(
             matches!(
                 first,
@@ -1916,7 +1950,9 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
     probe.entered = Some(entered);
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
-    let (client, transport, peer_pn) = pn_recipient_client_on_backend(Arc::new(probe)).await;
+    let (runtime, _detached, completed) = counting_runtime();
+    let (client, transport, peer_pn) =
+        pn_recipient_client_with_runtime_backend(Arc::new(probe), runtime).await;
     let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
     let pn_addr = peer_pn.to_protocol_address();
     let lid_addr = peer_lid.to_protocol_address();
@@ -1943,6 +1979,7 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
         .await
         .expect("identity migration must reach the parked destination read")
         .unwrap();
+    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
 
     client.notify_connection_shutdown();
     release.send(()).await.unwrap();
@@ -1955,6 +1992,7 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
         ),
         "send must stop stale after retirement, got {first:?}"
     );
+    wait_learn_worker_completed(&completed, completed_baseline).await;
     assert!(
         client
             .signal_cache
@@ -1962,7 +2000,20 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
             .await
             .unwrap()
             .is_some(),
-        "PN identity must remain after retirement during the LID read"
+        "PN identity must remain in cache after retirement during the LID read"
+    );
+    assert!(
+        client
+            .signal_cache
+            .get_identity(&lid_addr, raw.as_ref())
+            .await
+            .unwrap()
+            .is_none(),
+        "no LID identity may reach the cache after retirement"
+    );
+    assert!(
+        raw.load_identity(pn_addr.as_str()).await.unwrap().is_some(),
+        "PN identity must remain durable after retirement"
     );
     assert!(
         raw.load_identity(lid_addr.as_str())
@@ -2014,8 +2065,9 @@ async fn session_checkout_restored_when_retired_before_put() {
     probe.fail_before_method = Some(("get_session", fail_reads.clone()));
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
+    let (runtime, _detached, completed) = counting_runtime();
     let (client, transport) =
-        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::create_iq_test_client_with_runtime(Arc::new(probe), runtime).await;
     crate::test_utils::authenticate_iq_test_client(&client);
     let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
     let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
@@ -2068,6 +2120,7 @@ async fn session_checkout_restored_when_retired_before_put() {
         .unwrap();
     fail_reads.store(false, std::sync::atomic::Ordering::Release);
     arm_gate.store(false, std::sync::atomic::Ordering::Release);
+    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
     client.notify_connection_shutdown();
     release.send(()).await.unwrap();
 
@@ -2079,6 +2132,7 @@ async fn session_checkout_restored_when_retired_before_put() {
         ),
         "send must stop stale after retirement, got {first:?}"
     );
+    wait_learn_worker_completed(&completed, completed_baseline).await;
     let backend = client.persistence_manager.backend();
     let (record, checkout) = client
         .signal_cache
