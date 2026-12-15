@@ -4537,6 +4537,10 @@ mod mark_full_distribution_list {
         let frozen = [(wire.clone(), lold.clone())];
         let devices = [wire.clone()];
 
+        // Shared handles cloned before `stores` borrows both stores, so
+        // the assertions below can inspect them between plans.
+        let sessions_map = sessions.0.clone();
+        let known_identities = identities.known.clone();
         let mut sender_keys = MemSenderKeyStore::default();
         let mut prekeys = UnusedPreKeyStore;
         let signed_prekeys = UnusedSignedPreKeyStore;
@@ -4563,8 +4567,7 @@ mod mark_full_distribution_list {
             resolver.captured_unkeyable()
         );
         assert_eq!(
-            identities
-                .known
+            known_identities
                 .lock()
                 .unwrap()
                 .get(&lold.to_protocol_address()),
@@ -4582,7 +4585,7 @@ mod mark_full_distribution_list {
         assert_eq!(raw.devices.len(), 1, "the frozen device encrypts");
         assert_eq!(raw.devices[0].device_jid, wire, "wire addressing is kept");
         {
-            let stored = sessions.0.lock().unwrap();
+            let stored = sessions_map.lock().unwrap();
             assert_eq!(
                 stored.get(&wire.to_protocol_address()),
                 Some(&wire_session_before),
@@ -4621,7 +4624,7 @@ mod mark_full_distribution_list {
         )
         .await;
         assert_eq!(raw.devices.len(), 1, "the warm frozen device encrypts");
-        let stored = sessions.0.lock().unwrap();
+        let stored = sessions_map.lock().unwrap();
         assert_eq!(
             stored.get(&wire.to_protocol_address()),
             Some(&wire_session_before),
