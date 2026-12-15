@@ -4570,6 +4570,7 @@ impl Client {
                         } else {
                             AddressingMode::Pn
                         },
+                        chain: distributed_chain,
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,

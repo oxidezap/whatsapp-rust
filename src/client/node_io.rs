@@ -4496,6 +4496,7 @@ mod tests {
                 generation + 1,
                 None,
                 Some(tx),
+                None,
             );
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
             assert!(
