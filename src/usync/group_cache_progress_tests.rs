@@ -1662,6 +1662,32 @@ async fn strict_refresh_never_joins_a_cold_flight() {
     client.signal_shutdown_sync();
 }
 
+#[test]
+fn retained_bytes_charge_each_flight_once_regardless_of_batch_size() {
+    let registry = Arc::new(crate::prekeys::AdvBootstrapRegistry::default());
+    let topology = crate::client::device_topology::DeviceTopology::new();
+    let flights = &registry.device_list_flights;
+    let users: Vec<_> = (0..64)
+        .map(|n| Jid::pn(format!("120255501{n:02}")))
+        .collect();
+    let claim = |users| registry.claim_device_list_flights(1, users, topology.current(), &topology);
+    let batch = claim(users.clone());
+    let shared = flights.retained_bytes();
+    let joined = claim(users.clone());
+    assert_eq!(flights.retained_bytes(), shared);
+    drop((joined, batch));
+    assert_eq!(flights.retained_bytes(), 0);
+
+    let separate: Vec<_> = users.into_iter().map(|user| claim(vec![user])).collect();
+    let per_flight = size_of::<DeviceListFlight>() + 4 * size_of::<usize>();
+    assert_eq!(
+        flights.retained_bytes(),
+        shared + (separate.len() - 1) * per_flight
+    );
+    drop(separate);
+    assert_eq!(flights.retained_bytes(), 0);
+}
+
 /// A drained burst leaves no flight state behind. The per-generation table
 /// is removed with its last lease, so neither entries nor their capacity
 /// stay retained. The proof is exact: a second identical cold burst after
@@ -3918,6 +3944,7 @@ async fn trim_merge_stops_on_shutdown_before_mapping_lock_release() {
         .await
         .expect("victim must stop before the mapping lock is released")
         .unwrap();
+    assert_eq!(client.lid_pn_cache.mutation_waiters_for_tests(), 0);
     let error = result.unwrap_err();
     assert!(
         error.to_string().contains("not connected"),
