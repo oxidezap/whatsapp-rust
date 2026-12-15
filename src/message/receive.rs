@@ -1307,6 +1307,8 @@ impl Client {
                             &info,
                             RetryReason::UnknownError,
                             decrypt_fail_mode,
+                            #[cfg(feature = "metrics")]
+                            None,
                         )
                         .await;
                 });
@@ -1412,6 +1414,8 @@ impl Client {
                 RetryReason::AdvFailure,
                 decrypt_fail_mode,
                 ack_recipient.as_ref(),
+                #[cfg(feature = "metrics")]
+                None,
             )
             .await;
             return;
@@ -1860,6 +1864,8 @@ impl Client {
                     reason,
                     decrypt_fail_mode,
                     ack_recipient.as_ref(),
+                    #[cfg(feature = "metrics")]
+                    None,
                 )
                 .await;
             } else if let Some(reason) = group_outcome.unanswered_validation_failure {
@@ -2807,6 +2813,8 @@ impl Client {
                                                         .unwrap_or(RetryReason::InvalidKeyId),
                                                     decrypt_fail_mode,
                                                     ack_recipient,
+                                                    #[cfg(feature = "metrics")]
+                                                    None,
                                                 )
                                                 .await;
                                         }
@@ -2866,6 +2874,8 @@ impl Client {
                                                 .unwrap_or(RetryReason::InvalidKey),
                                             decrypt_fail_mode,
                                             ack_recipient,
+                                            #[cfg(feature = "metrics")]
+                                            diag_badmac_ctx,
                                         )
                                         .await;
                                 }
@@ -2998,6 +3008,8 @@ impl Client {
                                 retry_override.unwrap_or(opening_reason),
                                 decrypt_fail_mode,
                                 ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                diag_badmac_ctx,
                             )
                             .await;
                         continue;
@@ -3035,6 +3047,8 @@ impl Client {
                                 RetryReason::InvalidKeyId,
                                 decrypt_fail_mode,
                                 ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                None,
                             )
                             .await;
                         continue;
@@ -3049,7 +3063,14 @@ impl Client {
                             EncDecryptFailureReason::LocalCryptoFailure,
                         );
                         outcome.undecryptable |= self
-                            .handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
+                            .handle_decrypt_failure(
+                                info,
+                                reason,
+                                decrypt_fail_mode,
+                                ack_recipient,
+                                #[cfg(feature = "metrics")]
+                                None,
+                            )
                             .await;
                         continue;
                     } else {
@@ -3343,6 +3364,8 @@ impl Client {
                         retry_reason,
                         decrypt_fail_mode,
                         ack_recipient,
+                        #[cfg(feature = "metrics")]
+                        None,
                     )
                     .await;
                 }
@@ -3394,8 +3417,15 @@ impl Client {
                             sender_address.observe(),
                             e
                         );
-                        self.handle_decrypt_failure(info, reason, decrypt_fail_mode, ack_recipient)
-                            .await;
+                        self.handle_decrypt_failure(
+                            info,
+                            reason,
+                            decrypt_fail_mode,
+                            ack_recipient,
+                            #[cfg(feature = "metrics")]
+                            None,
+                        )
+                        .await;
                         continue;
                     }
 

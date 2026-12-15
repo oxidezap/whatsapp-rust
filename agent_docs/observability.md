@@ -79,8 +79,11 @@ labels plus an `outcome` counted from the actual retry receipt path. `sent_keys`
 and `sent_no_keys` come from the `Sent { included_keys }` result of the stanza
 that was really built and sent, counted before any PDO request waits. The
 other outcomes are `suppressed`, `limit_reached`, `blocked_identity`,
-`send_error` and `not_connected`. Summing outcomes inside one bucket should
-match the BadMac count for that bucket.
+`send_error` and `not_connected`. Each outcome is counted under the context
+captured when that retry was scheduled from its failure, so a later failure
+of the same message or a successful decrypt cannot relabel or drop it, and
+retries scheduled for other reasons emit nothing here. Summing outcomes
+inside one bucket should match the BadMac count for that bucket.
 
 `wa_diag_badmac_recovery_total` attributes later pairwise successes through a
 bounded per-client tracker. It holds at most 256 recently failing sender
@@ -93,7 +96,7 @@ failure. Outcomes are `original_recovered` for the same message decrypting
 later, `distinct_success` for the first later success from a device that is
 no longer marked failing, and `expired_device` or `expired_message` when a
 mark was examined after expiry with no success observed. Expiry is lazy.
-Success and retry checks look only at their own keys, every 16th failure
+A success check looks only at its own two keys, every 16th failure
 sweeps expired marks, and inserting past capacity drops expired marks before
 evicting the oldest. A mark that is never examined again is never counted.
 A distinct success consumes the device mark once, while the original message

@@ -3329,33 +3329,42 @@ impl Client {
         }
         #[cfg(feature = "metrics")]
         let diag_sink = crate::diag::GuardStageSink::new();
-        let cached: Result<Option<[u8; 32]>, crate::prekeys::AdvBootstrapError>;
         #[cfg(feature = "metrics")]
-        let diag_read_duration: std::time::Duration;
-        {
-            let (_sessions, _mapping) = self
+        let mut diag_read_duration: Option<std::time::Duration> = None;
+        let acquire_result = {
+            let guards = self
                 .device_list_identity_guards(
                     std::slice::from_ref(&user),
                     #[cfg(feature = "metrics")]
                     Some(&diag_sink),
                 )
-                .await?;
-            #[cfg(feature = "metrics")]
-            let diag_read_start = self.runtime.monotonic_time();
-            cached = self
-                .device_list_account_identity(&user)
-                .await
-                .map_err(Into::into);
-            #[cfg(feature = "metrics")]
-            {
-                diag_read_duration = self
-                    .runtime
-                    .monotonic_time()
-                    .saturating_duration_since(diag_read_start);
+                .await;
+            match guards {
+                Ok((_sessions, _mapping)) => {
+                    #[cfg(feature = "metrics")]
+                    let diag_read_start = self.runtime.monotonic_time();
+                    let read = self
+                        .device_list_account_identity(&user)
+                        .await
+                        .map_err(Into::into);
+                    #[cfg(feature = "metrics")]
+                    {
+                        diag_read_duration = Some(
+                            self.runtime
+                                .monotonic_time()
+                                .saturating_duration_since(diag_read_start),
+                        );
+                    }
+                    Ok(read)
+                }
+                Err(error) => Err(error),
             }
-        }
-        // The guards are released here. Guard stage emission and the
-        // summary maxima updates run only after that release.
+        };
+        // The guards are released here on both paths. Guard stage emission
+        // and the summary maxima updates run only after that release, and
+        // they run before an acquisition error propagates so a failed
+        // preparation still publishes the waits it accumulated. The
+        // identity read stage is emitted only when the read actually ran.
         #[cfg(feature = "metrics")]
         {
             let (diag_alias, diag_session, diag_mapping) = diag_sink.snapshot();
@@ -3374,17 +3383,25 @@ impl Client {
                 "one",
                 diag_mapping,
             );
-            wacore::telemetry::diag_prepare_stage(
-                wacore::telemetry::DiagPrepareStage::IdentityRead,
-                diag_read_duration,
-            );
+            if let Some(diag_read_duration) = diag_read_duration {
+                wacore::telemetry::diag_prepare_stage(
+                    wacore::telemetry::DiagPrepareStage::IdentityRead,
+                    diag_read_duration,
+                );
+            }
             if let Some(diag_summary) = &diag_summary {
                 let mut summary = diag_summary.lock().unwrap_or_else(|p| p.into_inner());
                 summary.max_guard_session = summary.max_guard_session.max(diag_session);
                 summary.max_guard_mapping = summary.max_guard_mapping.max(diag_mapping);
-                summary.max_identity_read = summary.max_identity_read.max(diag_read_duration);
+                if let Some(diag_read_duration) = diag_read_duration {
+                    summary.max_identity_read = summary.max_identity_read.max(diag_read_duration);
+                }
             }
         }
+        let cached = match acquire_result {
+            Ok(read_result) => read_result,
+            Err(error) => return Err(error),
+        };
         let identity = match cached {
             Ok(Some(identity)) => Ok(identity),
             Ok(None) => {
@@ -5817,6 +5834,103 @@ mod tests {
             operation.await.unwrap(),
             vec![user.clone(), user.with_device(2)]
         );
+        client.signal_shutdown_sync();
+    }
+
+    /// When the account alias changes during every guard acquisition
+    /// attempt, preparation fails, but the waits accumulated in the sink
+    /// still publish to the summary instead of leaving its guard maxima at
+    /// zero. Each round holds the next alias's session lock before letting
+    /// the current attempt reach its recheck, so the following attempt
+    /// parks on a lock the test controls.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn failed_prepare_publishes_accumulated_guard_timings() {
+        let client = create_test_client().await;
+        let phone = Jid::pn("12025550141");
+        let lid1 = Jid::lid("100000000000141");
+        let lid2 = Jid::lid("100000000000142");
+        let entry = |lid: &Jid, created_at: i64| wacore::types::lid_pn::LidPnEntry {
+            lid: lid.user.as_str().into(),
+            phone_number: phone.user.as_str().into(),
+            created_at,
+            learning_source: wacore::types::lid_pn::LearningSource::Usync,
+        };
+        client.lid_pn_cache.add(&entry(&lid1, 1)).await;
+        let session_guard = |jid: &Jid| {
+            let client = client.clone();
+            let addr = wacore::types::jid::adv_account_jid(jid).to_protocol_address();
+            async move {
+                client
+                    .session_lock_for(addr.as_str())
+                    .await
+                    .lock_arc()
+                    .await
+            }
+        };
+        let mut guard_lid1 = Some(session_guard(&lid1).await);
+        let mut guard_lid2 = Some(session_guard(&lid2).await);
+        let summary =
+            std::sync::Arc::new(std::sync::Mutex::new(crate::diag::PrepareSummary::default()));
+        let operation = client.prepare_device_list_identity(
+            phone.clone(),
+            DeviceListApplyMode::GroupRefresh,
+            Some(summary.clone()),
+            Some(client.runtime.monotonic_time()),
+        );
+        futures::pin_mut!(operation);
+        macro_rules! parked_on_held_lock {
+            () => {
+                for _ in 0..1024 {
+                    assert!(
+                        futures::poll!(operation.as_mut()).is_pending(),
+                        "preparation must park on a session lock held by the test"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            };
+        }
+
+        parked_on_held_lock!();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        client.lid_pn_cache.add(&entry(&lid2, 2)).await;
+        drop(guard_lid1.take());
+
+        parked_on_held_lock!();
+        guard_lid1 = Some(session_guard(&lid1).await);
+        client.lid_pn_cache.add(&entry(&lid1, 3)).await;
+        drop(guard_lid2.take());
+
+        parked_on_held_lock!();
+        guard_lid2 = Some(session_guard(&lid2).await);
+        client.lid_pn_cache.add(&entry(&lid2, 4)).await;
+        drop(guard_lid1.take());
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), operation)
+            .await
+            .unwrap();
+        let error = match result {
+            Err(error) => error,
+            Ok(_) => panic!("preparation must fail when aliases change on every attempt"),
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("account aliases changed during ADV lock acquisition"),
+            "{error}"
+        );
+        let summary = summary.lock().unwrap();
+        assert!(
+            summary.max_guard_session > std::time::Duration::ZERO,
+            "failed preparation must publish accumulated session waits, got {summary:?}"
+        );
+        assert_eq!(
+            summary.max_identity_read,
+            std::time::Duration::ZERO,
+            "the identity read never ran on the acquisition error path"
+        );
+        drop(summary);
+        drop(guard_lid2.take());
         client.signal_shutdown_sync();
     }
 

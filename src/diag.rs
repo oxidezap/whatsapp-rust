@@ -24,9 +24,10 @@ use wacore_binary::Jid;
 
 use crate::client::Client;
 
-/// Correlation context for one final pairwise BadMac. Stored in the
-/// recovery tracker at the failure site and read back by the retry receipt
-/// path for the same message, so no context is threaded through callers.
+/// Correlation context for one final pairwise BadMac. Captured at the
+/// failure site and carried by the retry attempt it schedules to the retry
+/// receipt path, so the outcome counts under the failure that scheduled
+/// it. The recovery tracker does not store it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct BadMacContext {
     pub(crate) enc_kind: DiagEncKind,
@@ -236,12 +237,13 @@ impl RecoveryCounts {
 
 struct RecoveryInner {
     devices: HashMap<u64, Instant>,
-    messages: HashMap<u64, (Instant, BadMacContext)>,
+    messages: HashMap<u64, Instant>,
     failures: u64,
 }
 
 /// Bounded record of recently BadMac-failing sender devices and messages,
-/// used only to attribute retry outcomes and later pairwise successes.
+/// used only to attribute later pairwise successes. Retry outcomes count
+/// under the context their attempt carries, not under this tracker.
 ///
 /// Keys are `hash_one` fingerprints under this tracker's own
 /// [`RandomState`], over typed tuples of the sender device, the chat and
@@ -249,8 +251,8 @@ struct RecoveryInner {
 /// tracker is created lazily by the first recorded failure, so a client
 /// that never sees a BadMac hashes and locks nothing on the success path.
 ///
-/// Expiry is lazy. A success or retry check looks only at its own two keys
-/// in constant time. Every 16th failure sweeps expired marks from both
+/// Expiry is lazy. A success check looks only at its own two keys in
+/// constant time. Every 16th failure sweeps expired marks from both
 /// maps, and inserting past capacity first drops expired marks and only
 /// then evicts the oldest. An expired mark that is never encountered again
 /// is never counted, so `expired_*` means no success was observed before
@@ -260,16 +262,15 @@ pub(crate) struct RecoveryTracker {
     inner: Mutex<RecoveryInner>,
 }
 
-fn sweep_expired<T>(
-    map: &mut HashMap<u64, T>,
-    at: impl Fn(&T) -> Instant,
+fn sweep_expired(
+    map: &mut HashMap<u64, Instant>,
     expired: DiagRecoveryOutcome,
     now: Instant,
     counts: &mut RecoveryCounts,
 ) {
     let stale: Vec<u64> = map
         .iter()
-        .filter(|(_, value)| now.saturating_duration_since(at(value)) > RECOVERY_TTL)
+        .filter(|(_, at)| now.saturating_duration_since(**at) > RECOVERY_TTL)
         .map(|(key, _)| *key)
         .collect();
     for key in stale {
@@ -278,10 +279,9 @@ fn sweep_expired<T>(
     }
 }
 
-fn enforce_capacity<T>(
-    map: &mut HashMap<u64, T>,
+fn enforce_capacity(
+    map: &mut HashMap<u64, Instant>,
     capacity: usize,
-    at: impl Fn(&T) -> Instant,
     expired: DiagRecoveryOutcome,
     evicted: DiagRecoveryOutcome,
     now: Instant,
@@ -290,12 +290,9 @@ fn enforce_capacity<T>(
     if map.len() <= capacity {
         return;
     }
-    sweep_expired(map, &at, expired, now, counts);
+    sweep_expired(map, expired, now, counts);
     while map.len() > capacity {
-        let oldest = map
-            .iter()
-            .min_by_key(|(_, value)| at(value))
-            .map(|(key, _)| *key);
+        let oldest = map.iter().min_by_key(|(_, at)| *at).map(|(key, _)| *key);
         let Some(oldest) = oldest else { break };
         map.remove(&oldest);
         counts.add(evicted);
@@ -342,31 +339,23 @@ impl RecoveryTracker {
         ))
     }
 
-    /// Record one final BadMac, refreshing both marks and the stored
-    /// context. Returns the expiry and eviction counts displaced by it.
-    pub(crate) fn record_failure(
-        &self,
-        device: u64,
-        message: u64,
-        ctx: BadMacContext,
-        now: Instant,
-    ) -> RecoveryCounts {
+    /// Record one final BadMac, refreshing both marks. Returns the expiry
+    /// and eviction counts displaced by it.
+    pub(crate) fn record_failure(&self, device: u64, message: u64, now: Instant) -> RecoveryCounts {
         let mut counts = RecoveryCounts::default();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.failures += 1;
         inner.devices.insert(device, now);
-        inner.messages.insert(message, (now, ctx));
+        inner.messages.insert(message, now);
         if inner.failures.is_multiple_of(RECOVERY_SWEEP_EVERY) {
             sweep_expired(
                 &mut inner.devices,
-                |at| *at,
                 DiagRecoveryOutcome::ExpiredDevice,
                 now,
                 &mut counts,
             );
             sweep_expired(
                 &mut inner.messages,
-                |(at, _)| *at,
                 DiagRecoveryOutcome::ExpiredMessage,
                 now,
                 &mut counts,
@@ -375,7 +364,6 @@ impl RecoveryTracker {
         enforce_capacity(
             &mut inner.devices,
             RECOVERY_DEVICE_CAPACITY,
-            |at| *at,
             DiagRecoveryOutcome::ExpiredDevice,
             DiagRecoveryOutcome::EvictedDevice,
             now,
@@ -384,33 +372,12 @@ impl RecoveryTracker {
         enforce_capacity(
             &mut inner.messages,
             RECOVERY_MESSAGE_CAPACITY,
-            |(at, _)| *at,
             DiagRecoveryOutcome::ExpiredMessage,
             DiagRecoveryOutcome::EvictedMessage,
             now,
             &mut counts,
         );
         counts
-    }
-
-    /// Look up the context of one recently failed message without consuming
-    /// its marks. An expired mark is removed and counted here.
-    pub(crate) fn peek_message(
-        &self,
-        message: u64,
-        now: Instant,
-    ) -> (Option<BadMacContext>, RecoveryCounts) {
-        let mut counts = RecoveryCounts::default();
-        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        match inner.messages.get(&message) {
-            Some((at, _)) if now.saturating_duration_since(*at) > RECOVERY_TTL => {
-                inner.messages.remove(&message);
-                counts.add(DiagRecoveryOutcome::ExpiredMessage);
-                (None, counts)
-            }
-            Some((_, ctx)) => (Some(*ctx), counts),
-            None => (None, counts),
-        }
     }
 
     /// Record one pairwise decrypt success in constant time over its own
@@ -423,7 +390,7 @@ impl RecoveryTracker {
         let mut counts = RecoveryCounts::default();
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let fresh = |at: Instant| now.saturating_duration_since(at) <= RECOVERY_TTL;
-        match inner.messages.get(&message).map(|(at, _)| *at) {
+        match inner.messages.get(&message).copied() {
             Some(at) if fresh(at) => {
                 inner.messages.remove(&message);
                 if let Some(device_at) = inner.devices.get(&device).copied() {
@@ -468,7 +435,6 @@ impl Client {
         let counts = tracker.record_failure(
             tracker.device_key(&info.source.sender),
             tracker.message_key(&info.source.sender, &info.source.chat, &info.id),
-            ctx,
             now,
         );
         counts.emit();
@@ -490,19 +456,18 @@ impl Client {
         counts.emit();
     }
 
-    /// Count one actual retry receipt outcome for the message in `info`,
-    /// under the context stored when that message failed with BadMac. A
-    /// message with a fresh mark counts, a message without one does not.
-    pub(crate) fn diag_retry_outcome(&self, info: &MessageInfo, outcome: DiagBadMacRetryOutcome) {
-        let Some(tracker) = self.diag_recovery.get() else {
-            return;
-        };
-        let now = self.runtime.monotonic_time();
-        let (ctx, counts) = tracker.peek_message(
-            tracker.message_key(&info.source.sender, &info.source.chat, &info.id),
-            now,
-        );
-        counts.emit();
+    /// Count one actual retry receipt outcome under the context captured
+    /// when this attempt was scheduled from its BadMac failure. The context
+    /// travels with the attempt instead of being read back from the tracker,
+    /// so a later failure of the same message, a successful decrypt in
+    /// between, or a retry scheduled for another reason cannot relabel,
+    /// drop, or invent this outcome. An attempt with no captured context
+    /// counts nothing.
+    pub(crate) fn diag_retry_outcome(
+        &self,
+        ctx: Option<BadMacContext>,
+        outcome: DiagBadMacRetryOutcome,
+    ) {
         emit_badmac_retry(ctx, outcome);
     }
 }
@@ -513,13 +478,6 @@ mod tests {
 
     fn at(secs: u64) -> Instant {
         Instant::ZERO + Duration::from_secs(secs)
-    }
-
-    fn ctx(bucket: SenderRetryCountBucket) -> BadMacContext {
-        BadMacContext {
-            enc_kind: DiagEncKind::Msg,
-            enc_count: bucket,
-        }
     }
 
     fn jid(raw: &str) -> Jid {
@@ -602,7 +560,7 @@ mod tests {
         let m3 = tracker.message_key(&sender, &chat, "M3");
 
         assert_eq!(
-            tracker.record_failure(device, m1, ctx(SenderRetryCountBucket::Zero), at(0)),
+            tracker.record_failure(device, m1, at(0)),
             RecoveryCounts::default()
         );
         // The same message recovering counts as the original and clears the
@@ -616,8 +574,8 @@ mod tests {
 
         // Multiple failing messages from one device: a distinct success
         // consumes the device mark once, and the original marks survive it.
-        tracker.record_failure(device, m1, ctx(SenderRetryCountBucket::One), at(120));
-        tracker.record_failure(device, m2, ctx(SenderRetryCountBucket::Two), at(121));
+        tracker.record_failure(device, m1, at(120));
+        tracker.record_failure(device, m2, at(121));
         let counts = tracker.record_success(device, m3, at(180));
         assert_eq!(counts.count(DiagRecoveryOutcome::DistinctSuccess), 1);
         assert_eq!(
@@ -629,25 +587,20 @@ mod tests {
     }
 
     #[test]
-    fn tracker_refreshes_ttl_and_context_on_a_repeat_failure() {
+    fn tracker_refreshes_ttl_on_a_repeat_failure() {
         let tracker = RecoveryTracker::new();
         let sender = jid("15550000002:2@s.whatsapp.net");
         let chat = jid("15550000002@s.whatsapp.net");
         let device = tracker.device_key(&sender);
         let message = tracker.message_key(&sender, &chat, "M1");
-        tracker.record_failure(device, message, ctx(SenderRetryCountBucket::Zero), at(0));
-        tracker.record_failure(
-            device,
-            message,
-            ctx(SenderRetryCountBucket::Three),
-            at(20 * 60),
-        );
-        // Past the first mark's TTL but inside the refreshed one. The retry
-        // peek sees the newest context.
-        let (seen, _) = tracker.peek_message(message, at(31 * 60));
-        assert_eq!(seen, Some(ctx(SenderRetryCountBucket::Three)));
+        tracker.record_failure(device, message, at(0));
+        tracker.record_failure(device, message, at(20 * 60));
+        // Past the first mark's TTL but inside the refreshed one, so the
+        // later success still counts as the original with nothing expired.
         let counts = tracker.record_success(device, message, at(49 * 60));
         assert_eq!(counts.count(DiagRecoveryOutcome::OriginalRecovered), 1);
+        assert_eq!(counts.count(DiagRecoveryOutcome::ExpiredMessage), 0);
+        assert_eq!(counts.count(DiagRecoveryOutcome::ExpiredDevice), 0);
     }
 
     #[test]
@@ -657,17 +610,14 @@ mod tests {
         let chat = jid("15550000003@s.whatsapp.net");
         let device = tracker.device_key(&sender);
         let message = tracker.message_key(&sender, &chat, "M1");
-        tracker.record_failure(device, message, ctx(SenderRetryCountBucket::Zero), at(0));
+        tracker.record_failure(device, message, at(0));
         // Past the TTL both marks expired before the check, so the success
         // attributes nothing and the expired outcomes are the no-success
-        // signal. A retry peek on the removed message finds nothing.
+        // signal.
         let counts = tracker.record_success(device, message, at(30 * 60 + 1));
         assert_eq!(counts.count(DiagRecoveryOutcome::ExpiredMessage), 1);
         assert_eq!(counts.count(DiagRecoveryOutcome::ExpiredDevice), 1);
         assert_eq!(counts.count(DiagRecoveryOutcome::OriginalRecovered), 0);
-        let (seen, counts) = tracker.peek_message(message, at(30 * 60 + 2));
-        assert_eq!(seen, None);
-        assert_eq!(counts, RecoveryCounts::default());
     }
 
     #[test]
@@ -677,30 +627,19 @@ mod tests {
         let first_sender = jid("15550000004:2@s.whatsapp.net");
         let first_device = tracker.device_key(&first_sender);
         let first_message = tracker.message_key(&first_sender, &chat, "M1");
-        tracker.record_failure(
-            first_device,
-            first_message,
-            ctx(SenderRetryCountBucket::Zero),
-            at(0),
-        );
+        tracker.record_failure(first_device, first_message, at(0));
         for index in 1..RECOVERY_DEVICE_CAPACITY as u64 {
             let sender = jid(&format!("15{:08}:2@s.whatsapp.net", 5_500_000 + index));
             tracker.record_failure(
                 tracker.device_key(&sender),
                 tracker.message_key(&sender, &chat, "MX"),
-                ctx(SenderRetryCountBucket::Zero),
                 at(index),
             );
         }
         // One more distinct device pushes the device map past capacity. The
         // oldest mark evicts. Its message mark sits in the wider message
         // map and survives.
-        let counts = tracker.record_failure(
-            9_999_999,
-            8_888_888,
-            ctx(SenderRetryCountBucket::Zero),
-            at(300),
-        );
+        let counts = tracker.record_failure(9_999_999, 8_888_888, at(300));
         assert_eq!(counts.count(DiagRecoveryOutcome::EvictedDevice), 1);
         assert_eq!(counts.count(DiagRecoveryOutcome::EvictedMessage), 0);
         // A distinct success from the evicted device attributes nothing.
@@ -730,7 +669,6 @@ mod tests {
         tracker.record_failure(
             pn_device,
             tracker.message_key(&pn_sender, &chat, "M1"),
-            ctx(SenderRetryCountBucket::Zero),
             at(0),
         );
         // The same physical sender under its other namespace is a different

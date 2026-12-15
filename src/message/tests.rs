@@ -2597,7 +2597,14 @@ async fn terminal_status_outcomes_send_one_final_ack() {
                 client.preseed_retry_count(&key, MAX_DECRYPT_RETRIES).await;
             }
             client
-                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .handle_decrypt_failure(
+                    &info,
+                    RetryReason::BadMac,
+                    DecryptFailMode::Show,
+                    None,
+                    #[cfg(feature = "metrics")]
+                    None,
+                )
                 .await;
         }
         crate::test_utils::wait_for_outbound_tasks(&client).await;
@@ -7784,6 +7791,8 @@ async fn test_undecryptable_fires_before_retry_task() {
             RetryReason::InvalidKeyId,
             DecryptFailMode::Show,
             None,
+            #[cfg(feature = "metrics")]
+            None,
         )
         .await;
 
@@ -7842,8 +7851,15 @@ async fn test_undecryptable_dedup_is_atomic() {
         let c = Arc::clone(&client);
         let i = Arc::clone(&info);
         handles.push(tokio::spawn(async move {
-            c.handle_decrypt_failure(&i, RetryReason::InvalidKeyId, DecryptFailMode::Show, None)
-                .await;
+            c.handle_decrypt_failure(
+                &i,
+                RetryReason::InvalidKeyId,
+                DecryptFailMode::Show,
+                None,
+                #[cfg(feature = "metrics")]
+                None,
+            )
+            .await;
         }));
     }
     for h in handles {
@@ -7877,6 +7893,8 @@ async fn test_undecryptable_deduped_across_resends() {
             RetryReason::InvalidKeyId,
             DecryptFailMode::Show,
             None,
+            #[cfg(feature = "metrics")]
+            None,
         )
         .await;
     let _ = client
@@ -7884,6 +7902,8 @@ async fn test_undecryptable_deduped_across_resends() {
             &info,
             RetryReason::InvalidKeyId,
             DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
             None,
         )
         .await;
@@ -10227,7 +10247,14 @@ async fn decrypt_failure_emits_transport_ack() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Hide,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     // retry + ack are detached spawns; poll the wire until the ack appears.
@@ -10254,6 +10281,139 @@ async fn decrypt_failure_emits_transport_ack() {
     );
 }
 
+/// Each scheduled BadMac retry keeps the context captured at its own
+/// failure. A second failure of the same message overwrites the tracker
+/// mark and a later success removes it, so neither may relabel or drop the
+/// first attempt's outcome, and a retry scheduled for another reason must
+/// not borrow the surviving BadMac mark.
+#[cfg(feature = "metrics")]
+#[tokio::test]
+async fn badmac_retry_outcomes_keep_scheduled_context() {
+    const CHILD_ENV: &str = "WA_DIAG_BADMAC_CTX_CHILD";
+    if std::env::var_os(CHILD_ENV).is_none() {
+        let module = module_path!().split_once("::").unwrap().1;
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                &format!("{module}::badmac_retry_outcomes_keep_scheduled_context"),
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_ENV, "1")
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated BadMac retry context fixture must pass"
+        );
+        return;
+    }
+    fn label<'a>(line: &'a str, name: &str) -> &'a str {
+        let needle = format!("{name}=\"");
+        let start = line.find(&needle).expect("label present") + needle.len();
+        let rest = &line[start..];
+        &rest[..rest.find('"').expect("label closes")]
+    }
+    fn retry_outcomes(rendered: &str) -> Vec<(String, String, f64)> {
+        rendered
+            .lines()
+            .filter(|line| line.starts_with("wa_diag_badmac_retry_total{"))
+            .map(|line| {
+                let value = line
+                    .rsplit_once(' ')
+                    .expect("counter value")
+                    .1
+                    .parse()
+                    .expect("counter parses");
+                (
+                    label(line, "enc_kind").to_string(),
+                    label(line, "enc_count_bucket").to_string(),
+                    value,
+                )
+            })
+            .collect()
+    }
+
+    let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .unwrap();
+    let (client, _transport) = capturing_client("diag_badmac_ctx").await;
+    let info = Arc::new(MessageInfo {
+        id: "DIAGCTXRETRY00001".into(),
+        source: crate::types::message::MessageSource {
+            sender: "236395184570386@lid".parse().expect("sender JID"),
+            chat: "156535032389744@lid".parse().expect("recipient JID"),
+            recipient: Some("156535032389744@lid".parse().expect("recipient JID")),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let ctx_msg = crate::diag::BadMacContext {
+        enc_kind: wacore::telemetry::DiagEncKind::Msg,
+        enc_count: wacore::protocol::retry::SenderRetryCountBucket::Zero,
+    };
+    let ctx_pkmsg = crate::diag::BadMacContext {
+        enc_kind: wacore::telemetry::DiagEncKind::Pkmsg,
+        enc_count: wacore::protocol::retry::SenderRetryCountBucket::AtOrAboveCap,
+    };
+
+    client.diag_badmac_final(ctx_msg, &info);
+    client
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            Some(ctx_msg),
+        )
+        .await;
+    // The second failure overwrites the message mark still being read by
+    // the first attempt's spawned task in the old lookup design.
+    client.diag_badmac_final(ctx_pkmsg, &info);
+    client
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            Some(ctx_pkmsg),
+        )
+        .await;
+    // A retry scheduled for a different reason carries no BadMac context.
+    client
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::NoSession,
+            DecryptFailMode::Show,
+            None,
+            None,
+        )
+        .await;
+    // A success before the spawned outcomes run removes the tracker mark.
+    client.diag_pairwise_success(&info);
+
+    let mut outcomes = retry_outcomes(&handle.render());
+    for _ in 0..200 {
+        if outcomes.len() == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        outcomes = retry_outcomes(&handle.render());
+    }
+    // Give the NoSession attempt time to run. It must still emit nothing.
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    outcomes = retry_outcomes(&handle.render());
+    assert_eq!(outcomes.len(), 2, "rendered outcomes: {outcomes:?}");
+    for (kind, bucket) in [("msg", "0"), ("pkmsg", "ge5")] {
+        let total: f64 = outcomes
+            .iter()
+            .filter(|(k, b, _)| k == kind && b == bucket)
+            .map(|(_, _, v)| *v)
+            .sum();
+        assert_eq!(total, 1.0, "{kind}/{bucket} outcome must count once");
+    }
+}
+
 /// Regression for the bot self-fanout loop on the DECRYPT-FAILURE path
 /// (BadMac/NoSession): a self-fanout we cannot decrypt must be cleared with
 /// a `<receipt type="sender">`, NOT a bare transport `<ack>` (ignored by the
@@ -10276,7 +10436,14 @@ async fn self_fanout_decrypt_failure_acked_via_sender_receipt() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Hide,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     let mut found = None;
@@ -10338,7 +10505,14 @@ async fn bot_author_self_fanout_decrypt_failure_not_sender_receipt() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Hide, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Hide,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     // Positive: the message IS cleared, via the bot-invoke-response bare
@@ -10383,7 +10557,14 @@ async fn decrypt_failure_does_not_ack_when_retry_send_fails() {
         .await;
     transport.fail_next_sends(1);
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while transport.failed_sends() == 0 {
@@ -10411,7 +10592,14 @@ async fn decrypt_failure_does_not_ack_when_retry_send_fails() {
         .await;
     let recovered_transport = install_fresh_capturing_socket(&client);
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
     crate::test_utils::wait_for_outbound_tasks(&client).await;
     assert_eq!(
@@ -10442,7 +10630,14 @@ async fn decrypt_failure_sends_retry_before_ack() {
     // BadMac (not NoSession) so the retry receipt carries no keys and needs
     // no device account in this harness.
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     let find = |tag: &str, retry: bool| -> Option<usize> {
@@ -10546,7 +10741,14 @@ async fn prep_failure_before_submission_preserves_retry_budget_and_recovers() {
 
     for attempt in 0..4 {
         client
-            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .handle_decrypt_failure(
+                &info,
+                RetryReason::BadMac,
+                DecryptFailMode::Show,
+                None,
+                #[cfg(feature = "metrics")]
+                None,
+            )
             .await;
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert_eq!(
@@ -10580,7 +10782,14 @@ async fn prep_failure_before_submission_preserves_retry_budget_and_recovers() {
         )))
         .await;
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
     crate::test_utils::wait_for_outbound_tasks(&client).await;
     assert_eq!(
@@ -10615,7 +10824,14 @@ async fn automatic_retry_without_socket_preserves_budget_and_recovers() {
             *client.noise_socket.lock().unwrap() = None;
         }
         client
-            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .handle_decrypt_failure(
+                &info,
+                RetryReason::BadMac,
+                DecryptFailMode::Show,
+                None,
+                #[cfg(feature = "metrics")]
+                None,
+            )
             .await;
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert_eq!(
@@ -10632,7 +10848,14 @@ async fn automatic_retry_without_socket_preserves_budget_and_recovers() {
 
         let recovered_transport = install_fresh_capturing_socket(&client);
         client
-            .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+            .handle_decrypt_failure(
+                &info,
+                RetryReason::BadMac,
+                DecryptFailMode::Show,
+                None,
+                #[cfg(feature = "metrics")]
+                None,
+            )
             .await;
         crate::test_utils::wait_for_outbound_tasks(&client).await;
         assert_eq!(
@@ -10660,7 +10883,14 @@ async fn retry_budget_at_cap_acks_without_a_receipt() {
         .await;
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
     crate::test_utils::wait_for_outbound_tasks(&client).await;
     assert!(
@@ -10691,7 +10921,14 @@ async fn concurrent_prep_failures_preserve_floor_and_recover() {
         let info = Arc::clone(&info);
         tokio::spawn(async move {
             client
-                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .handle_decrypt_failure(
+                    &info,
+                    RetryReason::BadMac,
+                    DecryptFailMode::Show,
+                    None,
+                    #[cfg(feature = "metrics")]
+                    None,
+                )
                 .await
         })
     };
@@ -10700,7 +10937,14 @@ async fn concurrent_prep_failures_preserve_floor_and_recover() {
         let info = Arc::clone(&info);
         tokio::spawn(async move {
             client
-                .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+                .handle_decrypt_failure(
+                    &info,
+                    RetryReason::BadMac,
+                    DecryptFailMode::Show,
+                    None,
+                    #[cfg(feature = "metrics")]
+                    None,
+                )
                 .await
         })
     };
@@ -10723,7 +10967,14 @@ async fn concurrent_prep_failures_preserve_floor_and_recover() {
         )))
         .await;
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
     crate::test_utils::wait_for_outbound_tasks(&client).await;
     assert_eq!(
@@ -10753,7 +11004,14 @@ async fn status_broadcast_decrypt_failure_retries_to_chat_without_extra_ack() {
     });
 
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     crate::test_utils::wait_for_outbound_tasks(&client).await;
@@ -27633,7 +27891,14 @@ async fn run_decrypt_failure_with_policy(
     });
     // BadMac so the retry receipt carries no keys (no device account needed).
     client
-        .handle_decrypt_failure(&info, RetryReason::BadMac, DecryptFailMode::Show, None)
+        .handle_decrypt_failure(
+            &info,
+            RetryReason::BadMac,
+            DecryptFailMode::Show,
+            None,
+            #[cfg(feature = "metrics")]
+            None,
+        )
         .await;
 
     let retry_sent = |frames: &[bytes::Bytes]| {
