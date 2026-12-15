@@ -1967,6 +1967,13 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
             .is_some(),
         "seeded PN identity must be readable before arming the gate"
     );
+    // The seed sits in the dirty cache; flush it so the durable
+    // asserts below measure the migration, not the seed's flush state.
+    client.signal_cache.flush(raw.as_ref()).await.unwrap();
+    assert!(
+        raw.load_identity(pn_addr.as_str()).await.unwrap().is_some(),
+        "seeded PN identity must be durable before arming the gate"
+    );
     arm_gate.store(true, std::sync::atomic::Ordering::Release);
 
     let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_IDENT_1");

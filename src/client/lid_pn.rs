@@ -199,6 +199,15 @@ struct MappingLearningMode {
     resume_only: bool,
 }
 
+/// Outcome of one migration iteration's identity-key step.
+enum IdentityMigrationStep {
+    Migrated,
+    Discarded,
+    Skipped,
+    Absent,
+    NotApplied,
+}
+
 impl Client {
     /// Warm up the LID-PN cache from persistent storage.
     /// This is called during client initialization to populate the in-memory cache
@@ -801,32 +810,38 @@ impl Client {
         completion
     }
 
-    async fn learn_lid_pn_mappings_owned_inner(
+    /// Admission for one owned learn: mutation guard first, then —
+    /// when scoped — device ownership under it, revalidating the
+    /// scope with both held before any record or persist effect.
+    /// Paired-identity commands serialize on device ownership, so it
+    /// is held across record+persist. Follow the usync pattern:
+    /// try-lock ownership under the mapping guard, and on busy
+    /// release the mapping guard, touch-wait ownership holding
+    /// nothing, then re-admit and revalidate. `None` is resume-only
+    /// admission finding the locks busy: the pair stays pending for
+    /// a later send instead of queueing.
+    #[inline(never)]
+    async fn admit_owned_learning(
         &self,
-        mappings: Vec<(String, String)>,
-        source: LearningSource,
         mode: MappingLearningMode,
-        recorded: Option<futures::channel::oneshot::Sender<()>>,
-        scope: Option<crate::send::ColdLidScope>,
-    ) -> Result<PersistedMappingBatch, ScopedLearnError> {
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> Result<
+        Option<(
+            crate::lid_pn_cache::LidPnMutationGuard<'_>,
+            Option<crate::store::persistence_manager::DeviceOwnershipGuard<'_>>,
+        )>,
+        ScopedLearnError,
+    > {
         let mut guard = if mode.resume_only {
             match self.lid_pn_cache.try_lock_mutation() {
                 Some(guard) => guard,
-                // Another learn owns admission; leave the pair
-                // pending for a later send instead of queueing.
-                None => return Ok(PersistedMappingBatch::default()),
+                None => return Ok(None),
             }
         } else {
             self.lid_pn_cache.lock_mutation().await
         };
-        // Scoped admission: validate with both guards held, before any
-        // record or persist effect. Paired-identity commands serialize
-        // on device ownership, so hold it across record+persist. Follow
-        // the usync pattern: try-lock ownership under the mapping
-        // guard, and on busy release the mapping guard, touch-wait
-        // ownership holding nothing, then re-admit and revalidate.
         let mut ownership = None;
-        if let Some(scope) = &scope {
+        if let Some(scope) = scope {
             loop {
                 self.ensure_cold_lid_scope_current(scope)
                     .map_err(|_| ScopedLearnError::Stale)?;
@@ -840,9 +855,7 @@ impl Client {
                         ownership = Some(own);
                         break;
                     }
-                    None if mode.resume_only => {
-                        return Ok(PersistedMappingBatch::default());
-                    }
+                    None if mode.resume_only => return Ok(None),
                     None => {
                         drop(guard);
                         drop(self.persistence_manager.lock_device_ownership().await);
@@ -851,6 +864,21 @@ impl Client {
                 }
             }
         }
+        Ok(Some((guard, ownership)))
+    }
+
+    async fn learn_lid_pn_mappings_owned_inner(
+        &self,
+        mappings: Vec<(String, String)>,
+        source: LearningSource,
+        mode: MappingLearningMode,
+        recorded: Option<futures::channel::oneshot::Sender<()>>,
+        scope: Option<crate::send::ColdLidScope>,
+    ) -> Result<PersistedMappingBatch, ScopedLearnError> {
+        let Some((guard, ownership)) = self.admit_owned_learning(mode, scope.as_ref()).await?
+        else {
+            return Ok(PersistedMappingBatch::default());
+        };
         if mode.resume_only {
             // Repair only the still-current reciprocal pair; a
             // newer mapping owns the phone number now and the send
@@ -1609,6 +1637,127 @@ impl Client {
             .await
     }
 
+    /// One migration iteration's identity-key step, outlined from the
+    /// scan loop. `NotApplied` means scope admission refused under
+    /// the identities lock (retirement during the lock wait writes
+    /// neither side); the caller stops the scan there.
+    #[inline(never)]
+    async fn migrate_identity_key_step(
+        &self,
+        pn_proto: &wacore::libsignal::protocol::ProtocolAddress,
+        lid_proto: &wacore::libsignal::protocol::ProtocolAddress,
+        pn_jid: &Jid,
+        lid_jid: &Jid,
+        backend: &dyn SignalStore,
+        known_primary_alias: bool,
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> IdentityMigrationStep {
+        use log::{info, warn};
+        match self.signal_cache.get_identity(&pn_proto, backend).await {
+            Ok(Some(identity_data)) => {
+                match self.signal_cache.get_identity(&lid_proto, backend).await {
+                    Ok(destination) => {
+                        use wacore::store::signal_cache::GuardedIdentityMove;
+                        // Both moves admit under the identities lock,
+                        // after the reads above, and hold the snapshot
+                        // guard through both entry changes, so a
+                        // retirement during the lock wait writes
+                        // neither side and a paired publication
+                        // cannot land between check and mutation.
+                        let expected: Option<&[u8; 32]> = identity_data.as_ref().try_into().ok();
+                        enum Disposition {
+                            Migrated,
+                            Discarded,
+                        }
+                        // The known-alias branch keeps counting from the
+                        // destination read. The fallback counts from the
+                        // helper outcome, so a destination that appeared
+                        // after the read counts as discarded.
+                        let disposition = if known_primary_alias
+                            && destination
+                                .as_deref()
+                                .is_none_or(|key| key == identity_data.as_ref())
+                            && let Some(expected) = expected
+                        {
+                            match self
+                                .signal_cache
+                                .move_identity_to_known_alias_guarded(
+                                    &pn_proto,
+                                    &lid_proto,
+                                    expected,
+                                    || self.cold_lid_scope_admission(scope),
+                                )
+                                .await
+                            {
+                                GuardedIdentityMove::Moved => {
+                                    if destination.is_none() {
+                                        Disposition::Migrated
+                                    } else {
+                                        Disposition::Discarded
+                                    }
+                                }
+                                GuardedIdentityMove::NotApplied => {
+                                    return IdentityMigrationStep::NotApplied;
+                                }
+                                GuardedIdentityMove::ProofFailed
+                                | GuardedIdentityMove::Discarded => {
+                                    return IdentityMigrationStep::Skipped;
+                                }
+                            }
+                        } else {
+                            match self
+                                .signal_cache
+                                .move_identity_guarded(
+                                    &pn_proto,
+                                    &lid_proto,
+                                    &identity_data,
+                                    destination.as_deref(),
+                                    || self.cold_lid_scope_admission(scope),
+                                )
+                                .await
+                            {
+                                GuardedIdentityMove::Moved => Disposition::Migrated,
+                                GuardedIdentityMove::Discarded => Disposition::Discarded,
+                                GuardedIdentityMove::NotApplied
+                                | GuardedIdentityMove::ProofFailed => {
+                                    return IdentityMigrationStep::NotApplied;
+                                }
+                            }
+                        };
+                        match disposition {
+                            Disposition::Migrated => {
+                                info!(
+                                    "Migrated identity {} -> {}",
+                                    pn_jid.observe(),
+                                    lid_jid.observe()
+                                );
+                                IdentityMigrationStep::Migrated
+                            }
+                            Disposition::Discarded => IdentityMigrationStep::Discarded,
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Skipping identity migration {} -> {}: \
+                         failed to read LID identity: {e:?}",
+                            pn_jid.observe(),
+                            lid_jid.observe()
+                        );
+                        IdentityMigrationStep::Skipped
+                    }
+                }
+            }
+            Ok(None) => IdentityMigrationStep::Absent,
+            Err(error) => {
+                warn!(
+                    "Skipping identity migration for {}: {error:?}",
+                    pn_jid.observe()
+                );
+                IdentityMigrationStep::Skipped
+            }
+        }
+    }
+
     /// Explicit migrations retain their caller-supplied target contract.
     /// Discovery additionally proves that the captured relation still owns
     /// both namespaces before checking out any session, on every iteration.
@@ -1789,108 +1938,23 @@ impl Client {
             // Match the LID lookup result explicitly so a transient read
             // failure isn't collapsed with `Ok(None)` and used as license
             // to overwrite a potentially-valid LID identity.
-            match self.signal_cache.get_identity(&pn_proto, backend).await {
-                Ok(Some(identity_data)) => {
-                    match self.signal_cache.get_identity(&lid_proto, backend).await {
-                        Ok(destination) => {
-                            use wacore::store::signal_cache::GuardedIdentityMove;
-                            // Both moves admit under the identities lock,
-                            // after the reads above, and hold the snapshot
-                            // guard through both entry changes, so a
-                            // retirement during the lock wait writes
-                            // neither side and a paired publication
-                            // cannot land between check and mutation.
-                            let expected: Option<&[u8; 32]> =
-                                identity_data.as_ref().try_into().ok();
-                            enum Disposition {
-                                Migrated,
-                                Discarded,
-                            }
-                            // The known-alias branch keeps counting from the
-                            // destination read. The fallback counts from the
-                            // helper outcome, so a destination that appeared
-                            // after the read counts as discarded.
-                            let disposition = if known_primary_alias
-                                && destination
-                                    .as_deref()
-                                    .is_none_or(|key| key == identity_data.as_ref())
-                                && let Some(expected) = expected
-                            {
-                                match self
-                                    .signal_cache
-                                    .move_identity_to_known_alias_guarded(
-                                        &pn_proto,
-                                        &lid_proto,
-                                        expected,
-                                        || self.cold_lid_scope_admission(scope),
-                                    )
-                                    .await
-                                {
-                                    GuardedIdentityMove::Moved => {
-                                        if destination.is_none() {
-                                            Disposition::Migrated
-                                        } else {
-                                            Disposition::Discarded
-                                        }
-                                    }
-                                    GuardedIdentityMove::NotApplied => return outcome,
-                                    GuardedIdentityMove::ProofFailed
-                                    | GuardedIdentityMove::Discarded => {
-                                        outcome.skipped_identities += 1;
-                                        continue;
-                                    }
-                                }
-                            } else {
-                                match self
-                                    .signal_cache
-                                    .move_identity_guarded(
-                                        &pn_proto,
-                                        &lid_proto,
-                                        &identity_data,
-                                        destination.as_deref(),
-                                        || self.cold_lid_scope_admission(scope),
-                                    )
-                                    .await
-                                {
-                                    GuardedIdentityMove::Moved => Disposition::Migrated,
-                                    GuardedIdentityMove::Discarded => Disposition::Discarded,
-                                    GuardedIdentityMove::NotApplied
-                                    | GuardedIdentityMove::ProofFailed => return outcome,
-                                }
-                            };
-                            match disposition {
-                                Disposition::Migrated => {
-                                    outcome.migrated_identities += 1;
-                                    info!(
-                                        "Migrated identity {} -> {}",
-                                        pn_jid.observe(),
-                                        lid_jid.observe()
-                                    );
-                                }
-                                Disposition::Discarded => {
-                                    outcome.discarded_identities += 1;
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            outcome.skipped_identities += 1;
-                            warn!(
-                                "Skipping identity migration {} -> {}: \
-                             failed to read LID identity: {e:?}",
-                                pn_jid.observe(),
-                                lid_jid.observe()
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    outcome.skipped_identities += 1;
-                    warn!(
-                        "Skipping identity migration for {}: {error:?}",
-                        pn_jid.observe()
-                    );
-                }
+            match self
+                .migrate_identity_key_step(
+                    &pn_proto,
+                    &lid_proto,
+                    &pn_jid,
+                    &lid_jid,
+                    backend,
+                    known_primary_alias,
+                    scope,
+                )
+                .await
+            {
+                IdentityMigrationStep::Migrated => outcome.migrated_identities += 1,
+                IdentityMigrationStep::Discarded => outcome.discarded_identities += 1,
+                IdentityMigrationStep::Skipped => outcome.skipped_identities += 1,
+                IdentityMigrationStep::Absent => {}
+                IdentityMigrationStep::NotApplied => return outcome,
             }
         }
 
@@ -2967,8 +3031,11 @@ mod tests {
         let durable = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert!(durable.entries.is_empty());
-        assert!(durable.migration_flags.is_empty());
+        // Durable now, but discovery migration is still pending: the
+        // retry carries the pair again with its migration flag until
+        // the worker completes the migration and clears the marker.
+        assert_eq!(durable.entries.len(), 1);
+        assert_eq!(durable.migration_flags, vec![true]);
     }
 
     /// A stale source (`MigrationSyncOld`) writes, but with `created_at = 0`,
