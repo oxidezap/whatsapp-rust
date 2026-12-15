@@ -1248,6 +1248,26 @@ impl RetrySchedulerShared {
         self.lock_state().not_before
     }
 
+    /// Whether this owner carries bootstrap settlement authority for
+    /// `generation` in any slot: a pending, drained or admitted settles
+    /// upgrade, or a split-settlement obligation pending or attached.
+    fn carries_bootstrap_authority(&self, generation: u64) -> bool {
+        let state = self.lock_state();
+        let settles =
+            |slot: Option<(SyncSettles, u64)>| slot == Some((SyncSettles::InitialSync, generation));
+        settles(state.settles)
+            || settles(state.drained_settles)
+            || settles(state.admitted.settles)
+            || state
+                .settlement
+                .as_ref()
+                .is_some_and(|arc| arc.generation() == generation)
+            || state
+                .attached_obligation
+                .as_ref()
+                .is_some_and(|arc| arc.generation() == generation)
+    }
+
     /// Stop accepting merges when none is left unapplied. The owner calls
     /// this at every exit that is not a cancellation: merged collections
     /// are fetched by continuing the loop, never by dropping them here.
@@ -1350,6 +1370,17 @@ fn retry_not_before(
     delay_floor: Duration,
 ) -> Option<wacore::time::Instant> {
     (!delay_floor.is_zero()).then(|| runtime.monotonic_time() + delay_floor)
+}
+
+/// The later of two floor deadlines; either may be absent.
+fn later_floor(
+    first: Option<wacore::time::Instant>,
+    second: Option<wacore::time::Instant>,
+) -> Option<wacore::time::Instant> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.max(second)),
+        (only, None) | (None, only) => only,
+    }
 }
 
 /// In-flight dedup registry for app-state collection syncs.
@@ -3176,6 +3207,27 @@ impl Client {
                 }
             }
         }
+        // A floor a sibling owner already earned binds this owner too,
+        // copied at creation under the same lock that publishes the
+        // claim: without it the new owner's admission waits only its own
+        // empty floor, every round defers at the send-path recheck
+        // against the sibling's floor, and the rounds exhaust without a
+        // send or a successor — a `full_sync` snapshot request lost to a
+        // floor it never copied. The sibling's later incremental fetch
+        // does not replace it.
+        let mut sibling_floor = None;
+        for sibling_key in [
+            SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
+            SyncRegistryKey::Claim(RetryClaimKey::Task {
+                name,
+                full_sync: !full_sync,
+            }),
+        ] {
+            if let Some(SyncRegistryEntry::Claim(sibling)) = claims.entries.get(&sibling_key) {
+                sibling_floor = later_floor(sibling_floor, sibling.not_before());
+            }
+        }
+        let not_before = later_floor(not_before, sibling_floor);
         let existing = match claims.entries.get(&key) {
             Some(SyncRegistryEntry::Claim(shared)) => Some(Arc::clone(shared)),
             _ => None,
@@ -3239,11 +3291,19 @@ impl Client {
     /// send paths recheck through here. Lock order is the established
     /// registry-then-shared.
     fn collection_retry_floor_pending(&self, name: WAPatchName) -> bool {
+        self.collection_retry_floor_deadline(name)
+            .is_some_and(|deadline| deadline > self.runtime.monotonic_time())
+    }
+
+    /// The latest floor deadline any retry owner claiming `name` carries,
+    /// across both claim kinds and both task modes.
+    fn collection_retry_floor_deadline(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
         let claims = self
             .app_state_syncing
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let mut deadline = None;
         for key in [
             SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
             SyncRegistryKey::Claim(RetryClaimKey::Task {
@@ -3255,13 +3315,11 @@ impl Client {
                 full_sync: false,
             }),
         ] {
-            if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key)
-                && !retry_floor_remaining(&self.runtime, owner).is_zero()
-            {
-                return true;
+            if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
+                deadline = later_floor(deadline, owner.not_before());
             }
         }
-        false
+        deadline
     }
 
     fn spawn_app_state_task_retry(
@@ -3342,6 +3400,21 @@ impl Client {
                     // connection re-issues a consumer's task, and a `full_sync` one
                     // is the snapshot request this scheduler exists to keep alive.
                     scope.rebind(client.connection_generation.load(Ordering::SeqCst));
+
+                    // A sibling owner's floor binds this task too, even
+                    // one earned after this owner was created by a path
+                    // that did not merge it here. Copy it into this
+                    // owner's floor and wait it out at the loop top:
+                    // deferring at the send path instead would spend a
+                    // budget round per second of sibling backoff and
+                    // exhaust without ever sending.
+                    if let Some(deadline) = client.collection_retry_floor_deadline(name)
+                        && deadline > runtime.monotonic_time()
+                    {
+                        let _ = shared.merge(&[], None, None, Some(deadline));
+                        drop(client);
+                        continue;
+                    }
 
                     let guard = match client
                         .reserve_for_sync(name, ReservationWait::Always, scope)
@@ -3611,6 +3684,13 @@ impl Client {
             // can finish between the peek and the merges.
             let mut peeked: Vec<(WAPatchName, Option<Arc<RetrySchedulerShared>>)> =
                 Vec::with_capacity(collections.len());
+            // Floors task owners for these names already earned, parallel
+            // to `peeked`: a batched owner created or merged beside a
+            // floored task sibling copies that deadline, for the same
+            // reason a task owner copies a batched sibling's — otherwise
+            // its rounds defer against a floor it never waits out.
+            let mut sibling_floors: Vec<Option<wacore::time::Instant>> =
+                Vec::with_capacity(collections.len());
             for &name in &collections {
                 let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
                 let owner = match claims.entries.get(&key) {
@@ -3620,6 +3700,16 @@ impl Client {
                     _ => None,
                 };
                 peeked.push((name, owner));
+                let mut sibling_floor = None;
+                for full_sync in [true, false] {
+                    let task_key = SyncRegistryKey::Claim(RetryClaimKey::Task { name, full_sync });
+                    if let Some(SyncRegistryEntry::Claim(task_owner)) =
+                        claims.entries.get(&task_key)
+                    {
+                        sibling_floor = later_floor(sibling_floor, task_owner.not_before());
+                    }
+                }
+                sibling_floors.push(sibling_floor);
             }
             let mut distinct_owners = 0usize;
             for (index, (_, owner)) in peeked.iter().enumerate() {
@@ -3635,9 +3725,14 @@ impl Client {
             // with no owner folds into the single live owner when that
             // owner has not attempted yet; anything remaining gets a
             // fresh owner. One scheduler, one budget (never renewed).
-            for (name, owner) in &peeked {
+            for (index, (name, owner)) in peeked.iter().enumerate() {
                 if let Some(owner) = owner {
-                    let _ = owner.merge(&[*name], stranded_fact, settles_upgrade, not_before);
+                    let _ = owner.merge(
+                        &[*name],
+                        stranded_fact,
+                        settles_upgrade,
+                        later_floor(not_before, sibling_floors[index]),
+                    );
                 }
             }
             // A single-collection task retry may own the same name under
@@ -3668,11 +3763,15 @@ impl Client {
                     .find_map(|(_, owner)| owner.clone())
                     .expect("one distinct owner was counted");
                 unclaimed.retain(|&name| {
+                    let sibling_floor = collections
+                        .iter()
+                        .position(|&candidate| candidate == name)
+                        .and_then(|index| sibling_floors[index]);
                     if owner.merge_if_unattempted(
                         &[name],
                         stranded_fact,
                         settles_upgrade,
-                        not_before,
+                        later_floor(not_before, sibling_floor),
                     ) {
                         folded_mask.insert(name);
                         insert_retry_claim(&mut claims.entries, name, &owner);
@@ -3686,7 +3785,14 @@ impl Client {
                 None
             } else {
                 let shared = RetrySchedulerShared::new();
-                shared.merge(&[], stranded_fact, settles_upgrade, not_before);
+                let mut floor = not_before;
+                for &name in &unclaimed {
+                    if let Some(index) = collections.iter().position(|&candidate| candidate == name)
+                    {
+                        floor = later_floor(floor, sibling_floors[index]);
+                    }
+                }
+                shared.merge(&[], stranded_fact, settles_upgrade, floor);
                 if settles == SyncSettles::InitialSync {
                     shared.lock_state().settles_mask = unclaimed.iter().copied().collect();
                 }
@@ -4446,9 +4552,29 @@ impl Client {
                 // obligation slice). It no longer holds the scheduling
                 // claim hostage: new work for the name gets a fresh
                 // budget instead of dying at this owner's exhaustion.
-                for &name in outcome.synced.iter().chain(outcome.fatal.iter()) {
-                    if !pending.contains(&name) {
-                        registry.release_batched_retry_claim(name, &shared);
+                //
+                // The one exception is bootstrap settlement: while this
+                // owner carries InitialSync authority for the live
+                // generation and a sibling is still owed, the claim is
+                // the only discoverable link between the settled name
+                // and the unfinished owner. Releasing it would let a
+                // later InitialSync report for just that name create an
+                // independent owner whose clean round settles the gate
+                // while the sibling is still owed. Keeping the claim
+                // merges that report into this owner instead, so one
+                // settlement relationship covers both names; a name
+                // merged late still gets a fresh-budget successor if
+                // this owner exhausts.
+                let bootstrap_authority = absorbed_generation == Some(scope.generation)
+                    || obligation
+                        .as_ref()
+                        .is_some_and(|arc| arc.generation() == scope.generation)
+                    || shared.carries_bootstrap_authority(scope.generation);
+                if pending.is_empty() || !bootstrap_authority {
+                    for &name in outcome.synced.iter().chain(outcome.fatal.iter()) {
+                        if !pending.contains(&name) {
+                            registry.release_batched_retry_claim(name, &shared);
+                        }
                     }
                 }
                 if pending.is_empty()
@@ -12587,6 +12713,183 @@ mod global_iq_tests {
         await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
     }
 
+    /// A task owner created beside a floored sibling copies that floor at
+    /// creation, and a batched owner created beside a floored task does
+    /// the same. Without the copy, the new owner waits only its own empty
+    /// floor, defers at the send-path recheck against the sibling's
+    /// deadline every round, and exhausts its rounds without sending or
+    /// spawning a successor — for a `full_sync` task, the snapshot
+    /// request simply disappears.
+    #[tokio::test]
+    async fn a_new_owner_copies_its_sibling_floor_at_creation() {
+        let (client, transport, runtime) = gated_client().await;
+        let scope = client.sync_scope(None);
+        let claim_shared = |key: RetryClaimKey| {
+            let claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match claims.entries.get(&SyncRegistryKey::Claim(key)) {
+                Some(SyncRegistryEntry::Claim(shared)) => Arc::clone(shared),
+                _ => panic!("the claim is registered"),
+            }
+        };
+
+        runtime.arm_next_sleep();
+        client.schedule_app_state_retry_with_delay_floor(
+            vec![WAPatchName::Regular],
+            scope,
+            SyncSettles::JustTheCollections,
+            false,
+            Duration::from_secs(3600),
+        );
+        let batched = claim_shared(RetryClaimKey::Batched(WAPatchName::Regular));
+        let sibling_deadline = batched.not_before().expect("the batched floor is set");
+
+        client.schedule_app_state_task_retry(WAPatchName::Regular, true);
+        let task = claim_shared(RetryClaimKey::Task {
+            name: WAPatchName::Regular,
+            full_sync: true,
+        });
+        assert_eq!(
+            task.not_before(),
+            Some(sibling_deadline),
+            "the full-sync task copies the sibling floor instead of deferring against it"
+        );
+
+        // The mirror direction: a batched owner beside a floored task.
+        client.schedule_app_state_task_retry_with_delay_floor(
+            WAPatchName::RegularLow,
+            false,
+            Duration::from_secs(3600),
+        );
+        let task = claim_shared(RetryClaimKey::Task {
+            name: WAPatchName::RegularLow,
+            full_sync: false,
+        });
+        let task_deadline = task.not_before().expect("the task floor is set");
+        client.schedule_app_state_retry(
+            vec![WAPatchName::RegularLow],
+            scope,
+            SyncSettles::JustTheCollections,
+            false,
+        );
+        let batched = claim_shared(RetryClaimKey::Batched(WAPatchName::RegularLow));
+        assert_eq!(
+            batched.not_before(),
+            Some(task_deadline),
+            "the batched owner copies the task sibling's floor"
+        );
+        assert!(
+            transport.sent().is_empty(),
+            "no owner sends ahead of the floor it copied"
+        );
+    }
+
+    /// While an InitialSync owner still owes a sibling, a name it settled
+    /// fatally keeps its claim: the claim is the only link a later
+    /// InitialSync report for that name can discover, and releasing it
+    /// would let that report's clean round settle the bootstrap gate
+    /// while the sibling is still owed. The later report merges into the
+    /// unfinished owner, and the gate stands down only once both names
+    /// land clean in its rounds.
+    #[tokio::test]
+    async fn a_fatal_name_keeps_its_claim_while_bootstrap_sibling_is_owed() {
+        let (client, transport, runtime) = gated_client().await;
+        let (_recorder, _subscription) = recorder_for(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        runtime.arm_next_sleep();
+        client.schedule_app_state_retry(
+            vec![WAPatchName::Regular, WAPatchName::RegularLow],
+            scope,
+            SyncSettles::InitialSync,
+            false,
+        );
+        await_sleeps(&runtime, 1).await;
+        runtime.release(1);
+        await_frames(&transport, 1).await;
+        runtime.arm_next_sleep();
+        let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &batch_result(
+                &id,
+                &[("regular", Some("400")), ("regular_low", Some("500"))],
+            ),
+        )
+        .await;
+        await_sleeps(&runtime, 2).await;
+        assert!(
+            claim_present(&client, RetryClaimKey::Batched(WAPatchName::Regular)),
+            "the fatal name keeps its claim while the bootstrap sibling is owed"
+        );
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the sibling still owed keeps the gate armed"
+        );
+
+        let claim_shared = |name: WAPatchName| {
+            let claims = client
+                .app_state_syncing
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match claims
+                .entries
+                .get(&SyncRegistryKey::Claim(RetryClaimKey::Batched(name)))
+            {
+                Some(SyncRegistryEntry::Claim(shared)) => Arc::clone(shared),
+                _ => panic!("the claim is registered"),
+            }
+        };
+        let owner = claim_shared(WAPatchName::RegularLow);
+        client.schedule_app_state_retry(
+            vec![WAPatchName::Regular],
+            scope,
+            SyncSettles::InitialSync,
+            false,
+        );
+        assert!(
+            Arc::ptr_eq(&owner, &claim_shared(WAPatchName::Regular)),
+            "the later InitialSync report merges into the unfinished owner"
+        );
+
+        runtime.release(1);
+        await_frames(&transport, 2).await;
+        let sent = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &batch_result(&id, &[("regular", None), ("regular_low", None)]),
+        )
+        .await;
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularLow)).await;
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "both names clean in the one owner settles the gate"
+        );
+    }
+
     /// A ready 400 that lands after the attempt's captured shutdown signal
     /// fired, with the generation unchanged, belongs to the retiring
     /// socket: the scheduler publishes nothing for it and quietly retains
@@ -12893,6 +13196,11 @@ mod global_iq_tests {
         assert!(
             outcome.retryable.contains(&WAPatchName::Regular),
             "the paging collection stays owed: {:?}",
+            outcome.retryable
+        );
+        assert!(
+            outcome.retryable.contains(&WAPatchName::RegularHigh),
+            "page one's RegularHigh outcome was recorded before the              generation rotated: {:?}",
             outcome.retryable
         );
         server.abort();

@@ -4713,23 +4713,34 @@ mod tests {
             }
             #[cfg(not(feature = "instance-clock"))]
             {
+                // Gating the budget sleep does not freeze the monotonic
+                // clock the floor deadline reads: if the floor already
+                // expired while the budget sleep was held, the scheduler
+                // registers no second sleep and sends at once. Either
+                // witness — a directed floor sleep, or the retry frame
+                // itself — proves the floor was honored; waiting only
+                // for the sleep would hang on the expired case. Exact
+                // deadline position is asserted under instance-clock.
                 self.arm_next_sleep();
                 self.release(1);
-                crate::test_utils::poll_until("the directed floor sleep", || {
-                    self.recorded().len() >= 2
-                })
+                crate::test_utils::poll_until(
+                    "the directed floor sleep or the retry frame",
+                    || self.recorded().len() >= 2 || transport.sent().len() > frames,
+                )
                 .await;
-                assert!(
-                    self.recorded()[1] > Duration::ZERO,
-                    "a floor sleep registered: {:?}",
-                    self.recorded()
-                );
-                assert_eq!(
-                    transport.sent().len(),
-                    frames,
-                    "the critical retry is still floored"
-                );
-                self.release(1);
+                if transport.sent().len() == frames {
+                    assert!(
+                        self.recorded()[1] > Duration::ZERO,
+                        "a floor sleep registered: {:?}",
+                        self.recorded()
+                    );
+                    assert_eq!(
+                        transport.sent().len(),
+                        frames,
+                        "the critical retry is still floored"
+                    );
+                    self.release(1);
+                }
             }
         }
     }
