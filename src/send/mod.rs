@@ -4758,7 +4758,9 @@ impl Client {
                 .is_some_and(|update| !update.devices.is_empty()),
             outbound_group_sender_identity.as_ref(),
         ) {
-            (true, true, Some(sender)) => self.own_sender_chain(&to.to_string(), sender).await,
+            (true, true, Some(sender)) => {
+                Box::pin(self.own_sender_chain(&to.to_string(), sender)).await
+            }
             _ => None,
         };
         let caller_handles_ack = caller_ack.is_some();
