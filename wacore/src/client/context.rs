@@ -231,7 +231,7 @@ pub struct GroupRoutingInfo {
     /// 48 the reverse `HashMap` spent re-storing both identifier strings.
     #[serde(skip)]
     pn_order: Box<[u32]>,
-    /// Counter part of the identity of one publication of this snapshot.
+    /// Counterpart of the identity of one publication of this snapshot.
     /// Constructors mint a fresh identity, clones keep the identity of
     /// the publication they copy, and a decoded value carries the
     /// identity its bytes were written with, so a reread from a

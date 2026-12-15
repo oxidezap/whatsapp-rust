@@ -1458,10 +1458,9 @@ impl GroupMetadataRegistry {
     /// Record a notice at receipt and return its sequence. One entry,
     /// whatever the notice named.
     pub(crate) fn note_groups_dirty(&self) -> u64 {
-        // Registration lock first: a capture observing the new sequence
-        // must find the tracker when it records its proof, so the
-        // sequence may only become visible once registration can
-        // complete without another proof recording in between.
+        // Registration lock held across the sequence bump and the
+        // insert: a capture observing the new sequence blocks in
+        // proof recording until the tracker entry exists.
         let mut inner = self.lock_inner();
         let seq = loop {
             let seq = GROUPS_DIRTY_SEQ
