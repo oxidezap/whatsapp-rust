@@ -3686,9 +3686,11 @@ impl<'a> Groups<'a> {
                 continue;
             }
             if cached.is_some() {
-                // The mismatching warm entry shadows the published
-                // roster; suppress it before withholding the clean.
-                recovery_state::warm_rejected_remember(self.client, jid);
+                // A mismatching warm entry may be a newer roster a
+                // notification published after this refresh, not a
+                // stale shadow: withhold the clean without hiding it.
+                // The per-publish check already marks a shadow whose
+                // eviction failed.
                 return Err(GroupRefreshError::Incomplete(
                     "published roster was not retained at refresh completion",
                 ));
