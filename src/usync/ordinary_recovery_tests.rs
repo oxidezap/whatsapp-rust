@@ -638,6 +638,429 @@ async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock() {
     client.signal_shutdown_sync();
 }
 
+async fn callback_cache_client(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+) -> (
+    Arc<OwnershipCallbackCache>,
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    (store, client, transport)
+}
+
+fn learn_hook(weak: std::sync::Weak<Client>, lid: &str, pn: &str) -> DeleteHook {
+    let hook_lid = lid.to_owned();
+    let hook_pn = pn.to_owned();
+    Box::new(move || {
+        let weak = weak.clone();
+        let hook_lid = hook_lid.clone();
+        let hook_pn = hook_pn.clone();
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .add_lid_pn_mapping(
+                    &hook_lid,
+                    &hook_pn,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant learn failed: {error}"))?;
+            Ok(())
+        })
+    })
+}
+
+fn flush_hook(weak: std::sync::Weak<Client>) -> DeleteHook {
+    Box::new(move || {
+        let weak = weak.clone();
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .flush_pending_signal_state()
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant flush failed: {error}"))?;
+            Ok(())
+        })
+    })
+}
+
+/// In drain mode Signal maintenance holds every processing permit, so
+/// an Add whose cache confirmation learns a new pair must release
+/// maintenance before the callback: the learn worker's migration
+/// takes the same permits.
+#[tokio::test]
+async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550201");
+    let lid = Jid::lid("100000000000201");
+    let pn2 = Jid::pn("12025550202");
+    let lid2 = Jid::lid("100000000000202");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    for user in [&pn, &pn2] {
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    *store.set_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against its own cache callback in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Add must publish at the canonical LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 9));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Same drain-mode release for Remove publication.
+#[tokio::test]
+async fn remove_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550203");
+    let lid = Jid::lid("100000000000203");
+    let pn2 = Jid::pn("12025550204");
+    let lid2 = Jid::lid("100000000000204");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the Remove must not deadlock against its own cache callback in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Remove must publish at the canonical LID row");
+    assert!(
+        !record.devices.iter().any(|device| device.device_id() == 9),
+        "device 9 must be removed from the canonical roster"
+    );
+    assert!(record.devices.iter().any(|device| device.device_id() == 0));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// In drain mode migration maintenance holds every permit, so its
+/// cache insert callback must run after release: a host set that
+/// awaits `flush_pending_signal_state` needs those permits.
+#[tokio::test]
+async fn migration_cache_insert_flush_callback_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = "12025550205";
+    let lid = "100000000000205";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() = Some(flush_hook(Arc::downgrade(&client)));
+
+    client.enter_drain_mode_for_tests();
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the migration must not deadlock against its own cache callback in drain mode");
+    assert!(migrated);
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the migration must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted"
+    );
+    let cached = client
+        .device_registry_cache
+        .get(lid)
+        .await
+        .expect("the migrated roster must be confirmed in cache");
+    assert!(cached.devices.iter().any(|device| device.device_id() == 7));
+    assert!(client.device_registry_cache.get(pn).await.is_none());
+    client.signal_shutdown_sync();
+}
+
+/// A failed PN-row delete during migration still returns false for
+/// retry, and the deferred cache callbacks run without the permits
+/// the flush callback needs.
+#[tokio::test]
+async fn migration_pn_delete_failure_releases_callbacks_for_flush_and_retries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    probe.fail_before_method = Some(("delete_devices", failing.clone()));
+    let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = "12025550206";
+    let lid = "100000000000206";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() = Some(flush_hook(Arc::downgrade(&client)));
+
+    failing.store(true, Ordering::SeqCst);
+    client.enter_drain_mode_for_tests();
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the failed migration must not deadlock against its cache callback");
+    assert!(
+        !migrated,
+        "the failed PN delete must withhold completion for retry"
+    );
+    assert!(
+        backend.get_devices(lid).await.unwrap().is_some(),
+        "the durable LID write landed before the delete failed"
+    );
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_some(),
+        "the PN row survives the failed delete"
+    );
+    assert!(
+        client.device_registry_cache.get(pn).await.is_none(),
+        "no PN cache row may be served after the deferred invalidate"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the retry must complete");
+    assert!(migrated);
+    assert!(backend.get_devices(pn).await.unwrap().is_none());
+    client.signal_shutdown_sync();
+}
+
+/// A failed durable write during Remove publication repairs through
+/// cache invalidates after maintenance release, withholds the
+/// acknowledgement, and the retry converges.
+#[tokio::test]
+async fn remove_persist_failure_releases_maintenance_before_repair_callbacks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    // A canonical flip rewrites the Preserve update as a typed
+    // clear, so fail both spellings of the durable write.
+    probe.fail_before_method = Some(("update_device_list", failing.clone()));
+    probe.fail_before_method_2 = Some(("update_device_list_with_account_type", failing.clone()));
+    let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550207");
+    let lid = Jid::lid("100000000000207");
+    let pn2 = Jid::pn("12025550208");
+    let lid2 = Jid::lid("100000000000208");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.delete_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    failing.store(true, Ordering::SeqCst);
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the repair invalidates must not deadlock against their cache callback");
+    assert!(
+        !applied,
+        "the failed durable write must withhold acknowledgement"
+    );
+    let surviving = backend
+        .get_devices(&pn.user)
+        .await
+        .unwrap()
+        .expect("the PN row must survive the failed write");
+    assert!(
+        surviving
+            .devices
+            .iter()
+            .any(|device| device.device_id() == 9)
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the retry must converge");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the retry must publish at the canonical LID row");
+    assert!(!record.devices.iter().any(|device| device.device_id() == 9));
+    client.signal_shutdown_sync();
+}
+
 /// While an Add publication is inside its cache callback, a
 /// concurrent registry migration for another pair takes Mapping then
 /// Registry. The Add must not reacquire Mapping under Registry and

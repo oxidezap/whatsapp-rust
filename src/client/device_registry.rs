@@ -80,12 +80,16 @@ pub(crate) fn same_device_record(
         && left.raw_id == right.raw_id
 }
 
-/// Whether the canonical row wins registry migration over the PN
-/// row. Signed bounds and wall-clock stamps are different domains:
-/// a row stamped by verified signed evidence outranks an unverified
-/// wall-clock row however large its stamp, and two signed rows
-/// order by their bounds. Only two unverified rows compare wall
-/// time, with canonical preferred on ties.
+/// Host callbacks may reenter migration or flush Signal state. Run them
+/// after the durable move releases maintenance and both guards.
+struct MigrationCachePublish {
+    canonical_user: Arc<str>,
+    lid: String,
+    pn: String,
+}
+
+/// Signed evidence outranks wall time. Compare timestamps only within
+/// the same domain and prefer the canonical row on ties.
 fn migration_canonical_wins(
     canonical: &wacore::store::traits::DeviceListRecord,
     pn: &wacore::store::traits::DeviceListRecord,
@@ -1972,22 +1976,26 @@ impl Client {
         Ok(())
     }
 
-    /// Phased guarded publication shared by the Add and Update
+    /// Phased guarded publication shared by the Add, Remove and Update
     /// notification paths. The alias pair is resolved under the
     /// caller's mapping and registry guards and stays stable through
     /// cleanup. Cache publication then runs with neither guard held,
     /// because a custom cache host callback may reenter mapping
     /// learns and registry migrations, which take Mapping then
-    /// Registry. Reacquiring in that order and revalidating the alias
-    /// snapshot plus the topology touch count proves no remap or
-    /// competing writer landed during the unlocked window. On
+    /// Registry. The caller's maintenance scope is released at the
+    /// same point on the custom path, after the durable commit: a
+    /// callback awaiting a mapping learn or a signal flush needs the
+    /// permits maintenance holds during a drain. Reacquiring in that
+    /// order and revalidating the alias snapshot plus the topology
+    /// touch count proves no remap or competing writer landed
+    /// during the unlocked window. On
     /// revalidation failure the cache is repaired from durable state
     /// outside the guards and the caller withholds acknowledgement
     /// so the replay converges. The durable write and stale alias
     /// deletion then run under reacquired guards with the exact
     /// resolved pair. Returns false on any failure.
     #[allow(clippy::too_many_arguments)]
-    async fn publish_record_phased(
+    async fn publish_record_phased<'m>(
         &self,
         record: wacore::store::traits::DeviceListRecord,
         update: wacore::store::traits::DeviceAccountTypeUpdate,
@@ -1998,12 +2006,14 @@ impl Client {
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
         given_lookup: Option<&UserLookupKeys>,
+        maintenance: Option<super::SignalMaintenance<'m>>,
     ) -> bool {
         if !self.device_registry_cache.is_custom() {
             // Local fast path: in-process cache effects are
             // callback-free, so the whole publication stays
             // serialized under the caller's guards.
             let _mapping_hold = mapping_guard;
+            let _maintenance_hold = maintenance;
             let original_before = Arc::clone(&record.user);
             if let Err(error) = self
                 .update_device_list_guarded_inner_with_lookup(
@@ -2062,6 +2072,7 @@ impl Client {
             mapping_guard,
             guard,
             given_lookup,
+            maintenance,
         )
         .await
     }
@@ -2069,12 +2080,17 @@ impl Client {
     /// Custom-cache publication. The durable commit runs under
     /// reacquired Mapping then Registry with no cache effects, so
     /// host callbacks never run under either guard. Cache
-    /// confirmation happens afterwards outside both guards and
-    /// always writes the freshest durable row, invalidating instead
-    /// of reinserting when a newer writer landed during the
-    /// confirmation window.
+    /// confirmation happens afterwards outside both guards and,
+    /// when the caller passed its maintenance scope, after releasing
+    /// it too. The release comes only after the durable commit, so
+    /// retirement and publication keep their maintenance-before-
+    /// Mapping-before-Registry ordering, and a connection or
+    /// semaphore change during the callbacks still withholds the
+    /// acknowledgement. Confirmation always writes the freshest
+    /// durable row, invalidating instead of reinserting when a
+    /// newer writer landed during the confirmation window.
     #[allow(clippy::too_many_arguments)]
-    async fn publish_record_custom_phased(
+    async fn publish_record_custom_phased<'m>(
         &self,
         mut record: wacore::store::traits::DeviceListRecord,
         update: wacore::store::traits::DeviceAccountTypeUpdate,
@@ -2085,6 +2101,7 @@ impl Client {
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
         given_lookup: Option<&UserLookupKeys>,
+        mut maintenance: Option<super::SignalMaintenance<'m>>,
     ) -> bool {
         let resolved = match self
             .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
@@ -2181,14 +2198,16 @@ impl Client {
             // committed the canonical row before the stale alias
             // delete failed, so the topology touch alone cannot be
             // trusted to hide the old cached rows under either alias.
-            // Evict every involved alias outside both guards, where
-            // host callbacks may reenter mapping and registry work.
+            // Evict every involved alias outside both guards and after
+            // releasing maintenance, where host callbacks may reenter
+            // mapping and registry work or await the drain permits.
             // A failed host delete suppresses the key inside
             // `invalidate_published` until the retry lands a
             // confirmed replacement. Record the touch so memos
             // recompute, then withhold acknowledgement.
             drop(mapping_guard);
             drop(guard);
+            drop(maintenance.take());
             self.device_topology
                 .record(alias_keys.iter().map(String::as_str));
             for key in &alias_keys {
@@ -2221,6 +2240,8 @@ impl Client {
         }
         drop(mapping_guard);
         drop(guard);
+        let maintenance_generation = maintenance.as_ref().map(|scope| scope.generation());
+        drop(maintenance.take());
 
         // Cache confirmation. Sample the generation and read the
         // durable row under Registry, so a cache-first writer (which
@@ -2296,6 +2317,15 @@ impl Client {
             self.device_registry_cache.invalidate_published(key).await;
         }
         stale_deleted
+            && maintenance_generation.is_none_or(|(connection, semaphore)| {
+                self.connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == connection
+                    && self
+                        .message_semaphore_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        == semaphore
+            })
     }
 
     /// Patch device registry after a device add notification.
@@ -2685,6 +2715,7 @@ impl Client {
                 mapping_guard,
                 guard,
                 None,
+                Some(maintenance),
             )
             .await
         })
@@ -2949,6 +2980,7 @@ impl Client {
                             mapping_guard,
                             guard,
                             Some(&lookup),
+                            Some(maintenance),
                         )
                         .await;
                 }
@@ -3186,6 +3218,7 @@ impl Client {
                         base_snapshot,
                         mapping_guard,
                         guard,
+                        None,
                         None,
                     )
                     .await
@@ -3691,9 +3724,13 @@ impl Client {
                 return false;
             }
         }
-        let outcome = self
-            .migrate_device_registry_guarded(pn, lid, &mapping_guard, &maintenance)
+        let (outcome, deferred) = self
+            .migrate_device_registry_guarded(pn, lid, mapping_guard, maintenance)
             .await;
+        if let Some(plan) = &deferred {
+            self.publish_migration_cache(plan).await;
+        }
+        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let (from, to) = if outcome {
             (
                 crate::lid_pn_cache::PersistedPairState::RegistryPending,
@@ -3715,9 +3752,9 @@ impl Client {
         &self,
         pn: &str,
         lid: &str,
-        _mapping_guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
-        maintenance: &super::SignalMaintenance<'_>,
-    ) -> bool {
+        _mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        maintenance: super::SignalMaintenance<'_>,
+    ) -> (bool, Option<MigrationCachePublish>) {
         let guard = self.device_topology.lock_registry().await;
         let backend = self.persistence_manager.backend();
 
@@ -3743,7 +3780,7 @@ impl Client {
                         warn!(
                             "Failed to check canonical device registry during migration: {error}"
                         );
-                        return false;
+                        return (false, None);
                     }
                 };
                 let mut canonical_won = false;
@@ -3770,7 +3807,7 @@ impl Client {
                                 "Failed to read PN account type during migration: {}",
                                 store_error_classification(&error)
                             );
-                            return false;
+                            return (false, None);
                         }
                     }
                 };
@@ -3814,7 +3851,7 @@ impl Client {
                                 warn!(
                                     "Failed to enumerate LID companion orphans during migration: {error}"
                                 );
-                                return false;
+                                return (false, None);
                             }
                             let companions: Vec<u16> = cleanup_record
                                 .devices
@@ -3831,7 +3868,7 @@ impl Client {
                                         "Failed to retire LID companion marks during migration: {}",
                                         store_error_classification(&error)
                                     );
-                                    return false;
+                                    return (false, None);
                                 }
                             }
                             self.delete_sessions_for_lookup_unflushed(&lookup, &companions)
@@ -3840,7 +3877,7 @@ impl Client {
                                 warn!(
                                     "Failed to persist LID companion retirement during migration: {error}"
                                 );
-                                return false;
+                                return (false, None);
                             }
                         }
                         Ok(_) => {}
@@ -3849,7 +3886,7 @@ impl Client {
                                 "Failed to read LID account type during migration: {}",
                                 store_error_classification(&error)
                             );
-                            return false;
+                            return (false, None);
                         }
                     }
                 }
@@ -3871,10 +3908,36 @@ impl Client {
                 if let Err(e) = write_result {
                     // The backend row may have changed even on error, so the
                     // change is recorded before the early return; the success
-                    // path records once via the fused cache insert below.
+                    // path records on publication below.
                     self.device_topology.record_registry(&guard, [pn, lid]);
                     warn!("Failed to migrate device registry to LID: {}", e);
-                    return false;
+                    return (false, None);
+                }
+
+                if self.device_registry_cache.is_custom() {
+                    // The durable move is committed. Record the
+                    // publication boundary under Registry and finish
+                    // the PN row delete here, then defer every cache
+                    // effect to the caller. The custom set and delete
+                    // callbacks run only after maintenance and both
+                    // guards are released, because a host callback may
+                    // await drain permits for a signal flush or
+                    // Mapping for a mapping learn.
+                    self.device_topology.record_registry(&guard, [lid, pn]);
+                    let delete_failed = if let Err(e) = backend.delete_devices(pn).await {
+                        warn!("Failed to delete PN-keyed device row during LID migration: {e}");
+                        true
+                    } else {
+                        false
+                    };
+                    return (
+                        !delete_failed,
+                        Some(MigrationCachePublish {
+                            canonical_user: Arc::clone(&record.user),
+                            lid: lid.to_owned(),
+                            pn: pn.to_owned(),
+                        }),
+                    );
                 }
 
                 self.device_registry_cache
@@ -3900,16 +3963,76 @@ impl Client {
                 };
                 self.device_registry_cache.invalidate(&guard, pn).await;
                 if delete_failed {
-                    return false;
+                    return (false, None);
                 }
             }
             Ok(None) => {}
             Err(e) => {
                 warn!("Failed to check for PN device registry entry: {}", e);
-                return false;
+                return (false, None);
             }
         }
-        true
+        (true, None)
+    }
+
+    /// Deferred cache effects for a custom-cache migration. Runs with
+    /// maintenance and both guards released, after the durable move
+    /// committed under them. Mirrors the confirmation phase of
+    /// [`Self::publish_record_custom_phased`]: sample evidence and
+    /// read the freshest durable row under a short Registry hold,
+    /// write it outside the guards, then invalidate instead of
+    /// leaving the snapshot in front when a competing writer bumped
+    /// either alias during the callbacks.
+    async fn publish_migration_cache(&self, plan: &MigrationCachePublish) {
+        let backend = self.persistence_manager.backend();
+        let members = MemberIndex::from_users([plan.lid.as_str(), plan.pn.as_str()]);
+        let (generation, watermark, row) = {
+            let guard = self.device_topology.lock_registry().await;
+            let generation = self.device_topology.current();
+            let watermark = crate::cache_store::suppression_watermark();
+            let row = backend.get_devices(&plan.lid).await;
+            drop(guard);
+            (generation, watermark, row)
+        };
+        match row {
+            Ok(Some(row)) => {
+                self.device_registry_cache
+                    .insert_published_with_watermark(
+                        Arc::clone(&plan.canonical_user),
+                        Arc::new(row),
+                        [plan.lid.as_str(), plan.pn.as_str()],
+                        watermark,
+                    )
+                    .await;
+            }
+            Ok(None) => {
+                self.device_registry_cache
+                    .invalidate_published_with_watermark(&plan.lid, watermark)
+                    .await;
+            }
+            Err(error) => {
+                warn!(
+                    "device registry migration cache confirmation read failed for {}: {}",
+                    wacore_binary::jid::ObservedJid::from(plan.lid.as_str()),
+                    store_error_classification(&error)
+                );
+                self.device_registry_cache
+                    .invalidate_published(&plan.lid)
+                    .await;
+            }
+        }
+        if self
+            .device_topology
+            .touch_count_since(generation, &members)
+            .is_none_or(|count| count > 1)
+        {
+            self.device_registry_cache
+                .invalidate_published(&plan.canonical_user)
+                .await;
+        }
+        self.device_registry_cache
+            .invalidate_published(&plan.pn)
+            .await;
     }
 }
 
