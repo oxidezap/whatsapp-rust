@@ -936,13 +936,47 @@ impl Client {
                 jids_to_fetch.len()
             );
             let (fetched, group_users) = if group {
-                // Keep the group-only sync out of the future carried by DM device lookups.
-                let fetched = Box::pin(self.fetch_group_user_devices(
-                    &jids_to_fetch,
-                    crate::cache::Freshness::CachePreferred,
-                ))
+                // Group sends only, in the one boxed branch so DM
+                // lookups do not carry this future: CachePreferred is
+                // shared with public, receive, and VoIP resolves, so
+                // ordinary resolution keeps its fresh cascade. The
+                // registry already answered above, so a newly learned
+                // record always wins. The absent fast path skips the
+                // fetch only when every unresolved member is confirmed
+                // under guards; a mixed batch fetches whole, so an
+                // install during the query cannot drop a member whose
+                // fallback was already decided. Sequential misses only;
+                // overlapping resolves still race.
+                let (fetched, users, skipped) = Box::pin(async move {
+                    if self.has_remembered_group_miss() {
+                        let generation = self
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire);
+                        if self
+                            .group_absent_confirmed(&jids_to_fetch, generation)
+                            .await
+                        {
+                            return Ok::<_, DeviceSyncError>((
+                                Vec::<Jid>::new(),
+                                jids_to_fetch,
+                                true,
+                            ));
+                        }
+                    }
+                    let fetched = self
+                        .fetch_group_user_devices(
+                            &jids_to_fetch,
+                            crate::cache::Freshness::CachePreferred,
+                        )
+                        .await?;
+                    Ok::<_, DeviceSyncError>((fetched, jids_to_fetch, false))
+                })
                 .await?;
-                (fetched, Some(jids_to_fetch))
+                if skipped {
+                    all_devices.extend(users);
+                    return Ok((all_devices, false));
+                }
+                (fetched, Some(users))
             } else {
                 (self.fetch_user_devices(jids_to_fetch).await?, None)
             };
@@ -2784,7 +2818,7 @@ impl Client {
 
     /// Lock every known primary before mappings or registry, matching migration.
     /// Recheck aliases after acquiring the locks: a mapping can change while we wait.
-    async fn device_list_identity_guards(
+    pub(crate) async fn device_list_identity_guards(
         &self,
         users: &[Jid],
     ) -> Result<
@@ -2861,7 +2895,7 @@ impl Client {
     /// Callers hold the mapping mutation guard through the live reads and
     /// publication or cold CAS/ACK. That same guard excludes companion bootstrap
     /// without reacquiring session locks its caller may already own.
-    async fn device_list_account_identity(
+    pub(crate) async fn device_list_account_identity(
         &self,
         user: &Jid,
     ) -> Result<Option<[u8; 32]>, DeviceListIdentityError> {
@@ -3160,7 +3194,10 @@ impl Client {
         };
         let identity = match cached {
             Ok(Some(identity)) => Ok(identity),
-            Ok(None) => self.ensure_adv_account_identity(&user).await,
+            Ok(None) => {
+                self.ensure_adv_account_identity_for_refresh(&user, mode.is_group())
+                    .await
+            }
             Err(error) => Err(error),
         };
         let prepared = match identity {
@@ -4156,6 +4193,127 @@ mod tests {
                     .build()])
                 .build()])
             .build()
+    }
+
+    /// Answer one IQ the way a server that refuses a cold contact does.
+    /// `Absent` succeeds without an entry; `Errored` carries a per-user
+    /// error; `Unattributed` carries an error child with no jid the
+    /// public parser drops; `LidErroredOthersAbsent` errors only when
+    /// the requested identity is a LID.
+    #[derive(Clone, Copy)]
+    pub(super) enum RefusedIdentityAnswer {
+        Absent,
+        Errored,
+        Unattributed,
+        LidErroredOthersAbsent,
+    }
+
+    pub(super) async fn answer_refused_contact_iq(
+        client: &std::sync::Arc<Client>,
+        transport: &std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+        identity_answer: RefusedIdentityAnswer,
+    ) -> &'static str {
+        use crate::test_utils::{answer_iq, decode_sent_iq};
+        use wacore_binary::builder::NodeBuilder;
+        let iq = decode_sent_iq(transport, index).await;
+        let node = iq.get();
+        let id = node.attrs().optional_string("id").unwrap().into_owned();
+        let (kind, response) = if let Some(usync) = node.get_optional_child("usync") {
+            let requested: Vec<_> = usync
+                .get_optional_child("list")
+                .unwrap()
+                .children()
+                .unwrap()
+                .iter()
+                .map(|user| user.attrs().optional_jid("jid").unwrap())
+                .collect();
+            let rows: Vec<_> = requested
+                .iter()
+                .map(|user| {
+                    adv_wire_response(user, signed_key_index_bytes(vec![1], 1))
+                        .get_optional_child("usync")
+                        .unwrap()
+                        .get_optional_child("list")
+                        .unwrap()
+                        .children()
+                        .unwrap()[0]
+                        .clone()
+                })
+                .collect();
+            (
+                "usync",
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .children([NodeBuilder::new("usync")
+                        .children([NodeBuilder::new("list").children(rows).build()])
+                        .build()])
+                    .build(),
+            )
+        } else if node.get_optional_child("key").is_some() {
+            (
+                "bundle",
+                NodeBuilder::new("iq")
+                    .attr("id", id.as_str())
+                    .attr("type", "error")
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "400")
+                        .attr("text", "bad-request")
+                        .build()])
+                    .build(),
+            )
+        } else if let Some(identity) = node.get_optional_child("identity") {
+            let requested = identity
+                .get_optional_child("user")
+                .unwrap()
+                .attrs()
+                .optional_jid("jid")
+                .unwrap();
+            let errored = NodeBuilder::new("user")
+                .attr("jid", &requested)
+                .children([NodeBuilder::new("error")
+                    .attr("code", "404")
+                    .attr("text", "item-not-found")
+                    .build()])
+                .build();
+            let list = match identity_answer {
+                RefusedIdentityAnswer::Absent => NodeBuilder::new("list").build(),
+                RefusedIdentityAnswer::Errored => {
+                    NodeBuilder::new("list").children([errored]).build()
+                }
+                RefusedIdentityAnswer::Unattributed => NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "404")
+                            .attr("text", "item-not-found")
+                            .build()])
+                        .build()])
+                    .build(),
+                RefusedIdentityAnswer::LidErroredOthersAbsent => {
+                    if requested.is_lid() {
+                        NodeBuilder::new("list").children([errored]).build()
+                    } else {
+                        NodeBuilder::new("list").build()
+                    }
+                }
+            };
+            (
+                "identity",
+                NodeBuilder::new("iq")
+                    .attr("id", id.as_str())
+                    .attr("type", "result")
+                    .children([list])
+                    .build(),
+            )
+        } else {
+            panic!(
+                "unexpected IQ while resolving a refused contact: {}",
+                node.tag.as_ref()
+            )
+        };
+        answer_iq(client, &id, &response).await;
+        kind
     }
 
     /// Bound recovery while preserving trusted state until verification succeeds.

@@ -566,7 +566,7 @@ pub use plugins::{
 };
 pub mod request;
 pub(crate) mod signal_flush;
-pub use receipt::ReceiptError;
+pub use receipt::{ReceiptError, ReceiptVisibility};
 pub use request::{IqEncodeError, IqError, RejectionStanza};
 #[cfg(feature = "tokio-runtime")]
 pub mod runtime_impl;
@@ -644,10 +644,11 @@ pub use features::{
     LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult, MediaReupload,
     MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
     MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
-    MessageRetransmission, Mex, MexError, MexErrorExtensions, MexFatalError, MexGraphQLError,
-    MexRequest, MexResponse, NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo,
-    NewsletterAdminProfile, NewsletterError, NewsletterFollower, NewsletterMediaType,
-    NewsletterMessage, NewsletterMessageAssociationType, NewsletterMessageType, NewsletterMetadata,
+    MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec, MexError,
+    MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse, NackReason,
+    NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
+    NewsletterError, NewsletterFollower, NewsletterMediaType, NewsletterMessage,
+    NewsletterMessageAssociationType, NewsletterMessageType, NewsletterMetadata,
     NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction, NewsletterPollVote,
     NewsletterQuestionType, NewsletterReactionCount, NewsletterRole, NewsletterState,
     NewsletterVerification, Order, OrderPriceDetails, OrderProduct, OwnUsername,

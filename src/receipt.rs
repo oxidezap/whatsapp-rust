@@ -31,6 +31,52 @@ impl std::fmt::Debug for ReceiptError {
     }
 }
 
+/// Who learns of a read or played receipt: the sender (`read`/`played`) or only
+/// the account's own devices (`read-self`/`played-self`). Both forms mark the
+/// messages read on the account's other devices.
+///
+/// | Destination | `AccountPrivacy` | `Visible` | `SelfOnly` |
+/// |---|---|---|---|
+/// | Direct chat | `*-self` while `readreceipts` is `none`, else visible | visible | `*-self` |
+/// | Group | visible | visible | `*-self` |
+/// | Status, broadcast list | `*-self` while `readreceipts` is `none`, else visible | visible | `*-self` |
+/// | Newsletter | `*-self` | `*-self` | `*-self` |
+///
+/// The default follows the persisted `readreceipts` value. A group stays
+/// visible under `AccountPrivacy`. A newsletter always takes `*-self`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ReceiptVisibility {
+    /// Follows the account's persisted `readreceipts` privacy. Used by
+    /// [`Client::mark_as_read`] and [`Client::mark_as_played`].
+    #[default]
+    AccountPrivacy,
+    /// The sender is told, whatever the stored privacy says. For a caller
+    /// that has decided from its own read of the privacy setting.
+    Visible,
+    /// Only the account's own devices are told, in every chat. For a client
+    /// whose own "send read receipts" choice is off while the account's
+    /// privacy has them on, or that keeps its reads from a group. For a group
+    /// this is Baileys' behaviour, not WA Web's.
+    SelfOnly,
+}
+
+impl ReceiptVisibility {
+    /// Whether a read/played receipt to `chat` takes the `-self` form.
+    /// `account_hides` is the persisted `readreceipts == none` value and
+    /// only `AccountPrivacy` reads it, for every non-group chat.
+    fn self_only(self, chat: &Jid, account_hides: bool) -> bool {
+        if chat.is_newsletter() {
+            return true;
+        }
+        match self {
+            Self::AccountPrivacy => account_hides && !chat.is_group(),
+            Self::Visible => false,
+            Self::SelfOnly => true,
+        }
+    }
+}
+
 /// Max message ids per read/played `<receipt>` stanza. WA Web's
 /// `sendAggregateReceipts` splices ids into chunks of 256 and emits one receipt
 /// per chunk, so a large catch-up doesn't produce one oversized stanza.
@@ -205,19 +251,15 @@ fn address_receipt(
 /// mirroring WA Web `WAWebSendPlayedReceiptJob`: newsletters use `played-self`,
 /// everything else `played`. The `participant` attr is set only for
 /// group/broadcast chats; in DMs WA Web drops it (`r.isUser() ? null : author`).
-/// `read_receipts_disabled` is the `readreceipts==none` privacy gate: only a DM
-/// (not group, status, or broadcast list) then uses `played-self` (does not
-/// notify the sender), matching WA Web `PlayedReceiptJob.js`.
+/// `self_only` picks `played-self` (see [`ReceiptVisibility`]).
 fn build_played_receipt_node(
     chat: &Jid,
     sender: Option<&Jid>,
     message_ids: &[&str],
     timestamp: &str,
-    read_receipts_disabled: bool,
+    self_only: bool,
 ) -> wacore_binary::Node {
-    let is_private_dm =
-        !chat.is_group() && !chat.is_status_broadcast() && !chat.is_broadcast_list();
-    let receipt_type = if chat.is_newsletter() || (read_receipts_disabled && is_private_dm) {
+    let receipt_type = if self_only {
         ReceiptType::PlayedSelf
     } else {
         ReceiptType::Played
@@ -250,9 +292,7 @@ fn build_played_receipt_node(
 /// `WAWebSendReadReceiptJob` + `sendAggregateReceipts`: newsletters use
 /// `read-self`, everything else `read`; status reads carry `class="status"`
 /// and, for a LID author, `peer_participant_pn` (the resolved LID->PN).
-/// `read_receipts_disabled` is the `readreceipts==none` privacy gate: only a DM
-/// (not group, status, or broadcast list) then uses `read-self` (does not notify
-/// the sender), matching WA Web `ReadReceiptJob.js`.
+/// `self_only` picks `read-self` (see [`ReceiptVisibility`]).
 /// Stamps the status marker onto a `<receipt>`, on both the read and the
 /// delivery path.
 ///
@@ -278,11 +318,9 @@ fn build_read_receipt_node(
     message_ids: &[&str],
     timestamp: &str,
     peer_participant_pn: Option<&Jid>,
-    read_receipts_disabled: bool,
+    self_only: bool,
 ) -> wacore_binary::Node {
-    let is_private_dm =
-        !chat.is_group() && !chat.is_status_broadcast() && !chat.is_broadcast_list();
-    let receipt_type = if chat.is_newsletter() || (read_receipts_disabled && is_private_dm) {
+    let receipt_type = if self_only {
         ReceiptType::ReadSelf
     } else {
         ReceiptType::Read
@@ -1257,13 +1295,25 @@ impl Client {
         &self,
         target: &crate::MessageRef<'_>,
     ) -> Result<(), ReceiptError> {
+        self.mark_message_read_with_visibility(target, ReceiptVisibility::AccountPrivacy)
+            .await
+    }
+
+    /// [`mark_message_read`](Self::mark_message_read) with the receipt's
+    /// [`ReceiptVisibility`] chosen by the caller.
+    pub async fn mark_message_read_with_visibility(
+        &self,
+        target: &crate::MessageRef<'_>,
+        visibility: ReceiptVisibility,
+    ) -> Result<(), ReceiptError> {
         if target.from_me() {
             return Err(crate::MessageRefError::ExpectedIncoming.into());
         }
-        self.mark_as_read(
+        self.mark_as_read_with_visibility(
             target.chat(),
             target.receipt_sender(),
             &[target.id().as_str()],
+            visibility,
         )
         .await
     }
@@ -1274,26 +1324,63 @@ impl Client {
         &self,
         target: &crate::MessageRef<'_>,
     ) -> Result<(), ReceiptError> {
+        self.mark_message_played_with_visibility(target, ReceiptVisibility::AccountPrivacy)
+            .await
+    }
+
+    /// [`mark_message_played`](Self::mark_message_played) with the receipt's
+    /// [`ReceiptVisibility`] chosen by the caller.
+    pub async fn mark_message_played_with_visibility(
+        &self,
+        target: &crate::MessageRef<'_>,
+        visibility: ReceiptVisibility,
+    ) -> Result<(), ReceiptError> {
         if target.from_me() {
             return Err(crate::MessageRefError::ExpectedIncoming.into());
         }
-        self.mark_as_played(
+        self.mark_as_played_with_visibility(
             target.chat(),
             target.receipt_sender(),
             &[target.id().as_str()],
+            visibility,
         )
         .await
     }
 
     /// Sends read receipts for one or more messages.
     ///
-    /// For group messages, pass the message sender as `sender`.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.receipt.mark_as_read", level = "debug", skip_all, fields(chat = %chat.observe()), err(Debug)))]
+    /// For group messages, pass the message sender as `sender`. The receipt
+    /// follows the account's read-receipt privacy
+    /// ([`ReceiptVisibility::AccountPrivacy`]); use
+    /// [`mark_as_read_with_visibility`](Self::mark_as_read_with_visibility) to
+    /// choose it.
     pub async fn mark_as_read(
         &self,
         chat: &Jid,
         sender: Option<&Jid>,
         message_ids: &[&str],
+    ) -> Result<(), ReceiptError> {
+        self.mark_as_read_with_visibility(
+            chat,
+            sender,
+            message_ids,
+            ReceiptVisibility::AccountPrivacy,
+        )
+        .await
+    }
+
+    /// Sends read receipts for one or more messages as `read` or `read-self`,
+    /// as `visibility` says (see [`ReceiptVisibility`] for each destination).
+    ///
+    /// For group, Status and broadcast-list messages, pass the message sender
+    /// as `sender`.
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.receipt.mark_as_read", level = "debug", skip_all, fields(chat = %chat.observe()), err(Debug)))]
+    pub async fn mark_as_read_with_visibility(
+        &self,
+        chat: &Jid,
+        sender: Option<&Jid>,
+        message_ids: &[&str],
+        visibility: ReceiptVisibility,
     ) -> Result<(), ReceiptError> {
         if message_ids.is_empty() {
             return Ok(());
@@ -1318,10 +1405,12 @@ impl Client {
 
         debug!(target: "Client/Receipt", "Sending read receipt for {} message(s) to {}", message_ids.len(), chat.observe());
 
-        let read_receipts_disabled = self
-            .persistence_manager
-            .get_device_snapshot()
-            .read_receipts_disabled;
+        let self_only = visibility.self_only(
+            chat,
+            self.persistence_manager
+                .get_device_snapshot()
+                .read_receipts_disabled,
+        );
 
         // WA Web's sendAggregateReceipts caps each <receipt> at 256 ids (one <list>
         // per chunk), so a large catch-up read (post-reconnect / history scroll)
@@ -1333,7 +1422,7 @@ impl Client {
                 chunk,
                 &timestamp,
                 peer_participant_pn.as_ref(),
-                read_receipts_disabled,
+                self_only,
             );
             self.send_node(node).await.map_err(ReceiptError::Read)?;
         }
@@ -1345,14 +1434,34 @@ impl Client {
     /// Mirrors WA Web `WAWebSendPlayedReceiptJob`. For group/broadcast chats pass
     /// the message sender as `sender` so the receipt carries `participant`; in DMs
     /// pass `None`. Newsletters emit `played-self`. When `readreceipts` privacy is
-    /// `none`, a DM emits `played-self` too (the sender is not notified), matching
-    /// [`mark_as_read`](Self::mark_as_read).
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.receipt.mark_as_played", level = "debug", skip_all, fields(chat = %chat.observe()), err(Debug)))]
+    /// `none`, a DM, Status or broadcast list emits `played-self` too (the sender
+    /// is not notified), matching [`mark_as_read`](Self::mark_as_read). Use
+    /// [`mark_as_played_with_visibility`](Self::mark_as_played_with_visibility)
+    /// to choose the form.
     pub async fn mark_as_played(
         &self,
         chat: &Jid,
         sender: Option<&Jid>,
         message_ids: &[&str],
+    ) -> Result<(), ReceiptError> {
+        self.mark_as_played_with_visibility(
+            chat,
+            sender,
+            message_ids,
+            ReceiptVisibility::AccountPrivacy,
+        )
+        .await
+    }
+
+    /// Marks one or more voice/video notes as played, as `played` or
+    /// `played-self` as `visibility` says (see [`ReceiptVisibility`]).
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.receipt.mark_as_played", level = "debug", skip_all, fields(chat = %chat.observe()), err(Debug)))]
+    pub async fn mark_as_played_with_visibility(
+        &self,
+        chat: &Jid,
+        sender: Option<&Jid>,
+        message_ids: &[&str],
+        visibility: ReceiptVisibility,
     ) -> Result<(), ReceiptError> {
         if message_ids.is_empty() {
             return Ok(());
@@ -1362,15 +1471,16 @@ impl Client {
 
         debug!(target: "Client/Receipt", "Sending played receipt for {} message(s) to {}", message_ids.len(), chat.observe());
 
-        let read_receipts_disabled = self
-            .persistence_manager
-            .get_device_snapshot()
-            .read_receipts_disabled;
+        let self_only = visibility.self_only(
+            chat,
+            self.persistence_manager
+                .get_device_snapshot()
+                .read_receipts_disabled,
+        );
 
         // Same 256-id cap per stanza as read receipts (WA Web sendAggregateReceipts).
         for chunk in message_ids.chunks(MAX_RECEIPT_IDS_PER_STANZA) {
-            let node =
-                build_played_receipt_node(chat, sender, chunk, &timestamp, read_receipts_disabled);
+            let node = build_played_receipt_node(chat, sender, chunk, &timestamp, self_only);
             self.send_node(node).await.map_err(ReceiptError::Played)?;
         }
         Ok(())
@@ -1832,66 +1942,248 @@ mod tests {
         );
     }
 
-    // --- read/played receipt privacy gating (readreceipts==none) ---
+    // --- read/played receipt visibility ---
 
     fn type_of(node: &wacore_binary::Node) -> Option<String> {
         node.attrs.get("type").map(|v| v.as_str().to_string())
     }
 
+    /// The `type` of the read and the played receipt sent to `chat` under
+    /// `visibility`, with the account's `readreceipts == none` as `account_hides`.
+    fn receipt_types(
+        chat: &Jid,
+        sender: Option<&Jid>,
+        visibility: ReceiptVisibility,
+        account_hides: bool,
+    ) -> (Option<String>, Option<String>) {
+        let self_only = visibility.self_only(chat, account_hides);
+        let read = build_read_receipt_node(chat, sender, &["MID"], "1", None, self_only);
+        let played = build_played_receipt_node(chat, sender, &["MID"], "1", self_only);
+        (type_of(&read), type_of(&played))
+    }
+
+    fn visible() -> (Option<String>, Option<String>) {
+        (Some("read".into()), Some("played".into()))
+    }
+
+    fn self_only() -> (Option<String>, Option<String>) {
+        (Some("read-self".into()), Some("played-self".into()))
+    }
+
+    fn dm() -> Jid {
+        "12025550143@s.whatsapp.net".parse().expect("dm jid")
+    }
+
+    fn group() -> Jid {
+        "120363021033254949@g.us".parse().expect("group jid")
+    }
+
+    fn broadcast_list() -> Jid {
+        "120363000000000001@broadcast"
+            .parse()
+            .expect("broadcast list jid")
+    }
+
+    fn newsletter() -> Jid {
+        "120363298765432100@newsletter"
+            .parse()
+            .expect("newsletter jid")
+    }
+
     #[test]
     fn dm_read_receipt_gates_to_read_self_when_disabled() {
-        let chat: Jid = "12025550143@s.whatsapp.net".parse().expect("dm jid");
-        let read = build_read_receipt_node(&chat, None, &["MID"], "1", None, true);
-        assert_eq!(type_of(&read).as_deref(), Some("read-self"));
-        let played = build_played_receipt_node(&chat, None, &["MID"], "1", true);
-        assert_eq!(type_of(&played).as_deref(), Some("played-self"));
+        let types = receipt_types(&dm(), None, ReceiptVisibility::AccountPrivacy, true);
+        assert_eq!(types, self_only());
     }
 
     #[test]
     fn dm_receipts_stay_plain_when_privacy_enabled() {
-        let chat: Jid = "12025550143@s.whatsapp.net".parse().expect("dm jid");
-        let read = build_read_receipt_node(&chat, None, &["MID"], "1", None, false);
-        assert_eq!(type_of(&read).as_deref(), Some("read"));
-        let played = build_played_receipt_node(&chat, None, &["MID"], "1", false);
-        assert_eq!(type_of(&played).as_deref(), Some("played"));
+        let types = receipt_types(&dm(), None, ReceiptVisibility::AccountPrivacy, false);
+        assert_eq!(types, visible());
     }
 
     #[test]
     fn group_receipts_ignore_privacy_gate() {
         // Privacy does not apply to groups: still `read`/`played` even when disabled.
-        let chat: Jid = "120363021033254949@g.us".parse().expect("group jid");
-        let sender: Jid = "12025550143@s.whatsapp.net".parse().expect("sender jid");
-        let read = build_read_receipt_node(&chat, Some(&sender), &["MID"], "1", None, true);
-        assert_eq!(type_of(&read).as_deref(), Some("read"));
-        let played = build_played_receipt_node(&chat, Some(&sender), &["MID"], "1", true);
-        assert_eq!(type_of(&played).as_deref(), Some("played"));
+        let sender = dm();
+        let types = receipt_types(
+            &group(),
+            Some(&sender),
+            ReceiptVisibility::AccountPrivacy,
+            true,
+        );
+        assert_eq!(types, visible());
     }
 
     #[test]
-    fn broadcast_list_receipts_ignore_privacy_gate() {
-        // Broadcast lists are group-adjacent (they carry `participant`), so the
-        // privacy gate must not downgrade them to `*-self` — matching WA Web.
-        let chat: Jid = "120363000000000001@broadcast"
-            .parse()
-            .expect("broadcast list jid");
-        let sender: Jid = "12025550143@s.whatsapp.net".parse().expect("sender jid");
-        let read = build_read_receipt_node(&chat, Some(&sender), &["MID"], "1", None, true);
-        assert_eq!(type_of(&read).as_deref(), Some("read"));
-        let played = build_played_receipt_node(&chat, Some(&sender), &["MID"], "1", true);
-        assert_eq!(type_of(&played).as_deref(), Some("played"));
+    fn status_and_broadcast_list_receipts_follow_the_privacy_gate() {
+        let sender = dm();
+        for chat in [Jid::status_broadcast(), broadcast_list()] {
+            for (disabled, expected) in [(true, self_only()), (false, visible())] {
+                assert_eq!(
+                    receipt_types(
+                        &chat,
+                        Some(&sender),
+                        ReceiptVisibility::AccountPrivacy,
+                        disabled,
+                    ),
+                    expected,
+                    "{chat}",
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_broadcast_receipts_follow_account_privacy_on_the_wire() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let sender = dm();
+        let mut index = transport.sent().len();
+        for (chat, disabled, read_type, played_type) in [
+            (Jid::status_broadcast(), true, "read-self", "played-self"),
+            (broadcast_list(), true, "read-self", "played-self"),
+            (Jid::status_broadcast(), false, "read", "played"),
+            (broadcast_list(), false, "read", "played"),
+        ] {
+            client
+                .persistence_manager
+                .process_command(
+                    crate::store::commands::DeviceCommand::SetReadReceiptsDisabled(disabled),
+                )
+                .await;
+            client
+                .mark_as_read(&chat, Some(&sender), &["MID"])
+                .await
+                .unwrap();
+            let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let read = node.get();
+            assert_eq!(
+                read.attrs().optional_string("type").as_deref(),
+                Some(read_type)
+            );
+            assert_eq!(read.attrs().optional_jid("to"), Some(chat.clone()));
+            assert_eq!(
+                read.attrs().optional_jid("participant"),
+                Some(sender.clone())
+            );
+            assert_eq!(
+                read.attrs().optional_string("class").as_deref(),
+                chat.is_status_broadcast().then_some("status")
+            );
+            index += 1;
+
+            client
+                .mark_as_played(&chat, Some(&sender), &["MID"])
+                .await
+                .unwrap();
+            let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let played = node.get();
+            assert_eq!(
+                played.attrs().optional_string("type").as_deref(),
+                Some(played_type)
+            );
+            assert_eq!(played.attrs().optional_jid("to"), Some(chat.clone()));
+            assert_eq!(
+                played.attrs().optional_jid("participant"),
+                Some(sender.clone())
+            );
+            index += 1;
+        }
+        assert_eq!(transport.sent().len(), index);
     }
 
     #[test]
     fn newsletter_receipts_are_self_regardless_of_flag() {
-        let chat: Jid = "120363298765432100@newsletter"
-            .parse()
-            .expect("newsletter jid");
-        for disabled in [false, true] {
-            let read = build_read_receipt_node(&chat, None, &["MID"], "1", None, disabled);
-            assert_eq!(type_of(&read).as_deref(), Some("read-self"));
-            let played = build_played_receipt_node(&chat, None, &["MID"], "1", disabled);
-            assert_eq!(type_of(&played).as_deref(), Some("played-self"));
+        for visibility in [
+            ReceiptVisibility::AccountPrivacy,
+            ReceiptVisibility::Visible,
+            ReceiptVisibility::SelfOnly,
+        ] {
+            for disabled in [false, true] {
+                let types = receipt_types(&newsletter(), None, visibility, disabled);
+                assert_eq!(types, self_only());
+            }
         }
+    }
+
+    #[test]
+    fn self_only_visibility_hides_receipts_everywhere_whatever_the_privacy() {
+        let sender = dm();
+        for chat in [dm(), group(), Jid::status_broadcast(), broadcast_list()] {
+            let sender = (!chat.is_pn()).then_some(&sender);
+            for disabled in [false, true] {
+                let types = receipt_types(&chat, sender, ReceiptVisibility::SelfOnly, disabled);
+                assert_eq!(types, self_only(), "{chat}");
+            }
+        }
+    }
+
+    #[test]
+    fn visible_visibility_tells_the_sender_whatever_the_privacy() {
+        let sender = dm();
+        for chat in [dm(), group(), Jid::status_broadcast(), broadcast_list()] {
+            let sender = (!chat.is_pn()).then_some(&sender);
+            for disabled in [false, true] {
+                let types = receipt_types(&chat, sender, ReceiptVisibility::Visible, disabled);
+                assert_eq!(types, visible(), "{chat}");
+            }
+        }
+    }
+
+    #[test]
+    fn self_only_receipts_keep_participant_and_status_class() {
+        // Only the type changes: the rest of the stanza is addressed as before.
+        let sender = dm();
+        let pn: Jid = "12025550199@s.whatsapp.net".parse().expect("pn jid");
+        let group_read =
+            build_read_receipt_node(&group(), Some(&sender), &["A", "B"], "1", None, true);
+        assert_eq!(type_of(&group_read).as_deref(), Some("read-self"));
+        assert_eq!(
+            group_read
+                .attrs
+                .get("participant")
+                .map(|v| v.as_str().to_string()),
+            Some(sender.to_string())
+        );
+        assert!(group_read.get_optional_child("list").is_some());
+
+        let status = Jid::status_broadcast();
+        let status_read =
+            build_read_receipt_node(&status, Some(&sender), &["A"], "1", Some(&pn), true);
+        assert_eq!(type_of(&status_read).as_deref(), Some("read-self"));
+        assert_eq!(
+            status_read
+                .attrs
+                .get("class")
+                .map(|v| v.as_str().to_string())
+                .as_deref(),
+            Some("status")
+        );
+        assert_eq!(
+            status_read
+                .attrs
+                .get("peer_participant_pn")
+                .map(|v| v.as_str().to_string()),
+            Some(pn.to_string())
+        );
+
+        let group_played = build_played_receipt_node(&group(), Some(&sender), &["A"], "1", true);
+        assert_eq!(type_of(&group_played).as_deref(), Some("played-self"));
+        assert_eq!(
+            group_played
+                .attrs
+                .get("participant")
+                .map(|v| v.as_str().to_string()),
+            Some(sender.to_string())
+        );
+    }
+
+    #[test]
+    fn default_visibility_is_account_privacy() {
+        assert_eq!(
+            ReceiptVisibility::default(),
+            ReceiptVisibility::AccountPrivacy
+        );
     }
 
     fn own_pn() -> Jid {
@@ -3699,7 +3991,9 @@ mod tests {
 
     #[test]
     fn played_receipt_newsletter_is_played_self() {
-        let node = build_played_receipt_node(&jid("123@newsletter"), None, &["M1"], "100", false);
+        let chat = jid("123@newsletter");
+        let self_only = ReceiptVisibility::AccountPrivacy.self_only(&chat, false);
+        let node = build_played_receipt_node(&chat, None, &["M1"], "100", self_only);
         assert_eq!(
             node.attrs.get("type").map(|v| v.as_str()).as_deref(),
             Some("played-self")
@@ -3790,8 +4084,9 @@ mod tests {
 
     #[test]
     fn read_receipt_newsletter_is_read_self() {
-        let node =
-            build_read_receipt_node(&jid("123@newsletter"), None, &["M1"], "100", None, false);
+        let chat = jid("123@newsletter");
+        let self_only = ReceiptVisibility::AccountPrivacy.self_only(&chat, false);
+        let node = build_read_receipt_node(&chat, None, &["M1"], "100", None, self_only);
         assert_eq!(
             node.attrs.get("type").map(|v| v.as_str()).as_deref(),
             Some("read-self")

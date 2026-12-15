@@ -372,6 +372,14 @@ impl QueueBudgets {
             .get_or_init(Arc::default)
     }
 
+    /// Observe the registry without allocating it, for checks and drops
+    /// that must stay free on clients that never needed cold discovery.
+    pub(crate) fn adv_bootstrap_if_initialized(
+        &self,
+    ) -> Option<&Arc<crate::prekeys::AdvBootstrapRegistry>> {
+        self.tasks.get().and_then(|tasks| tasks.adv_bootstrap.get())
+    }
+
     /// Count queue controllers, live chat budgets and retained ADV flights, including empty map capacity.
     pub(crate) fn memory_stats(&self) -> (wacore::stats::CollectionStats, u64, u64) {
         use wacore::stats::HeapSize;
@@ -701,6 +709,10 @@ mod tests {
         drop(receiver.try_recv().unwrap());
         lane.try_enqueue(&budgets, node(2, 0)).unwrap();
         assert_eq!(receiver.len(), 2);
+        drop(receiver);
+        assert_eq!(global.available(), 4096);
+        assert_eq!(lane.byte_budget.available(), 4096);
+        assert!(lane.queue_tx.is_closed());
     }
 
     fn node(id: usize, bytes: usize) -> Arc<wacore_binary::OwnedNodeRef> {
@@ -1294,59 +1306,107 @@ mod overload_tests {
 
     #[tokio::test(start_paused = true)]
     async fn saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(1, CHAT_BYTES, 0).await;
+    }
+
+    async fn send_cancelled(
+        client: &Arc<crate::client::Client>,
+        node: Arc<wacore_binary::OwnedNodeRef>,
+    ) -> bool {
+        let mut cancelled = false;
+        crate::handlers::message::MessageHandler::handle_inline(
+            Arc::clone(client),
+            node,
+            &mut cancelled,
+        )
+        .await;
+        cancelled
+    }
+
+    /// One parked lane whose consumer never polls. The first stanza spends one
+    /// minimum charge. The second must refuse and roll its charge back, and
+    /// freeing the first slot must not reopen admission before the recycle.
+    async fn assert_saturation_freezes_admission(
+        items: usize,
+        lane_bytes: usize,
+        shared_held: usize,
+    ) {
         let client = crate::test_utils::create_test_client().await;
-        let chat = "120363000000042@g.us".parse().unwrap();
-        let (queue_tx, rx) = async_channel::bounded(1);
-        let rx = DrainingReceiver(rx);
+        let budgets = client.inbound_queues();
+        let held =
+            (shared_held > 0).then(|| reserve(&budgets.chat, shared_held).expect("shared holdout"));
+        let chat: wacore_binary::jid::Jid = "120363000000042@g.us".parse().unwrap();
+        let (queue_tx, parked_rx) = ChatQueueSender::bounded(items);
+        let lane_budget = Arc::new(ByteBudget::new(lane_bytes));
         let lane = ChatLane {
-            generation: 0,
-            queue_tx: queue_tx.into(),
+            generation: client.connection_generation.load(Ordering::Acquire),
+            queue_tx,
             enqueue_lock: Arc::default(),
             worker_running: Arc::default(),
-            byte_budget: Arc::new(ByteBudget::new(CHAT_BYTES)),
+            byte_budget: Arc::clone(&lane_budget),
         };
-        let node = || {
+        client.chat_lanes.insert(chat.clone(), lane).await;
+        let message = |from: &wacore_binary::jid::Jid, id: &str| {
             crate::test_utils::node_to_owned_ref(
                 &NodeBuilder::new("message")
-                    .attr("from", "120363000000042@g.us")
-                    .attr("id", "pending")
+                    .attr("from", from.clone())
+                    .attr("id", id)
                     .build(),
             )
         };
-        lane.try_enqueue(client.inbound_queues(), node()).unwrap();
-        client.chat_lanes.insert(chat, lane).await;
-        let mut cancelled = false;
-        crate::handlers::message::MessageHandler::handle_inline(
-            Arc::clone(&client),
-            node(),
-            &mut cancelled,
-        )
-        .await;
-        assert!(cancelled);
-        assert!(client.inbound_queues().draining.load(Ordering::Acquire));
+        assert!(!send_cancelled(&client, message(&chat, "pending-1")).await);
+        assert_eq!(
+            budgets.chat.available(),
+            GLOBAL_CHAT_BYTES - shared_held - 1024
+        );
+        assert_eq!(lane_budget.available(), lane_bytes - 1024);
+        // Keep tracked work pending so the drain cannot fire shutdown while
+        // the freeze checks below run. Admission stays frozen by draining.
+        let drain_work = budgets
+            .work
+            .try_track()
+            .expect("admission open before saturation");
+        assert!(send_cancelled(&client, message(&chat, "pending-2")).await);
+        assert!(budgets.draining.load(Ordering::Acquire));
         assert!(!client.connection_shutdown_signal().is_fired());
-        let other = crate::test_utils::node_to_owned_ref(
-            &NodeBuilder::new("message")
-                .attr("from", "120363000000043@g.us")
-                .attr("id", "later")
-                .build(),
+        assert_eq!(
+            budgets.chat.available(),
+            GLOBAL_CHAT_BYTES - shared_held - 1024,
+            "the refused charge rolls back on the shared budget"
         );
-        cancelled = false;
-        crate::handlers::message::MessageHandler::handle_inline(
-            Arc::clone(&client),
-            other,
-            &mut cancelled,
-        )
-        .await;
-        assert!(cancelled);
+        assert_eq!(lane_budget.available(), lane_bytes - 1024);
+        let queued = parked_rx.try_recv().unwrap();
+        assert_eq!(
+            queued.node.attrs().optional_string("id").as_deref(),
+            Some("pending-1")
+        );
+        drop(queued);
+        assert_eq!(budgets.chat.available(), GLOBAL_CHAT_BYTES - shared_held);
+        assert_eq!(lane_budget.available(), lane_bytes);
         assert!(
-            client
-                .chat_lanes
-                .get(&"120363000000043@g.us".parse().unwrap())
-                .await
-                .is_none()
+            send_cancelled(&client, message(&chat, "pending-3")).await,
+            "freed room does not reopen a saturated lane"
         );
-        drop(rx);
+        assert!(!client.connection_shutdown_signal().is_fired());
+        assert!(parked_rx.is_empty());
+        assert_eq!(budgets.chat.available(), GLOBAL_CHAT_BYTES - shared_held);
+        assert_eq!(lane_budget.available(), lane_bytes);
+        let other_chat: wacore_binary::jid::Jid = "120363000000043@g.us".parse().unwrap();
+        assert!(send_cancelled(&client, message(&other_chat, "later")).await);
+        assert!(client.chat_lanes.get(&other_chat).await.is_none());
+        drop(drain_work);
+        drop(held);
+        drop(parked_rx);
         wacore::runtime::wait_for_shutdown(&client.connection_shutdown_signal()).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn per_chat_byte_saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(8, 1024, 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shared_byte_saturation_cancels_admission_without_creating_more_workers() {
+        assert_saturation_freezes_admission(8, CHAT_BYTES, GLOBAL_CHAT_BYTES - 1024).await;
     }
 }

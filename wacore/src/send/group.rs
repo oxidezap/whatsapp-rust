@@ -17,13 +17,15 @@ pub fn retain_skdm_distribution_targets(devices: &mut Vec<Jid>, own_sending_jid:
 /// tracking without re-resolving devices.
 pub struct PreparedGroupStanza {
     pub node: Node,
-    /// Full SKDM distribution target set. After the server ACK the persist step
-    /// (`update_sender_key_devices`) marks `has_key=true`, mirroring WA Web
-    /// `markHasSenderKey(x, M)`: the whole target `M`, not only the devices that
-    /// encrypted successfully, so a failed external device (406 / no bundle) isn't
-    /// re-targeted every send (the retry-receipt path repairs any alive-but-keyless
-    /// one). Own devices are filtered out at persist time (WA Web `!isMeDevice`), so
-    /// own companions are never memoized and get a fresh SKDM every send.
+    /// Devices the caller may mark `has_key=true` once the send settles.
+    /// A regular group reports the full SKDM target set, minus any primary
+    /// that got no distribution, mirroring WA Web `markHasSenderKey(x, M)`,
+    /// so a failed external device (406 / no bundle) is not re-targeted every
+    /// send. A status broadcast reports only the devices that encrypted
+    /// successfully, mirroring WA Web `markStatusHasSenderKey` over its
+    /// `keyedDevices`. Own devices are filtered out at persist time
+    /// (WA Web `!isMeDevice`), so own companions are never memoized and get a
+    /// fresh SKDM every send.
     pub skdm_devices: Vec<Jid>,
     /// Users whose device registry should be invalidated because their
     /// devices returned 406 (unregistered) during SKDM prekey fetch.
@@ -47,20 +49,80 @@ pub struct PreparedGroupStanza {
 /// The source chain preserves the concrete crypto or transport failure. When
 /// the failure followed a 406 pre-key response, `stale_device_users` identifies
 /// registry entries the caller should invalidate before the next resolution.
+///
+/// `PrimaryIncomplete` holds counts only, so the failure that kept a primary
+/// unkeyed rides in the source chain instead of on the variant, and the
+/// public shape of the cause stays as it was. It holds the first concrete
+/// failure recorded against a primary. A companion's earlier failure is
+/// not attached here, because naming it as the primary's cause would blame
+/// the wrong device.
 #[derive(Debug, thiserror::Error)]
 #[error("required sender-key distribution failed")]
 pub struct RequiredSenderKeyDistributionError {
     #[source]
-    source: RequiredDistributionCause,
+    source: RequiredSenderKeyDistributionSource,
     stale_device_users: Vec<String>,
+}
+
+// No Error impl on purpose. Deref to the selected leaf is how the derive
+// exposes it as the source, as with BoxedErrorSource.
+#[derive(Debug)]
+struct RequiredSenderKeyDistributionSource {
+    cause: RequiredDistributionCause,
+    primary: Option<Box<DeviceEncryptionError>>,
+}
+
+impl std::ops::Deref for RequiredSenderKeyDistributionSource {
+    type Target = dyn std::error::Error + 'static;
+
+    fn deref(&self) -> &Self::Target {
+        match self.primary.as_deref() {
+            Some(primary) => primary,
+            None => &self.cause,
+        }
+    }
 }
 
 impl RequiredSenderKeyDistributionError {
     fn new(source: RequiredDistributionCause, stale_device_users: Vec<String>) -> Self {
+        Self::with_primary_source(source, stale_device_users, None)
+    }
+
+    fn with_primary_source(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+        primary_source: Option<Box<DeviceEncryptionError>>,
+    ) -> Self {
         Self {
-            source,
+            source: RequiredSenderKeyDistributionSource {
+                cause: source,
+                primary: primary_source,
+            },
             stale_device_users,
         }
+    }
+
+    /// Build one for a downstream test, behind the `test-util` feature so a
+    /// caller can exercise its classification of this error without a live
+    /// send. Production code constructs it only through the fan-out.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+    ) -> Self {
+        Self::new(source, stale_device_users)
+    }
+
+    /// [`Self::new_for_test`] with the concrete failure that kept a primary
+    /// unkeyed, for the `PrimaryIncomplete` combination downstream tests
+    /// need to classify.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn new_for_test_with_primary_source(
+        source: RequiredDistributionCause,
+        stale_device_users: Vec<String>,
+        primary_source: DeviceEncryptionError,
+    ) -> Self {
+        Self::with_primary_source(source, stale_device_users, Some(Box::new(primary_source)))
     }
 
     pub fn stale_device_users(&self) -> &[String] {
@@ -68,7 +130,7 @@ impl RequiredSenderKeyDistributionError {
     }
 
     pub fn cause(&self) -> &RequiredDistributionCause {
-        &self.source
+        &self.source.cause
     }
 }
 
@@ -450,15 +512,58 @@ async fn prepare_group_stanza_inner(
 
     let sender_key_name = make_sender_key_name_for_jid(to_jid, &own_sending_jid);
 
+    // Frozen Signal addresses carried on the resolved device set: a wire
+    // device whose roster identity was verified against a counterpart
+    // namespace keeps that counterpart as its encryption address, so a
+    // mapping remap between resolution and planning cannot rebind the
+    // member to a newer account. Sparse and per device: a device with no
+    // frozen entry keeps the per-device planning lookup, and a frozen
+    // entry for a device outside this distribution list is simply not
+    // consulted, so one uncovered device never discards another's entry.
+    // A caller-supplied `signal_addresses` map keeps its strict contract
+    // and wins over the resolved set's entries.
+    let frozen: &[(Jid, Jid)] = if signal_addresses.is_none() {
+        all_devices_for_phash.map_or(&[], |resolved| resolved.frozen_signal_addresses())
+    } else {
+        &[]
+    };
+
     // Hold the per-device session locks the DM path uses across BOTH the X3DH setup
     // and the SKDM fan-out below, so a concurrent DM or group send sharing a device
     // can't race that device's pairwise session (create or ratchet-advance). The DM
     // path holds the same locks across all of prepare_dm_stanza; sender_key_lock only
     // serializes the sender-key chain. Acquired before sender_key_lock so the whole
     // send path takes session -> sender-key order (no other path takes the reverse).
-    let session_guard = resolver
-        .lock_device_sessions(distribution_list.as_deref().unwrap_or(&[]))
-        .await;
+    // Lock a frozen encryption address where the resolved set froze one, so
+    // the session planning will actually use is the session serialized
+    // here; uncovered devices lock by their wire device as before (the
+    // resolver expands those to its current encryption JID). The common
+    // case, no frozen target in this list, locks the distribution slice
+    // directly and allocates nothing.
+    let session_guard = match (distribution_list.as_deref(), all_devices_for_phash) {
+        (Some(list), Some(resolved))
+            if !frozen.is_empty()
+                && list
+                    .iter()
+                    .any(|device| resolved.frozen_signal_for(device).is_some()) =>
+        {
+            let lock_devices: Vec<Jid> = list
+                .iter()
+                .map(|device| {
+                    resolved
+                        .frozen_signal_for(device)
+                        .cloned()
+                        .unwrap_or_else(|| device.clone())
+                })
+                .collect();
+            resolver.lock_device_sessions(&lock_devices).await
+        }
+        _ => {
+            resolver
+                .lock_device_sessions(distribution_list.as_deref().unwrap_or(&[]))
+                .await
+        }
+    };
 
     // Establish missing pairwise sessions (prekey fetch + X3DH) for the SKDM
     // targets before taking the chain lock, so the chain critical section
@@ -471,18 +576,27 @@ async fn prepare_group_stanza_inner(
     // group message from being sent.
     let session_plan = match distribution_list.as_deref() {
         Some(list) => {
-            let addresses = signal_addresses
-                .map(|addresses| {
-                    list.iter()
-                        .map(|device| {
-                            addresses
-                                .get(device)
-                                .cloned()
-                                .ok_or(GroupStanzaError::MissingResolvedAddress)
-                        })
-                        .collect::<Result<Vec<_>, GroupStanzaError>>()
-                })
-                .transpose()?;
+            // Caller map: strict coverage, built parallel to `list`.
+            // Resolved set: sparse frozen overrides, uncovered devices keep
+            // the per-device lookup inside planning. Neither: plain lookup.
+            let caller_addresses: Vec<Jid>;
+            let signal_addressing;
+            if let Some(addresses) = signal_addresses {
+                caller_addresses = list
+                    .iter()
+                    .map(|device| {
+                        addresses
+                            .get(device)
+                            .cloned()
+                            .ok_or(GroupStanzaError::MissingResolvedAddress)
+                    })
+                    .collect::<Result<Vec<_>, GroupStanzaError>>()?;
+                signal_addressing = SessionSignalAddressing::Parallel(&caller_addresses);
+            } else if frozen.is_empty() {
+                signal_addressing = SessionSignalAddressing::Lookup;
+            } else {
+                signal_addressing = SessionSignalAddressing::Frozen(frozen);
+            }
             let setup_lock = stores
                 .sender_key_store
                 .session_setup_lock(&sender_key_name)
@@ -493,7 +607,7 @@ async fn prepare_group_stanza_inner(
                 stores,
                 resolver,
                 list,
-                addresses.as_deref(),
+                signal_addressing,
                 session_guard.clone(),
             )
             .await
@@ -596,6 +710,8 @@ async fn prepare_group_stanza_inner(
             let EncryptAttempt {
                 result,
                 first_error,
+                first_error_is_primary,
+                primary_first_error,
                 unkeyed_at_encrypt,
             } = encrypt_for_devices_with_sessions_detailed(
                 runtime,
@@ -640,14 +756,25 @@ async fn prepare_group_stanza_inner(
                         &encrypted_devices,
                         group_info,
                     );
+                    // Keep the first concrete failure recorded against a
+                    // primary. It is either the distinct primary slot or,
+                    // when the primary failed first overall, `first_error`
+                    // itself. A companion's earlier failure is never
+                    // attached as the primary's cause.
+                    let primary_source = match primary_first_error {
+                        Some(error) => Some(error),
+                        None if first_error_is_primary => first_error,
+                        None => None,
+                    };
                     return Err(GroupStanzaError::RequiredDistribution(
                         crate::error::BoxedErrorSource::new(
-                            RequiredSenderKeyDistributionError::new(
+                            RequiredSenderKeyDistributionError::with_primary_source(
                                 RequiredDistributionCause::PrimaryIncomplete {
                                     encrypted: encrypted_primaries,
                                     required: primaries,
                                 },
                                 stale_device_users,
+                                primary_source,
                             ),
                         ),
                     ));
@@ -824,8 +951,13 @@ async fn prepare_group_stanza_inner(
         group_info,
     );
 
-    let mut skdm_devices = distribution_list.unwrap_or_default();
-    retain_reportable_sender_key_devices(&mut skdm_devices, &skdm_encrypted_devices);
+    let skdm_devices = if is_status_broadcast {
+        skdm_encrypted_devices
+    } else {
+        let mut skdm_devices = distribution_list.unwrap_or_default();
+        retain_reportable_sender_key_devices(&mut skdm_devices, &skdm_encrypted_devices);
+        skdm_devices
+    };
 
     Ok(PreparedGroupStanza {
         node: stanza,
@@ -838,6 +970,8 @@ async fn prepare_group_stanza_inner(
 }
 
 /// Reduce a distribution list to the devices a send may report as keyed.
+///
+/// Regular groups only. Status uses the encrypted subset instead.
 ///
 /// The whole target set is reported rather than the encrypted subset, matching
 /// WA Web `markHasSenderKey(x, M)`, so a companion with no bundle is not

@@ -5443,6 +5443,53 @@ mod sender_key_lock_tests {
     }
 
     #[tokio::test]
+    async fn registry_scan_keeps_contended_lock_and_cancelled_waiter_is_clean() {
+        let cache = SignalStoreCache::with_max_entries(2);
+        let name = SenderKeyName::from_parts("g", "u");
+        let held = cache.sender_key_lock(&name).await;
+        let guard = held.lock().await;
+        let other = cache.shared_named_lock("b").await;
+        let idle = cache.shared_named_lock("c").await;
+        let idle_weak = Arc::downgrade(&idle);
+        drop(idle);
+
+        // The waiter gets the registry hit and parks on the per-key lock
+        // within a single poll. Nothing yields in between.
+        let mut waiter = Box::pin(async {
+            let lock = cache.sender_key_lock(&name).await;
+            {
+                let _guard = lock.lock().await;
+            }
+            lock
+        });
+        assert!(
+            futures::poll!(&mut waiter).is_pending(),
+            "waiter did not park on the held per-key lock"
+        );
+
+        // One capacity scan while the waiter is contended: the idle entry
+        // goes, both held locks keep their identity.
+        let trigger = cache.shared_named_lock("z").await;
+
+        assert!(idle_weak.upgrade().is_none());
+        assert!(Arc::ptr_eq(&held, &cache.sender_key_lock(&name).await));
+        assert!(Arc::ptr_eq(&other, &cache.shared_named_lock("b").await));
+        assert!(!Arc::ptr_eq(&trigger, &held));
+        assert!(held.try_lock().is_none(), "per-key lock lost exclusion");
+
+        drop(waiter);
+        assert!(
+            held.try_lock().is_none(),
+            "waiter cancellation freed the lock"
+        );
+        drop(guard);
+        assert!(
+            held.try_lock().is_some(),
+            "per-key lock never became free after release"
+        );
+    }
+
+    #[tokio::test]
     async fn delete_waits_for_the_chain_lock() {
         let cache = Arc::new(SignalStoreCache::new());
         let backend = crate::store::in_memory::InMemoryBackend::new();

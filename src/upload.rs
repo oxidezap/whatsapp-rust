@@ -6,7 +6,9 @@ use wacore::sync_marker::MaybeSend;
 
 use crate::client::Client;
 use crate::http::{HttpRequest, HttpResponse, HttpStatusError};
-use crate::mediaconn::{MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, is_media_auth_error};
+use crate::mediaconn::{
+    MEDIA_AUTH_REFRESH_RETRY_ATTEMPTS, is_media_auth_error, is_media_throttle_status,
+};
 
 /// Failure to encrypt or upload media.
 #[derive(thiserror::Error)]
@@ -142,6 +144,14 @@ fn upload_error_from_response(response: HttpResponse) -> ClientUploadError {
         context,
         status: HttpStatusError { status },
     }
+}
+
+/// A typed throttle failure anywhere in the chain: the `Status` node from a
+/// response, or the `HttpStatusError` an adapter boxed into its `Http`
+/// error. Transport and source-IO failures carry no such node, so they keep
+/// failing over and never read as a status by their message text.
+fn is_throttle_error(error: &ClientUploadError) -> bool {
+    crate::error::ErrorChainExt::http_status(error).is_some_and(is_media_throttle_status)
 }
 
 /// Crypto metadata needed to finalize an upload, independent of how the
@@ -301,8 +311,15 @@ async fn upload_media_with_retry_dyn<'a>(
                     Some(p) => p.apply(check_req),
                     None => check_req,
                 };
-                if let Ok(check_resp) = execute_request(check_req).await {
-                    match parse_upload_progress(&check_resp, ciphertext_len) {
+                match execute_request(check_req).await {
+                    Ok(check_resp) if is_media_throttle_status(check_resp.status_code) => {
+                        // The check is a POST too: after a throttle answer,
+                        // sending the body would only spend another request
+                        // against the same refusal.
+                        return Err(upload_error_from_response(check_resp));
+                    }
+                    Err(err) if is_throttle_error(&err) => return Err(err),
+                    Ok(check_resp) => match parse_upload_progress(&check_resp, ciphertext_len) {
                         UploadExistsResult::Complete { url, direct_path } => {
                             return Ok(crypto.response(
                                 url,
@@ -325,9 +342,10 @@ async fn upload_media_with_retry_dyn<'a>(
                             }
                         }
                         UploadExistsResult::NotFound => {}
-                    }
+                    },
+                    Err(_) => {}
                 }
-                // Non-fatal: if the check request itself fails, proceed with full upload.
+                // Non-fatal otherwise: a failed check proceeds with a full upload.
             }
 
             let request = build_upload_request(
@@ -344,6 +362,7 @@ async fn upload_media_with_retry_dyn<'a>(
             };
             let response = match send_body(request, offset, ciphertext_len - offset).await {
                 Ok(response) => response,
+                Err(err) if is_throttle_error(&err) => return Err(err),
                 Err(err) => {
                     last_error = Some(err);
                     continue;
@@ -362,6 +381,10 @@ async fn upload_media_with_retry_dyn<'a>(
 
             let status_code = response.status_code;
             let err = upload_error_from_response(response);
+
+            if is_media_throttle_status(status_code) {
+                return Err(err);
+            }
 
             if is_media_auth_error(status_code) {
                 if attempt == 0 {
@@ -457,6 +480,30 @@ impl std::fmt::Debug for UploadOptions {
     }
 }
 
+fn cancelled_io_error() -> std::io::Error {
+    std::io::Error::other("media upload cancelled")
+}
+
+/// Stops before the next read once the `upload_stream` future holding the
+/// strong source `Arc` is gone. `reader_from` returns an owned reader, so
+/// dropping the temporary upgrade before HTTP is sound. One extra boxed
+/// allocation per attempt. Wasm skips this because blocking runs inline.
+#[cfg(not(target_arch = "wasm32"))]
+struct WeakSourceReader<S> {
+    inner: Box<dyn std::io::Read + Send>,
+    source: std::sync::Weak<S>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<S> std::io::Read for WeakSourceReader<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.source.strong_count() == 0 {
+            return Err(cancelled_io_error());
+        }
+        self.inner.read(buf)
+    }
+}
+
 impl UploadOptions {
     pub fn new() -> Self {
         Self::default()
@@ -545,6 +592,9 @@ impl Client {
     /// storage of your choice, then pass that storage as `source` plus the
     /// returned [`wacore::upload::EncryptedMediaInfo`]. The caller owns where the
     /// ciphertext lives (temp file, memory, …); this method never touches disk.
+    /// Dropping the returned future stops the attempt before the next read and
+    /// before a queued attempt opens the source. A read already in progress
+    /// still finishes and feeds its chunk to the socket.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.media.upload_stream", level = "debug", skip_all, fields(kind = ?media_type)))]
     pub async fn upload_stream<S>(
         &self,
@@ -579,15 +629,29 @@ impl Client {
                     Ok::<_, ClientUploadError>(self.http_client.execute(request).await?)
                 },
                 |request, offset, remaining| {
-                    let source = std::sync::Arc::clone(&source);
+                    let weak_source = std::sync::Arc::downgrade(&source);
                     let http = std::sync::Arc::clone(&self.http_client);
                     async move {
                         // reader_from may open/seek a file, so run it in the blocking
                         // task with execute_upload, not on the async worker.
                         wacore::runtime::blocking(&*self.runtime, move || {
+                            let Some(source) = weak_source.upgrade() else {
+                                return Err(ClientUploadError::SourceIo(cancelled_io_error()));
+                            };
                             let reader = source.reader_from(offset)?;
+                            drop(source);
+                            if weak_source.strong_count() == 0 {
+                                return Err(ClientUploadError::SourceIo(cancelled_io_error()));
+                            }
+                            #[cfg(not(target_arch = "wasm32"))]
+                            let body: wacore::net::UploadBody = Box::new(WeakSourceReader {
+                                inner: reader,
+                                source: weak_source,
+                            });
+                            #[cfg(target_arch = "wasm32")]
+                            let body: wacore::net::UploadBody = reader;
                             Ok::<_, ClientUploadError>(
-                                http.execute_upload(request, reader, remaining)?,
+                                http.execute_upload(request, body, remaining)?,
                             )
                         })
                         .await
@@ -637,6 +701,10 @@ mod tests {
     use crate::mediaconn::{MediaConn, MediaConnHost};
     use async_lock::Mutex;
     use std::sync::Arc;
+    #[cfg(not(target_arch = "wasm32"))]
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    #[cfg(not(target_arch = "wasm32"))]
+    use wacore::runtime::Runtime;
     use wacore::time::Instant;
 
     fn media_conn(auth: &str, hosts: &[&str]) -> MediaConn {
@@ -803,9 +871,9 @@ mod tests {
     /// message, so a caller that ran out of hosts got "Upload failed 507 …" as
     /// text and no way to tell a throttle from a broken upstream by type.
     ///
-    /// Every host refuses here, which is the case whose error actually reaches
-    /// the caller — the failover tests above only cover the ones it recovers
-    /// from.
+    /// Termination matters here: a 507 ends the upload at the first host, so
+    /// that refusal is the error that reaches the caller. The failover tests
+    /// above only cover the ones it recovers from.
     #[tokio::test]
     async fn the_upload_status_survives_to_the_public_error() {
         use crate::error::ErrorChainExt;
@@ -858,6 +926,222 @@ mod tests {
             error
                 .to_string()
                 .starts_with("Upload failed 507 and failed to read response body: invalid utf-8")
+        );
+    }
+
+    /// An adapter that surfaces a received status as a typed error instead
+    /// of a response, converted the way the real closures convert it.
+    fn throttle_adapter_error(status: u16) -> ClientUploadError {
+        crate::http::HttpError::adapter(HttpStatusError { status }).into()
+    }
+
+    // A throttle status is terminal: WA Web asks one host, then surfaces the
+    // error. Trying the next host spends another request against the same
+    // throttle. The typed status must survive on the public error, whether
+    // the adapter returned it as a response or as a typed adapter error.
+    #[tokio::test]
+    async fn upload_throttle_status_tries_only_one_host() {
+        use crate::error::ErrorChainExt;
+
+        for (status, via_adapter_error) in [(429u16, false), (507, false), (429, true), (507, true)]
+        {
+            let enc = wacore::upload::encrypt_media(b"throttled", MediaType::Image)
+                .expect("encryption should succeed");
+            let len = enc.data_to_upload.len() as u64;
+            let conn = media_conn("shared-auth", &["cdn1.example.com", "cdn2.example.com"]);
+            let seen_urls = Arc::new(Mutex::new(Vec::new()));
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                upload_media_with_retry(
+                    crypto_from(&enc),
+                    MediaType::Image,
+                    9,
+                    len,
+                    0,
+                    move |_force| {
+                        let conn = conn.clone();
+                        async move { Ok(conn) }
+                    },
+                    || async {},
+                    unreachable_check,
+                    {
+                        let seen_urls = Arc::clone(&seen_urls);
+                        move |request: HttpRequest, _offset, _remaining| {
+                            let seen_urls = Arc::clone(&seen_urls);
+                            async move {
+                                seen_urls.lock().await.push(request.url.clone());
+                                if via_adapter_error {
+                                    Err(throttle_adapter_error(status))
+                                } else {
+                                    Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                                }
+                            }
+                        }
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("upload must finish promptly")
+            .unwrap_err();
+            let seen = seen_urls.lock().await.clone();
+            assert_eq!(
+                seen.len(),
+                1,
+                "status {status} via_adapter_error={via_adapter_error} must not fail over: {seen:?}"
+            );
+            assert!(seen[0].contains("cdn1.example.com"));
+            let cause: &(dyn std::error::Error + 'static) = &err;
+            assert_eq!(cause.http_status(), Some(status));
+            if via_adapter_error {
+                assert!(
+                    matches!(err, ClientUploadError::Http(_)),
+                    "the adapter error must reach the caller untouched: {err:?}"
+                );
+            }
+        }
+    }
+
+    // The resume check is a POST too. After a throttle answer to it, sending
+    // the body (here or on the next host) would spend another request against
+    // the same throttle, so the check itself ends the upload.
+    #[tokio::test]
+    async fn upload_resume_check_throttle_status_skips_body_upload() {
+        use crate::error::ErrorChainExt;
+
+        for (status, via_adapter_error) in [(429u16, false), (507, false), (429, true), (507, true)]
+        {
+            let total: u64 = 6 * 1024 * 1024;
+            let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let crypto = UploadCrypto {
+                media_key: [0u8; 32],
+                file_sha256: [0u8; 32],
+                file_enc_sha256: [9u8; 32],
+                streaming_sidecar: None,
+            };
+            let err = tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                upload_media_with_retry(
+                    crypto,
+                    MediaType::Video,
+                    total,
+                    total,
+                    0,
+                    move |_force| {
+                        let conn = conn.clone();
+                        async move { Ok(conn) }
+                    },
+                    || async {},
+                    {
+                        let seen = Arc::clone(&seen);
+                        move |request: HttpRequest| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                seen.lock().await.push(format!("check:{}", request.url));
+                                if via_adapter_error {
+                                    Err(throttle_adapter_error(status))
+                                } else {
+                                    Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                                }
+                            }
+                        }
+                    },
+                    {
+                        let seen = Arc::clone(&seen);
+                        move |request: HttpRequest, _offset, _remaining| {
+                            let seen = Arc::clone(&seen);
+                            async move {
+                                seen.lock().await.push(format!("body:{}", request.url));
+                                Ok(HttpResponse::new(status, b"slow down".to_vec()))
+                            }
+                        }
+                    },
+                    None,
+                ),
+            )
+            .await
+            .expect("upload must finish promptly")
+            .unwrap_err();
+            let seen = seen.lock().await.clone();
+            assert_eq!(
+                seen.len(),
+                1,
+                "status {status} via_adapter_error={via_adapter_error} on the resume check must end the upload: {seen:?}"
+            );
+            assert!(seen[0].starts_with("check:"), "requests seen: {seen:?}");
+            assert!(seen[0].contains("resume=1"), "requests seen: {seen:?}");
+            let cause: &(dyn std::error::Error + 'static) = &err;
+            assert_eq!(cause.http_status(), Some(status));
+            if via_adapter_error {
+                assert!(
+                    matches!(err, ClientUploadError::Http(_)),
+                    "the adapter error must reach the caller untouched: {err:?}"
+                );
+            }
+        }
+    }
+
+    // Positive control: a transient answer to the resume check still falls
+    // through to a full upload on the same host.
+    #[tokio::test]
+    async fn upload_resume_check_transient_status_still_sends_body_on_same_host() {
+        let total: u64 = 6 * 1024 * 1024;
+        let conn = media_conn("auth", &["cdn1.example.com", "cdn2.example.com"]);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let crypto = UploadCrypto {
+            media_key: [0u8; 32],
+            file_sha256: [0u8; 32],
+            file_enc_sha256: [9u8; 32],
+            streaming_sidecar: None,
+        };
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            upload_media_with_retry(
+                crypto,
+                MediaType::Video,
+                total,
+                total,
+                0,
+                move |_force| {
+                    let conn = conn.clone();
+                    async move { Ok(conn) }
+                },
+                || async {},
+                {
+                    let seen = Arc::clone(&seen);
+                    move |request: HttpRequest| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push(format!("check:{}", request.url));
+                            Ok(HttpResponse::new(500, b"try again".to_vec()))
+                        }
+                    }
+                },
+                {
+                    let seen = Arc::clone(&seen);
+                    move |request: HttpRequest, _offset, _remaining| {
+                        let seen = Arc::clone(&seen);
+                        async move {
+                            seen.lock().await.push(format!("body:{}", request.url));
+                            Ok(ok_json("https://cdn1.example.com/f", "/dp"))
+                        }
+                    }
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("upload must finish promptly")
+        .expect("a transient resume-check answer must fall through to the body upload");
+        assert_eq!(result.direct_path, "/dp");
+        let seen = seen.lock().await.clone();
+        assert_eq!(seen.len(), 2, "requests seen: {seen:?}");
+        assert!(seen[0].starts_with("check:"), "requests seen: {seen:?}");
+        assert!(seen[1].starts_with("body:"), "requests seen: {seen:?}");
+        assert!(
+            seen[1].contains("cdn1.example.com"),
+            "requests seen: {seen:?}"
         );
     }
 
@@ -939,6 +1223,324 @@ mod tests {
         // Independent, repeatable readers (host failover / auth refresh).
         assert_eq!(read_at(50), read_at(50));
         assert_eq!(read_at(200), Vec::<u8>::new());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stream_info(len: u64) -> wacore::upload::EncryptedMediaInfo {
+        wacore::upload::EncryptedMediaInfo {
+            media_key: [0u8; 32],
+            file_sha256: [0u8; 32],
+            file_enc_sha256: [9u8; 32],
+            file_length: len,
+            streaming_sidecar: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    enum GateBehavior {
+        Gate {
+            entered: async_channel::Sender<()>,
+            // The mutex only lets the adapter stay Sync. The receiver is taken
+            // out before the wait, so no lock is held during I/O.
+            release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+            completed: async_channel::Sender<Result<(), std::io::ErrorKind>>,
+        },
+        Failover,
+    }
+
+    /// Test HTTP adapter over the real upload body. The gate variant proves
+    /// cancellation at the second read. The failover variant reads each body
+    /// in full and fails only the request whose URL names the first host.
+    /// Completion in the gate variant signals only after the body is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct GateHttp {
+        behavior: GateBehavior,
+        attempts: AtomicUsize,
+        copied: AtomicUsize,
+        hosts: std::sync::Mutex<Vec<String>>,
+        bodies: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl GateHttp {
+        fn new(behavior: GateBehavior) -> Arc<Self> {
+            Arc::new(Self {
+                behavior,
+                attempts: AtomicUsize::new(0),
+                copied: AtomicUsize::new(0),
+                hosts: std::sync::Mutex::new(Vec::new()),
+                bodies: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[async_trait::async_trait]
+    impl wacore::net::HttpClient for GateHttp {
+        async fn execute(
+            &self,
+            _request: HttpRequest,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
+            panic!("buffered execute is not part of this fixture");
+        }
+
+        fn supports_upload_streaming(&self) -> bool {
+            true
+        }
+
+        fn execute_upload(
+            &self,
+            request: HttpRequest,
+            mut body: wacore::net::UploadBody,
+            _content_length: u64,
+        ) -> Result<HttpResponse, crate::http::HttpError> {
+            use std::io::Read;
+            let attempt = self.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            self.hosts
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(request.url.clone());
+            if attempt == 1
+                && let GateBehavior::Gate {
+                    entered,
+                    release,
+                    completed,
+                } = &self.behavior
+            {
+                let mut first = [0u8; 8];
+                let n = body.read(&mut first)?;
+                self.copied.fetch_add(n, Ordering::SeqCst);
+                let _ = entered.try_send(());
+                let release = release
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                if let Some(rx) = release
+                    && rx.recv_timeout(std::time::Duration::from_secs(10)).is_err()
+                {
+                    drop(body);
+                    let _ = completed.try_send(Err(std::io::ErrorKind::TimedOut));
+                    return Err(std::io::Error::other("fixture gate timed out").into());
+                }
+                let mut rest = [0u8; 64];
+                let second = body.read(&mut rest);
+                let payload = match &second {
+                    Ok(n) => {
+                        self.copied.fetch_add(*n, Ordering::SeqCst);
+                        Ok(())
+                    }
+                    Err(error) => Err(error.kind()),
+                };
+                drop(body);
+                let _ = completed.try_send(payload);
+                second?;
+                return Ok(ok_json("https://cdn.example.com/sent", "/sent"));
+            }
+            let mut data = Vec::new();
+            body.read_to_end(&mut data)?;
+            self.copied.fetch_add(data.len(), Ordering::SeqCst);
+            self.bodies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(data);
+            drop(body);
+            if matches!(self.behavior, GateBehavior::Failover)
+                && request.url.contains("cdn1.example.com")
+            {
+                return Err(std::io::Error::other("fixture http failure").into());
+            }
+            Ok(ok_json("https://cdn.example.com/sent", "/sent"))
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn dropping_upload_stream_cancels_the_body_read() {
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (completed_tx, completed_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        let http = GateHttp::new(GateBehavior::Gate {
+            entered: entered_tx,
+            release: std::sync::Mutex::new(Some(release_rx)),
+            completed: completed_tx,
+        });
+        let client =
+            crate::test_utils::create_test_client_with_http("upload-stream-gate", http.clone())
+                .await;
+        *client.media_conn.write().await = Some(media_conn("auth", &["cdn.example.com"]));
+        let source: Arc<[u8]> = vec![7u8; 26].into();
+        let data_weak = Arc::downgrade(&source);
+
+        let mut attempt = Box::pin(client.upload_stream(source, stream_info(26), MediaType::Image));
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        tokio::time::timeout(std::time::Duration::from_secs(10), entered_rx.recv())
+            .await
+            .expect("first read should reach the gate")
+            .unwrap();
+        drop(attempt);
+        release_tx.send(()).unwrap();
+        let second = tokio::time::timeout(std::time::Duration::from_secs(10), completed_rx.recv())
+            .await
+            .expect("adapter should finish after release")
+            .unwrap();
+
+        assert_eq!(second, Err(std::io::ErrorKind::Other));
+        assert_eq!(
+            http.attempts.load(Ordering::SeqCst),
+            1,
+            "no retry after drop"
+        );
+        assert_eq!(
+            http.copied.load(Ordering::SeqCst),
+            8,
+            "only the gated chunk arrived"
+        );
+        assert!(
+            data_weak.upgrade().is_none(),
+            "source data must be released"
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn upload_stream_fails_over_after_first_host_transport_error() {
+        let http = GateHttp::new(GateBehavior::Failover);
+        let client =
+            crate::test_utils::create_test_client_with_http("upload-stream-failover", http.clone())
+                .await;
+        *client.media_conn.write().await = Some(media_conn(
+            "auth",
+            &["cdn1.example.com", "cdn2.example.com"],
+        ));
+        let fixture = vec![7u8; 26];
+        let source: Arc<[u8]> = fixture.clone().into();
+
+        let result = client
+            .upload_stream(source, stream_info(26), MediaType::Image)
+            .await
+            .expect("the second host should accept the upload");
+
+        assert_eq!(result.direct_path, "/sent");
+        assert_eq!(http.attempts.load(Ordering::SeqCst), 2);
+        let hosts = http
+            .hosts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(hosts.len(), 2, "hosts seen: {hosts:?}");
+        assert!(
+            hosts[0].contains("cdn1.example.com") && hosts[1].contains("cdn2.example.com"),
+            "hosts seen: {hosts:?}"
+        );
+        let bodies = http
+            .bodies
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(bodies, vec![fixture.clone(), fixture]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    type BlockingJob = Box<dyn FnOnce() + Send>;
+
+    /// Delegates to the Tokio runtime except for the first blocking job
+    /// submitted while the capture slot is populated. That job is handed to
+    /// the test instead of running, so the test can drop the caller first.
+    #[cfg(not(target_arch = "wasm32"))]
+    struct QueuedRuntime {
+        slot: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<BlockingJob>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Runtime for QueuedRuntime {
+        fn spawn(
+            &self,
+            future: wacore::runtime::BoxFuture<'static, ()>,
+        ) -> wacore::runtime::AbortHandle {
+            crate::TokioRuntime.spawn(future)
+        }
+
+        fn sleep(&self, duration: std::time::Duration) -> wacore::runtime::BoxFuture<'static, ()> {
+            crate::TokioRuntime.sleep(duration)
+        }
+
+        fn spawn_blocking(&self, job: BlockingJob) -> wacore::runtime::BoxFuture<'static, ()> {
+            let captured = self
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            match captured {
+                Some(tx) => {
+                    let _ = tx.send(job);
+                    Box::pin(futures::future::pending())
+                }
+                None => crate::TokioRuntime.spawn_blocking(job),
+            }
+        }
+
+        fn yield_now(&self) -> Option<wacore::runtime::BoxFuture<'static, ()>> {
+            crate::TokioRuntime.yield_now()
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct CountingSource {
+        inner: Arc<[u8]>,
+        opens: Arc<AtomicUsize>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl wacore::upload::UploadSource for CountingSource {
+        fn len(&self) -> u64 {
+            wacore::upload::UploadSource::len(&self.inner)
+        }
+
+        fn reader_from(&self, offset: u64) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+            self.opens.fetch_add(1, Ordering::SeqCst);
+            wacore::upload::UploadSource::reader_from(&self.inner, offset)
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn dropping_upload_before_blocking_job_runs_never_opens_the_source() {
+        let (job_tx, mut job_rx) = tokio::sync::oneshot::channel::<BlockingJob>();
+        let runtime = Arc::new(QueuedRuntime {
+            slot: std::sync::Mutex::new(None),
+        });
+        let http = GateHttp::new(GateBehavior::Failover);
+        let client = crate::test_utils::create_test_client_with_config_and_runtime(
+            "upload-stream-queued",
+            http.clone(),
+            crate::cache_config::CacheConfig::default(),
+            runtime.clone(),
+        )
+        .await;
+        *client.media_conn.write().await = Some(media_conn("auth", &["cdn.example.com"]));
+        let opens = Arc::new(AtomicUsize::new(0));
+        let source = CountingSource {
+            inner: vec![7u8; 26].into(),
+            opens: Arc::clone(&opens),
+        };
+
+        *runtime
+            .slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(job_tx);
+        let mut attempt = Box::pin(client.upload_stream(source, stream_info(26), MediaType::Image));
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        let job = job_rx
+            .try_recv()
+            .expect("upload should submit its blocking job on first poll");
+        drop(attempt);
+        job();
+        assert_eq!(opens.load(Ordering::SeqCst), 0, "source must never open");
+        assert_eq!(
+            http.attempts.load(Ordering::SeqCst),
+            0,
+            "HTTP must never run"
+        );
     }
 }
 

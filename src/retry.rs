@@ -1680,7 +1680,7 @@ impl Client {
                 // Logged at debug: remote-driven, expected and fully handled —
                 // WA Web emits this refusal via WALogger.LOG, not WARN.
                 debug!(
-                    "Refusing retry for message {} from {}: declared count at or above max attempts ({})",
+                    "Skipping retry for message {} from {} with an invalid count or a count at or above {}",
                     ObservedId::new(&message_id),
                     receipt.source.sender.observe(),
                     MAX_RETRY_COUNT

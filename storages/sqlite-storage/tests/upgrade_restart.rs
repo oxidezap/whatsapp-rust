@@ -5,6 +5,9 @@
 //! than reverse-migrating a current database, then let the real opener upgrade it.
 //! Signal records below use the current codec; legacy codec/skipped-key coverage
 //! lives in libsignal's existing tests. This is not a downgrade guarantee.
+//! A second test reuses the v0.7.0 seed, advances that populated database
+//! to the v0.8.0 prefix (through 20261129000000), stops after the first of
+//! the three newer migrations, and lets the production opener finish.
 #![cfg(not(target_family = "wasm"))]
 
 use diesel::connection::SimpleConnection;
@@ -18,12 +21,17 @@ use wacore::libsignal::protocol::{
     SessionRecord, SessionState, group_decrypt, group_encrypt,
 };
 use wacore::store::traits::{
-    AppSyncStore, DeviceStore, MsgSecretStore, ProtocolStore, SignalStore,
+    AppSyncStore, DeviceStore, KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore,
+    ProtocolStore, SignalStore, WasaRootUpdate,
 };
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig, SqliteStore};
 
 const MIGRATIONS: EmbeddedMigrations = embed_migrations!("migrations");
 const BASELINE_LAST: &str = "20260703000001";
+const V080_LAST: &str = "20261129000000";
+const NEW_MIGRATIONS: [&str; 3] = ["20261204000000", "20261205000000", "20261206000000"];
+const BOT_JID: &str = "1807055946647697@bot";
+const WASA_SENDER: &str = "100000010@lid";
 const SIGNAL_ADDRESS: &str = "15550008001@c.us.1";
 const SENDER_ADDRESS: &str = "120363000000080001@g.us::15550008001@c.us.1";
 const OLD_JID: &str = "15550008001@c.us";
@@ -415,4 +423,133 @@ async fn v070_schema_upgrade_and_restart_preserve_accounts_and_pending_work() {
     );
     let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
     assert!(!conn.has_pending_migration(MIGRATIONS).unwrap());
+}
+
+#[tokio::test]
+async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
+    let fixture = Fixture::new();
+    let seeds = seed_baseline(&fixture);
+    {
+        let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
+        // Advance the populated v0.7.0 database to the v0.8.0 prefix, mark a
+        // v0.8.0-only field, then stop after the first newer migration.
+        let mut historical = conn.pending_migrations(MIGRATIONS).unwrap();
+        historical.retain(|m| m.name().version().to_string().as_str() <= V080_LAST);
+        conn.run_migrations(&historical).unwrap();
+        diesel::sql_query(
+            "UPDATE app_state_versions SET label_version = 9 WHERE name = 'regular' AND device_id = 1",
+        )
+        .execute(&mut conn)
+        .unwrap();
+        let mut first_new = conn.pending_migrations(MIGRATIONS).unwrap();
+        first_new.retain(|m| m.name().version().to_string().as_str() == NEW_MIGRATIONS[0]);
+        assert_eq!(first_new.len(), 1);
+        conn.run_migrations(&first_new).unwrap();
+        let applied = conn.applied_migrations().unwrap();
+        assert!(applied.iter().any(|v| v.to_string() == NEW_MIGRATIONS[0]));
+        assert!(!applied.iter().any(|v| v.to_string() == NEW_MIGRATIONS[1]));
+    }
+
+    let plan = KyberSetPlan {
+        start: 1,
+        max_keys: 3,
+        batch: 2,
+    };
+    async fn assert_new_tables(store: &SqliteStore, sibling: &SqliteStore, plan: KyberSetPlan) {
+        let kyber = store.load_kyber_prekey(42).await.unwrap().unwrap();
+        assert!(kyber.last_resort);
+        assert!(kyber.uploaded);
+        assert_eq!(kyber.record.as_ref(), [0xAA; 4]);
+        assert_eq!(
+            store
+                .load_latest_kyber_last_resort(true)
+                .await
+                .unwrap()
+                .map(|row| row.id),
+            Some(42)
+        );
+        assert!(sibling.load_kyber_prekey(42).await.unwrap().is_none());
+        assert_eq!(store.load_kyber_set_plan().await.unwrap(), Some(plan));
+        assert!(sibling.load_kyber_set_plan().await.unwrap().is_none());
+        let hydrated = store
+            .get_wasa_active_root_with_secret(BOT_JID)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            hydrated.state.active.as_ref().map(|a| a.root_id.as_str()),
+            Some("root-v080")
+        );
+        assert_eq!(
+            hydrated.active_secret.as_ref().map(MessageSecret::as_bytes),
+            Some(&[0x5A; 32])
+        );
+        assert!(
+            sibling
+                .get_wasa_active_root_with_secret(BOT_JID)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        verify(&db, &seeds).await;
+        let store = db.store(1);
+        let sibling = db.store(2);
+        store
+            .store_kyber_prekeys(&[KyberPreKeyRow {
+                id: 42,
+                record: vec![0xAA; 4].into(),
+                last_resort: true,
+                uploaded: false,
+                created_at_ms: 1_700,
+            }])
+            .await
+            .unwrap();
+        store.mark_kyber_prekeys_uploaded(&[42]).await.unwrap();
+        assert_eq!(store.reserve_kyber_prekey_ids(3).await.unwrap(), 1);
+        store.set_kyber_set_plan(Some(plan)).await.unwrap();
+        assert!(
+            store
+                .apply_wasa_root_update(
+                    BOT_JID,
+                    &WasaRootUpdate::Live {
+                        root_id: "root-v080".into(),
+                        sender_jid: WASA_SENDER.into(),
+                        secret: MessageSecret::from_bytes([0x5A; 32]),
+                        live_ts: 100,
+                    },
+                    100,
+                )
+                .await
+                .unwrap()
+                .accepted
+        );
+        assert_new_tables(&store, &sibling, plan).await;
+    }
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        verify(&db, &seeds).await;
+        let store = db.store(1);
+        assert_new_tables(&store, &db.store(2), plan).await;
+        assert_eq!(store.reserve_kyber_prekey_ids(1).await.unwrap(), 4);
+    }
+    let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
+    assert!(!conn.has_pending_migration(MIGRATIONS).unwrap());
+    let applied = conn.applied_migrations().unwrap();
+    for version in NEW_MIGRATIONS {
+        assert!(applied.iter().any(|v| v.to_string() == version));
+    }
+    let label_version: i64 = diesel::dsl::sql::<diesel::sql_types::BigInt>(
+        "SELECT label_version FROM app_state_versions \
+         WHERE name = 'regular' AND device_id = 1",
+    )
+    .get_result(&mut conn)
+    .unwrap();
+    assert_eq!(label_version, 9);
 }

@@ -149,9 +149,14 @@ async fn handle_notification_scoped(
 
     match parsed {
         Some(NotificationType::Encrypt) => Box::pin(handle_encrypt_notification(client, nr)).await,
-        Some(NotificationType::ServerSync) => handle_server_sync_notification(client, nr),
+        Some(NotificationType::ServerSync) => {
+            handle_server_sync_notification(client, nr, generation, shutdown)
+        }
         Some(NotificationType::AccountSync) => {
-            Box::pin(handle_account_sync_notification(client, nr)).await
+            Box::pin(handle_account_sync_notification(
+                client, nr, shutdown, generation,
+            ))
+            .await
         }
         Some(NotificationType::Devices) => {
             if !Box::pin(handle_devices_notification(client, nr)).await {
@@ -485,6 +490,992 @@ mod tests {
                 .iter()
                 .any(|event| matches!(event.as_ref(), Event::DisappearingModeChanged(_))),
             "an action-only disappearing_mode states no duration, so none may be reported"
+        );
+    }
+
+    // ── `account_sync` / `<privacy>` (WA Web `AccountSyncType.PRIVACY` ->
+    // `forceUpdatePrivacySettings`)
+    //
+    // Another device changed a privacy setting. Web re-fetches settings in
+    // the background and writes the result to local prefs. The fetch runs
+    // off the dispatch lane, coalesced, and without losing a notification
+    // that arrives while a fetch is already in flight.
+
+    fn account_sync_privacy(id: &str, from: &str) -> Node {
+        NodeBuilder::new("notification")
+            .attr("type", NotificationType::AccountSync.as_str())
+            .attr("from", from)
+            .attr("id", id)
+            .attr("t", "1704067200")
+            .children([NodeBuilder::new("privacy").build()])
+            .build()
+    }
+
+    /// An IQ-capable client whose own PN is `OWN_PN`.
+    async fn account_sync_privacy_client() -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(OWN_PN.parse().unwrap())))
+            .await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        (client, transport)
+    }
+
+    fn privacy_settings_reply(id: &str, readreceipts: &str) -> Node {
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("privacy")
+                .children([NodeBuilder::new("category")
+                    .attr("name", "readreceipts")
+                    .attr("value", readreceipts)
+                    .build()])
+                .build()])
+            .build()
+    }
+
+    fn privacy_error_reply(id: &str) -> Node {
+        NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "test error")
+                .build()])
+            .build()
+    }
+
+    async fn answer_privacy_fetch(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+        readreceipts: &str,
+    ) {
+        use crate::test_utils::{answer_iq, decode_sent_iq};
+
+        let sent = decode_sent_iq(transport, index).await;
+        let mut attrs = sent.get().attrs();
+        assert_eq!(attrs.optional_string("xmlns").as_deref(), Some("privacy"));
+        let id = attrs
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(client, &id, &privacy_settings_reply(&id, readreceipts)).await;
+    }
+
+    fn read_receipts_disabled(client: &Arc<Client>) -> bool {
+        client
+            .persistence_manager
+            .get_device_snapshot()
+            .read_receipts_disabled
+    }
+
+    async fn dispatch_privacy(client: &Arc<Client>, id: &str) {
+        handle_notification_impl(client, node_to_arc(account_sync_privacy(id, OWN_PN))).await;
+    }
+
+    #[tokio::test]
+    async fn account_sync_privacy_none_applies_to_next_dm_receipt() {
+        use crate::test_utils::{decode_sent_iq, poll_until};
+
+        let (client, transport) = account_sync_privacy_client().await;
+        assert!(!read_receipts_disabled(&client));
+
+        dispatch_privacy(&client, "acct-sync-priv-1").await;
+        poll_until("the privacy fetch reaches the transport", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("the fetched value is applied locally", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+
+        let chat: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        client
+            .mark_as_read(&chat, None, &["SYNTHETIC-1"])
+            .await
+            .expect("receipt sends");
+        let receipt = decode_sent_iq(&transport, 1).await;
+        let mut attrs = receipt.get().attrs();
+        assert_eq!(attrs.optional_string("type").as_deref(), Some("read-self"));
+    }
+
+    #[tokio::test]
+    async fn account_sync_privacy_all_applies_to_next_dm_receipt() {
+        use crate::test_utils::{decode_sent_iq, poll_until};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        assert!(read_receipts_disabled(&client));
+
+        dispatch_privacy(&client, "acct-sync-priv-2").await;
+        poll_until("the privacy fetch reaches the transport", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "all").await;
+        poll_until("the fetched value is applied locally", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+
+        let chat: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        client
+            .mark_as_read(&chat, None, &["SYNTHETIC-2"])
+            .await
+            .expect("receipt sends");
+        let receipt = decode_sent_iq(&transport, 1).await;
+        let mut attrs = receipt.get().attrs();
+        assert_eq!(attrs.optional_string("type").as_deref(), Some("read"));
+    }
+
+    /// A burst while a fetch is in flight costs one follow-up fetch. A
+    /// notification arriving during that follow-up is not lost either.
+    #[tokio::test]
+    async fn account_sync_privacy_burst_coalesces_without_losing_late_notifications() {
+        use crate::test_utils::poll_until;
+
+        let (client, transport) = account_sync_privacy_client().await;
+
+        dispatch_privacy(&client, "acct-sync-priv-b1").await;
+        poll_until("the first fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-b2").await;
+        dispatch_privacy(&client, "acct-sync-priv-b3").await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("exactly one follow-up fetch runs", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-b4").await;
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("the late notification gets its own fetch", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "all").await;
+        poll_until("the last fetch applies", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 3, "no unbounded duplicate fetches");
+    }
+
+    /// A connect-time fetch that started earlier must not overwrite the
+    /// result of a fetch the account_sync notification triggered later.
+    #[tokio::test]
+    async fn late_connect_refresh_cannot_override_account_sync_fetch() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use std::sync::atomic::Ordering;
+
+        let (client, transport) = account_sync_privacy_client().await;
+
+        let connect_client = client.clone();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let connect_fetch =
+            tokio::spawn(async move { connect_client.refresh_privacy_settings(generation).await });
+        poll_until("the connect fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-c1").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("the account_sync value applies", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+
+        let connect_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &connect_id,
+            &privacy_settings_reply(&connect_id, "all"),
+        )
+        .await;
+        connect_fetch
+            .await
+            .expect("connect fetch finishes")
+            .expect("connect fetch succeeds");
+
+        assert!(
+            read_receipts_disabled(&client),
+            "the late older fetch must not reopen the gate"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_sync_privacy_failure_keeps_gate_and_next_notification_retries() {
+        use crate::test_utils::{answer_iq, decode_sent_iq, poll_until};
+
+        let (client, transport) = account_sync_privacy_client().await;
+
+        dispatch_privacy(&client, "acct-sync-priv-f1").await;
+        poll_until("the first fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        let first_id = decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(&client, &first_id, &privacy_error_reply(&first_id)).await;
+        assert!(!read_receipts_disabled(&client));
+
+        dispatch_privacy(&client, "acct-sync-priv-f2").await;
+        poll_until("the retry fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("the retry applies", || read_receipts_disabled(&client)).await;
+    }
+
+    /// Retiring the generation mid-fetch suppresses that fetch and must
+    /// not wedge the scheduler for the next notification.
+    #[tokio::test]
+    async fn account_sync_privacy_generation_retire_does_not_wedge_scheduler() {
+        use crate::test_utils::poll_until;
+        use std::sync::atomic::Ordering;
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-g1").await;
+        poll_until("the first fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        client.connection_generation.fetch_add(1, Ordering::AcqRel);
+        client.authenticated_generation.store(1, Ordering::SeqCst);
+        answer_privacy_fetch(&client, &transport, 0, "all").await;
+
+        dispatch_privacy(&client, "acct-sync-priv-g2").await;
+        poll_until("the next fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("the new generation fetch applies", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+    }
+
+    /// Sender validation is exact: a valid own PN or LID in its correct
+    /// family schedules. Missing, malformed, unrelated-namespace, and
+    /// unknown-identity senders create no scope at all, synchronously.
+    #[tokio::test]
+    async fn account_sync_privacy_sender_validation() {
+        use crate::test_utils::poll_until;
+        use wacore::store::commands::DeviceCommand;
+
+        for (label, from) in [
+            ("other pn", Some("12025550198@s.whatsapp.net")),
+            ("missing", None),
+            ("malformed", Some("not-a-jid")),
+            ("newsletter namespace", Some("12025550199@newsletter")),
+            ("lid form without known lid", Some("12025550199@lid")),
+        ] {
+            let (client, transport) = account_sync_privacy_client().await;
+            let mut builder = NodeBuilder::new("notification")
+                .attr("type", NotificationType::AccountSync.as_str())
+                .attr("id", format!("acct-sync-priv-{label}"))
+                .attr("t", "1704067200")
+                .children([NodeBuilder::new("privacy").build()]);
+            if let Some(from) = from {
+                builder = builder.attr("from", from);
+            }
+            handle_notification_impl(&client, node_to_arc(builder.build())).await;
+            assert_eq!(
+                client.persistence_manager.read_receipts_live_scope_count(),
+                0,
+                "{label} must not create a publication scope"
+            );
+            assert!(transport.sent().is_empty(), "{label} must not fetch");
+        }
+
+        let (client, transport) = account_sync_privacy_client().await;
+        handle_notification_impl(
+            &client,
+            node_to_arc(account_sync_privacy(
+                "acct-sync-priv-dev",
+                "12025550199:25@s.whatsapp.net",
+            )),
+        )
+        .await;
+        poll_until("the device-qualified fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("the device-qualified fetch applies", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetLid(Some(
+                "100000000000099@lid".parse().unwrap(),
+            )))
+            .await;
+        handle_notification_impl(
+            &client,
+            node_to_arc(account_sync_privacy(
+                "acct-sync-priv-lid",
+                "100000000000099@lid",
+            )),
+        )
+        .await;
+        poll_until("the lid fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("the lid fetch applies", || read_receipts_disabled(&client)).await;
+    }
+
+    /// Firing the connection shutdown after dispatch but before the
+    /// leader's first poll stops the scoped send. Nothing reaches the
+    /// wire and no scope is retained.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_privacy_retired_signal_sends_nothing() {
+        use crate::test_utils::poll_until;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        dispatch_privacy(&client, "acct-sync-priv-r1").await;
+        client
+            .connection_shutdown
+            .lock()
+            .expect("shutdown lock")
+            .notify();
+
+        poll_until("the retired leader releases its scope", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(transport.sent().is_empty(), "nothing was sent");
+    }
+
+    /// Replacing the socket after dispatch stops the bound leader
+    /// without sending. A fresh notification on the replacement
+    /// connection fetches and applies normally.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_privacy_socket_replacement_sends_nothing_then_fresh_works() {
+        use crate::test_utils::{install_iq_test_socket, poll_until};
+
+        let (client, transport) = account_sync_privacy_client().await;
+        dispatch_privacy(&client, "acct-sync-priv-s1").await;
+
+        let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+        let transport2 = factory.transport();
+        install_iq_test_socket(&client, transport2.clone());
+
+        poll_until("the replaced leader releases its scope", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(
+            transport.sent().is_empty(),
+            "nothing sent on the old socket"
+        );
+        assert!(
+            transport2.sent().is_empty(),
+            "nothing sent on the replacement socket either"
+        );
+
+        dispatch_privacy(&client, "acct-sync-priv-s2").await;
+        poll_until("the fresh fetch reaches the new transport", || {
+            transport2.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport2, 0, "none").await;
+        poll_until("the fresh fetch applies", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+    }
+
+    /// A publication parked on the device lock revalidates its bound
+    /// socket at the mutation point. Replacing the socket while parked
+    /// means the stale response cannot open the gate.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_publication_after_socket_replacement_cannot_open() {
+        use crate::test_utils::{install_iq_test_socket, poll_until};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let mut held = Box::pin(
+            client
+                .persistence_manager
+                .modify_device_async(|_| Box::pin(std::future::pending::<()>())),
+        );
+        assert!(futures::poll!(held.as_mut()).is_pending());
+
+        dispatch_privacy(&client, "acct-sync-priv-p1").await;
+        poll_until("the fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "all").await;
+        // Witness the publication itself parked on the device lock, so
+        // the socket replacement below lands after the bound recheck
+        // point is entered, not merely after the answer was delivered.
+        poll_until("the publication waits on the device lock", || {
+            client.persistence_manager.read_receipts_publish_waiters() >= 1
+        })
+        .await;
+
+        let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+        let transport2 = factory.transport();
+        install_iq_test_socket(&client, transport2.clone());
+        drop(held);
+
+        poll_until("the parked leader releases its scope", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(
+            read_receipts_disabled(&client),
+            "the stale publication must not open the gate"
+        );
+        assert!(transport2.sent().is_empty());
+    }
+
+    /// Moving the account after admission but before the leader's
+    /// first poll stops the send. A fresh notification under the new
+    /// account then fetches and applies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_privacy_account_move_before_first_poll_sends_nothing() {
+        use crate::test_utils::poll_until;
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        dispatch_privacy(&client, "acct-sync-priv-a1").await;
+
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(
+                "12025550198@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+
+        poll_until("the stale leader releases its scope", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(transport.sent().is_empty(), "nothing was sent");
+
+        handle_notification_impl(
+            &client,
+            node_to_arc(account_sync_privacy(
+                "acct-sync-priv-a2",
+                "12025550198@s.whatsapp.net",
+            )),
+        )
+        .await;
+        poll_until("the successor fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("the successor fetch applies", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+    }
+
+    /// A handler that captured socket A, then waited on its pushname
+    /// child while socket B replaced A on the same generation, must
+    /// not supersede B's live leader when it finally resumes. B's
+    /// in-flight fetch still applies.
+    #[tokio::test(flavor = "current_thread")]
+    async fn delayed_stale_admission_cannot_supersede_live_leader() {
+        use crate::test_utils::{install_iq_test_socket, poll_until};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        // Hold the device lock so the stale handler parks on its
+        // pushname update after capturing socket A and identity.
+        let mut held = Box::pin(
+            client
+                .persistence_manager
+                .modify_device_async(|_| Box::pin(std::future::pending::<()>())),
+        );
+        assert!(futures::poll!(held.as_mut()).is_pending());
+
+        let stale = NodeBuilder::new("notification")
+            .attr("type", NotificationType::AccountSync.as_str())
+            .attr("from", OWN_PN)
+            .attr("id", "acct-sync-priv-stale")
+            .attr("t", "1704067200")
+            .attr("pushname", "Stale Name")
+            .children([NodeBuilder::new("privacy").build()])
+            .build();
+        let stale_client = client.clone();
+        let stale_handler = tokio::spawn(async move {
+            handle_notification_impl(&stale_client, node_to_arc(stale)).await;
+        });
+        tokio::task::yield_now().await;
+
+        // Socket B replaces A with no generation change and no signal.
+        let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+        let transport_b = factory.transport();
+        install_iq_test_socket(&client, transport_b.clone());
+
+        // A fresh B notification leads and fetches.
+        dispatch_privacy(&client, "acct-sync-priv-fresh").await;
+        poll_until("B's fetch reaches the new transport", || {
+            transport_b.sent().len() == 1
+        })
+        .await;
+
+        // The stale handler resumes and must not supersede B.
+        drop(held);
+        stale_handler.await.expect("stale handler finishes");
+
+        answer_privacy_fetch(&client, &transport_b, 0, "none").await;
+        poll_until("B's answer applies", || read_receipts_disabled(&client)).await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(
+            transport.sent().is_empty(),
+            "the stale handler never sent on socket A"
+        );
+        let mut privacy_frames = 0;
+        for index in 0..transport_b.sent().len() {
+            let frame = crate::test_utils::decode_sent_iq(&transport_b, index).await;
+            let mut attrs = frame.get().attrs();
+            if attrs.optional_string("xmlns").as_deref() == Some("privacy") {
+                privacy_frames += 1;
+            }
+        }
+        assert_eq!(privacy_frames, 1, "exactly one privacy fetch total");
+    }
+
+    /// Same-generation shutdown reset before the stale leader polls:
+    /// the fresh dispatch leads immediately instead of trailing behind
+    /// the dead signal, and only its fetch reaches the wire.
+    #[tokio::test(flavor = "current_thread")]
+    async fn account_sync_privacy_signal_reset_fresh_dispatch_leads() {
+        use crate::test_utils::poll_until;
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-r1").await;
+        client
+            .connection_shutdown
+            .lock()
+            .expect("shutdown lock")
+            .notify();
+        *client.connection_shutdown.lock().expect("shutdown lock") =
+            wacore::runtime::ShutdownNotifier::new();
+
+        dispatch_privacy(&client, "acct-sync-priv-r2").await;
+        poll_until("the fresh fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 0, "none").await;
+        poll_until("the fresh fetch applies", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 1, "the stale leader sent nothing");
+    }
+
+    /// Inverse late-connect precedence. The connect fetch began first
+    /// and answers `none` last. The newer account_sync `all` already
+    /// applied, so the older fetch cannot reopen the disabled gate in
+    /// the opposite direction either.
+    #[tokio::test]
+    async fn late_connect_none_cannot_override_newer_all() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use std::sync::atomic::Ordering;
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let connect_client = client.clone();
+        let generation = client.connection_generation.load(Ordering::Acquire);
+        let connect_fetch =
+            tokio::spawn(async move { connect_client.refresh_privacy_settings(generation).await });
+        poll_until("the connect fetch reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-c2").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("the account_sync value applies", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+
+        let connect_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &connect_id,
+            &privacy_settings_reply(&connect_id, "none"),
+        )
+        .await;
+        connect_fetch
+            .await
+            .expect("connect fetch finishes")
+            .expect("connect fetch succeeds");
+
+        assert!(
+            !read_receipts_disabled(&client),
+            "the late older fetch must not close the gate again"
+        );
+    }
+
+    /// A set confirmed while an account_sync fetch is in flight makes
+    /// that fetch's disagreeing answer ambiguous: the server may have
+    /// produced it after the local set but before the other device's
+    /// newer change, or after both. The answer is discarded and exactly
+    /// one trailing re-fetch decides.
+    #[tokio::test]
+    async fn account_sync_answer_after_intervening_set_refetches_authoritative_value() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+        assert!(read_receipts_disabled(&client));
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb1").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(
+            !read_receipts_disabled(&client),
+            "the confirmed local set applies first"
+        );
+
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("one trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "none").await;
+        poll_until("the re-fetch applies the other device value", || {
+            read_receipts_disabled(&client)
+        })
+        .await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 3, "one set and two fetches total");
+    }
+
+    /// The same ambiguity with a notification burst during the first
+    /// fetch: the burst already queued one trailing refresh, and the
+    /// ambiguous discard must not queue a second one behind it.
+    #[tokio::test]
+    async fn account_sync_ambiguous_answer_with_burst_refetches_once() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb-b1").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+        dispatch_privacy(&client, "acct-sync-priv-amb-b2").await;
+        dispatch_privacy(&client, "acct-sync-priv-amb-b3").await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+
+        answer_privacy_fetch(&client, &transport, 1, "none").await;
+        poll_until("the single trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "none").await;
+        poll_until("the re-fetch applies", || read_receipts_disabled(&client)).await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            3,
+            "the burst and the ambiguous discard coalesce into one re-fetch"
+        );
+    }
+
+    /// Inverse direction: a confirmed local `none` set during the fetch
+    /// makes an answering `all` ambiguous the same way, and the trailing
+    /// re-fetch opens the gate.
+    #[tokio::test]
+    async fn account_sync_opening_answer_after_intervening_set_refetches() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+
+        let (client, transport) = account_sync_privacy_client().await;
+        assert!(!read_receipts_disabled(&client));
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::None)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb4").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(read_receipts_disabled(&client));
+
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("one trailing re-fetch reaches the transport", || {
+            transport.sent().len() == 3
+        })
+        .await;
+        answer_privacy_fetch(&client, &transport, 2, "all").await;
+        poll_until("the re-fetch opens the gate", || {
+            !read_receipts_disabled(&client)
+        })
+        .await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert_eq!(transport.sent().len(), 3, "one set and two fetches total");
+    }
+
+    /// An intervening set followed by a fetch answer that agrees with
+    /// the gate is not ambiguous in effect: it applies as a no-op and
+    /// owes no re-fetch.
+    #[tokio::test]
+    async fn account_sync_answer_matching_intervening_set_needs_no_refetch() {
+        use crate::test_utils::{answer_iq, poll_until};
+        use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
+        use wacore::store::commands::DeviceCommand;
+
+        let (client, transport) = account_sync_privacy_client().await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
+            .await;
+
+        let set_client = client.clone();
+        let set = tokio::spawn(async move {
+            set_client
+                .set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All)
+                .await
+        });
+        poll_until("the set reaches the transport", || {
+            transport.sent().len() == 1
+        })
+        .await;
+
+        dispatch_privacy(&client, "acct-sync-priv-amb5").await;
+        poll_until("the account_sync fetch reaches the transport", || {
+            transport.sent().len() == 2
+        })
+        .await;
+
+        let set_id = crate::test_utils::decode_sent_iq(&transport, 0)
+            .await
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        answer_iq(
+            &client,
+            &set_id,
+            &NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &set_id)
+                .attr("from", "s.whatsapp.net")
+                .build(),
+        )
+        .await;
+        set.await.expect("set finishes").expect("set succeeds");
+        assert!(!read_receipts_disabled(&client));
+
+        answer_privacy_fetch(&client, &transport, 1, "all").await;
+        poll_until("all scopes release", || {
+            client.persistence_manager.read_receipts_live_scope_count() == 0
+        })
+        .await;
+        assert!(!read_receipts_disabled(&client));
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "an agreeing answer owes no re-fetch"
         );
     }
 

@@ -3,6 +3,49 @@
 use super::*;
 use wacore::stanza::wire_tags::StanzaTag;
 
+/// Outcome of the atomic retry-count reservation in
+/// [`Client::reserve_retry_count`].
+enum RetryCountReservation {
+    /// The count was charged and is the value to encode in the receipt.
+    Charged(u8),
+    /// The stored count had already reached the cap.
+    LimitReached,
+    /// A precomputed local prerequisite failure covers the would-be next
+    /// count, so nothing was charged. Carries that count and the cause.
+    BlockedByIdentity {
+        next_count: u8,
+        error: wacore::send::DeviceIdentityError,
+    },
+}
+
+/// A missing local device identity prerequisite, precomputed without
+/// serializing an identity that is present. The flag fields are the key
+/// inclusion inputs for the actual reserved count, tested inside the atomic
+/// reservation.
+struct IdentityBlock {
+    error: wacore::send::DeviceIdentityError,
+    force_include_keys: bool,
+    hosted: bool,
+}
+
+/// The identity failure preparation would hit for this role and account
+/// presence, mirroring `needs_device_identity_for_role` without building
+/// the identity bytes.
+fn identity_preflight_error(
+    role: wacore::send::SenderIdentityRole,
+    account_present: bool,
+) -> Option<wacore::send::DeviceIdentityError> {
+    if let Err(error) = role.validate() {
+        return Some(error);
+    }
+    match role {
+        wacore::send::SenderIdentityRole::Companion if !account_present => {
+            Some(wacore::send::DeviceIdentityError::MissingAccount)
+        }
+        _ => None,
+    }
+}
+
 impl Client {
     /// Request retransmission of an inbound message stanza.
     ///
@@ -293,19 +336,55 @@ impl Client {
     /// Increments the retry count for a message and returns the new count.
     /// Returns `None` if max retries have been reached.
     ///
+    #[cfg(any(test, feature = "bench-harness"))]
     pub(crate) async fn increment_retry_count(
         &self,
         cache_key: &str,
         reason: RetryReason,
     ) -> Option<u8> {
+        match self.reserve_retry_count(cache_key, reason, None).await {
+            RetryCountReservation::Charged(count) => Some(count),
+            RetryCountReservation::LimitReached
+            | RetryCountReservation::BlockedByIdentity { .. } => None,
+        }
+    }
+
+    /// Atomically charge the next retry count unless a precomputed local
+    /// prerequisite failure applies to the actual next count. The cap check
+    /// runs first, so a capped entry still reports `LimitReached` rather
+    /// than a preparation block. A block leaves the entry unchanged.
+    async fn reserve_retry_count(
+        &self,
+        cache_key: &str,
+        reason: RetryReason,
+        preflight: Option<IdentityBlock>,
+    ) -> RetryCountReservation {
         self.message_retry_counts
             .upsert_with_by_ref(cache_key, |current| {
-                let count = match current {
-                    Some((count, _)) if *count >= MAX_DECRYPT_RETRIES => return (None, None),
-                    Some((count, _)) => *count + 1,
-                    None => 1,
-                };
-                (Some((count, Some(reason))), Some(count))
+                let current_count = current.map(|(count, _)| *count).unwrap_or(0);
+                if current_count >= MAX_DECRYPT_RETRIES {
+                    return (None, RetryCountReservation::LimitReached);
+                }
+                let next = current_count + 1;
+                if let Some(block) = preflight
+                    && wacore::protocol::retry::should_include_keys_with_policy(
+                        next,
+                        block.force_include_keys,
+                        block.hosted,
+                    )
+                {
+                    return (
+                        None,
+                        RetryCountReservation::BlockedByIdentity {
+                            next_count: next,
+                            error: block.error,
+                        },
+                    );
+                }
+                (
+                    Some((next, Some(reason))),
+                    RetryCountReservation::Charged(next),
+                )
             })
             .await
     }
@@ -399,21 +478,69 @@ impl Client {
             .make_retry_cache_key(&info.source.chat, &info.id, &info.source.sender)
             .await;
 
+        // A missing socket certainly prevents submission, so do not charge
+        // for it. The explicit API already refuses while disconnected; the
+        // automatic path gets the same boundary here.
+        if !self.is_socket_connected() || self.get_noise_socket().is_err() {
+            return Err(crate::client::ClientError::NotConnected.into());
+        }
+
         if let Some(sender_retry_count) = sender_retry_count {
             self.preseed_retry_count(&cache_key, sender_retry_count)
                 .await;
         }
 
-        let Some(retry_count) = self.increment_retry_count(&cache_key, reason).await else {
-            log::debug!(
-                "Max retries ({}) reached for message {} from {} [{:?}]. Requesting PDO fallback.",
-                MAX_DECRYPT_RETRIES,
-                info.id,
-                info.source.sender.observe(),
-                reason
-            );
-            self.run_pdo_request(info).await;
-            return Ok(crate::features::RetryRequestOutcome::LimitReached);
+        // Precompute only whether the device identity prerequisite for a
+        // key-carrying receipt is missing, without serializing an identity
+        // that is present. Skipped where a deliberate suppression decides
+        // the outcome, so those paths keep their charged semantics. A
+        // configured admission policy skips it too, even when the policy
+        // would allow the retry, so configured-policy attempts keep their
+        // existing callback and charging semantics exactly.
+        let skip_identity_preflight = crate::retry::retry_receipt_always_suppressed(info)
+            || (automatic && !info.source.is_from_me && self.decrypt_failure_admission.is_some());
+        let identity_block = if skip_identity_preflight {
+            None
+        } else {
+            let snapshot = self.persistence_manager.get_device_snapshot();
+            identity_preflight_error(self.sending_identity_role(), snapshot.account.is_some()).map(
+                |error| {
+                    let receipt_to = if info.source.is_group {
+                        &info.source.chat
+                    } else {
+                        &info.source.sender
+                    };
+                    IdentityBlock {
+                        error,
+                        force_include_keys: options.force_include_keys(),
+                        hosted: receipt_to.is_hosted(),
+                    }
+                },
+            )
+        };
+
+        let retry_count = match self
+            .reserve_retry_count(&cache_key, reason, identity_block)
+            .await
+        {
+            RetryCountReservation::Charged(count) => count,
+            RetryCountReservation::LimitReached => {
+                log::debug!(
+                    "Max retries ({}) reached for message {} from {} [{:?}]. Requesting PDO fallback.",
+                    MAX_DECRYPT_RETRIES,
+                    info.id,
+                    info.source.sender.observe(),
+                    reason
+                );
+                self.run_pdo_request(info).await;
+                return Ok(crate::features::RetryRequestOutcome::LimitReached);
+            }
+            RetryCountReservation::BlockedByIdentity { next_count, error } => {
+                if next_count == 1 {
+                    self.run_pdo_request(info).await;
+                }
+                return Err(crate::features::RetryRequestError::DeviceIdentity(error));
+            }
         };
 
         if retry_count > HIGH_RETRY_COUNT_THRESHOLD {

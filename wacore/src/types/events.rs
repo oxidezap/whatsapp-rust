@@ -2,7 +2,7 @@ use crate::stanza::BusinessSubscription;
 use crate::time::Timestamp;
 use crate::types::call::{CallEndedElsewhere, IncomingCall, MissedCall};
 use crate::types::chat_theme::ChatTheme;
-use crate::types::message::MessageInfo;
+use crate::types::message::{MessageEditOrigin, MessageInfo};
 use crate::types::presence::{ChatActivity, PresenceStatus, ReceiptType};
 use bytes::Bytes;
 use portable_atomic::{AtomicU64, Ordering};
@@ -1125,11 +1125,24 @@ pub enum Event {
     /// A call that must not ring (e.g. an offer replayed from the offline queue on reconnect).
     /// Surfaced separately from [`IncomingCall`] so a consumer cannot accidentally auto-accept a
     /// dead call. Mirror of WA Web's `cancel_call` + `missed_call`.
+    ///
+    /// For a stale offer carrying a nonempty direct encrypted payload, a
+    /// redelivery of the same payload surfaces this once at ingress, and
+    /// only while its fingerprint remains in the bounded in-memory dedup
+    /// set. A different caller, call ID, or outcome, and eviction from that
+    /// set, can each produce another notice. Each bounded observer may drop
+    /// the event independently, and such a drop does not request replay, so
+    /// ingress dedup is not a guarantee that any observer received it.
     MissedCall(MissedCall),
 
     /// An incoming call we were ringing for was answered/declined on another of our devices, so the
     /// caller dismissed this one. Distinct from [`MissedCall`] -- mirrors WA Web's AcceptedElsewhere /
     /// Rejected call-log outcomes (`<terminate reason="accepted_elsewhere"|"rejected_elsewhere">`).
+    ///
+    /// Like [`MissedCall`], a redelivery of the same encrypted stale offer
+    /// payload surfaces this once at ingress while its fingerprint remains
+    /// in the bounded in-memory dedup set. Each bounded observer may drop
+    /// it independently, and such a drop does not request replay.
     CallEndedElsewhere(CallEndedElsewhere),
 
     /// Retired: nothing dispatches this, and nothing can. The payload promised
@@ -1320,8 +1333,18 @@ pub enum Event {
     /// (`FULL_HISTORY_SYNC_ON_DEMAND` peer data operation).
     FullHistorySyncOnDemandResponse(FullHistorySyncOnDemandResponse),
     /// The server released the key for an incoming scheduled message.
+    ///
+    /// Duplicates are possible. The SDK does not deduplicate this event,
+    /// because it cannot tell whether handling of a first copy finished
+    /// and committed. Deduplicate on `reveal_key_id` after the revealed
+    /// message is durably stored, and drop the retained envelope only then.
     ScheduledMessageRevealed(Box<ScheduledMessageRevealed>),
     /// The server reported the outcome of publishing an outgoing scheduled message.
+    ///
+    /// Duplicates are possible, and a later event for the same reveal key
+    /// id can carry a different `status`. Treat a changed status as new
+    /// information, not a duplicate. Deduplicate on `reveal_key_id` plus
+    /// status after the outcome is durably recorded.
     ScheduledMessagePosted(ScheduledMessagePosted),
 
     /// A participant set or cleared the chat's shared theme
@@ -1608,6 +1631,23 @@ pub struct InboundMessage {
     /// threading link, so it surfaces here. Boxed: rare.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub comment_target: Option<Box<wa::MessageKey>>,
+    /// Set when `message` is a message edit: whether it was authenticated
+    /// by the parent's message secret or arrived as a legacy protocol edit
+    /// authorized from the envelope. `None` for non-edits, and for an edit
+    /// replayed from a journal row written before this marker existed:
+    /// that origin is unknown, not legacy-authorized, so the consumer
+    /// must not apply it on this marker's say-so.
+    ///
+    /// Legacy edits/revokes are dropped before dispatch when the envelope
+    /// proves them unauthorized (wrong author, admin action outside
+    /// group/newsletter, forwarded, outside the window when the parent
+    /// time is retained). What only a message store can prove remains the
+    /// consumer's obligation before applying one: that the parent exists
+    /// with that author, type and forwarded flag, its exact event time for
+    /// the window when it was not retained here, and the sender's current
+    /// admin standing for an admin edit/revoke.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edit_origin: Option<MessageEditOrigin>,
 }
 
 impl InboundMessage {
@@ -2294,11 +2334,13 @@ impl UnavailableType {
         }
     }
 
-    /// Bot, hosted and view-once fanouts are the three subtypes
+    /// Bot, hosted and view-once fanouts are subtypes
     /// `WAWebNonMessageDataRequestPlaceholderMessageResendUtils` excludes from
     /// placeholder-resend: the phone won't share that content with a companion,
     /// so a resend to our own device only returns empty. A plain fanout
-    /// (`Unknown`) stays recoverable.
+    /// (`Unknown`) stays recoverable through this classifier. The ACP
+    /// `sender_drop` fanout has no arm here and also reports as `Unknown`, so
+    /// callers must not treat `Unknown` alone as proof of recoverability.
     pub fn is_unrecoverable_fanout(&self) -> bool {
         matches!(self, Self::ViewOnce | Self::Hosted | Self::Bot)
     }

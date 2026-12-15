@@ -252,6 +252,23 @@ pub enum EditAttribute {
     Unknown(String),
 }
 
+/// How an inbound message edit was authenticated before dispatch.
+///
+/// A secret-encrypted edit is bound to the parent author by the parent's
+/// message secret and checked against the edit window before it is
+/// re-wrapped into the legacy `protocol_message.edited_message` shape; a
+/// legacy edit arrives as that shape directly and is authorized from the
+/// envelope (author/admin, target chat, window when the parent time is
+/// retained). The two are indistinguishable in the proto alone, hence this
+/// marker on [`InboundMessage`](super::events::InboundMessage).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+#[serde(rename_all = "snake_case")]
+pub enum MessageEditOrigin {
+    Legacy,
+    SecretValidated,
+}
+
 impl From<String> for EditAttribute {
     fn from(s: String) -> Self {
         Self::from(s.as_str())

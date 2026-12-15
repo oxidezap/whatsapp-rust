@@ -25,7 +25,7 @@ impl Client {
     /// ordering, including when no live-message consumer hook is installed.
     pub(crate) fn inbound_journal_enabled(&self) -> bool {
         self.inbound_durability_hook.get().is_some()
-            || self.history_sync_durability_hook.get().is_some()
+            || self.history_sync_durability_hook().is_some()
     }
 
     /// The registered live-message consumer, independent of history recovery.
@@ -63,6 +63,7 @@ impl Client {
                     },
                     producer: entry.origin.stanza,
                     receipt: self.inbound_commit_batch.live_retention.receipt_for(info),
+                    history_replay: true,
                 },
                 &entry.info,
             ))
@@ -707,6 +708,7 @@ mod tests {
                         annotations: Default::default(),
                         producer: origin,
                         receipt: None,
+                        history_replay: false,
                     },
                     &info,
                 )

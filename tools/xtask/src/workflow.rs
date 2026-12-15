@@ -37,10 +37,8 @@ pub enum Task {
     SizeToolchain,
     /// Merge the event's frozen base into its exact head before size measurement.
     SizePrepare,
-    /// Download the PR base's validated main measurement, independent of graph publication.
+    /// Check for a validated main measurement before building the PR.
     SizeBaseline {
-        #[arg(long, default_value = "size-out")]
-        head: PathBuf,
         #[arg(long, default_value = "base-out")]
         out_dir: PathBuf,
     },
@@ -437,10 +435,11 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
         Task::SizePrepare => {
             prepare_size_comparison(root, &env("BASE_SHA")?, &env("HEAD_SHA")?)?;
         }
-        Task::SizeBaseline { head, out_dir } => {
+        Task::SizeBaseline { out_dir } => {
             let repo = env("GITHUB_REPOSITORY")?;
-            super::size_baseline::download(
-                &root.join(&head),
+            let rustc = capture(Command::new("rustc").arg("--version").current_dir(root))?;
+            let baseline = super::size_baseline::download(
+                std::str::from_utf8(&rustc.stdout)?.trim(),
                 &root.join(&out_dir),
                 &repo,
                 &env("BASE_SHA")?,
@@ -467,8 +466,14 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
                     }
                     Ok(())
                 },
-            )?;
-            output("dir", out_dir.to_str().context("baseline path encoding")?)?;
+            );
+            match baseline {
+                Ok(()) => output("available", "true")?,
+                Err(error) => {
+                    eprintln!("Measuring the PR base locally. {error:#}");
+                    output("available", "false")?;
+                }
+            }
         }
         Task::SizeOverride => {
             let value = github(&format!(

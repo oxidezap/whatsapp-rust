@@ -442,16 +442,14 @@ fn metadata(directory: &Path) -> Result<Metadata> {
     );
     Ok(meta)
 }
-pub fn validate_baseline(head: &Path, base: &Path, expected: Option<&str>) -> Result<()> {
-    let head_meta = metadata(head)?;
+pub fn validate_baseline(rustc: &str, base: &Path, expected: Option<&str>) -> Result<()> {
     let base_meta = metadata(base)?;
     ensure!(
         expected.is_none_or(|sha| sha == base_meta.commit),
         "baseline commit does not match PR base SHA"
     );
-    validate_metrics(&metrics(head)?)?;
     validate_metrics(&metrics(base)?)?;
-    if head_meta.rustc != base_meta.rustc {
+    if rustc != base_meta.rustc {
         return Err(CompilerMismatch.into());
     }
     Ok(())
@@ -592,13 +590,13 @@ pub fn report(head_dir: &Path, base_dir: Option<&Path>, out: &Path) -> Result<()
         b"FAIL\nSize comparison has not completed.\n",
     )?;
     let base_dir = base_dir.context("a baseline is required to evaluate the size gate")?;
+    let meta = metadata(head_dir)?;
     validate_baseline(
-        head_dir,
+        &meta.rustc,
         base_dir,
         std::env::var("BASE_SHA").ok().as_deref(),
     )?;
     let head = metrics(head_dir)?;
-    let meta = metadata(head_dir)?;
     let base = metrics(base_dir)?;
     let base_meta = metadata(base_dir)?;
     let allow = std::env::var("ALLOW_SIZE_INCREASE").as_deref() == Ok("true");
@@ -724,25 +722,29 @@ mod tests {
                 .unwrap()
         };
         let step = |name: &str| steps[position(name)];
-        let stacked_base = step("Measure frozen stacked base");
-        assert!(stacked_base.contains("if: github.event.pull_request.base.ref != 'main'"));
-        assert!(stacked_base.contains("HEAD_SHA: ${{ github.event.pull_request.base.sha }}"));
-        assert!(stacked_base.contains("ci workflow size-prepare"));
-        assert!(stacked_base.contains("--gate-only --out-dir \"$RUNNER_TEMP/size-base\""));
-        assert!(!stacked_base.contains("--skip-build"));
-        let main_base = step("Download validated PR base measurement");
-        assert!(main_base.contains("if: github.event.pull_request.base.ref == 'main'"));
-        assert!(main_base.contains("size-baseline --out-dir \"$RUNNER_TEMP/size-base\""));
+        let lookup = step("Download validated PR base measurement");
+        assert!(lookup.contains("id: baseline"));
+        assert!(lookup.contains("if: github.event.pull_request.base.ref == 'main'"));
+        assert!(lookup.contains("size-baseline --out-dir \"$RUNNER_TEMP/size-base\""));
+        let fallback = step("Measure frozen PR base");
+        assert!(fallback.contains("if: steps.baseline.outputs.available != 'true'"));
+        assert!(fallback.contains("HEAD_SHA: ${{ github.event.pull_request.base.sha }}"));
+        assert!(fallback.contains("ci workflow size-prepare"));
+        assert!(fallback.contains("--gate-only --out-dir \"$RUNNER_TEMP/size-base\""));
+        assert!(!fallback.contains("--skip-build"));
+        assert!(!fallback.contains("continue-on-error"));
+        assert!(!fallback.contains("GH_TOKEN"));
         let comparison_order = [
-            "Measure frozen stacked base",
+            "Download validated PR base measurement",
+            "Measure frozen PR base",
             "Prepare frozen PR comparison",
             "Measure binary size",
-            "Download validated PR base measurement",
             "Generate report and evaluate gate",
         ]
         .map(position);
         assert!(comparison_order.windows(2).all(|pair| pair[0] < pair[1]));
         let initial = step("Measure binary size");
+        assert!(initial.contains("id: measure"));
         assert!(initial.contains("--gate-only --out-dir size-out"));
         assert!(!initial.contains("--skip-build"));
         let probe = step("Check whether size diagnostics are needed");
@@ -762,10 +764,11 @@ mod tests {
         assert!(!diagnostic.contains("--out-dir size-out"));
         let report = step("Generate report and evaluate gate");
         assert!(report.contains("id: report"));
+        assert!(!report.contains("continue-on-error"));
         assert!(report.contains("BASE_DIR: ${{ runner.temp }}/size-base"));
         assert!(report.contains("ci binary-size-report --head size-out --out-dir size-out"));
         let metrics = step("Upload size artifacts");
-        assert!(metrics.contains("if: ${{ !cancelled() }}"));
+        assert!(metrics.contains("if: ${{ !cancelled() && steps.measure.outcome == 'success' }}"));
         assert!(metrics.contains("path: size-out/"));
         // Publish the canonical result before optional symbol analysis. Its
         // failure cannot prevent the final enforcement of the same gate file.
@@ -786,7 +789,7 @@ mod tests {
         // uploads fail. The status function avoids the implicit success() guard.
         assert!(comment.contains("if: ${{ !cancelled() && steps.report.outcome == 'success' && github.event.pull_request.head.repo.full_name == github.repository }}"));
         let enforce = step("Enforce size budget");
-        assert!(enforce.contains("if: ${{ always() && !cancelled() }}"));
+        assert!(enforce.contains("if: ${{ !cancelled() && steps.report.outcome == 'success' }}"));
         assert!(enforce.contains("ci workflow size-gate"));
         assert!(!enforce.contains("continue-on-error"));
         assert!(!push.contains("--gate-only"));
@@ -1148,7 +1151,7 @@ mod tests {
         );
         assert!(
             validate_baseline(
-                &head,
+                &metadata(&head).unwrap().rustc,
                 &base,
                 Some("0000000000000000000000000000000000000000")
             )

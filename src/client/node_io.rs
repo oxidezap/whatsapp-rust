@@ -484,6 +484,12 @@ impl Client {
             ))
             .await?
             {
+                // Local teardown marks the disconnect expected before draining
+                // receipts. Reader cleanup would cancel those sends. Pairing
+                // also marks an expected exit but owns no local drain.
+                if self.reader_drain_owners.load(Ordering::Acquire) != 0 {
+                    shutdown_fut.await;
+                }
                 return Ok(exit);
             }
         }
@@ -558,7 +564,7 @@ impl Client {
             }
 
             // Check if we should exit after processing (e.g., after 515 stream error)
-            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Relaxed) {
+            if shutdown.is_fired() || self.expected_session_disconnect(Ordering::Acquire) {
                 debug!(
                     "Expected disconnect signaled during frame processing. Exiting message loop."
                 );
@@ -800,27 +806,81 @@ impl Client {
                     .and_then(|s| s.parse().ok())
                     .unwrap_or(0);
 
-                if count == 0 {
-                    self.offline_sync_metrics
-                        .active
-                        .store(false, Ordering::Release);
-                    debug!(target: "Client/OfflineSync", "Sync COMPLETED: 0 items.");
-                } else {
-                    // Use stronger memory ordering for state transitions
-                    self.offline_sync_metrics
-                        .total_messages
-                        .store(count, Ordering::Release);
-                    self.offline_sync_metrics
-                        .processed_messages
-                        .store(0, Ordering::Release);
-                    self.offline_sync_metrics
-                        .active
-                        .store(true, Ordering::Release);
-                    match self.offline_sync_metrics.start_time.lock() {
-                        Ok(mut guard) => *guard = Some(self.runtime.monotonic_time()),
-                        Err(poison) => *poison.into_inner() = Some(self.runtime.monotonic_time()),
+                if !offline_resume::completion_started(self, generation) {
+                    if count == 0 {
+                        // An empty backlog completes a sync that never started.
+                        // Against a drain already in place a zero preview adds
+                        // nothing and only shifts its inactivity window.
+                        if !self.offline_batch.note_preview_activity(generation) {
+                            self.offline_sync_metrics
+                                .active
+                                .store(false, Ordering::Release);
+                            debug!(target: "Client/OfflineSync", "Sync COMPLETED: 0 items.");
+                        }
+                    } else {
+                        // The coordinator owns the announcement. The first preview
+                        // of a generation starts the counts, an early repeat adds
+                        // to the total without touching processed work, and a
+                        // late repeat is dropped. Use stronger memory ordering
+                        // for these state transitions.
+                        match self.offline_batch.note_preview(
+                            generation,
+                            count,
+                            self.runtime.monotonic_time(),
+                        ) {
+                            offline_resume::PreviewNote::Started { announced } => {
+                                self.offline_sync_metrics
+                                    .total_messages
+                                    .store(announced, Ordering::Release);
+                                self.offline_sync_metrics
+                                    .processed_messages
+                                    .store(0, Ordering::Release);
+                                self.offline_sync_metrics
+                                    .active
+                                    .store(true, Ordering::Release);
+                                match self.offline_sync_metrics.start_time.lock() {
+                                    Ok(mut guard) => *guard = Some(self.runtime.monotonic_time()),
+                                    Err(poison) => {
+                                        *poison.into_inner() = Some(self.runtime.monotonic_time())
+                                    }
+                                }
+                                debug!(target: "Client/OfflineSync", "Sync STARTED: Expecting {} items.", announced);
+                            }
+                            offline_resume::PreviewNote::Accumulated {
+                                announced,
+                                schedule_continuation,
+                            } => {
+                                self.offline_sync_metrics
+                                    .total_messages
+                                    .store(announced, Ordering::Release);
+                                if schedule_continuation {
+                                    // The coordinator marked one continuation
+                                    // pending in the same transition that added
+                                    // the backlog. Spawn its debounced task. No
+                                    // first batch is claimed here.
+                                    offline_resume::spawn_scheduled_continuation(
+                                        Arc::clone(self),
+                                        generation,
+                                    );
+                                }
+                                // A drain that reached its first total stops
+                                // counting, but its start stamp stands until the
+                                // end marker claims the drain. Added items are
+                                // counted again; after that claim they are not.
+                                let claimed = match self.offline_sync_metrics.start_time.lock() {
+                                    Ok(guard) => guard.is_none(),
+                                    Err(poison) => poison.into_inner().is_none(),
+                                };
+                                if !claimed {
+                                    self.offline_sync_metrics
+                                        .active
+                                        .store(true, Ordering::Release);
+                                }
+                            }
+                            offline_resume::PreviewNote::RejectedLate
+                            | offline_resume::PreviewNote::Stale => {}
+                        }
                     }
-                    debug!(target: "Client/OfflineSync", "Sync STARTED: Expecting {} items.", count);
                 }
             } else if self.offline_sync_metrics.active.load(Ordering::Acquire)
                 && nr.get_optional_child("offline").is_some()
@@ -1003,7 +1063,8 @@ impl Client {
         // atomic refcount pair, this lets a large uniquely-owned pkmsg donate
         // its receive buffer to authenticated in-place decryption. Newsletter
         // and status messages keep the extra owner for interceptor responses;
-        // built-in status processing owns its response after queue admission.
+        // built-in status and newsletter processing own their responses after
+        // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
 
@@ -1095,12 +1156,13 @@ impl Client {
             }
             Some(StanzaTag::Message) => {
                 // Classic statuses share the result-driven response path with
-                // raw status stanzas. An enqueue ACK could precede cold props,
-                // decryption or a pending durable commit.
-                cancelled |= from_jid_matches(node.get(), |jid| jid.is_status_broadcast());
-                if should_ack && !cancelled {
-                    *offline = self.offline_batch.track_extra_ack(generation, nr);
-                }
+                // raw status stanzas, and newsletters with their lane owner in
+                // classification. An enqueue ACK could precede cold props,
+                // decryption, a pending durable commit, or (for a newsletter)
+                // the plaintext handling that follows queue admission.
+                cancelled |= from_jid_matches(node.get(), |jid| {
+                    jid.is_status_broadcast() || jid.is_newsletter()
+                });
                 crate::handlers::message::MessageHandler::handle_inline_scoped(
                     self.clone(),
                     node,
@@ -1254,7 +1316,13 @@ impl Client {
     /// Status responses remain reserved here for claimed interceptors. The
     /// built-in message handler cancels this generic ACK for both status
     /// formats and selects a response after processing, like WA Web.
-    fn should_ack_stanza(tag: Option<StanzaTag>, node: &wacore_binary::NodeRef<'_>) -> bool {
+    /// Newsletter messages keep the reservation for claimed interceptors;
+    /// unclaimed ones are cancelled in dispatch and acked by the newsletter
+    /// owner in classification once handling reaches a terminal outcome.
+    pub(crate) fn should_ack_stanza(
+        tag: Option<StanzaTag>,
+        node: &wacore_binary::NodeRef<'_>,
+    ) -> bool {
         let needs_ack = match tag {
             Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call) => true,
             Some(StanzaTag::Message) => {
@@ -1278,6 +1346,23 @@ impl Client {
         shutdown: &wacore::runtime::ShutdownSignal,
         offline: Option<offline_resume::OfflinePendingGuard>,
     ) {
+        self.maybe_deferred_ack_borrowed(node, shutdown, offline)
+            .await;
+    }
+
+    /// The same result-driven ack for a caller that holds the stanza by
+    /// reference, such as the newsletter owner inside classification, where
+    /// the lane worker owns the `Arc` across the await. The source is
+    /// dropped right after encoding, so a capacity yield in queue admission
+    /// never retains the payload for an owned caller.
+    pub(crate) async fn maybe_deferred_ack_borrowed<N>(
+        self: &Arc<Self>,
+        node: N,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        offline: Option<offline_resume::OfflinePendingGuard>,
+    ) where
+        N: std::borrow::Borrow<wacore_binary::OwnedNodeRef>,
+    {
         if shutdown.is_fired() || self.outbound_teardown_in_progress() {
             return;
         }
@@ -1285,7 +1370,7 @@ impl Client {
             return;
         };
         if self.synchronous_ack {
-            if let Err(e) = self.send_ack_for(node.get(), Some(shutdown)).await
+            if let Err(e) = self.send_ack_for(node.borrow().get(), Some(shutdown)).await
                 && !e.is_transport_unavailable()
             {
                 warn!("Failed to send ack: {e:?}");
@@ -1293,7 +1378,7 @@ impl Client {
             return;
         }
         let bytes = match self.encode_ack_from_snapshot(
-            node.get(),
+            node.borrow().get(),
             AckParticipantPolicy::OmitReceiptDestinationDuplicate,
         ) {
             Ok(bytes) => bytes,
@@ -2007,8 +2092,13 @@ impl Client {
                     }
                 };
                 let binding = bg_client.blocking();
-                let blocklist_fut = binding.get_blocklist();
-                let privacy_fut = bg_client.fetch_privacy_settings();
+                // Shared form, mapped to unit so the returned list drops
+                // when the blocklist answer lands instead of being held
+                // across the other startup queries in the join below.
+                let blocklist_fut = async move {
+                    binding.get_blocklist_shared().await.map(|_| ())
+                };
+                let privacy_fut = bg_client.refresh_privacy_settings(bg_generation);
                 let digest_fut = bg_client.validate_digest_key();
                 // Off the pre-active critical path: WA Web's passive tasks don't
                 // include an own-device usync (it resolves device lists on demand
@@ -2054,43 +2144,12 @@ impl Client {
                     if let Err(e) = r_block {
                         warn!("Background init: Failed to fetch blocklist: {e:?}");
                     }
-                    match r_priv {
-                        Ok(settings) => {
-                            use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
-                            // Persist so the gate is correct on reconnect before the next fetch
-                            // runs; this is also the cross-device refresh path (WA Web reads
-                            // readreceipts from local prefs).
-                            let disabled = matches!(
-                                settings.get_value(&PrivacyCategory::ReadReceipts),
-                                Some(PrivacyValue::None)
-                            );
-                            // Re-check generation: after the fetch's round-trip a superseded
-                            // connection must not persist its now-stale privacy value.
-                            let stale = bg_client.connection_generation.load(Ordering::SeqCst)
-                                != bg_generation;
-                            if !stale
-                                && disabled
-                                    != bg_client
-                                        .persistence_manager
-                                        .get_device_snapshot()
-                                        .read_receipts_disabled
-                            {
-                                bg_client
-                                    .persistence_manager
-                                    .process_command(DeviceCommand::SetReadReceiptsDisabled(
-                                        disabled,
-                                    ))
-                                    .await;
-                                if let Err(e) = bg_client.persistence_manager.flush().await {
-                                    warn!(
-                                        "Background init: Failed to persist readreceipts privacy: {e:?}"
-                                    );
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            warn!("Background init: Failed to fetch privacy settings: {e:?}");
-                        }
+                    // `refresh_privacy_settings` has already published the
+                    // readreceipts value under the manager's publication
+                    // rules, with `bg_generation` preserved from this
+                    // task's entry and re-checked at the mutation point.
+                    if let Err(e) = r_priv {
+                        warn!("Background init: Failed to fetch privacy settings: {e:?}");
                     }
                     if let Err(e) = r_digest {
                         warn!("Background init: Failed to validate digest key: {e:?}");
@@ -3076,6 +3135,16 @@ impl Client {
                             .raw(node.to_owned())
                             .build(),
                     ));
+                    // WA Web falls through to CLOSE_SOCKET for 429 (only
+                    // 515/516 and the conflict forms return NO_ACK there), so
+                    // retire this socket ourselves instead of waiting for a
+                    // peer that may keep answering pings on the logged-out
+                    // session. Respect for the rate limit is the penalty
+                    // above, paid once per attempt: the supervisor serves
+                    // that backoff after this connection ends, exactly as
+                    // for 503. Not expected, so no immediate redial.
+                    should_disconnect = true;
+                    close_cause = wacore::session_engine::lifecycle::CloseCause::Unexpected;
                 }
                 "503" => {
                     // Server is going down/restarting: mark logged-out so sends
@@ -3145,8 +3214,8 @@ impl Client {
         }
 
         // Single is_logged_in clear + transport disconnect for every opt-in
-        // branch (515/516/401/409, conflict, 5xx, xml-not-well-formed). 429
-        // and unknown/ack-shaped errors fall through so the socket layer
+        // branch (515/516/401/409, conflict, 429, 5xx, xml-not-well-formed).
+        // Unknown/ack-shaped errors fall through so the socket layer
         // notices a real teardown without us forcing one.
         if should_disconnect {
             if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected {
@@ -3155,8 +3224,17 @@ impl Client {
             self.invalidate_session_authentication();
             let transport_opt = self.transport.lock().await.clone();
             if let Some(transport) = transport_opt {
+                // The detached close needs its own deadline: a later cleanup
+                // close cannot bound this one once the sink is taken, so an
+                // unbounded write here would hold the transport forever.
+                let runtime = self.runtime.clone();
                 self.runtime.spawn_detached(Box::pin(async move {
-                    transport.disconnect().await;
+                    let _ = rt_timeout(
+                        &*runtime,
+                        Self::TRANSPORT_CLOSE_TIMEOUT,
+                        transport.disconnect(),
+                    )
+                    .await;
                 }));
             }
             info!("Notifying connection shutdown from stream error handler");

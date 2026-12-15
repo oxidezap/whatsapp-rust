@@ -434,24 +434,34 @@ pub(crate) struct SyncTtlGuard<'a, K, V> {
 impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
     pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
         let hash = self.inner.hash_of(key);
-        let entry = self.inner.table.find(hash, |slot| &slot.key == key)?;
-        if self
-            .ttl
-            .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
-        {
-            self.inner.remove_key(key);
-            self.inner.shrink_if_empty();
-            return None;
+        let ttl = self.ttl;
+        let now = self.now;
+        // An empty table releases its buckets here instead of in the expired
+        // branch below. That branch removes through the same table borrow
+        // the live branch returns from, so the table cannot be borrowed again
+        // in this call. The next lookup, removal or maintenance pass shrinks.
+        self.inner.shrink_if_empty();
+        let CacheInner { table, order, .. } = &mut *self.inner;
+        // One probe serves the expiry check and the live reference. The
+        // previous shape probed with find to read the timestamp, dropped the
+        // shared reference, and probed again with find_mut for the value.
+        match table.find_entry(hash, |slot| &slot.key == key) {
+            Ok(entry) => {
+                if ttl.is_some_and(|ttl| {
+                    now.saturating_duration_since(entry.get().inserted_at) >= ttl
+                }) {
+                    let (slot, _) = entry.remove();
+                    order.remove(&slot.seq);
+                    None
+                } else {
+                    let slot = entry.into_mut();
+                    slot.referenced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    Some(&mut slot.value)
+                }
+            }
+            Err(_) => None,
         }
-        self.inner
-            .table
-            .find_mut(hash, |slot| &slot.key == key)
-            .map(|entry| {
-                entry
-                    .referenced
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                &mut entry.value
-            })
     }
 
     /// The caller must have observed a miss under this same exclusive guard.
@@ -478,6 +488,15 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
     pub(crate) fn remove(&mut self, key: &K) {
         self.inner.remove_key(key);
         self.inner.shrink_if_empty();
+    }
+
+    pub(crate) fn prune_expired_if_full(&mut self) {
+        if self.inner.len() as u64 >= self.capacity
+            && let Some(cutoff) = expiry_cutoff(self.now, self.ttl)
+        {
+            self.inner
+                .retain_unexpired(|entry| entry.inserted_at <= cutoff);
+        }
     }
 
     pub(crate) fn find_unique_key(&self, matches: impl Fn(&K, &V) -> bool) -> Option<K> {
@@ -3508,29 +3527,119 @@ mod tests {
         }
     }
 
+    const COMPLETION_GUARD: Duration = Duration::from_secs(5);
+
+    async fn assert_init_registry_empty(cache: &PortableCache<String, u32>) {
+        assert!(
+            cache.init_locks().map.lock().await.is_empty(),
+            "init-lock registry leaked an entry"
+        );
+    }
+
     #[tokio::test]
     async fn test_get_with_different_keys_parallel() {
         let cache = build_cache::<String, u32>();
+        // Ten keys with distinct init-lock hashes, sampled from a finite
+        // range so the premise cannot flake on a random collision.
+        let mut keys = Vec::new();
+        let mut hashes = std::collections::HashSet::new();
+        for candidate in 0..64u32 {
+            if keys.len() == 10 {
+                break;
+            }
+            let key = format!("key_{candidate}");
+            if hashes.insert(cache.init_locks().hash_of(&key)) {
+                keys.push(key);
+            }
+        }
+        assert_eq!(keys.len(), 10);
 
-        let init_count = Arc::new(AtomicUsize::new(0));
-        let mut handles = Vec::new();
-        for i in 0..10 {
-            let cache = cache.clone();
-            let init_count = init_count.clone();
-            handles.push(tokio::spawn(async move {
-                cache
-                    .get_with(format!("key_{i}"), async {
-                        init_count.fetch_add(1, Ordering::SeqCst);
-                        i as u32
-                    })
-                    .await
+        let entered = AtomicBool::new(false);
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered = &entered;
+        let mut leader = Box::pin(cache.get_with(keys[0].clone(), async move {
+            entered.store(true, Ordering::SeqCst);
+            let _ = release_rx.await;
+            0u32
+        }));
+        assert!(futures::poll!(&mut leader).is_pending());
+        assert!(entered.load(Ordering::SeqCst));
+
+        for (idx, key) in keys.iter().enumerate().skip(1) {
+            let value = tokio::time::timeout(
+                COMPLETION_GUARD,
+                cache.get_with(key.clone(), async move { idx as u32 }),
+            )
+            .await
+            .expect("unrelated key blocked behind the parked leader");
+            assert_eq!(value, idx as u32);
+        }
+        assert!(futures::poll!(&mut leader).is_pending());
+
+        release_tx.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(COMPLETION_GUARD, leader.as_mut())
+                .await
+                .expect("leader never finished after release"),
+            0
+        );
+        for (idx, key) in keys.iter().enumerate() {
+            assert_eq!(cache.get(key).await, Some(idx as u32));
+        }
+        assert_init_registry_empty(&cache).await;
+    }
+
+    #[tokio::test]
+    async fn get_with_cancellation_in_both_directions() {
+        for cancel_waiter in [true, false] {
+            let cache = build_cache::<String, u32>();
+            let entered = AtomicBool::new(false);
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            let entered = &entered;
+            let mut leader = Box::pin(cache.get_with("shared".to_string(), async move {
+                entered.store(true, Ordering::SeqCst);
+                let _ = release_rx.await;
+                42u32
             }));
-        }
+            assert!(futures::poll!(&mut leader).is_pending());
+            assert!(entered.load(Ordering::SeqCst));
 
-        for (i, h) in handles.into_iter().enumerate() {
-            assert_eq!(h.await.unwrap(), i as u32);
+            let waiter_runs = AtomicUsize::new(0);
+            let waiter_runs = &waiter_runs;
+            let mut waiter = Box::pin(cache.get_with("shared".to_string(), async move {
+                waiter_runs.fetch_add(1, Ordering::SeqCst);
+                7u32
+            }));
+            // One poll reaches the per-key lock. The registry lock is
+            // uncontended and the leader holds the per-key lock.
+            assert!(futures::poll!(&mut waiter).is_pending());
+
+            if cancel_waiter {
+                drop(waiter);
+                assert!(futures::poll!(&mut leader).is_pending());
+                release_tx.send(()).unwrap();
+                assert_eq!(
+                    tokio::time::timeout(COMPLETION_GUARD, leader.as_mut())
+                        .await
+                        .expect("leader never finished after release"),
+                    42
+                );
+                assert_eq!(waiter_runs.load(Ordering::SeqCst), 0);
+                assert_eq!(cache.get("shared").await, Some(42));
+            } else {
+                drop(leader);
+                drop(release_tx);
+                assert_eq!(
+                    tokio::time::timeout(COMPLETION_GUARD, waiter.as_mut())
+                        .await
+                        .expect("waiter stranded by the cancelled leader"),
+                    7
+                );
+                assert_eq!(waiter_runs.load(Ordering::SeqCst), 1);
+                assert_eq!(cache.get("shared").await, Some(7));
+            }
+            assert_init_registry_empty(&cache).await;
         }
-        assert_eq!(init_count.load(Ordering::SeqCst), 10);
     }
 
     #[tokio::test]

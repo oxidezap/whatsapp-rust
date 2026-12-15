@@ -255,14 +255,14 @@ impl Client {
         if !self.device_memos_enabled {
             self.device_memo_counters
                 .record_group_devices(Outcome::Bypassed);
-            return Ok(Arc::new(wacore::send::ResolvedGroupDevices::new(
+            return Ok(Arc::new(
                 self.resolve_group_devices_uncached(
                     group_info,
                     own_sending_jid,
                     crate::cache::Freshness::CachePreferred,
                 )
                 .await?,
-            )));
+            ));
         }
         // Sample after waiting for the memo and before any registry reads.
         let generation;
@@ -315,7 +315,7 @@ impl Client {
             )
             .await?;
         if !complete {
-            return Ok(Arc::new(wacore::send::ResolvedGroupDevices::new(devices)));
+            return Ok(Arc::new(devices));
         }
 
         // Member identifiers in both namespaces, so the scoped-invalidation
@@ -325,7 +325,7 @@ impl Client {
         // user + mapped counterpart) plus the namespace the resolved device
         // JIDs ended up in.
         let mut members =
-            MemberIndex::builder(group_info.participants.len() * 2 + devices.len() + 2);
+            MemberIndex::builder(group_info.participants.len() * 2 + devices.devices().len() + 2);
         for participant in &group_info.participants {
             members.insert(&participant.user);
             if participant.is_lid()
@@ -337,18 +337,21 @@ impl Client {
             }
         }
         members.insert(&own_sending_jid.user);
-        if devices.len() / 2 >= group_info.participants.len().max(1) {
-            for devices_for_user in devices.chunk_by(|left, right| left.user == right.user) {
+        if devices.devices().len() / 2 >= group_info.participants.len().max(1) {
+            for devices_for_user in devices
+                .devices()
+                .chunk_by(|left, right| left.user == right.user)
+            {
                 members.insert(&devices_for_user[0].user);
             }
         } else {
-            for device in &devices {
+            for device in devices.devices() {
                 members.insert(&device.user);
             }
         }
         let members = members.build();
 
-        let devices = Arc::new(wacore::send::ResolvedGroupDevices::new(devices));
+        let devices = Arc::new(devices);
         self.group_devices_memo
             .insert(
                 group.clone(),
@@ -372,7 +375,7 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+    ) -> Result<wacore::send::ResolvedGroupDevices, crate::usync::DeviceSyncError> {
         self.resolve_group_devices_checked(group_info, own_sending_jid, freshness)
             .await
             .map(|(devices, _)| devices)
@@ -387,7 +390,7 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
+    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
         let mut jids_to_resolve: Vec<Jid> = group_info
             .participants
@@ -434,7 +437,89 @@ impl Client {
                 .map(|d| group_info.phone_device_jid_into_lid(d))
                 .collect();
         }
+        let devices = self
+            .normalize_group_devices_for_addressing_mode(devices, is_lid_mode)
+            .await;
         Ok((devices, complete))
+    }
+
+    /// WA Web's pre-send guard on the group fan-out
+    /// (`filterIncorrectlyAddressedDevices` in `WAWebSendGroupMsgJob`,
+    /// applied in `WAWebEncryptAndSendGroupMsg`): a device resolved in the
+    /// wrong namespace for the group's addressing mode is first normalized
+    /// through the contact alternate (`toAddressingModeFactory`), and any
+    /// device that still does not match the mode is dropped. Emitting one
+    /// gets the whole stanza nacked 421 (`StaleGroupAddressingMode`), and
+    /// because the mismatch lives in the roster or the mapping cache, a
+    /// metadata refresh alone never clears it: the same device is resolved
+    /// again on every resend. The group-map conversion above handles pairs
+    /// the group query itself carried; this pass covers the rest through
+    /// the global LID↔PN cache, then drops what remains unconvertible.
+    ///
+    /// A converted member also records its verified roster address as a
+    /// frozen Signal address (the LID behind a PN wire device): carrying it
+    /// on the resolved set keeps a mapping remap that lands between this
+    /// verification and session planning from rebinding the member to a
+    /// newer account; the wire device is unchanged. Devices that already
+    /// match the mode carry no entry and keep planning's per-device lookup,
+    /// so the common path allocates no frozen slice at all.
+    async fn normalize_group_devices_for_addressing_mode(
+        &self,
+        devices: Vec<Jid>,
+        is_lid_mode: bool,
+    ) -> wacore::send::ResolvedGroupDevices {
+        let mut normalized = Vec::with_capacity(devices.len());
+        let mut frozen: Vec<(Jid, Jid)> = Vec::new();
+        let mut dropped = 0usize;
+        for device in devices {
+            // `Some(wire)` survives, `None` drops. Only the PN-mode LID
+            // conversion differs from its wire form, so only it records a
+            // frozen pair. The LID-mode PN conversion lands on its own
+            // Signal address, and an already-matching device is its own.
+            let wire = match (is_lid_mode, device.server) {
+                (true, server) if server.is_pn_family() => {
+                    match self.lid_pn_cache.get_current_lid(&device.user).await {
+                        Some(lid) => Some(
+                            Jid::lid(lid).with_device_hosting(device.device, device.is_hosted()),
+                        ),
+                        None => None,
+                    }
+                }
+                (false, server) if server.is_lid_family() => {
+                    // A stale reverse row would convert this LID to a phone
+                    // number whose current LID is a different account. Only a
+                    // reciprocal pair converges, so anything else drops.
+                    match self
+                        .lid_pn_cache
+                        .reciprocal_phone_number(&device.user)
+                        .await
+                    {
+                        Some(pn) => {
+                            let converted =
+                                Jid::pn(pn).with_device_hosting(device.device, device.is_hosted());
+                            frozen.push((converted.clone(), device));
+                            Some(converted)
+                        }
+                        None => None,
+                    }
+                }
+                _ if device.server.is_lid_family() == is_lid_mode => Some(device),
+                _ => None,
+            };
+            match wire {
+                Some(wire) => normalized.push(wire),
+                None => dropped += 1,
+            }
+        }
+        if dropped > 0 {
+            warn!(
+                "Dropped {dropped} incorrectly addressed group device(s) from a {}-mode fan-out",
+                if is_lid_mode { "lid" } else { "pn" }
+            );
+        }
+        // The constructor sorts and deduplicates under the canonical device
+        // key and prunes the frozen pairs to surviving wire devices.
+        wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen)
     }
 
     /// Resolve the DM fan-out (recipient devices + our own companions),
@@ -1171,6 +1256,13 @@ impl Client {
     ) -> Result<(), wacore::store::error::StoreError> {
         let mut failure = None;
         let lookup = self.resolve_lookup_keys(user).await;
+
+        // Writers invalidate before refetching, so no remembered verdict
+        // for this account may survive into that refetch.
+        for key in lookup.all_keys() {
+            self.forget_group_identity_miss(&Jid::pn(key));
+            self.forget_group_identity_miss(&Jid::lid(key));
+        }
 
         for key in lookup.all_keys() {
             self.device_registry_cache.invalidate(guard, key).await;
@@ -2223,6 +2315,188 @@ mod tests {
                 .await
                 .is_some(),
             "unmapped PN must resolve via its own record"
+        );
+    }
+
+    /// Issue #2388: a LID-mode group whose roster still carries a PN-addressed
+    /// participant (never migrated, or a stale roster snapshot) resolves that
+    /// member's devices in the PN namespace. The group map cannot convert
+    /// them without a LID↔PN pair, so they used to ride the fan-out under
+    /// `addressing_mode="lid"` and the server nacked every send with 421,
+    /// however fresh the group query was. WA Web drops such devices
+    /// (`filterIncorrectlyAddressedDevices` in `WAWebSendGroupMsgJob`).
+    #[tokio::test]
+    async fn lid_group_resolve_excludes_unconvertible_pn_devices() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let own_lid = Jid::lid("100000000000009");
+        let member_lid = Jid::lid("100000000000010");
+        let legacy_pn = Jid::pn("15550103099");
+        setup_device_record(&client, &own_lid.user, &[0]).await;
+        setup_device_record(&client, &member_lid.user, &[0, 3]).await;
+        setup_device_record(&client, &legacy_pn.user, &[0, 2]).await;
+
+        let info = GroupRoutingInfo::new(
+            vec![own_lid.clone(), member_lid.clone(), legacy_pn.clone()],
+            AddressingMode::Lid,
+        );
+        let devices = client
+            .resolve_group_devices_uncached(
+                &info,
+                &own_lid,
+                crate::cache::Freshness::CachePreferred,
+            )
+            .await
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
+
+        assert!(
+            devices.iter().all(|d| d.server.is_lid_family()),
+            "LID-mode fan-out must carry only LID-family devices, got {devices:?}"
+        );
+        assert_eq!(
+            device_ids_of(&devices, &member_lid.user),
+            vec![0, 3],
+            "mapped LID member keeps every device"
+        );
+        assert!(
+            devices.iter().all(|d| d.user != legacy_pn.user),
+            "unconvertible PN member must be dropped, not emitted PN-addressed"
+        );
+    }
+
+    /// Same roster shape, but the PN member's LID is known to the global
+    /// mapping cache (just not in the group's own map): WA Web normalizes
+    /// through its contact alternate (`toAddressingModeFactory`) before
+    /// filtering, so the member keeps its devices under the LID identity.
+    #[tokio::test]
+    async fn lid_group_resolve_converts_pn_devices_via_global_mapping() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let own_lid = Jid::lid("100000000000019");
+        let legacy_lid_user = "100000000000020";
+        let legacy_pn = Jid::pn("15550103198");
+        setup_lid_pn(&client, legacy_lid_user, &legacy_pn.user).await;
+        setup_device_record(&client, &own_lid.user, &[0]).await;
+        setup_device_record(&client, &legacy_pn.user, &[0, 4]).await;
+
+        let info = GroupRoutingInfo::new(
+            vec![own_lid.clone(), legacy_pn.clone()],
+            AddressingMode::Lid,
+        );
+        let devices = client
+            .resolve_group_devices_uncached(
+                &info,
+                &own_lid,
+                crate::cache::Freshness::CachePreferred,
+            )
+            .await
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
+
+        assert!(
+            devices.iter().all(|d| d.server.is_lid_family()),
+            "converted fan-out must stay LID-family, got {devices:?}"
+        );
+        assert_eq!(
+            device_ids_of(&devices, legacy_lid_user),
+            vec![0, 4],
+            "globally mapped PN member converts to its LID devices"
+        );
+    }
+
+    /// Symmetric guard for PN-mode groups: a stray LID-addressed participant
+    /// must not ride a PN fan-out either.
+    #[tokio::test]
+    async fn pn_group_resolve_excludes_unconvertible_lid_devices() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let own_pn = Jid::pn("15550103201");
+        let member_pn = Jid::pn("15550103202");
+        let stray_lid = Jid::lid("100000000000030");
+        setup_device_record(&client, &own_pn.user, &[0]).await;
+        setup_device_record(&client, &member_pn.user, &[0, 6]).await;
+        setup_device_record(&client, &stray_lid.user, &[0, 1]).await;
+
+        let info = GroupRoutingInfo::new(
+            vec![own_pn.clone(), member_pn.clone(), stray_lid.clone()],
+            AddressingMode::Pn,
+        );
+        let devices = client
+            .resolve_group_devices_uncached(&info, &own_pn, crate::cache::Freshness::CachePreferred)
+            .await
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
+
+        assert!(
+            devices.iter().all(|d| !d.server.is_lid_family()),
+            "PN-mode fan-out must carry no LID-family devices, got {devices:?}"
+        );
+        assert_eq!(device_ids_of(&devices, &member_pn.user), vec![0, 6]);
+        assert!(devices.iter().all(|d| d.user != stray_lid.user));
+    }
+
+    /// A PN-mode roster member behind a stale reverse row must not convert:
+    /// its phone number now belongs to a newer LID, so converting would
+    /// re-derive that newer account for this member's devices. A reciprocal
+    /// pair still converts and keeps its devices.
+    #[tokio::test]
+    async fn pn_group_resolve_drops_devices_behind_a_stale_reverse_mapping() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+
+        let client = create_test_client().await;
+        let own_pn = Jid::pn("15550103211");
+        let reciprocal_lid_user = "100000000000040";
+        let reciprocal_pn = Jid::pn("15550103212");
+        let stale_lid_user = "100000000000041";
+        let remapped_lid_user = "100000000000042";
+        let stale_pn = Jid::pn("15550103213");
+        setup_lid_pn(&client, reciprocal_lid_user, &reciprocal_pn.user).await;
+        setup_lid_pn(&client, stale_lid_user, &stale_pn.user).await;
+        setup_lid_pn(&client, remapped_lid_user, &stale_pn.user).await;
+        setup_device_record(&client, &own_pn.user, &[0]).await;
+        setup_device_record(&client, reciprocal_lid_user, &[0, 6]).await;
+        setup_device_record(&client, stale_lid_user, &[0, 1]).await;
+
+        let info = GroupRoutingInfo::new(
+            vec![
+                own_pn.clone(),
+                Jid::lid(reciprocal_lid_user),
+                Jid::lid(stale_lid_user),
+            ],
+            AddressingMode::Pn,
+        );
+        let devices = client
+            .resolve_group_devices_uncached(&info, &own_pn, crate::cache::Freshness::CachePreferred)
+            .await
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
+
+        assert!(
+            devices.iter().all(|d| !d.server.is_lid_family()),
+            "PN-mode fan-out must carry no LID-family devices, got {devices:?}"
+        );
+        assert_eq!(
+            device_ids_of(&devices, &reciprocal_pn.user),
+            vec![0, 6],
+            "reciprocal LID member converts to its PN devices"
+        );
+        assert!(
+            devices
+                .iter()
+                .all(|d| d.user != stale_pn.user && d.user != stale_lid_user),
+            "stale reverse mapping must not convert the member to the remapped phone number"
         );
     }
 

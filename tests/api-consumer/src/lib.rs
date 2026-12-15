@@ -41,6 +41,9 @@ pub mod lifecycle;
 #[cfg(feature = "core")]
 pub mod groups;
 
+#[cfg(feature = "core")]
+pub mod core_contracts;
+
 #[cfg(feature = "voip-control")]
 pub mod peer_video;
 
@@ -63,6 +66,9 @@ pub mod runtime;
 
 #[cfg(feature = "sdk")]
 pub mod retry_policies;
+
+#[cfg(all(feature = "contracts", feature = "sdk"))]
+pub mod send_error_contracts;
 
 pub mod group_notifications;
 

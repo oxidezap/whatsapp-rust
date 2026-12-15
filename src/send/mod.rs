@@ -88,6 +88,19 @@ pub enum SendError {
     /// immediate retry resolves them again rather than repeating the question.
     #[error("{0}")]
     PrimaryDeviceRejected(#[source] wacore::send::PrimaryDeviceRejected),
+    /// A group or status send was refused because the required sender-key
+    /// distribution could not reach every primary device, so nothing was
+    /// sent. The attached error names the stale users behind any 406 in its
+    /// chain. On the client send paths, those users are invalidated before
+    /// this error returns, so a retry resolves their device lists again.
+    /// The same primary can stay unreachable and fail the retry the same
+    /// way. A 406 here is a recipient device with no server prekey. It is not
+    /// the server rate limiting this sender, which arrives as a different
+    /// error.
+    #[error("{0}")]
+    RequiredSenderKeyDistribution(
+        #[source] wacore::error::BoxedErrorSource<wacore::send::RequiredSenderKeyDistributionError>,
+    ),
     /// A PN recipient with no known LID and no existing PN session. The LID
     /// lookup was answered with no mapping, so establishing a new session
     /// would need a prekey fetch in the PN namespace, which the server
@@ -201,7 +214,12 @@ impl From<wacore::store::error::StoreError> for SendError {
 
 impl From<wacore::send::GroupStanzaError> for SendError {
     fn from(error: wacore::send::GroupStanzaError) -> Self {
-        Self::Internal(Box::new(error))
+        match error {
+            wacore::send::GroupStanzaError::RequiredDistribution(failure) => {
+                Self::RequiredSenderKeyDistribution(failure)
+            }
+            other => Self::Internal(Box::new(other)),
+        }
     }
 }
 
@@ -1338,6 +1356,8 @@ pub enum PinDuration {
     #[default]
     Days7,
     Days30,
+    /// Keep the message pinned until someone unpins it.
+    Always,
 }
 
 impl PinDuration {
@@ -1346,6 +1366,7 @@ impl PinDuration {
             Self::Hours24 => 86_400,
             Self::Days7 => 604_800,
             Self::Days30 => 2_592_000,
+            Self::Always => 0,
         }
     }
 }
@@ -1654,7 +1675,7 @@ fn chat_jid_key_string(remote_jid: &Jid) -> String {
     }
 }
 
-fn build_revoke_message(
+pub(crate) fn build_revoke_message(
     remote_jid: &Jid,
     from_me: bool,
     message_id: String,
@@ -3588,6 +3609,16 @@ impl Client {
                     .into(),
             ));
         }
+        // Broadcast list JIDs have no sender in this client. Without this
+        // guard a list JID falls into the DM branch and spends
+        // device-resolution IQs on a destination nothing can encrypt for.
+        // status@broadcast is a different JID class and stays on its own
+        // paths below.
+        if to.is_broadcast_list() {
+            return Err(SendError::InvalidRequest(
+                "broadcast list JIDs are unsupported on the ordinary send path".into(),
+            ));
+        }
 
         // status@broadcast reactions fan out pairwise to the author's devices;
         // status posts keep going through send_status_message (owns recipients).
@@ -4187,18 +4218,11 @@ impl Client {
                 Option<GroupDeviceSnapshot>,
                 Option<Vec<Jid>>,
             ) = if force_skdm {
-                (
-                    refreshed_devices.map(|all| {
-                        GroupDeviceSnapshot::Owned(wacore::send::ResolvedGroupDevices::new(all))
-                    }),
-                    None,
-                )
+                (refreshed_devices.map(GroupDeviceSnapshot::Owned), None)
             } else {
                 let initial_targets = match refreshed_devices {
                     Some(all) => {
-                        let all = GroupDeviceSnapshot::Owned(
-                            wacore::send::ResolvedGroupDevices::new(all),
-                        );
+                        let all = GroupDeviceSnapshot::Owned(all);
                         let cached_map = self.skdm_device_map(&to_str).await;
                         let needs = self.filter_skdm_targets(
                             &to_str,
@@ -4280,14 +4304,14 @@ impl Client {
             let addressed = match all_devices_for_phash {
                 Some(GroupDeviceSnapshot::Shared(all)) => all,
                 Some(GroupDeviceSnapshot::Owned(all)) => std::sync::Arc::new(all),
-                None => std::sync::Arc::new(wacore::send::ResolvedGroupDevices::new(
+                None => std::sync::Arc::new(
                     self.resolve_group_devices_uncached(
                         &group_info,
                         &own_sending_jid,
                         crate::cache::Freshness::CachePreferred,
                     )
                     .await?,
-                )),
+                ),
             };
             let skdm_target_devices = match skdm_target_devices {
                 Some(targets) => targets,
@@ -5734,6 +5758,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn broadcast_list_jid_rejected_on_send_path_without_frames() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let broadcast: Jid = "1234567890@broadcast".parse().unwrap();
+        assert!(broadcast.is_broadcast_list());
+        assert!(!broadcast.is_status_broadcast());
+        for _ in 0..2 {
+            let err = client
+                .send_text(broadcast.clone(), "hi")
+                .await
+                .expect_err("broadcast list send must be rejected");
+            assert!(
+                matches!(err, SendError::InvalidRequest(_)),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                err.to_string().contains("broadcast list"),
+                "error should name the broadcast list destination, got: {err}"
+            );
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "a rejected broadcast list send must not emit device-resolution IQs"
+        );
+    }
+
+    #[tokio::test]
     async fn status_send_waits_for_distribution_guard() {
         let client = crate::test_utils::create_test_client().await;
         let own_pn: Jid = "15551234001@s.whatsapp.net".parse().unwrap();
@@ -5785,10 +5836,24 @@ mod tests {
 
     /// A status client whose one recipient can receive an SKDM without a
     /// single IQ: LID mapping, device list and pairwise session all seeded.
-    async fn status_skdm_client() -> (Arc<Client>, Jid) {
+    async fn status_skdm_client() -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        status_skdm_client_with_recipient_devices(&[0]).await
+    }
+
+    async fn status_skdm_client_with_recipient_devices(
+        recipient_devices: &[u16],
+    ) -> (
+        Arc<Client>,
+        Jid,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
-        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
         let own_lid: Jid = "100000000000001@lid".parse().unwrap();
         let recipient_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
@@ -5814,13 +5879,19 @@ mod tests {
                 )
                 .await
                 .expect("seed lid-pn mapping");
+        }
+        let own_devices: &[u16] = &[0];
+        for (pn, devices) in [(&own_pn, own_devices), (&recipient_pn, recipient_devices)] {
             client
                 .device_registry_cache
                 .raw_insert_for_tests(
                     Arc::from(pn.user.as_str()),
                     Arc::new(DeviceListRecord {
                         user: pn.user.as_str().into(),
-                        devices: [DeviceInfo::new(0, None)].into(),
+                        devices: devices
+                            .iter()
+                            .map(|device| DeviceInfo::new(*device, None))
+                            .collect(),
                         timestamp: wacore::time::now_secs(),
                         phash: None,
                         raw_id: None,
@@ -5829,17 +5900,231 @@ mod tests {
                 .await;
         }
         crate::test_utils::seed_peer_session(&client, &recipient).await;
-        (client, recipient)
+        (client, recipient, transport)
     }
 
-    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+    async fn status_device_has_key(client: &Arc<Client>, user: &str, device: u16) -> Option<bool> {
         let rows = client
             .persistence_manager
             .get_sender_key_devices(&Jid::status_broadcast().to_string())
             .await
             .unwrap();
         crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows)
-            .device_has_key(&recipient.user, 0)
+            .device_has_key(user, device)
+    }
+
+    async fn status_recipient_has_key(client: &Arc<Client>, recipient: &Jid) -> Option<bool> {
+        status_device_has_key(client, &recipient.user, 0).await
+    }
+
+    /// A status send refused by PrimaryRequired surfaces the same typed
+    /// error as a group send. The stale recipient's registry entry is
+    /// invalidated, the keyed recipient's entry stays, and no status stanza
+    /// reaches the wire.
+    #[tokio::test]
+    async fn status_primary_refusal_surfaces_typed_send_error_and_invalidates() {
+        use crate::error::ErrorChainExt;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (client, recipient, transport) = status_skdm_client().await;
+        let extra_pn: Jid = "5511000000099@s.whatsapp.net".parse().unwrap();
+        let extra_lid: Jid = "200000000000099@lid".parse().unwrap();
+        client
+            .add_lid_pn_mapping(
+                &extra_lid.user,
+                &extra_pn.user,
+                crate::lid_pn_cache::LearningSource::Usync,
+            )
+            .await
+            .expect("seed lid-pn mapping");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(extra_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: extra_pn.user.as_str().into(),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        assert!(
+            client
+                .device_registry_cache
+                .get(extra_pn.user.as_str())
+                .await
+                .is_some(),
+            "the fixture seeds the extra recipient's device list"
+        );
+
+        let frame_index = transport.sent_count();
+        let send_client = Arc::clone(&client);
+        let recipients = vec![recipient.clone(), extra_lid.clone()];
+        let send = tokio::spawn(async move {
+            send_client
+                .send_status_message(
+                    wa::Message::text("status"),
+                    &recipients,
+                    crate::features::status::StatusSendOptions::default(),
+                )
+                .await
+        });
+        let frame = crate::test_utils::decode_sent_iq(&transport, frame_index).await;
+        let node = frame.get();
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("encrypt"),
+            "the first new frame is the prekey fetch"
+        );
+        let iq_id = node
+            .attrs()
+            .optional_string("id")
+            .expect("the prekey fetch carries an id")
+            .into_owned();
+        let refusal = NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", &iq_id)
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("error")
+                .attr("code", "406")
+                .attr("text", "not-acceptable")
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &iq_id, &refusal).await;
+        let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+            .await
+            .expect("the refused send settles")
+            .unwrap();
+        let Err(error) = result else {
+            panic!("an unkeyed primary refuses the status send");
+        };
+        let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+            panic!("the refusal reaches callers as its own variant, got {error:?}");
+        };
+        assert!(
+            matches!(
+                failure.cause(),
+                wacore::send::RequiredDistributionCause::PrimaryIncomplete {
+                    encrypted: 1,
+                    required: 2
+                }
+            ),
+            "the cause names the primary shortfall: {}",
+            failure.cause()
+        );
+        assert!(
+            failure
+                .stale_device_users()
+                .iter()
+                .any(|user| user == extra_lid.user.as_str() || user == extra_pn.user.as_str()),
+            "the stale list names the refused recipient: {:?}",
+            failure.stale_device_users()
+        );
+        assert_eq!(
+            error.server_rejection().map(|rejection| rejection.code),
+            Some(406),
+            "the 406 stays classified through the send error"
+        );
+        assert!(
+            client
+                .device_registry_cache
+                .get(extra_pn.user.as_str())
+                .await
+                .is_none(),
+            "the stale registry entry is invalidated before the error returns"
+        );
+        assert!(
+            client
+                .device_registry_cache
+                .get("5511000000010")
+                .await
+                .is_some(),
+            "the keyed recipient's registry entry stays cached"
+        );
+        for index in 0..transport.sent_count() {
+            let frame = crate::test_utils::decode_sent_iq(&transport, index).await;
+            assert_ne!(
+                frame.get().tag,
+                "message",
+                "no status stanza reaches the wire"
+            );
+        }
+    }
+
+    /// Send a status whose only missing session is `companion`. The fixture
+    /// seeds everything else, so the next frame is the companion's prekey
+    /// fetch. Assert that exact request, answer it with a 503, and return
+    /// the send result.
+    async fn send_status_failing_companion_fetch(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        recipient: &Jid,
+        companion: &Jid,
+        text: &str,
+    ) -> SendResult {
+        let frame_index = transport.sent_count();
+        let send = client.send_status_message(
+            wa::Message::text(text),
+            std::slice::from_ref(recipient),
+            crate::features::status::StatusSendOptions::default(),
+        );
+        let answer = async {
+            let frame = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+            let node = frame.get();
+            assert_eq!(
+                node.tag.as_ref(),
+                "iq",
+                "frame {frame_index} is the prekey fetch, {} xmlns {:?}",
+                node.tag.as_ref(),
+                node.attrs().optional_string("xmlns")
+            );
+            assert_eq!(
+                node.attrs().optional_string("xmlns").as_deref(),
+                Some("encrypt")
+            );
+            let id = node
+                .attrs()
+                .optional_string("id")
+                .expect("the prekey fetch carries an id")
+                .into_owned();
+            assert_eq!(
+                node.children().unwrap_or_default().len(),
+                1,
+                "the iq carries only the key node, not an identity query"
+            );
+            let key = node
+                .get_optional_child("key")
+                .expect("the prekey fetch carries a key node");
+            let users = key.children().unwrap_or_default();
+            assert_eq!(users.len(), 1, "the fetch asks only for the companion");
+            assert_eq!(users[0].tag.as_ref(), "user");
+            assert_eq!(
+                users[0].attrs().optional_jid("jid"),
+                Some(companion.clone())
+            );
+            let response = NodeBuilder::new("iq")
+                .attr("id", id.as_str())
+                .attr("type", "result")
+                .children([NodeBuilder::new("list")
+                    .children([NodeBuilder::new("user")
+                        .attr("jid", wacore_binary::NodeValue::Jid(companion.clone()))
+                        .children([NodeBuilder::new("error")
+                            .attr("code", "503")
+                            .attr("text", "service-unavailable")
+                            .build()])
+                        .build()])
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(client, &id, &response).await;
+        };
+        let (sent, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(send, answer)
+        })
+        .await
+        .expect("the status send and its prekey answer complete");
+        sent.expect("the status send reaches the wire")
     }
 
     fn deliver_status_ack(client: &Arc<Client>, message_id: &str, error: Option<&str>) -> bool {
@@ -5859,7 +6144,7 @@ mod tests {
     /// warms them. A second, warm status then retains no waiter at all.
     #[tokio::test]
     async fn status_skdm_recipients_are_marked_only_on_ack() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5902,12 +6187,68 @@ mod tests {
         );
     }
 
+    /// WA Web status marks only the devices that encrypted successfully
+    /// (`keyedDevices` in `WAWebEncryptAndSendStatusMsg`), unlike a group,
+    /// which marks the full distribution list. A companion whose prekey
+    /// fetch fails therefore stays cold after a clean ack that keyed its
+    /// primary, and the next status still distributes to it.
+    #[tokio::test]
+    async fn a_status_companion_that_got_no_skdm_stays_cold_after_a_clean_ack() {
+        let (client, recipient, transport) =
+            status_skdm_client_with_recipient_devices(&[0, 5]).await;
+        let companion = recipient.with_device(5);
+
+        let first = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status one",
+        )
+        .await;
+        assert!(deliver_status_ack(&client, first.message_id.as_str(), None));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while status_recipient_has_key(&client, &recipient).await != Some(true) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a clean ack must mark the delivered primary warm"
+            );
+            tokio::task::yield_now().await;
+        }
+        // The ack settles under this lock. Acquiring it waits for that task
+        // to finish marking, so the companion check below is not a race.
+        {
+            let _settle_barrier = client
+                .group_distribution_lock(&Jid::status_broadcast())
+                .await;
+        }
+        assert_ne!(
+            status_device_has_key(&client, &recipient.user, 5).await,
+            Some(true),
+            "a companion that produced no enc node must not be marked warm by the ack"
+        );
+
+        let _second = send_status_failing_companion_fetch(
+            &client,
+            &transport,
+            &recipient,
+            &companion,
+            "status two",
+        )
+        .await;
+        assert!(
+            client.response_waiters_guard().is_empty(),
+            "the second status distributed to no device, so it retains no SKDM waiter"
+        );
+    }
+
     /// A nacked status stanza delivered no SKDM, so its recipients stay cold
     /// and the next status redistributes to them instead of skipping them as
     /// warm forever.
     #[tokio::test]
     async fn a_nacked_status_leaves_recipients_cold_for_the_next_send() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -5955,7 +6296,7 @@ mod tests {
     /// replacement key, or no later status would redistribute to them.
     #[tokio::test]
     async fn a_status_ack_after_rotation_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -6003,7 +6344,7 @@ mod tests {
     /// first send's ack waiter: one ack cannot settle both markings.
     #[tokio::test]
     async fn a_duplicate_pending_status_id_is_refused_before_the_write() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let options = || {
             crate::features::status::StatusSendOptions::default()
                 .with_message_id(crate::MessageId::try_from("DUP-STATUS-ID".to_string()).unwrap())
@@ -6031,7 +6372,7 @@ mod tests {
     /// the delayed ack of that same stanza must not overwrite the forget.
     #[tokio::test]
     async fn a_status_ack_after_retry_forget_does_not_mark_recipients_warm() {
-        let (client, recipient) = status_skdm_client().await;
+        let (client, recipient, _transport) = status_skdm_client().await;
         let result = client
             .send_status_message(
                 wa::Message::text("status"),
@@ -6453,6 +6794,35 @@ mod tests {
                 .build();
             self.client
                 .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&node))
+        }
+
+        async fn drive_cold_send_until_marked(
+            &self,
+            send: impl Future,
+        ) -> Arc<wacore_binary::OwnedNodeRef> {
+            let mut index = self.transport.sent_count();
+            let marked = async {
+                let message = loop {
+                    let stanza = self.stanza(index).await;
+                    if stanza.get().tag == "message" {
+                        break stanza;
+                    }
+                    index += 1;
+                };
+                // The cold send holds the distribution lock through marking. Keep
+                // polling it until it releases SQLite's only write permit.
+                drop(self.client.group_distribution_lock(&self.group).await);
+                assert_eq!(self.member_has_sender_key().await, Some(true));
+                message
+            };
+            tokio::select! {
+                biased;
+                _ = send => panic!("send completed before the ACK"),
+                message = marked => message,
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    panic!("cold send did not reach the wire and mark its recipients")
+                }
+            }
         }
 
         async fn member_has_sender_key(&self) -> Option<bool> {
@@ -7080,6 +7450,699 @@ mod tests {
         assert_eq!(resent.attrs().optional_string("edit").as_deref(), Some("7"));
     }
 
+    #[derive(Clone, Copy)]
+    enum UnscheduleAck {
+        Accepted,
+        Rejected420,
+        Indeterminate,
+    }
+
+    async fn unschedule_once(
+        client: &Arc<Client>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+        ack: UnscheduleAck,
+    ) -> (crate::UnscheduledSendResult, String) {
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = client.scheduled();
+        let (outcome, stanza) = tokio::join!(scheduled.unschedule(target, reveal_key_id), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap().into_owned();
+            deliver_unschedule_ack(client, &id, ack);
+            stanza
+        });
+        (
+            outcome.unwrap(),
+            stanza.attrs().optional_string("id").unwrap().into_owned(),
+        )
+    }
+
+    async fn unschedule_cancel_frame_ids(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> Vec<String> {
+        let mut ids = Vec::new();
+        for index in 0..transport.sent_count() {
+            let node = crate::test_utils::decode_sent_iq(transport, index).await;
+            if node.get().tag.as_ref() == "message"
+                && node.get().attrs().optional_string("edit").as_deref() == Some("7")
+            {
+                ids.push(
+                    node.get()
+                        .attrs()
+                        .optional_string("id")
+                        .unwrap()
+                        .into_owned(),
+                );
+            }
+        }
+        ids
+    }
+
+    async fn unschedule_cancel_frames(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> usize {
+        unschedule_cancel_frame_ids(transport).await.len()
+    }
+
+    fn unschedule_target(peer: &Jid) -> crate::MessageRef<'_> {
+        crate::MessageRef::new(
+            peer,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            None,
+            true,
+        )
+        .unwrap()
+    }
+
+    fn deliver_unschedule_ack(client: &Arc<Client>, stanza_id: &str, ack: UnscheduleAck) {
+        let ack_node = match ack {
+            UnscheduleAck::Accepted => NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", stanza_id)
+                .build(),
+            UnscheduleAck::Rejected420 => NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", stanza_id)
+                .attr("error", "420")
+                .build(),
+            UnscheduleAck::Indeterminate => NodeBuilder::new("ack")
+                .attr("class", "iq")
+                .attr("id", stanza_id)
+                .build(),
+        };
+        assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack_node)));
+    }
+
+    async fn repeat_unschedule(
+        client: &Arc<Client>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> crate::UnscheduledSendResult {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.scheduled().unschedule(target, reveal_key_id),
+        )
+        .await
+        .expect("a repeat unschedule must not wait on a new stanza")
+        .unwrap()
+    }
+
+    /// Drive one unschedule call until its fresh device-resolution IQ
+    /// reaches the transport, then drop it pending. A cache replay would
+    /// settle with no new frame and fails the drive. The frame at the
+    /// index the transport held before this call must be that IQ, naming
+    /// `expected_user` as the device query subject. Any early settlement
+    /// fails.
+    async fn unschedule_attempts_fresh_send(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+        expected_user: &Jid,
+    ) {
+        let frames_before = transport.sent_count();
+        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let scheduled = client.scheduled();
+        let mut future: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(target, reveal_key_id));
+        enum FreshSend {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => FreshSend::Frame(node),
+                _result = future.as_mut() => FreshSend::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("fresh send under a different account never reached the transport"),
+            Ok(FreshSend::Settled) => {
+                panic!("unschedule settled before its device-resolution IQ")
+            }
+            Ok(FreshSend::Frame(Err(_))) => {
+                panic!("sent-node waiter closed before the device-resolution IQ")
+            }
+            Ok(FreshSend::Frame(Ok(node))) => node,
+        };
+        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let node = at_index.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("usync")
+        );
+        assert_eq!(node.attrs().optional_string("type").as_deref(), Some("get"));
+        assert_eq!(
+            node.attrs().optional_string("id"),
+            captured.attrs().optional_string("id")
+        );
+        let user = node
+            .get_optional_child("usync")
+            .and_then(|usync| usync.get_optional_child("list"))
+            .and_then(|list| list.get_optional_child("user"));
+        assert_eq!(
+            user.and_then(|user| user.attrs().optional_jid("jid"))
+                .as_ref(),
+            Some(expected_user)
+        );
+    }
+
+    /// Drive an unschedule call carrying an explicit different author
+    /// until its fresh group-info IQ reaches the transport, then drop it
+    /// pending. The send cannot complete in this harness because the IQ
+    /// answer never arrives. The positive barrier is the point: a replay
+    /// of the recorded result would settle with no new frame.
+    async fn unschedule_attempts_other_author_send(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        group: &Jid,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) {
+        let frames_before = transport.sent_count();
+        let capture = client.wait_for_sent_node(crate::client::NodeFilter::tag("iq"));
+        let scheduled = client.scheduled();
+        let mut future: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(target, reveal_key_id));
+        enum FreshSend {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => FreshSend::Frame(node),
+                _result = future.as_mut() => FreshSend::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("other-author send never reached the transport"),
+            Ok(FreshSend::Settled) => {
+                panic!("other-author unschedule settled before its group-info IQ")
+            }
+            Ok(FreshSend::Frame(Err(_))) => {
+                panic!("sent-node waiter closed before the group-info IQ")
+            }
+            Ok(FreshSend::Frame(Ok(node))) => node,
+        };
+        let at_index = crate::test_utils::decode_sent_iq(transport, frames_before).await;
+        let node = at_index.get();
+        assert_eq!(node.tag.as_ref(), "iq");
+        assert_eq!(
+            node.attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2")
+        );
+        assert_eq!(
+            node.attrs().optional_string("id"),
+            captured.attrs().optional_string("id")
+        );
+        assert_eq!(node.attrs().optional_jid("to").as_ref(), Some(group));
+    }
+
+    type UnscheduleFuture<'a> = std::pin::Pin<
+        Box<
+            dyn Future<Output = Result<crate::UnscheduledSendResult, crate::ScheduledError>>
+                + Send
+                + 'a,
+        >,
+    >;
+
+    /// Drive one unschedule call until its cancel stanza reaches the
+    /// transport, then return that stanza id. The new cancel must be the
+    /// next indexed cancel frame after the ones already on the wire. Any
+    /// early settlement fails.
+    async fn drive_until_cancel_frame(
+        future: &mut UnscheduleFuture<'_>,
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    ) -> String {
+        let frames_before = unschedule_cancel_frame_ids(transport).await.len();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        enum Drove {
+            Frame(Result<Arc<Node>, futures::channel::oneshot::Canceled>),
+            Settled,
+        }
+        let outcome = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::select! {
+                biased;
+                node = capture => Drove::Frame(node),
+                _result = future.as_mut() => Drove::Settled,
+            }
+        })
+        .await;
+        let captured = match outcome {
+            Err(_) => panic!("cancel frame was never written"),
+            Ok(Drove::Settled) => panic!("unschedule settled before its cancel frame"),
+            Ok(Drove::Frame(Err(_))) => panic!("sent-node waiter closed before the cancel frame"),
+            Ok(Drove::Frame(Ok(node))) => node,
+        };
+        let stanza_id = captured.attrs().optional_string("id").unwrap().into_owned();
+        let ids = unschedule_cancel_frame_ids(transport).await;
+        assert_eq!(ids.len(), frames_before + 1);
+        assert_eq!(ids[frames_before], stanza_id);
+        stanza_id
+    }
+
+    #[tokio::test]
+    async fn repeat_unschedule_after_accepted_returns_first_result_without_sending() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, first_id) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        let second = repeat_unschedule(&client, &target, "test-key").await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_eq!(second.send.message_id, first.send.message_id);
+        assert_eq!(second.send.message_id.as_str(), first_id.as_str());
+        assert_eq!(second.send.to, first.send.to);
+        assert!(Arc::ptr_eq(&second.send.message, &first.send.message));
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+
+        let report = client.memory_report().await;
+        assert_eq!(report.scheduled_cancel_records, 1);
+        assert!(
+            report
+                .unbounded_counts()
+                .iter()
+                .all(|(name, _)| *name != "scheduled_cancel_records")
+        );
+    }
+
+    #[tokio::test]
+    async fn unschedule_retry_after_rejected_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Rejected420).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Rejected {
+                code: "420".to_string()
+            }
+        );
+
+        let (second, second_id) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(second.send.message_id.as_str(), second_id.as_str());
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    #[tokio::test]
+    async fn unschedule_retry_after_indeterminate_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Indeterminate).await;
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Indeterminate
+        );
+
+        let (second, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    #[tokio::test]
+    async fn unschedule_with_a_different_reveal_key_id_sends_again() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        let (second, _) =
+            unschedule_once(&client, &target, "other-key", UnscheduleAck::Accepted).await;
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_ne!(second.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    async fn set_client_account(client: &Arc<Client>, pn: Option<Jid>) {
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(pn))
+            .await;
+    }
+
+    #[tokio::test]
+    async fn unschedule_repeat_after_accept_stays_bound_to_its_account() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let account_a = client.require_pn().unwrap();
+        let account_b = Jid::pn(format!("{}9", account_a.user));
+        assert!(!account_b.is_same_user_as(&account_a));
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+
+        set_client_account(&client, None).await;
+        let outcome = client.scheduled().unschedule(&target, "test-key").await;
+        assert!(
+            matches!(
+                outcome,
+                Err(crate::ScheduledError::Send(SendError::NotLoggedIn))
+            ),
+            "a repeat with no signed-in account must keep the not-logged-in error, got {outcome:?}"
+        );
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+
+        // A full send under account_b cannot complete in this harness,
+        // because the seeded own identity belongs to account_a and device
+        // resolution waits on the mock transport after its first request
+        // frame. The barrier observes that fresh frame, which a cache
+        // replay under account_a could never produce.
+        set_client_account(&client, Some(account_b.clone())).await;
+        unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
+
+        set_client_account(&client, Some(account_a)).await;
+        let frames_before = unschedule_cancel_frames(&transport).await;
+        assert_eq!(
+            repeat_unschedule(&client, &target, "test-key")
+                .await
+                .send
+                .message_id,
+            first.send.message_id
+        );
+        assert_eq!(unschedule_cancel_frames(&transport).await, frames_before);
+    }
+
+    #[tokio::test]
+    async fn unschedule_accepted_mid_flight_account_change_is_not_recorded() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let account_a = client.require_pn().unwrap();
+        let account_b = Jid::pn(format!("{}9", account_a.user));
+
+        let scheduled = client.scheduled();
+        let mut in_flight: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let stanza_id = drive_until_cancel_frame(&mut in_flight, &client, &transport).await;
+        set_client_account(&client, Some(account_b.clone())).await;
+        deliver_unschedule_ack(&client, &stanza_id, UnscheduleAck::Accepted);
+        let settled = in_flight.await.unwrap();
+        assert_eq!(
+            settled.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        // Still under account_b. The barrier observes the fresh request
+        // frame described in the bound test above. The mid-flight result
+        // must not come back as a recorded replay under account_b either.
+        unschedule_attempts_fresh_send(&client, &transport, &target, "test-key", &account_b).await;
+
+        set_client_account(&client, Some(account_a)).await;
+        let frames_before = unschedule_cancel_frames(&transport).await;
+        let (under_a, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+        assert_ne!(under_a.send.message_id, settled.send.message_id);
+        assert_eq!(
+            unschedule_cancel_frames(&transport).await,
+            frames_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_unschedules_remember_the_first_completed_result() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+        let scheduled = client.scheduled();
+
+        let mut first_started: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let first_id = drive_until_cancel_frame(&mut first_started, &client, &transport).await;
+        let mut second_started: UnscheduleFuture<'_> =
+            Box::pin(scheduled.unschedule(&target, "test-key"));
+        let second_id = drive_until_cancel_frame(&mut second_started, &client, &transport).await;
+        assert_ne!(first_id, second_id);
+
+        deliver_unschedule_ack(&client, &second_id, UnscheduleAck::Accepted);
+        let second = second_started.await.unwrap();
+        deliver_unschedule_ack(&client, &first_id, UnscheduleAck::Accepted);
+        let first = first_started.await.unwrap();
+        assert_eq!(
+            second.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        assert_eq!(
+            first.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+
+        let repeat = repeat_unschedule(&client, &target, "test-key").await;
+        assert_eq!(repeat.send.message_id, second.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 2);
+    }
+
+    async fn publish_group_schedule(
+        fixture: &GroupSendFixture,
+    ) -> (
+        crate::PreparedScheduledMessage<'_>,
+        crate::ScheduledSendResult,
+    ) {
+        use wacore::iq::abprops::web;
+
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS.code,
+                        "5".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS.code,
+                        "20".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+        let scheduled_at = client.runtime.wall_time_secs_u64() + 10;
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                scheduled_at,
+            )
+            .unwrap();
+        let capture =
+            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+        let (result, _) = tokio::join!(prepared.publish(), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = result.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        (prepared, result)
+    }
+
+    async fn group_unschedule_once(
+        fixture: &GroupSendFixture,
+        target: &crate::MessageRef<'_>,
+        reveal_key_id: &str,
+    ) -> crate::UnscheduledSendResult {
+        let capture = fixture
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
+        let scheduled = fixture.client.scheduled();
+        let (outcome, _) = tokio::join!(scheduled.unschedule(target, reveal_key_id), async {
+            let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
+                .await
+                .unwrap()
+                .unwrap();
+            let id = stanza.attrs().optional_string("id").unwrap();
+            assert!(fixture.deliver_ack(&id, None).await);
+            stanza
+        });
+        let result = outcome.unwrap();
+        assert_eq!(
+            result.acknowledgement,
+            crate::ScheduledAcknowledgement::Accepted
+        );
+        result
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_prepared_ref_to_result_ref_in_lid_group() {
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let first = group_unschedule_once(&fixture, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let repeat = repeat_unschedule(&fixture.client, &result_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn group_unschedule_replays_from_result_ref_to_prepared_ref_in_pn_group() {
+        let fixture = GroupSendFixture::new().await;
+        let (prepared, published) = publish_group_schedule(&fixture).await;
+        let reveal_key_id = prepared.reveal_key_id().to_string();
+
+        let result_ref = published.message_ref().unwrap();
+        assert_eq!(result_ref.sender(), Some(&fixture.own_sending));
+        let first = group_unschedule_once(&fixture, &result_ref, &reveal_key_id).await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let prepared_ref = prepared.message_ref().unwrap();
+        assert!(prepared_ref.sender().is_none());
+        let repeat = repeat_unschedule(&fixture.client, &prepared_ref, &reveal_key_id).await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        let other_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&fixture.member),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &other_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+
+        // Crossed digits are a different author, not own spellings. A LID
+        // carrying the account PN digits and a PN carrying the own LID
+        // digits must each miss the record and reach the transport.
+        let crossed_lid = Jid::from_str(&format!(
+            "{}@lid",
+            fixture.client.require_pn().unwrap().user
+        ))
+        .unwrap();
+        let crossed_lid_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_lid),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_lid_ref,
+            &reveal_key_id,
+        )
+        .await;
+
+        let crossed_pn = Jid::from_str(&format!(
+            "{}@s.whatsapp.net",
+            fixture.client.lid().unwrap().user
+        ))
+        .unwrap();
+        let crossed_pn_ref = crate::MessageRef::new(
+            &fixture.group,
+            prepared_ref.id().clone(),
+            Some(&crossed_pn),
+            true,
+        )
+        .unwrap();
+        unschedule_attempts_other_author_send(
+            &fixture.client,
+            &fixture.transport,
+            &fixture.group,
+            &crossed_pn_ref,
+            &reveal_key_id,
+        )
+        .await;
+        assert_eq!(unschedule_cancel_frames(&fixture.transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn dm_unschedule_replays_across_sender_spellings() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let target = unschedule_target(&peer);
+
+        let (first, _) =
+            unschedule_once(&client, &target, "test-key", UnscheduleAck::Accepted).await;
+
+        let peer_sender_target = crate::MessageRef::new(
+            &peer,
+            crate::MessageId::new("SCHEDULED-ORIGINAL").unwrap(),
+            Some(&peer),
+            true,
+        )
+        .unwrap();
+        let repeat = repeat_unschedule(&client, &peer_sender_target, "test-key").await;
+        assert_eq!(repeat.send.message_id, first.send.message_id);
+        assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+    }
+
     #[tokio::test]
     async fn cleared_sender_key_recreates_distribution_on_normal_group_send() {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -7244,6 +8307,144 @@ mod tests {
         );
         assert!(targets.contains(&fixture.member));
         assert!(targets.contains(&member2));
+    }
+
+    /// A group send whose distribution cannot reach a primary surfaces the
+    /// typed refusal to the caller instead of the catch-all variant, sends
+    /// nothing, and invalidates the stale registry entry the 406 named
+    /// before the error returns.
+    #[tokio::test]
+    async fn group_primary_refusal_surfaces_typed_send_error_and_invalidates() {
+        use crate::error::ErrorChainExt;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        // Both refusal shapes reach the same typed error. A batch answer
+        // refuses the whole fetch. A named answer refuses only the extra
+        // primary inside an otherwise successful response.
+        for named in [false, true] {
+            let fixture = GroupSendFixture::new().await;
+            let extra: Jid = "5511000099998@s.whatsapp.net".parse().unwrap();
+            let record = DeviceListRecord {
+                user: Arc::from(extra.user.as_str()),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: wacore::time::now_secs(),
+                phash: None,
+                raw_id: None,
+            };
+            fixture
+                .client
+                .device_registry_cache
+                .raw_insert_for_tests(Arc::from(extra.user.as_str()), Arc::new(record))
+                .await;
+            assert!(
+                fixture
+                    .client
+                    .device_registry_cache
+                    .get(extra.user.as_str())
+                    .await
+                    .is_some(),
+                "the fixture seeds the extra primary's device list"
+            );
+            let mut routing = (*fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .unwrap())
+            .clone();
+            routing.participants.push(extra.clone());
+            fixture
+                .client
+                .get_group_cache()
+                .insert(fixture.group.clone(), Arc::new(routing))
+                .await;
+
+            let client = Arc::clone(&fixture.client);
+            let group = fixture.group.clone();
+            let send =
+                tokio::spawn(
+                    async move { client.send_message(group, wa::Message::text("hi")).await },
+                );
+            let iq_id = fixture
+                .next_iq_id_with_xmlns(0, "encrypt")
+                .await
+                .expect("the send fetches a prekey bundle for the unkeyed primary");
+            let refusal = if named {
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", &iq_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("list")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", wacore_binary::NodeValue::Jid(extra.clone()))
+                            .children([NodeBuilder::new("error").attr("code", "406").build()])
+                            .build()])
+                        .build()])
+                    .build()
+            } else {
+                NodeBuilder::new("iq")
+                    .attr("type", "error")
+                    .attr("id", &iq_id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "406")
+                        .attr("text", "not-acceptable")
+                        .build()])
+                    .build()
+            };
+            crate::test_utils::answer_iq(&fixture.client, &iq_id, &refusal).await;
+            let result = tokio::time::timeout(std::time::Duration::from_secs(10), send)
+                .await
+                .expect("the refused send settles")
+                .unwrap();
+            let Err(error) = result else {
+                panic!("an unkeyed primary refuses the send");
+            };
+            let SendError::RequiredSenderKeyDistribution(failure) = &error else {
+                panic!("the refusal reaches callers as its own variant, got {error:?}");
+            };
+            assert!(
+                matches!(
+                    failure.cause(),
+                    wacore::send::RequiredDistributionCause::PrimaryIncomplete {
+                        encrypted: 2,
+                        required: 3
+                    }
+                ),
+                "the cause names the primary shortfall: {}",
+                failure.cause()
+            );
+            assert!(
+                failure
+                    .stale_device_users()
+                    .iter()
+                    .any(|user| user == extra.user.as_str()),
+                "the stale list names the refused primary: {:?}",
+                failure.stale_device_users()
+            );
+            assert_eq!(
+                error.server_rejection().map(|rejection| rejection.code),
+                Some(406),
+                "the 406 stays classified through the send error"
+            );
+            assert!(
+                fixture
+                    .client
+                    .device_registry_cache
+                    .get(extra.user.as_str())
+                    .await
+                    .is_none(),
+                "the stale registry entry is invalidated before the error returns"
+            );
+            for index in 0..fixture.transport.sent_count() {
+                let frame = crate::test_utils::decode_sent_iq(&fixture.transport, index).await;
+                assert_ne!(
+                    frame.get().tag,
+                    "message",
+                    "no message stanza reaches the wire"
+                );
+            }
+        }
     }
 
     /// The same queued window with the recovery reset failing too: the send
@@ -7723,6 +8924,241 @@ mod tests {
             window.skdm_targets.hits, REGIME_SENDS,
             "LID addressing must not cost the SKDM memo a single hit: {window}"
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn warm_skdm_memo_lookup_allocations_stay_flat_as_group_grows() {
+        async fn measure(member_count: usize) -> crate::test_alloc::HeapSample {
+            use futures::FutureExt;
+
+            let fixture = GroupSendFixture::new_lid(member_count).await;
+            let companion = fixture.add_own_companion(1).await;
+            fixture.send_text("cold send").await;
+            fixture
+                .send_text("first warm send, populates both memos")
+                .await;
+            let group_info = fixture
+                .client
+                .get_group_cache()
+                .get(&fixture.group)
+                .await
+                .expect("group metadata must be cached");
+            let group_jid = fixture.group.to_string();
+            let lookup = || {
+                fixture.client.resolve_skdm_targets_memoized(
+                    &fixture.group,
+                    &group_jid,
+                    &group_info,
+                    &fixture.own_sending,
+                )
+            };
+            lookup().await.expect("warm lookup must resolve");
+            let before = fixture.client.device_memo_stats();
+            // heap_sample is thread local, so poll the lookup once on this
+            // thread instead of letting the executor run it elsewhere.
+            let (sample, measured) = crate::test_alloc::heap_sample(|| lookup().now_or_never());
+            let (devices, needs) = measured
+                .expect("warm lookup must complete in one poll on this thread")
+                .expect("warm lookup must resolve");
+            assert_eq!(needs, vec![companion]);
+            assert_eq!(devices.devices().len(), member_count + 2);
+            let window = fixture.client.device_memo_stats().since(&before);
+            assert_eq!(window.group_devices.hits, 1, "{window}");
+            assert_eq!(window.skdm_targets.hits, 1, "{window}");
+            sample
+        }
+
+        let small = measure(2).await;
+        let large = measure(64).await;
+        assert!(
+            large.allocations <= small.allocations + 4,
+            "took {} allocations for 64 members and {} for 2",
+            large.allocations,
+            small.allocations
+        );
+        assert!(
+            large.peak <= small.peak + 1024,
+            "took {} peak bytes for 64 members and {} for 2",
+            large.peak,
+            small.peak
+        );
+    }
+
+    /// Exact SKDM recipient devices of the message stanza at `index`.
+    /// Panics on a `<to>` without a `jid`, so a missing attribute cannot
+    /// pass as an omitted recipient.
+    async fn stanza_skdm_targets(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> Vec<Jid> {
+        let stanza = crate::test_utils::decode_sent_iq(transport, index).await;
+        let stanza = stanza.get();
+        assert_eq!(stanza.tag, "message");
+        assert!(stanza.get_optional_child("enc").is_some(), "enc node");
+        stanza
+            .get_optional_child_by_tag(&["participants"])
+            .expect("SKDM participants node")
+            .get_children_by_tag("to")
+            .map(|to| {
+                assert!(
+                    to.get_optional_child("enc").is_some(),
+                    "every SKDM <to> carries enc"
+                );
+                to.attrs()
+                    .required_jid("jid")
+                    .expect("every SKDM <to> carries a jid")
+            })
+            .collect()
+    }
+
+    /// A fresh client over a backend the seed client populated resolves a
+    /// LID group from the durable rows alone. Client recreation is not a
+    /// physical file reopen: a new client is built over the same SQLite
+    /// backend, with only the original group metadata reinserted.
+    #[tokio::test]
+    async fn reopened_client_sends_lid_group_from_durable_sqlite_rows() {
+        use std::collections::HashSet;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        fn assert_targets(targets: &[Jid], expected: &[Jid]) {
+            let pair = |jids: &[Jid]| (jids.len(), jids.iter().cloned().collect::<HashSet<_>>());
+            assert_eq!(pair(targets), pair(expected), "{targets:?} != {expected:?}");
+        }
+
+        let record = |user: &str, devices: &[u16]| DeviceListRecord {
+            user: user.into(),
+            devices: devices.iter().map(|d| DeviceInfo::new(*d, None)).collect(),
+            timestamp: wacore::time::now_secs(),
+            phash: None,
+            raw_id: None,
+        };
+
+        let fixture = GroupSendFixture::new_lid(4).await;
+        let seed_client = &fixture.client;
+        let seed_pm = &seed_client.persistence_manager;
+        let companion = fixture.add_own_companion(1).await;
+        let group = fixture.group.clone();
+        let own_lid = fixture.own_sending.clone();
+        let backend = seed_pm.backend();
+        let group_info = seed_client
+            .get_group_cache()
+            .get(&group)
+            .await
+            .expect("seed metadata");
+        let member_pns: Vec<String> = group_info
+            .participants
+            .iter()
+            .map(|m| {
+                group_info
+                    .phone_jid_for_lid_user(&m.user)
+                    .expect("mapped")
+                    .user
+                    .to_string()
+            })
+            .collect();
+        let snapshot = seed_pm.get_device_snapshot();
+        let own_pn_user = snapshot.pn.as_ref().expect("own pn").user.to_string();
+
+        let mut records = vec![record(&own_pn_user, &[0, 1])];
+        records.extend(member_pns.iter().map(|pn| record(pn, &[0])));
+        backend
+            .update_device_lists(records)
+            .await
+            .expect("persist PN-keyed lists");
+
+        fixture.send_text("cold").await;
+        let cold = stanza_skdm_targets(&fixture.transport, 0).await;
+        let mut expected_cold: Vec<Jid> = group_info.participants.clone();
+        expected_cold.push(companion.clone());
+        assert_targets(&cold, &expected_cold);
+
+        let rows = seed_pm
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .expect("rows");
+        let marks = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        for member in &group_info.participants {
+            assert_eq!(
+                marks.device_has_key(&member.user, 0),
+                Some(true),
+                "{member}"
+            );
+        }
+        seed_client
+            .signal_cache
+            .flush(backend.as_ref())
+            .await
+            .expect("flush signal");
+        seed_pm.flush().await.expect("flush device identity");
+        drop(fixture);
+
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        for pn in member_pns.iter().chain(std::iter::once(&own_pn_user)) {
+            assert!(
+                client.device_registry_cache.get(pn).await.is_none(),
+                "registry cache starts cold at the persisted PN key {pn}"
+            );
+        }
+        client
+            .get_group_cache()
+            .insert(group.clone(), Arc::clone(&group_info))
+            .await;
+
+        let send = |text: &'static str| {
+            let client = Arc::clone(&client);
+            let transport = Arc::clone(&transport);
+            let group = group.clone();
+            async move {
+                let index = transport.sent_count();
+                client
+                    .send_message(group, wa::Message::text(text))
+                    .await
+                    .expect("group send reaches the wire");
+                stanza_skdm_targets(&transport, index).await
+            }
+        };
+
+        // Cold memo, warm store. Read the memo passively: resolving here
+        // could repopulate a missing memo and prime the stable send.
+        let targets = send("cold memo").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let memo = client
+            .group_devices_memo
+            .get(&group)
+            .await
+            .expect("memo stored by the first send");
+        let mut expected_resolved = expected_cold.clone();
+        expected_resolved.push(own_lid.clone());
+        assert_targets(memo.devices.devices(), &expected_resolved);
+
+        let before = client.device_memo_stats();
+        let targets = send("stable").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let window = client.device_memo_stats().since(&before);
+        assert_eq!(window.group_devices.hits, 1, "{window}");
+        assert_eq!(window.skdm_targets.hits, 1, "{window}");
+
+        // One member gains a paired device. Only that device and the
+        // companion are targeted; stable peers are not retransmitted to.
+        let changed_device = group_info.participants[0].with_device(1);
+        client
+            .update_device_list(record(&member_pns[0], &[0, 1]))
+            .await
+            .expect("persist change");
+        crate::test_utils::seed_peer_session(&client, &changed_device).await;
+        let targets = send("changed member").await;
+        assert_targets(&targets, &[changed_device, companion.clone()]);
+
+        let targets = send("settled").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let before = client.device_memo_stats();
+        let targets = send("stable again").await;
+        assert_targets(&targets, std::slice::from_ref(&companion));
+        let window = client.device_memo_stats().since(&before);
+        assert_eq!(window.group_devices.hits, 1, "{window}");
+        assert_eq!(window.skdm_targets.hits, 1, "{window}");
     }
 
     /// The server-paced shape: the client receives from the group and answers,
@@ -13353,6 +14789,452 @@ mod tests {
         );
     }
 
+    /// Issue #2388: a LID-mode group whose roster carries a legacy
+    /// PN-addressed participant resolves that member's devices in the PN
+    /// namespace. Refreshing the group metadata does not change the roster
+    /// shape, so the PN devices rode every stanza under
+    /// `addressing_mode="lid"` and the server nacked 421 forever, with a
+    /// full SKDM redistribution on each attempt. WA Web drops the
+    /// unconvertible devices before sending; the stanza must therefore
+    /// carry only LID recipients, and the follow-up send must be warm
+    /// (no `<participants>` redistribution at all).
+    #[tokio::test]
+    async fn lid_group_send_never_emits_pn_recipients() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let legacy_pn = Jid::pn("5511000099999");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(legacy_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(legacy_pn.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &legacy_pn).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut lid_to_pn_map = std::collections::HashMap::new();
+        for participant in &cached.participants {
+            if let Some(pn) = cached.phone_jid_for_lid_user(&participant.user) {
+                lid_to_pn_map.insert(participant.user.clone(), pn.clone());
+            }
+        }
+        let mut participants = cached.participants.clone();
+        participants.push(legacy_pn.clone());
+        client
+            .get_group_cache()
+            .insert(
+                fixture.group.clone(),
+                Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+                    participants,
+                    AddressingMode::Lid,
+                    lid_to_pn_map,
+                )),
+            )
+            .await;
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED1"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED1");
+        let stanza = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("stanza must reach the wire")
+        .expect("capture must resolve");
+        assert_eq!(
+            stanza.attrs().optional_string("addressing_mode").as_deref(),
+            Some("lid")
+        );
+        let participants = stanza
+            .get_optional_child("participants")
+            .expect("cold send distributes");
+        let targets = participants.children().expect("participant targets");
+        assert!(!targets.is_empty(), "cold send targets the LID members");
+        for target in targets {
+            let jid = target.attrs().optional_jid("jid").expect("target jid");
+            assert!(
+                jid.is_lid(),
+                "LID-mode stanza must not carry PN recipients, got {jid}"
+            );
+            assert_ne!(jid.user, legacy_pn.user);
+        }
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the cold send distributed and marked the LID member"
+        );
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED2"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED2");
+        let warm = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("warm stanza must reach the wire")
+        .expect("capture must resolve");
+        assert!(
+            warm.get_optional_child("participants").is_none(),
+            "the follow-up send is warm: no SKDM redistribution storm"
+        );
+    }
+
+    /// PR #2392 review thread: in a PN-mode group, a roster member addressed
+    /// by LID whose pair verifies reciprocally (`Lold`/`P`) is normalized to
+    /// its PN wire device at resolve time. A remap of `P` to a newer LID
+    /// landing between that verification and session planning must not
+    /// rebind the member: the SKDM stays encrypted under the verified
+    /// `Lold` session, while the wire `<to>` keeps the PN roster form.
+    /// Split into the same steps a send performs (resolve, remap, prepare)
+    /// so the interleaving is deterministic.
+    #[tokio::test]
+    async fn pn_group_converted_member_keeps_verified_lid_session_after_remap() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lold.user.to_string(),
+                phone.user.to_string(),
+                1,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            resolved.devices().iter().all(|d| !d.is_lid()),
+            "PN-mode fan-out stays PN on the wire, got {:?}",
+            resolved.devices()
+        );
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+
+        // The remap lands after verification, before planning.
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE1",
+                force_distribution: false,
+                distribution_targets: Some(vec![wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].attrs().optional_jid("jid"),
+            Some(wire_phone),
+            "wire addressing keeps the PN roster form"
+        );
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "SKDM must encrypt under the verified Lold session"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+    }
+
+    /// Same verified member, wider distribution list: an uncovered plain PN
+    /// device rides along in the same SKDM fan-out. Its presence must not
+    /// discard the converted member's frozen binding, and the uncovered
+    /// device itself keeps planning's per-device LID upgrade lookup.
+    #[tokio::test]
+    async fn pn_group_frozen_binding_survives_an_uncovered_distribution_target() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        async fn has_session(client: &Arc<Client>, jid: &Jid) -> bool {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .is_some()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        let extra_lid = Jid::lid("200000000000098");
+        let extra_phone = Jid::pn("5511000099997");
+        for (lid, pn, ts) in [
+            (lold.user.to_string(), phone.user.to_string(), 1),
+            (extra_lid.user.to_string(), extra_phone.user.to_string(), 1),
+        ] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    pn,
+                    ts,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                ))
+                .await;
+        }
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+        crate::test_utils::seed_peer_session(client, &extra_lid).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        let extra_wire = extra_phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            !resolved.devices().contains(&extra_wire),
+            "the uncovered device is outside the resolved phash set"
+        );
+        assert_eq!(
+            resolved.frozen_signal_for(&wire_phone),
+            Some(&lold),
+            "the converted member froze its verified LID at resolve time"
+        );
+        assert_eq!(resolved.frozen_signal_for(&extra_wire), None);
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+        let extra_before = session_bytes(client, &extra_lid).await;
+
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE2",
+                force_distribution: false,
+                distribution_targets: Some(vec![extra_wire.clone(), wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 2);
+        let mut wire_targets: Vec<Jid> = targets
+            .iter()
+            .map(|target| target.attrs().optional_jid("jid").expect("target jid"))
+            .collect();
+        wire_targets.sort_by(|a, b| a.user.cmp(&b.user));
+        let mut expected = vec![extra_wire.clone(), wire_phone.clone()];
+        expected.sort_by(|a, b| a.user.cmp(&b.user));
+        assert_eq!(wire_targets, expected, "wire addressing is unchanged");
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "the uncovered target must not discard the frozen Lold binding"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+        assert_ne!(
+            session_bytes(client, &extra_lid).await,
+            extra_before,
+            "the uncovered PN device keeps its LID upgrade lookup"
+        );
+        assert!(
+            !has_session(client, &extra_phone).await,
+            "the uncovered device encrypts under its LID session, not a new PN one"
+        );
+    }
+
     /// #2244: a cancel owns its ack and carries no `ScheduledWire`, so it used
     /// to get no repair context. A cold cancel that distributes an SKDM and is
     /// rejected with 421 must still un-mark its recipients.
@@ -13517,11 +15399,8 @@ mod tests {
         assert_eq!(targets[0].attrs().optional_jid("jid"), Some(missed));
     }
 
-    /// #2244: dropping the caller future after the write must not strand the
-    /// ack settler: the guard and receiver live on a detached task, so a
-    /// later 421 still un-marks the cancel's SKDM recipients. The drop waits
-    /// for the explicit handoff signal (the stanza seen on the wire in an
-    /// earlier poll cycle, the future then parked pending), not a warm row.
+    /// #2244: a 421 must still undo the cancel's SKDM marks after the
+    /// caller drops its future while waiting for the ACK.
     #[tokio::test]
     async fn a_dropped_unschedule_still_unmarks_on_421() {
         use std::time::Duration;
@@ -13545,42 +15424,13 @@ mod tests {
         .unwrap();
         let scheduled = client.scheduled();
         let mut unschedule = Box::pin(scheduled.unschedule(&target, "test-key"));
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut cancel_id: Option<String> = None;
-        loop {
-            if cancel_id.is_none() {
-                for index in 0..fixture.transport.sent_count() {
-                    let node = fixture.stanza(index).await;
-                    let node = node.get();
-                    if node.attrs().optional_string("edit").as_deref() == Some("7")
-                        && let Some(id) = node.attrs().optional_string("id")
-                    {
-                        cancel_id = Some(id.into_owned());
-                    }
-                }
-            }
-            if cancel_id.is_some() && fixture.member_has_sender_key().await == Some(true) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the cold cancel must reach the wire and mark its recipients"
-            );
-            tokio::select! {
-                biased;
-                done = &mut unschedule => panic!("unschedule finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
-        // The write poll already handed the ack state to the settler; one
-        // more pending poll proves the caller is parked at its ack wait.
-        for _ in 0..3 {
-            assert!(futures::poll!(&mut unschedule).is_pending());
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let cancel = fixture.drive_cold_send_until_marked(&mut unschedule).await;
+        let cancel = cancel.get();
+        assert_eq!(cancel.attrs().optional_string("edit").as_deref(), Some("7"));
+        let id = cancel.attrs().optional_string("id").unwrap();
+        assert!(futures::poll!(&mut unschedule).is_pending());
         drop(unschedule);
 
-        let id = cancel_id.expect("cancel stanza seen");
         assert!(
             fixture.deliver_nack(&id, "421"),
             "the detached settler must still claim the ack"
@@ -13641,32 +15491,13 @@ mod tests {
         );
         // Drive the publish to its ack wait, then drop the future there.
         let mut publish = Box::pin(prepared.publish());
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut seen_initial = false;
-        loop {
-            if !seen_initial {
-                for index in 0..fixture.transport.sent_count() {
-                    let node = fixture.stanza(index).await;
-                    let node = node.get();
-                    if node.attrs().optional_string("id").as_deref() == Some(id.as_str())
-                        && node.get_optional_child("meta").is_some()
-                    {
-                        seen_initial = true;
-                    }
-                }
-            }
-            if seen_initial && fixture.member_has_sender_key().await == Some(true) {
-                break;
-            }
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the publish must reach the wire and mark its recipients"
-            );
-            tokio::select! {
-                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        let initial = initial.get();
+        assert_eq!(
+            initial.attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert!(initial.get_optional_child("meta").is_some());
         let user: Arc<str> = fixture.member.user.as_str().into();
         client
             .device_registry_cache
@@ -13689,16 +15520,6 @@ mod tests {
             .refresh(generation, &fixture.group)
             .lock()
             .await = Some(true);
-        // Poll the publish into its ack wait: the write poll handed the ack
-        // state to the settler, and the pending poll proves the caller is
-        // parked there. Only then drop the caller future.
-        for _ in 0..10 {
-            tokio::select! {
-                biased;
-                done = &mut publish => panic!("publish finished before the drop: {done:?}"),
-                _ = tokio::time::sleep(Duration::from_millis(10)) => {}
-            }
-        }
         assert!(futures::poll!(&mut publish).is_pending());
         drop(publish);
 

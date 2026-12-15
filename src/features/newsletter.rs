@@ -459,6 +459,9 @@ impl<'a> Newsletter<'a> {
     }
 
     /// List all newsletters the user is subscribed to.
+    ///
+    /// Deleted channels are excluded, as WA Web excludes them from its main
+    /// list. Fetching one by JID or invite code still reports its state.
     pub async fn list_subscribed(&self) -> Result<Vec<NewsletterMetadata>, NewsletterError> {
         let response = self
             .client
@@ -513,16 +516,10 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter_create"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(
-                "newsletter creation failed".into(),
-            ));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter_create", || {
+            "newsletter creation failed".to_string()
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     /// Join (subscribe to) a newsletter.
@@ -537,17 +534,10 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter_join_v2"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to join newsletter: {}",
-                jid
-            )));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter_join_v2", || {
+            format!("failed to join newsletter: {jid}")
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     /// Leave (unsubscribe from) a newsletter.
@@ -560,15 +550,9 @@ impl<'a> Newsletter<'a> {
             }))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        if data["xwa2_newsletter_leave_v2"].is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to leave newsletter: {}",
-                jid
-            )));
-        }
+        take_data_field_or(response.data, "xwa2_newsletter_leave_v2", || {
+            format!("failed to leave newsletter: {jid}")
+        })?;
         Ok(())
     }
 
@@ -772,14 +756,9 @@ impl<'a> Newsletter<'a> {
             ))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        if data["xwa2_newsletter_update_user_setting"].is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "failed to update newsletter user setting: {jid}"
-            )));
-        }
+        take_data_field_or(response.data, "xwa2_newsletter_update_user_setting", || {
+            format!("failed to update newsletter user setting: {jid}")
+        })?;
         Ok(())
     }
 
@@ -797,17 +776,10 @@ impl<'a> Newsletter<'a> {
             ))
             .await?;
 
-        let data = response
-            .data
-            .ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
-        let newsletter = &data["xwa2_newsletter"];
-        if newsletter.is_null() {
-            return Err(NewsletterError::InvalidRequest(format!(
-                "newsletter not found for invite: {}",
-                invite_code
-            )));
-        }
-        parse_newsletter_metadata(newsletter)
+        let newsletter = take_data_field_or(response.data, "xwa2_newsletter", || {
+            format!("newsletter not found for invite: {invite_code}")
+        })?;
+        parse_newsletter_metadata(&newsletter)
     }
 
     // ─── Live updates ───────────────────────────────────────────────────
@@ -817,9 +789,14 @@ impl<'a> Newsletter<'a> {
     /// [`wacore::types::events::Event::NewsletterLiveUpdate`].
     ///
     /// Returns the subscription duration in seconds, after which it has to be
-    /// renewed. The server sets this; 90 seconds is what it answered in a real
-    /// session, and the 300 below is only the fallback for a response that
-    /// omits the attribute entirely.
+    /// renewed.
+    ///
+    /// WA Web's parser requires the attribute and accepts only the inclusive
+    /// 30 to 600 second range (`attrIntRange` in
+    /// `WASmaxNewslettersSubscribeToLiveUpdatesRPC`), so a missing,
+    /// unparseable or out-of-range value is an
+    /// [`NewsletterError::InvalidRequest`] here rather than a guessed or
+    /// clamped renewal time.
     pub async fn subscribe_live_updates(
         &self,
         jid: impl Into<Jid>,
@@ -835,12 +812,25 @@ impl<'a> Newsletter<'a> {
 
         let response = self.client.send_iq(iq).await?;
         let nr = response.get();
-        let duration = nr
-            .get_optional_child("live_updates")
-            .and_then(|n| n.get_attr("duration"))
-            .map(|v| v.as_str())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(300);
+        let live_updates = nr.get_optional_child("live_updates").ok_or_else(|| {
+            NewsletterError::InvalidRequest(
+                "missing <live_updates> in subscribe live updates response".into(),
+            )
+        })?;
+        let duration = live_updates
+            .get_attr("duration")
+            .and_then(|v| v.as_str().parse::<u64>().ok())
+            .ok_or_else(|| {
+                NewsletterError::InvalidRequest(
+                    "missing or invalid live_updates duration in subscribe live updates response"
+                        .into(),
+                )
+            })?;
+        if !(30..=600).contains(&duration) {
+            return Err(NewsletterError::InvalidRequest(
+                "live_updates duration outside the 30 to 600 second range".into(),
+            ));
+        }
 
         Ok(duration)
     }
@@ -1186,12 +1176,22 @@ fn take_data_field(
     data: Option<serde_json::Value>,
     field: &str,
 ) -> Result<serde_json::Value, NewsletterError> {
+    take_data_field_or(data, field, || {
+        format!("newsletter response missing {field}")
+    })
+}
+
+/// [`take_data_field`] with the caller's own message for a missing or `null`
+/// field, built only on that failure path.
+fn take_data_field_or(
+    data: Option<serde_json::Value>,
+    field: &str,
+    missing_field: impl FnOnce() -> String,
+) -> Result<serde_json::Value, NewsletterError> {
     let mut data = data.ok_or_else(|| NewsletterError::InvalidRequest("missing data".into()))?;
     match data.get_mut(field).map(serde_json::Value::take) {
         Some(value) if !value.is_null() => Ok(value),
-        _ => Err(NewsletterError::InvalidRequest(format!(
-            "newsletter response missing {field}"
-        ))),
+        _ => Err(NewsletterError::InvalidRequest(missing_field())),
     }
 }
 
@@ -1324,6 +1324,15 @@ fn parse_fetched_newsletter(
     parse_newsletter_metadata(newsletter)
 }
 
+/// WA Web's fetch-all job separates a raw `DELETED` entry onto its deleted
+/// list, so the main list holds only live channels. The single-channel
+/// fetches share [`parse_newsletter_metadata`] and keep the state visible,
+/// so the exclusion lives here and nowhere else. The comparison is exact,
+/// as in WA Web, and any other token stays in [`NewsletterState::Other`].
+fn is_deleted_newsletter(value: &serde_json::Value) -> bool {
+    value["state"]["type"].as_str() == Some("DELETED")
+}
+
 /// WA Web drops an absent entry and keeps the rest, so one bad entry does
 /// not cost the caller every other channel.
 fn parse_subscribed_newsletters(
@@ -1345,7 +1354,7 @@ fn parse_subscribed_newsletters(
     }
     newsletters
         .iter()
-        .filter(|node| !is_absent_newsletter(node))
+        .filter(|node| !is_absent_newsletter(node) && !is_deleted_newsletter(node))
         .map(parse_newsletter_metadata)
         .collect()
 }
@@ -1368,10 +1377,7 @@ fn parse_newsletter_metadata(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    let subscriber_count = thread["subscribers_count"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let subscriber_count = parse_json_u64(&thread["subscribers_count"]).unwrap_or(0);
 
     let verification = thread["verification"].as_str().map_or(
         NewsletterVerification::Unverified,
@@ -1390,9 +1396,7 @@ fn parse_newsletter_metadata(
         .map(|s| s.to_string());
     let invite_code = thread["invite"].as_str().map(|s| s.to_string());
 
-    let creation_time = thread["creation_time"]
-        .as_str()
-        .and_then(|s| s.parse::<u64>().ok());
+    let creation_time = parse_json_u64(&thread["creation_time"]);
 
     let role = value["viewer_metadata"]["role"]
         .as_str()
@@ -2109,6 +2113,50 @@ mod tests {
             assert_eq!(list[0].jid, newsletter_jid());
         }
 
+        /// WA Web's fetch-all job puts a raw `DELETED` entry on a separate
+        /// deleted list and keeps the main list to live channels; its
+        /// single-channel fetch does no such separation.
+        #[test]
+        fn the_subscribed_list_excludes_a_deleted_channel_but_a_single_fetch_keeps_it() {
+            let deleted_jid: Jid = "120363000000000002@newsletter".parse().expect("jid");
+            let mut deleted = channel_node();
+            deleted["id"] = json!("120363000000000002@newsletter");
+            deleted["state"] = json!({ "type": "DELETED" });
+
+            let list =
+                parse_subscribed_newsletters(subscribed(vec![channel_node(), deleted.clone()]))
+                    .expect("list");
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].jid, newsletter_jid());
+
+            let single =
+                parse_fetched_newsletter(fetched(deleted), &deleted_jid).expect("metadata");
+            assert_eq!(single.jid, deleted_jid);
+            assert_eq!(single.state, NewsletterState::Other("DELETED".into()));
+        }
+
+        /// WA Web coerces both fields with `Number(...)`, so a JSON number
+        /// reads the same as the decimal string form.
+        #[test]
+        fn numeric_counts_and_creation_times_are_read_like_their_string_forms() {
+            for (count, creation) in [
+                (json!(1234), json!(1700000000)),
+                (json!("1234"), json!("1700000000")),
+            ] {
+                let metadata = parse_newsletter_metadata(&json!({
+                    "id": "120363000000000001@newsletter",
+                    "thread_metadata": {
+                        "name": { "text": "x" },
+                        "subscribers_count": count,
+                        "creation_time": creation
+                    }
+                }))
+                .expect("metadata");
+                assert_eq!(metadata.subscriber_count, 1234);
+                assert_eq!(metadata.creation_time, Some(1700000000));
+            }
+        }
+
         /// An id that is there but is not a JID is a malformed answer, not an
         /// absent channel; it has never been observed.
         #[test]
@@ -2230,6 +2278,85 @@ mod tests {
                 Err(NewsletterError::InvalidRequest(_))
             ));
             assert_eq!(transport.sent_count(), 0);
+        }
+    }
+
+    mod live_updates_duration {
+        use super::*;
+
+        /// `None` is a result with no `<live_updates>` child, `Some(None)` is
+        /// the child with no `duration`, and `Some(Some(_))` carries the raw
+        /// attribute text the server sent.
+        async fn subscribe_with(duration: Option<Option<&str>>) -> Result<u64, NewsletterError> {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let jid = newsletter_jid();
+            let request = {
+                let client = client.clone();
+                tokio::spawn(async move { client.newsletter().subscribe_live_updates(jid).await })
+            };
+
+            let sent = crate::test_utils::decode_sent_iq(&transport, 0).await;
+            let sent = sent.get();
+            assert!(
+                sent.get_optional_child("live_updates").is_some(),
+                "the subscription still asks for live updates"
+            );
+            let id = sent
+                .attrs()
+                .optional_string("id")
+                .expect("iq id")
+                .into_owned();
+
+            let mut response = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", id.as_str());
+            if let Some(duration) = duration {
+                let child = match duration {
+                    Some(raw) => NodeBuilder::new("live_updates")
+                        .attr("duration", raw)
+                        .build(),
+                    None => NodeBuilder::new("live_updates").build(),
+                };
+                response = response.children([child]);
+            }
+            crate::test_utils::answer_iq(&client, &id, &response.build()).await;
+
+            let result = request.await.expect("task");
+            assert_eq!(transport.sent_count(), 1, "one subscription, no retry");
+            result
+        }
+
+        #[tokio::test]
+        async fn the_verified_range_endpoints_are_returned() {
+            // WA Web's parser (`attrIntRange(..., 30, 600)`) accepts both ends
+            // of the inclusive range the IR declares for `duration`.
+            for (raw, expected) in [("30", 30), ("90", 90), ("600", 600)] {
+                assert_eq!(
+                    subscribe_with(Some(Some(raw))).await.expect("duration"),
+                    expected
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn missing_malformed_and_out_of_contract_durations_are_errors() {
+            for duration in [
+                None,
+                Some(None),
+                Some(Some("")),
+                Some(Some("abc")),
+                Some(Some("0")),
+                Some(Some("29")),
+                Some(Some("601")),
+            ] {
+                assert!(
+                    matches!(
+                        subscribe_with(duration).await,
+                        Err(NewsletterError::InvalidRequest(_))
+                    ),
+                    "duration {duration:?} must be rejected, not defaulted or clamped"
+                );
+            }
         }
     }
 
@@ -2384,6 +2511,35 @@ mod tests {
             take_data_field(None, "xwa2_newsletter_delete_v2"),
             Err(NewsletterError::InvalidRequest(_))
         ));
+    }
+
+    #[test]
+    fn take_data_field_or_keeps_the_callers_message_for_a_missing_field() {
+        let message = |data| {
+            take_data_field_or(data, "xwa2_newsletter_join_v2", || {
+                "failed to join newsletter: 120363000000000001@newsletter".to_string()
+            })
+            .expect_err("no usable payload")
+        };
+        for data in [
+            Some(json!({ "xwa2_newsletter_join_v2": null })),
+            Some(json!({})),
+            Some(json!([1])),
+        ] {
+            assert!(
+                matches!(message(data), NewsletterError::InvalidRequest(ref text) if text == "failed to join newsletter: 120363000000000001@newsletter")
+            );
+        }
+        assert!(
+            matches!(message(None), NewsletterError::InvalidRequest(ref text) if text == "missing data")
+        );
+        let ok = take_data_field_or(
+            Some(json!({ "xwa2_newsletter_join_v2": { "id": "1" } })),
+            "xwa2_newsletter_join_v2",
+            || panic!("the message is only built on the failure path"),
+        )
+        .expect("join payload");
+        assert_eq!(ok["id"], "1");
     }
 
     #[test]

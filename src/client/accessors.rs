@@ -53,18 +53,23 @@ impl Client {
     }
 
     pub(crate) fn initialized_group_cache(&self) -> Option<&Arc<GroupCache>> {
-        self.group_cache.get()
+        self.lazy_caches
+            .get()
+            .and_then(|caches| caches.group_cache.get())
     }
 
     pub(crate) fn get_group_cache(&self) -> &Arc<GroupCache> {
-        self.group_cache.get_or_init(|| {
-            debug!("Initializing Group Cache for the first time.");
-            Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
-                self.cache_config.group_cache_store.clone(),
-                "group",
-                &self.runtime,
-            ))
-        })
+        self.lazy_caches
+            .get_or_init(|| Box::new(LazyClientCaches::default()))
+            .group_cache
+            .get_or_init(|| {
+                debug!("Initializing Group Cache for the first time.");
+                Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
+                    self.cache_config.group_cache_store.clone(),
+                    "group",
+                    &self.runtime,
+                ))
+            })
     }
 
     /// Subscribe an external event handler with an explicit event filter.
@@ -402,9 +407,17 @@ impl Client {
             registry.lock().unwrap_or_else(|p| p.into_inner()).len() as u64
         });
 
+        // The lazy wrapper is charged on the blocklist line (see
+        // blocklist_cache_stats), never here.
+        let blocklist_cache = self.blocklist_cache_stats();
+
         // `get()`, not `get_group_cache()`: a report must not be what builds the
         // cache, so an un-warmed client still reports zero entries.
-        let group_cache = match self.group_cache.get() {
+        let group_cache = match self
+            .lazy_caches
+            .get()
+            .and_then(|caches| caches.group_cache.get())
+        {
             // Arc<T>'s HeapSize already includes size_of::<GroupRoutingInfo>().
             Some(cache) => {
                 cache
@@ -469,10 +482,15 @@ impl Client {
         let (
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
-        ) = self
-            .snapshot_recovery
-            .get()
-            .map_or((0, 0), |state| state.queued_unrequested());
+            pdo_on_demand_history_pending,
+        ) = self.snapshot_recovery.get().map_or((0, 0, 0), |state| {
+            let (queued, queued_bytes) = state.queued_unrequested();
+            (
+                queued,
+                queued_bytes,
+                state.on_demand_history.pending_count(),
+            )
+        });
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -610,6 +628,7 @@ impl Client {
             lid_pn_contact_hash_entries: lid_pn.contact_hash,
             lid_pn_persisted_entries: lid_pn.persisted,
             recent_messages,
+            blocklist_cache,
             sender_key_device_cache: self.sender_key_device_cache.memory_stats().await,
             group_devices_memo,
             dm_devices_memo,
@@ -661,6 +680,7 @@ impl Client {
             sent_node_waiters: self.sent_node_waiter_count.load(Ordering::Relaxed),
             media_reuploads,
             pending_retries: pending_retries_count,
+            scheduled_cancel_records: self.persistence_manager.scheduled_cancel_record_count(),
             pending_lid_refreshes: pending_lid_refreshes_count,
             history_payload_ids,
             presence_subscriptions,
@@ -669,6 +689,7 @@ impl Client {
             app_state_recovery_requests,
             app_state_unrequested_recoveries_queued,
             app_state_unrequested_recoveries_queued_bytes,
+            pdo_on_demand_history_pending,
             app_state_syncing,
             status_privacy,
             signal_sessions,
@@ -720,10 +741,9 @@ impl Client {
     pub async fn resource_report(&self) -> ResourceReport {
         let client = self.memory_report().await;
         let storage = self.persistence_manager.backend().resource_report().await;
-        let transport = {
-            let guard = self.transport.lock().await;
-            guard.as_ref().and_then(|t| t.resource_report())
-        };
+        // Clone out first so the report callback runs without the lock held.
+        let transport = self.transport.lock().await.clone();
+        let transport = transport.as_ref().and_then(|t| t.resource_report());
         let http = self.http_client.resource_report();
         let alloc = self.alloc_meter.get().map(|m| m.snapshot());
         ResourceReport {
@@ -1038,6 +1058,50 @@ mod raw_node_tests {
         assert!(client.raw_node_forwarding_enabled());
         drop(second);
         assert!(!client.raw_node_forwarding_enabled());
+    }
+}
+
+#[cfg(test)]
+mod resource_report_transport_tests {
+    use async_trait::async_trait;
+    use std::sync::{Arc, Weak};
+
+    use super::Client;
+
+    struct ReenteringTransport {
+        client: Weak<Client>,
+    }
+
+    #[async_trait]
+    impl crate::transport::Transport for ReenteringTransport {
+        async fn send(&self, _data: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
+            unreachable!()
+        }
+
+        async fn disconnect(&self) {}
+
+        fn resource_report(&self) -> Option<wacore::stats::TransportResourceReport> {
+            if let Some(client) = self.client.upgrade() {
+                assert!(
+                    client.transport.try_lock().is_some(),
+                    "callback ran under the client.transport lock"
+                );
+            }
+            Some(wacore::stats::TransportResourceReport::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn resource_report_callback_runs_without_the_transport_lock() {
+        let client = crate::test_utils::create_test_client().await;
+        let transport: Arc<dyn crate::transport::Transport> = Arc::new(ReenteringTransport {
+            client: Arc::downgrade(&client),
+        });
+        *client.transport.lock().await = Some(transport);
+
+        let report = client.resource_report().await;
+
+        assert!(report.transport.is_some());
     }
 }
 

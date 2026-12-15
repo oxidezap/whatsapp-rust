@@ -773,12 +773,14 @@ impl DirectCallState {
             return Err(wacore::voip_control::group::GroupStateApply::InvalidSnapshot);
         }
         let generation = self.call_registry.insert_call_link_checked(session)?;
+        let rollback = scopeguard::guard(generation, |generation| {
+            self.call_registry.remove_if_current(&call_id, generation);
+        });
         if let Some(room) = waiting_room {
             let applied = self
                 .call_registry
                 .apply_waiting_room_if_current(room, generation);
             if applied != wacore::voip_control::group::GroupStateApply::Applied {
-                self.call_registry.remove_if_current(&call_id, generation);
                 return Err(applied);
             }
         }
@@ -796,10 +798,7 @@ impl DirectCallState {
                             rekey_pending = staged_rekey;
                         }
                         wacore::voip_control::group::GroupStateApply::Stale => {}
-                        rejected => {
-                            self.call_registry.remove_if_current(&call_id, generation);
-                            return Err(rejected);
-                        }
+                        rejected => return Err(rejected),
                     }
                 }
                 PendingCallLinkTransition::WaitingRoom(room)
@@ -815,7 +814,6 @@ impl DirectCallState {
                         wacore::voip_control::group::GroupStateApply::Applied
                             | wacore::voip_control::group::GroupStateApply::Stale
                     ) {
-                        self.call_registry.remove_if_current(&call_id, generation);
                         return Err(applied);
                     }
                 }
@@ -839,7 +837,6 @@ impl DirectCallState {
                         transaction_id,
                         raw_epoch.to_vec(),
                     ) {
-                        self.call_registry.remove_if_current(&call_id, generation);
                         return Err(wacore::voip_control::group::GroupStateApply::UnknownCall);
                     }
                 }
@@ -855,17 +852,15 @@ impl DirectCallState {
                     ) {
                         continue;
                     }
-                    self.call_registry.remove_if_current(&call_id, generation);
                     return Err(wacore::voip_control::group::GroupStateApply::InvalidSnapshot);
                 }
                 PendingCallLinkTransition::Saturated => {
-                    self.call_registry.remove_if_current(&call_id, generation);
                     return Err(wacore::voip_control::group::GroupStateApply::InvalidSnapshot);
                 }
                 _ => {}
             }
         }
-        Ok(generation)
+        Ok(scopeguard::ScopeGuard::into_inner(rollback))
     }
 
     fn apply_pending_call_link_update(

@@ -559,6 +559,34 @@ fn identity_word(server: Server, agent: u8, device: u16, integrator: u16) -> u64
         | (identity_agent(server, agent) as u64) << 40
 }
 
+/// Hashes the user and the packed identity word in one `write` when both fit a
+/// stack buffer. The `0xFF` separator cannot occur in UTF-8, so the split stays
+/// unambiguous. Equal JIDs have equal user lengths, so they always take the same
+/// branch and the Hash/Eq contract holds across the boundary.
+#[inline]
+fn hash_jid_parts<H: std::hash::Hasher>(
+    user: &str,
+    server: Server,
+    agent: u8,
+    device: u16,
+    integrator: u16,
+    state: &mut H,
+) {
+    let word = identity_word(server, agent, device, integrator);
+    let bytes = user.as_bytes();
+    if bytes.len() + 9 <= 32 {
+        let mut buf = [0u8; 32];
+        buf[..bytes.len()].copy_from_slice(bytes);
+        buf[bytes.len()] = 0xFF;
+        buf[bytes.len() + 1..bytes.len() + 9].copy_from_slice(&word.to_le_bytes());
+        state.write(&buf[..bytes.len() + 9]);
+    } else {
+        state.write(bytes);
+        state.write_u8(0xFF);
+        state.write_u64(word);
+    }
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Debug, Clone, Default)]
 pub struct Jid {
@@ -962,13 +990,14 @@ impl Eq for Jid {}
 impl std::hash::Hash for Jid {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.user.hash(state);
-        state.write_u64(identity_word(
+        hash_jid_parts(
+            self.user.as_str(),
             self.server,
             self.agent,
             self.device,
             self.integrator,
-        ));
+            state,
+        );
     }
 }
 
@@ -991,13 +1020,14 @@ impl Eq for JidRef<'_> {}
 impl std::hash::Hash for JidRef<'_> {
     #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.user.as_ref().hash(state);
-        state.write_u64(identity_word(
+        hash_jid_parts(
+            self.user.as_ref(),
             self.server,
             self.agent,
             self.device,
             self.integrator,
-        ));
+            state,
+        );
     }
 }
 
@@ -1523,7 +1553,13 @@ mod tests {
             Server::Bot,
             Server::Call,
         ];
-        for user in ["", "5511999990000", "long-user-with-unicode-世界"] {
+        for user in [
+            "",
+            "5511999990000",
+            "12345678901234567890123",
+            "123456789012345678901234",
+            "long-user-with-unicode-世界",
+        ] {
             let mut identities = HashMap::new();
             for server in servers {
                 for agent in [0, 1, 128, u8::MAX] {
