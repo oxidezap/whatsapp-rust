@@ -10402,13 +10402,24 @@ mod tests {
 
         let refresh = spawn_bulk_refresh(&client);
         let (id, _frame) = bulk_sent_frame(&transport, 0).await;
-        // The snapshot read fails after admission was journaled, so the
-        // notification is withheld but the refresh must still stale.
+        // Admission is journaled under the lane before the snapshot read.
+        // Recovery drops the corrupt blob under the same lane, and the
+        // refresh must still stale on the journaled admission.
         client
             .process_node(bulk_participant_notification(
                 &group, "remove-3", "remove", &removed,
             ))
             .await;
+        assert_eq!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap(),
+            None,
+            "recovery dropped the corrupt blob during the remove notification"
+        );
         crate::test_utils::answer_iq(
             &client,
             &id,
@@ -10425,7 +10436,7 @@ mod tests {
         let error = refresh.await.unwrap().unwrap_err();
         assert!(
             matches!(error, GroupRefreshError::Incomplete(_)),
-            "admission before the failed read must stale the refresh: {error}"
+            "admission before the recovery must stale the refresh: {error}"
         );
         assert_eq!(bulk_cached_participants(&client, &group).await, None);
         assert_eq!(
