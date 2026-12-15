@@ -661,15 +661,11 @@ mod tests {
         let legacy = size_of::<portable_atomic::AtomicU64>()
             + size_of::<std::sync::Mutex<LegacyLog>>()
             + size_of::<std::sync::Mutex<std::sync::Weak<async_lock::Mutex<()>>>>();
-        eprintln!(
-            "DeviceTopology={} B legacy={} B log={} B",
-            size_of::<DeviceTopology>(),
-            legacy,
-            size_of::<std::sync::Mutex<super::TopologyLog>>(),
-        );
         assert!(
             size_of::<DeviceTopology>() <= legacy,
-            "DeviceTopology grew past its pre-pending size"
+            "DeviceTopology={} B grew past its pre-pending size {legacy} B (log={} B)",
+            size_of::<DeviceTopology>(),
+            size_of::<std::sync::Mutex<super::TopologyLog>>(),
         );
     }
 

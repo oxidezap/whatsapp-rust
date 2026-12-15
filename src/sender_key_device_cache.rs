@@ -548,7 +548,6 @@ impl PendingColdState {
                 return;
             };
             let entry = &mut entries[pos].1;
-            let done: std::collections::HashSet<&Jid> = done.iter().collect();
             for pending in &mut entry.devices {
                 if done.contains(&pending.jid) {
                     match settle {
@@ -647,22 +646,27 @@ impl PendingColdState {
             return 0;
         };
         let mut bytes = (groups.capacity() * size_of::<(String, PendingColdGroup)>()) as u64;
+        // Heap bytes only: an inline CompactString user already sits
+        // inside the Jid counted by the capacity terms above.
+        fn user_heap_bytes(jid: &Jid) -> u64 {
+            if jid.user.is_heap_allocated() {
+                jid.user.capacity() as u64
+            } else {
+                0
+            }
+        }
         for (group, entry) in groups {
-            bytes += group.len() as u64;
+            bytes += group.capacity() as u64;
             bytes += (entry.devices.capacity() * size_of::<PendingDevice>()) as u64;
             bytes += entry
                 .devices
                 .iter()
-                .map(|pending| pending.jid.user.len() as u64)
+                .map(|pending| user_heap_bytes(&pending.jid))
                 .sum::<u64>();
             bytes += (entry.waiters.capacity() * size_of::<PendingWaiter>()) as u64;
             for waiter in &entry.waiters {
                 bytes += waiter.devices.capacity() as u64 * size_of::<Jid>() as u64;
-                bytes += waiter
-                    .devices
-                    .iter()
-                    .map(|device| device.user.len() as u64)
-                    .sum::<u64>();
+                bytes += waiter.devices.iter().map(user_heap_bytes).sum::<u64>();
             }
         }
         bytes
