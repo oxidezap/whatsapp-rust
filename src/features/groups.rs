@@ -1448,6 +1448,11 @@ impl GroupMetadataRegistry {
     /// Record a notice at receipt and return its sequence. One entry,
     /// whatever the notice named.
     pub(crate) fn note_groups_dirty(&self) -> u64 {
+        // Registration lock first: a capture observing the new sequence
+        // must find the tracker when it records its proof, so the
+        // sequence may only become visible once registration can
+        // complete without another proof recording in between.
+        let mut inner = self.lock_inner();
         let seq = loop {
             let seq = GROUPS_DIRTY_SEQ
                 .fetch_add(1, portable_atomic::Ordering::AcqRel)
@@ -1456,7 +1461,6 @@ impl GroupMetadataRegistry {
                 break seq;
             }
         };
-        let mut inner = self.lock_inner();
         inner
             .get_or_insert_default()
             .groups_dirty
@@ -1546,9 +1550,20 @@ impl GroupMetadataRegistry {
         if !matched {
             return false;
         }
-        let same = snapshot
-            .upgrade()
-            .is_some_and(|live| Arc::ptr_eq(&live, current));
+        // A custom cache deserializes a fresh value per read, so the
+        // published Arc never comes back by pointer there. Identical
+        // serialized content is the same roster the proof names;
+        // keeping it is the outcome the proof exists to allow.
+        let same = snapshot.upgrade().is_some_and(|live| {
+            Arc::ptr_eq(&live, current)
+                || matches!(
+                    (
+                        GroupMetadataGuard::serialize(&live, jid),
+                        GroupMetadataGuard::serialize(current, jid),
+                    ),
+                    (Ok(recorded), Ok(current)) if recorded == current
+                )
+        });
         if !same {
             tracker.refreshed.remove(jid);
         }
@@ -2190,6 +2205,23 @@ impl GroupMetadataGuard<'_> {
         self.client
             .force_rotate_own_sender_key_locked(self.jid)
             .await
+    }
+
+    /// Whether the durable blob holds exactly this snapshot. A backend
+    /// inheriting the trait-default put returns Ok without storing, so
+    /// proof admission needs this readback, not the put's word.
+    pub(crate) async fn durable_matches(&self, info: &GroupRoutingInfo) -> bool {
+        let Ok(expected) = Self::serialize(info, self.jid) else {
+            return false;
+        };
+        matches!(
+            self.client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&self.jid.to_string())
+                .await,
+            Ok(Some(bytes)) if bytes == expected
+        )
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) -> bool {
@@ -3258,10 +3290,6 @@ impl<'a> Groups<'a> {
             let jid_str = jid.to_string();
             let backend = self.client.persistence_manager.backend();
             loop {
-                // Captured before the IQ below is sent, on every iteration.
-                // A full answer may keep a groups_dirty proof only when
-                // this value already includes that notice.
-                let query_notice_seq = self.client.groups_dirty_notice_seq();
                 // Send the persisted participant phash (WA Web queryGroup phash) so
                 // the server can omit <group> for an unchanged snapshot. On a cold
                 // L1, keep the lane through the request: without an Arc to compare,
@@ -3292,6 +3320,11 @@ impl<'a> Groups<'a> {
                 let phash = cached.as_deref().or(persisted.as_ref()).and_then(|info| {
                     wacore::messages::MessageUtils::participant_list_hash(&info.participants).ok()
                 });
+                // Captured after cold preparation, immediately before
+                // the IQ is sent, on every iteration: a notice landing
+                // during the persisted read is included, one landing
+                // while the IQ is in flight is not.
+                let query_notice_seq = self.client.groups_dirty_notice_seq();
 
                 let group = match self
                     .client
@@ -3395,7 +3428,9 @@ impl<'a> Groups<'a> {
                     (query_notice_seq != 0).then(|| (query_notice_seq, Arc::downgrade(&info)));
                 match proof {
                     Some((seq, snapshot)) => {
-                        if metadata.publish(Arc::clone(&info)).await {
+                        if metadata.publish(Arc::clone(&info)).await
+                            && metadata.durable_matches(&info).await
+                        {
                             self.client
                                 .group_metadata_inflight
                                 .record_group_server_refresh(jid, seq, snapshot);
@@ -3808,7 +3843,9 @@ impl<'a> Groups<'a> {
         metadata.publish_scoped(Arc::clone(&info), None).await?;
         self.verify_retention(&metadata, &info, nscope).await?;
         published.push((jid.clone(), Arc::clone(&info)));
-        if let Some((seq, snapshot)) = proof {
+        if let Some((seq, snapshot)) = proof
+            && metadata.durable_matches(&info).await
+        {
             self.client
                 .group_metadata_inflight
                 .record_group_server_refresh(&jid, seq, snapshot);
