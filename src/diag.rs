@@ -124,18 +124,21 @@ impl GuardStageSink {
 /// label, so only `ok` summaries hold maxima over every account. Error and
 /// cancelled summaries are partial, because a stage interrupted mid-await
 /// never published its duration. Emission is counter increments only.
-pub(crate) struct PrepareDiagGuard {
+pub(crate) struct PrepareDiagGuard<F: Fn() -> Instant> {
     start: Instant,
     mode: &'static str,
     size_bucket: &'static str,
-    now: Arc<dyn Fn() -> Instant + Send + Sync>,
+    // Concrete clock closure borrowed from the caller. This carries no
+    // allocation per preparation and no Send + Sync bound, which a browser
+    // runtime cannot satisfy on wasm32.
+    now: F,
     summary: Arc<Mutex<PrepareSummary>>,
     finished: AtomicBool,
 }
 
-impl PrepareDiagGuard {
+impl<F: Fn() -> Instant> PrepareDiagGuard<F> {
     pub(crate) fn new(
-        now: Arc<dyn Fn() -> Instant + Send + Sync>,
+        now: F,
         mode: &'static str,
         size_bucket: &'static str,
         summary: Arc<Mutex<PrepareSummary>>,
@@ -177,7 +180,7 @@ impl PrepareDiagGuard {
     }
 }
 
-impl Drop for PrepareDiagGuard {
+impl<F: Fn() -> Instant> Drop for PrepareDiagGuard<F> {
     fn drop(&mut self) {
         if !self.finished.swap(true, Ordering::SeqCst) {
             self.emit(DiagPrepareOutcome::Cancelled);
@@ -862,11 +865,8 @@ mod tests {
         let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
             .install_recorder()
             .unwrap();
-        let nanos = Arc::new(AtomicU64::new(0));
-        let now: Arc<dyn Fn() -> Instant + Send + Sync> = {
-            let nanos = nanos.clone();
-            Arc::new(move || Instant::ZERO + Duration::from_nanos(nanos.load(Ordering::Relaxed)))
-        };
+        let nanos = AtomicU64::new(0);
+        let now = || Instant::ZERO + Duration::from_nanos(nanos.load(Ordering::Relaxed));
         let advance = |secs: u64| {
             nanos.fetch_add(
                 Duration::from_secs(secs).as_nanos() as u64,
@@ -878,7 +878,7 @@ mod tests {
         // wall time in the unfinished wait.
         {
             let guard = PrepareDiagGuard::new(
-                now.clone(),
+                now,
                 "group",
                 prepare_size_bucket(50),
                 Arc::new(Mutex::new(PrepareSummary::default())),
@@ -889,7 +889,7 @@ mod tests {
         // One member fails and interrupts the accounts still in flight.
         {
             let guard = PrepareDiagGuard::new(
-                now.clone(),
+                now,
                 "group",
                 prepare_size_bucket(50),
                 Arc::new(Mutex::new(PrepareSummary::default())),
@@ -904,7 +904,7 @@ mod tests {
                 ..PrepareSummary::default()
             };
             let guard = PrepareDiagGuard::new(
-                now.clone(),
+                now,
                 "group",
                 prepare_size_bucket(50),
                 Arc::new(Mutex::new(preset)),

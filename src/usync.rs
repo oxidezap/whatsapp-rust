@@ -3240,10 +3240,7 @@ impl Client {
             std::sync::Arc::new(std::sync::Mutex::new(crate::diag::PrepareSummary::default()));
         #[cfg(feature = "metrics")]
         let diag_guard = crate::diag::PrepareDiagGuard::new(
-            {
-                let runtime = self.runtime.clone();
-                std::sync::Arc::new(move || runtime.monotonic_time())
-            },
+            || self.runtime.monotonic_time(),
             if mode.is_group() { "group" } else { "strict" },
             crate::diag::prepare_size_bucket(users.len()),
             diag_summary.clone(),
