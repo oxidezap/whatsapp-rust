@@ -1268,17 +1268,17 @@ impl Client {
                     scope,
                 )
                 .await;
-            if !registry {
-                completed.push(false);
-                continue;
-            }
-            let (signal, _) = self
-                .migrate_signal_sessions_on_lid_discovery_scoped(
+            let signal = if registry {
+                self.migrate_signal_sessions_on_lid_discovery_scoped(
                     &entry.phone_number,
                     &entry.lid,
                     scope,
                 )
-                .await;
+                .await
+                .0
+            } else {
+                false
+            };
             // Scoped learns already repaired this pair inline under
             // ownership; only unscoped batch migrations run the
             // late token move here.
@@ -3320,12 +3320,10 @@ mod tests {
             .await
             .unwrap();
 
-        let pn_session = wacore::types::jid::JidExt::to_protocol_address(
-            &Jid::pn(phone).with_device(7),
-        );
-        let lid_session = wacore::types::jid::JidExt::to_protocol_address(
-            &Jid::lid(lid).with_device(7),
-        );
+        let pn_session =
+            wacore::types::jid::JidExt::to_protocol_address(&Jid::pn(phone).with_device(7));
+        let lid_session =
+            wacore::types::jid::JidExt::to_protocol_address(&Jid::lid(lid).with_device(7));
         client
             .signal_cache
             .put_session(
@@ -3334,6 +3332,10 @@ mod tests {
             )
             .await;
         client.flush_signal_cache_batch_safe().await.unwrap();
+        backend
+            .store_received_tc_token(phone, b"test-token", 100)
+            .await
+            .unwrap();
 
         client
             .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
@@ -3344,6 +3346,15 @@ mod tests {
             "the failed type read leaves the PN row in place"
         );
         assert!(backend.get_devices(lid).await.unwrap().is_none());
+        assert_eq!(
+            backend
+                .get_tc_token(lid)
+                .await
+                .unwrap()
+                .expect("token must move despite the registry failure")
+                .token,
+            b"test-token"
+        );
         assert!(
             client
                 .signal_cache
