@@ -100,12 +100,15 @@ impl MontgomeryPoint {
     pub(crate) fn mul_clamped(self, bytes: [u8; 32]) -> Self {
         self.mul_clamped_projective(bytes).as_affine()
     }
-    pub(crate) fn mul_clamped_batch<const N: usize>(
-        pairs: &[(&[u8; 32], &[u8; 32]); N],
-        output: &mut [[u8; 32]; N],
+    pub(crate) fn mul_clamped_batch(
+        pairs: &[(&[u8; 32], &[u8; 32])],
+        output: &mut [[u8; 32]],
     ) -> bool {
-        let mut numerators = Zeroizing::new([FieldElement::ZERO; N]);
-        let mut denominators = Zeroizing::new([FieldElement::ZERO; N]);
+        if pairs.len() != output.len() {
+            return false;
+        }
+        let mut numerators = Zeroizing::new(vec![FieldElement::ZERO; pairs.len()]);
+        let mut denominators = Zeroizing::new(vec![FieldElement::ZERO; pairs.len()]);
         for (i, (&private, &public)) in pairs.iter().copied().enumerate() {
             let product = Self(public).mul_clamped_projective(private);
             // An affine result is zero iff its numerator or denominator is
@@ -116,7 +119,7 @@ impl MontgomeryPoint {
             numerators[i] = product.U;
             denominators[i] = product.W;
         }
-        FieldElement::invert_batch(&mut denominators);
+        FieldElement::invert_batch_slice(&mut denominators);
         for (i, shared) in output.iter_mut().enumerate() {
             *shared = (&numerators[i] * &denominators[i]).to_bytes();
         }
