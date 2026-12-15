@@ -44,6 +44,12 @@ struct ChatEntry {
 /// approach the tag bit.
 const LIVE_ORDER_TAG: u64 = 1 << 63;
 
+/// Scans of one mapping view finalization tolerates before giving
+/// up as not-ready. A genuine mid-scan mapping change settles on
+/// the next scan; three covers back-to-back changes without letting
+/// a flapping store hold the directory slot.
+const MAX_FINALIZATION_SCAN_ATTEMPTS: usize = 3;
+
 #[derive(Default, Clone)]
 pub(crate) struct Directory {
     agents: HashMap<String, Agent>,
@@ -1420,18 +1426,25 @@ impl ChatAssignments<'_> {
     /// check that also covers mapping expiry or eviction, which do
     /// not bump the write generation, and writes whose generation
     /// bump lands after both directions became visible.
+    ///
+    /// The repeat is bounded: a store that keeps answering
+    /// differently (intermittent errors surface as misses, eviction
+    /// without a generation bump) would otherwise spin here while
+    /// holding the directory slot. When the bound is reached the
+    /// result is `None`, and the caller reports not-ready before
+    /// emitting anything, leaving the comparison for the next sync.
     async fn collect_finalization_removals<R, G, Fut>(
         previous: &Directory,
         live: &Directory,
         mut generation: G,
         mut resolve: R,
-    ) -> (Vec<Jid>, Vec<String>)
+    ) -> Option<(Vec<Jid>, Vec<String>)>
     where
         G: FnMut() -> u64,
         R: FnMut(Jid) -> Fut,
         Fut: Future<Output = Option<String>>,
     {
-        loop {
+        for _ in 0..MAX_FINALIZATION_SCAN_ATTEMPTS {
             let generation_at_scan = generation();
             let mut chat_clears: Vec<Jid> = Vec::new();
             let mut agent_removals: Vec<String> = Vec::new();
@@ -1493,10 +1506,11 @@ impl ChatAssignments<'_> {
                     }
                 }
                 if stable {
-                    return (chat_clears, agent_removals);
+                    return Some((chat_clears, agent_removals));
                 }
             }
         }
+        None
     }
 
     // Diff only after all committed pages have dispatched, including a recovery or 409.
@@ -1572,8 +1586,10 @@ impl ChatAssignments<'_> {
         }
         // Phase 1: resolve every alias against the borrowed baseline.
         // Nothing is taken or mutated yet, so cancellation here leaves
-        // the comparison intact for a retry.
-        let (chat_clears, agent_removals) = {
+        // the comparison intact for a retry. A mapping view that never
+        // stabilizes within the scan bound is not-ready the same way:
+        // nothing was emitted, and the comparison stays for a retry.
+        let collected = {
             let previous: &Directory = match &current.directory.previous {
                 Some(previous) => previous,
                 None => current.directory.pending.as_deref().expect("checked above"),
@@ -1588,6 +1604,10 @@ impl ChatAssignments<'_> {
                 },
             )
             .await
+        };
+        let Some((chat_clears, agent_removals)) = collected else {
+            slot.incomplete = true;
+            return false;
         };
         // Phase 2: emit synchronously. No awaits remain in this phase, so
         // cancellation cannot land halfway through the announcements.
@@ -2999,7 +3019,8 @@ mod tests {
                 std::future::ready(alt)
             },
         )
-        .await;
+        .await
+        .expect("scan stabilizes within the bound");
         assert_eq!(
             clears,
             vec![pn.parse::<Jid>().unwrap()],
@@ -3073,7 +3094,8 @@ mod tests {
                 std::future::ready(alt)
             },
         )
-        .await;
+        .await
+        .expect("scan stabilizes within the bound");
         assert_eq!(
             clears,
             vec![pn.parse::<Jid>().unwrap()],
@@ -3082,6 +3104,91 @@ mod tests {
         assert!(removals.is_empty());
         assert_eq!(lid_calls.get(), 4, "scan plus recheck, repeated once");
         assert_eq!(pn_calls.get(), 4, "scan plus recheck, repeated once");
+    }
+
+    /// Regression: a store that answers every resolution
+    /// differently (intermittent failures read as misses, constant
+    /// generation) must not spin the scan forever while holding the
+    /// directory slot. The collection gives up at the attempt bound
+    /// as not-ready, so finalization emits nothing and retries on
+    /// the next sync with the comparison intact.
+    #[tokio::test]
+    async fn finalization_scan_gives_up_when_mapping_never_stabilizes() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let previous = Directory {
+            agents: Default::default(),
+            chats: [
+                (
+                    lid.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 1,
+                    },
+                ),
+                (
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 2,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            sequence: 2,
+            pending: None,
+            previous: None,
+        };
+        let live = Directory::default();
+        let lid_calls = Rc::new(Cell::new(0usize));
+        let pn_calls = Rc::new(Cell::new(0usize));
+        let lid_for_resolve = lid_calls.clone();
+        let pn_for_resolve = pn_calls.clone();
+        // Each form alternates its own answer on every call, so no
+        // scan and its recheck ever agree. The generation never
+        // moves, as with a custom store without change tracking.
+        let result = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            move |jid: Jid| {
+                let alt = if jid.to_non_ad().to_string() == lid {
+                    lid_for_resolve.set(lid_for_resolve.get() + 1);
+                    lid_for_resolve
+                        .get()
+                        .is_multiple_of(2)
+                        .then(|| pn.to_owned())
+                } else {
+                    pn_for_resolve.set(pn_for_resolve.get() + 1);
+                    pn_for_resolve
+                        .get()
+                        .is_multiple_of(2)
+                        .then(|| lid.to_owned())
+                };
+                std::future::ready(alt)
+            },
+        )
+        .await;
+        assert!(
+            result.is_none(),
+            "unstable mapping view is not-ready, not a collection: {result:?}"
+        );
+        // Per attempt the scan resolves both forms and the recheck
+        // breaks on the first form, so the LID form is asked twice
+        // per attempt and the PN form once, exactly bound times.
+        assert_eq!(
+            lid_calls.get(),
+            2 * MAX_FINALIZATION_SCAN_ATTEMPTS,
+            "scan plus failed recheck, bounded"
+        );
+        assert_eq!(
+            pn_calls.get(),
+            MAX_FINALIZATION_SCAN_ATTEMPTS,
+            "scan only, bounded"
+        );
     }
 
     #[tokio::test]
