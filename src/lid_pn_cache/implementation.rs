@@ -657,6 +657,25 @@ impl LidPnCache {
             .map(|entry| CompactString::from(entry.phone_number.as_ref()))
     }
 
+    /// The phone number for `lid` only when the pair is reciprocal in one
+    /// snapshot. A stale reverse row can survive a phone number remap
+    /// (`lid -> pn` kept after `pn -> newer lid`), and converting through it
+    /// would re-derive the newer LID for a different account. The mutation
+    /// guard excludes local writers between the two lookups.
+    pub(crate) async fn reciprocal_phone_number(&self, lid: &str) -> Option<CompactString> {
+        let _guard = self.lock_mutation().await;
+        let pn = self.get_phone_number_compact(lid).await?;
+        (self.get_current_lid(&pn).await.as_deref() == Some(lid)).then_some(pn)
+    }
+
+    /// The LID for `phone` only when the pair is reciprocal in one snapshot.
+    /// Mirror of [`Self::reciprocal_phone_number`].
+    pub(crate) async fn reciprocal_lid(&self, phone: &str) -> Option<CompactString> {
+        let _guard = self.lock_mutation().await;
+        let lid = self.get_current_lid(phone).await?;
+        (self.get_phone_number_compact(&lid).await.as_deref() == Some(phone)).then_some(lid)
+    }
+
     /// Get the full entry for a LID.
     pub async fn get_entry_by_lid(&self, lid: &str) -> Option<LidPnEntry> {
         self.lid_to_entry.get(lid).await.map(|e| e.to_entry())
@@ -1228,6 +1247,48 @@ mod tests {
         assert!(cache.can_skip_relearn("pn1", "lid1").await);
         assert!(cache.can_skip_relearn("pn2", "lid2").await);
         assert!(cache.can_skip_relearn("pn3", "lid3").await);
+    }
+
+    #[tokio::test]
+    async fn reciprocal_lookups_reject_stale_reverse_rows() {
+        let cache = LidPnCache::new();
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                "lid-old".to_string(),
+                "pn1".to_string(),
+                1,
+                LearningSource::Usync,
+            ))
+            .await;
+        assert_eq!(
+            cache.reciprocal_phone_number("lid-old").await.as_deref(),
+            Some("pn1")
+        );
+        assert_eq!(
+            cache.reciprocal_lid("pn1").await.as_deref(),
+            Some("lid-old")
+        );
+
+        cache
+            .add(&LidPnEntry::with_timestamp(
+                "lid-new".to_string(),
+                "pn1".to_string(),
+                2,
+                LearningSource::Usync,
+            ))
+            .await;
+        // The PN now resolves forward to lid-new, so the surviving lid-old
+        // reverse row is stale and must not convert.
+        assert_eq!(cache.reciprocal_phone_number("lid-old").await, None);
+        assert_eq!(
+            cache.reciprocal_phone_number("lid-new").await.as_deref(),
+            Some("pn1")
+        );
+        assert_eq!(
+            cache.reciprocal_lid("pn1").await.as_deref(),
+            Some("lid-new")
+        );
+        assert_eq!(cache.reciprocal_lid("pn-unknown").await, None);
     }
 
     #[tokio::test]

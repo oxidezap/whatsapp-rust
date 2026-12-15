@@ -55,6 +55,8 @@ fn fixture(
             enc_index: 0,
             state: None,
             session_type: None,
+            #[cfg(feature = "metrics")]
+            diag_enc_count: wacore::protocol::retry::SenderRetryCountBucket::Absent,
         }],
         certificate,
         *device.public_key.public_key_bytes(),
