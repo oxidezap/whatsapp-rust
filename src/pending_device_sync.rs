@@ -108,7 +108,9 @@ struct PendingQueueState {
 /// Each `current_identity` callback runs under the queue mutex. Read only
 /// the current snapshot and generation. Do not perform I/O or reenter this queue.
 pub(crate) struct PendingDeviceSync {
-    /// Sync lock: no critical section here does anything but set operations.
+    /// Sync lock: critical sections do set operations and cheap
+    /// identity/binding checks only — no I/O, no callbacks into this
+    /// queue, short holds.
     state: std::sync::Mutex<Option<Box<PendingQueueState>>>,
     /// Terminal seal, set under the lock by [`Self::clear_all`] even
     /// when no state was ever allocated. Admission checks it under the
@@ -253,7 +255,7 @@ impl PendingDeviceSync {
     /// because a bare identity change advances no epoch until the next
     /// bind. Refresh tasks check both before invalidating or querying, so
     /// work claimed under one account never runs against a replacement.
-    pub(crate) fn binding_current(&self, epoch: u64) -> bool {
+    pub(crate) fn epoch_current(&self, epoch: u64) -> bool {
         let guard = self.lock();
         match guard.as_deref() {
             Some(state) => state.epoch == epoch,

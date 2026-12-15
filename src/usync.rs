@@ -3630,7 +3630,7 @@ impl Client {
                     .map(|jid| jid.to_non_ad())
                     .as_ref()
                         == account.as_ref()
-                    && pending_device_sync.binding_current(*epoch)
+                    && pending_device_sync.epoch_current(*epoch)
             }
         };
         Ok(self
@@ -5430,7 +5430,7 @@ impl Client {
         let (current_account, current_revision) = self.device_sync_account_and_revision();
         current_account.as_ref() == account.as_ref()
             && current_revision == revision
-            && self.pending_device_sync.binding_current(epoch)
+            && self.pending_device_sync.epoch_current(epoch)
     }
 
     /// Capture the scope for one refresh claimed under `account` at
