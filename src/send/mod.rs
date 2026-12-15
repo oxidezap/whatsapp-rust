@@ -3162,194 +3162,198 @@ impl Client {
         })
     }
 
-    async fn update_sender_key_devices_inner(
-        &self,
-        group_jid: &str,
-        devices: &[Jid],
+    #[inline(never)]
+    fn update_sender_key_devices_inner<'a>(
+        &'a self,
+        group_jid: &'a str,
+        devices: &'a [Jid],
         topology_generation: u64,
         group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
         record: bool,
-        sender: Option<&Jid>,
-        distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
-    ) -> MarkedDevicesState {
-        if devices.is_empty() {
-            return MarkedDevicesState::Marked(Vec::new());
-        }
+        sender: Option<&'a Jid>,
+        distribution_guard: &'a mut Option<async_lock::MutexGuardArc<()>>,
+    ) -> wacore::runtime::BoxFuture<'a, MarkedDevicesState> {
+        Box::pin(async move {
+            if devices.is_empty() {
+                return MarkedDevicesState::Marked(Vec::new());
+            }
 
-        // Phase 1: choose which devices this write may mark. The
-        // registry guard covers only the generation snapshot and the
-        // touched-set decision; candidate aliases are built outside
-        // it except when the generation moved between the unlocked
-        // check and the guard. Phase 3 re-decides after the write, so
-        // no registry guard is held across the backend write and a
-        // marking parked there cannot stall other groups' sends.
-        let pre_candidates = if self.device_topology.current() != topology_generation {
-            Some(
-                self.marking_candidates(devices, group_info.as_deref())
-                    .await,
-            )
-        } else {
-            None
-        };
-        let (devices_to_mark, snapshot_generation): (std::borrow::Cow<'_, [Jid]>, u64) = {
-            let _registry = self.device_topology.lock_registry().await;
-            let snapshot_generation = self.device_topology.current();
-            let picked: std::borrow::Cow<'_, [Jid]> = if snapshot_generation != topology_generation
-            {
-                // One candidate per recipient user, carrying every alias the
-                // global check used to union into a single set. A recipient the
-                // topology touched since resolution may have gained a device
-                // that never received this send's SKDM, so its devices stay
-                // unmarked and redistribute next send. Untouched recipients keep
-                // their marks, so one busy member no longer discards a whole
-                // group's distribution record. An unprovable touched set (log
-                // overflow) still skips marking entirely.
-                let built;
-                let (candidates, device_candidates) = match &pre_candidates {
-                    Some(pair) => pair,
-                    None => {
-                        built = self
-                            .marking_candidates(devices, group_info.as_deref())
-                            .await;
-                        &built
-                    }
-                };
-                let Some(touched) = self
-                    .device_topology
-                    .touched_since(topology_generation, candidates)
-                else {
-                    return MarkedDevicesState::Marked(Vec::new());
-                };
-                match touched.iter().filter(|&&is_touched| is_touched).count() {
-                    0 => std::borrow::Cow::Borrowed(devices),
-                    count if count == touched.len() => {
-                        return MarkedDevicesState::Marked(Vec::new());
-                    }
-                    _ => {
-                        let kept_devices: Vec<Jid> =
-                            devices_by_touched(devices, device_candidates, &touched, false);
-                        log::debug!(
-                            "sender-key marking kept {} of {} devices for {} after a topology change",
-                            kept_devices.len(),
-                            devices.len(),
-                            ObservedJid::from(group_jid)
-                        );
-                        std::borrow::Cow::Owned(kept_devices)
-                    }
-                }
-            } else {
-                std::borrow::Cow::Borrowed(devices)
-            };
-            (picked, snapshot_generation)
-        };
-
-        // The chain this pass marks for, read under the caller's
-        // distribution guard so a rotation cannot swap it mid-pass.
-        let chain = match sender {
-            Some(sender) => self.own_sender_chain(group_jid, sender).await,
-            None => None,
-        };
-        // Register the in-flight mark before the write and flip the
-        // cached map cold: a concurrent send must not read these
-        // devices warm until reconciliation decides, or a
-        // replacement companion at a removed device's id inherits a
-        // mark for a key it never received. The warm write below
-        // invalidates the map on success, so the flip costs no
-        // steady-state re-read.
-        // The revalidation guard exists before reconciliation is
-        // registered: cancellation in the cache await below then
-        // still has an owner that settles the reconciling debt,
-        // instead of stranding it with no task responsible.
-        let mut revalidate = MarkingRevalidateGuard {
-            armed: true,
-            client: self.self_weak.get().cloned().unwrap_or_default(),
-            runtime: std::sync::Arc::clone(&self.runtime),
-            group_jid: std::borrow::Cow::Borrowed(group_jid),
-            devices: devices_to_mark.clone(),
-            snapshot_generation,
-            group_info: group_info.clone(),
-            sender: sender.cloned(),
-            chain,
-            distribution_guard: distribution_guard.take(),
-        };
-        if !devices_to_mark.is_empty() {
-            self.pend_sender_key_reconciling(group_jid, &devices_to_mark, chain);
-            self.sender_key_device_cache
-                .mark_forgotten(group_jid, devices_to_mark.iter())
-                .await;
-        }
-        // No invalidation on success: set_sender_key_status_for_devices
-        // already drops the cached map when it actually writes new warm marks,
-        // and an own-devices-only set (never memoized) writes nothing —
-        // invalidating for it would force a DB re-read on every warm send.
-        // Phase 2: the warm write itself, holding no registry guard.
-        let outcome = match self
-            .set_sender_key_status_for_devices(group_jid, &devices_to_mark, true, true)
-            .await
-        {
-            Ok(()) => {
-                self.reconcile_sender_key_marking(
-                    group_jid,
-                    &devices_to_mark,
-                    snapshot_generation,
-                    group_info.as_deref(),
+            // Phase 1: choose which devices this write may mark. The
+            // registry guard covers only the generation snapshot and the
+            // touched-set decision; candidate aliases are built outside
+            // it except when the generation moved between the unlocked
+            // check and the guard. Phase 3 re-decides after the write, so
+            // no registry guard is held across the backend write and a
+            // marking parked there cannot stall other groups' sends.
+            let pre_candidates = if self.device_topology.current() != topology_generation {
+                Some(
+                    self.marking_candidates(devices, group_info.as_deref())
+                        .await,
                 )
-                .await
+            } else {
+                None
+            };
+            let (devices_to_mark, snapshot_generation): (std::borrow::Cow<'_, [Jid]>, u64) = {
+                let _registry = self.device_topology.lock_registry().await;
+                let snapshot_generation = self.device_topology.current();
+                let picked: std::borrow::Cow<'_, [Jid]> = if snapshot_generation
+                    != topology_generation
+                {
+                    // One candidate per recipient user, carrying every alias the
+                    // global check used to union into a single set. A recipient the
+                    // topology touched since resolution may have gained a device
+                    // that never received this send's SKDM, so its devices stay
+                    // unmarked and redistribute next send. Untouched recipients keep
+                    // their marks, so one busy member no longer discards a whole
+                    // group's distribution record. An unprovable touched set (log
+                    // overflow) still skips marking entirely.
+                    let built;
+                    let (candidates, device_candidates) = match &pre_candidates {
+                        Some(pair) => pair,
+                        None => {
+                            built = self
+                                .marking_candidates(devices, group_info.as_deref())
+                                .await;
+                            &built
+                        }
+                    };
+                    let Some(touched) = self
+                        .device_topology
+                        .touched_since(topology_generation, candidates)
+                    else {
+                        return MarkedDevicesState::Marked(Vec::new());
+                    };
+                    match touched.iter().filter(|&&is_touched| is_touched).count() {
+                        0 => std::borrow::Cow::Borrowed(devices),
+                        count if count == touched.len() => {
+                            return MarkedDevicesState::Marked(Vec::new());
+                        }
+                        _ => {
+                            let kept_devices: Vec<Jid> =
+                                devices_by_touched(devices, device_candidates, &touched, false);
+                            log::debug!(
+                                "sender-key marking kept {} of {} devices for {} after a topology change",
+                                kept_devices.len(),
+                                devices.len(),
+                                ObservedJid::from(group_jid)
+                            );
+                            std::borrow::Cow::Owned(kept_devices)
+                        }
+                    }
+                } else {
+                    std::borrow::Cow::Borrowed(devices)
+                };
+                (picked, snapshot_generation)
+            };
+
+            // The chain this pass marks for, read under the caller's
+            // distribution guard so a rotation cannot swap it mid-pass.
+            let chain = match sender {
+                Some(sender) => self.own_sender_chain(group_jid, sender).await,
+                None => None,
+            };
+            // Register the in-flight mark before the write and flip the
+            // cached map cold: a concurrent send must not read these
+            // devices warm until reconciliation decides, or a
+            // replacement companion at a removed device's id inherits a
+            // mark for a key it never received. The warm write below
+            // invalidates the map on success, so the flip costs no
+            // steady-state re-read.
+            // The revalidation guard exists before reconciliation is
+            // registered: cancellation in the cache await below then
+            // still has an owner that settles the reconciling debt,
+            // instead of stranding it with no task responsible.
+            let mut revalidate = MarkingRevalidateGuard {
+                armed: true,
+                client: self.self_weak.get().cloned().unwrap_or_default(),
+                runtime: std::sync::Arc::clone(&self.runtime),
+                group_jid: std::borrow::Cow::Borrowed(group_jid),
+                devices: devices_to_mark.clone(),
+                snapshot_generation,
+                group_info: group_info.clone(),
+                sender: sender.cloned(),
+                chain,
+                distribution_guard: distribution_guard.take(),
+            };
+            if !devices_to_mark.is_empty() {
+                self.pend_sender_key_reconciling(group_jid, &devices_to_mark, chain);
+                self.sender_key_device_cache
+                    .mark_forgotten(group_jid, devices_to_mark.iter())
+                    .await;
             }
-            Err(e) => {
-                log::warn!(
-                    "Failed to update sender key devices for {}: {:?}",
-                    ObservedJid::from(group_jid),
-                    e
-                );
-                // A failed write may still have partially landed (backend
-                // implementations are not required to be atomic), so drop the
-                // cached map rather than risk serving pre-write state if rotation
-                // below also fails.
-                self.sender_key_device_cache.invalidate(group_jid).await;
-                // Callers still hold group_distribution_lock. Without a durable
-                // delivery mark, a later participant removal would skip rotation.
-                match self.rotate_own_sender_key_state(group_jid).await {
-                    Ok(()) => MarkingOutcome::Cleared,
-                    Err(rotate_err) => {
-                        log::warn!(
-                            "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
-                            ObservedJid::from(group_jid)
-                        );
-                        MarkingOutcome::Uncertain
+            // No invalidation on success: set_sender_key_status_for_devices
+            // already drops the cached map when it actually writes new warm marks,
+            // and an own-devices-only set (never memoized) writes nothing —
+            // invalidating for it would force a DB re-read on every warm send.
+            // Phase 2: the warm write itself, holding no registry guard.
+            let outcome = match self
+                .set_sender_key_status_for_devices(group_jid, &devices_to_mark, true, true)
+                .await
+            {
+                Ok(()) => {
+                    self.reconcile_sender_key_marking(
+                        group_jid,
+                        &devices_to_mark,
+                        snapshot_generation,
+                        group_info.as_deref(),
+                    )
+                    .await
+                }
+                Err(e) => {
+                    log::warn!(
+                        "Failed to update sender key devices for {}: {:?}",
+                        ObservedJid::from(group_jid),
+                        e
+                    );
+                    // A failed write may still have partially landed (backend
+                    // implementations are not required to be atomic), so drop the
+                    // cached map rather than risk serving pre-write state if rotation
+                    // below also fails.
+                    self.sender_key_device_cache.invalidate(group_jid).await;
+                    // Callers still hold group_distribution_lock. Without a durable
+                    // delivery mark, a later participant removal would skip rotation.
+                    match self.rotate_own_sender_key_state(group_jid).await {
+                        Ok(()) => MarkingOutcome::Cleared,
+                        Err(rotate_err) => {
+                            log::warn!(
+                                "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
+                                ObservedJid::from(group_jid)
+                            );
+                            MarkingOutcome::Uncertain
+                        }
                     }
                 }
-            }
-        };
-        revalidate.armed = false;
-        *distribution_guard = revalidate.distribution_guard.take();
-        self.settle_marking_outcome(group_jid, &devices_to_mark, &outcome, chain);
-        match outcome {
-            MarkingOutcome::Committed => MarkedDevicesState::Marked(if record {
-                devices_to_mark.to_vec()
-            } else {
-                Vec::new()
-            }),
-            MarkingOutcome::CommittedFiltered(marked) => {
-                MarkedDevicesState::Marked(if record { marked } else { Vec::new() })
-            }
-            MarkingOutcome::Cleared => MarkedDevicesState::Marked(Vec::new()),
-            // The write may have committed before the error surfaced, and
-            // retirement failed to clear it. Re-reading the candidate
-            // rows under the caller's distribution guard separates the
-            // committed subset from the rest. A failed reread keeps the
-            // uncertainty explicit for rollback to reconcile again.
-            MarkingOutcome::Uncertain if record => {
-                match self
-                    .warm_marked_candidates(group_jid, &devices_to_mark)
-                    .await
-                {
-                    Some(warm) => MarkedDevicesState::Marked(warm),
-                    None => MarkedDevicesState::Uncertain(devices_to_mark.to_vec()),
+            };
+            revalidate.armed = false;
+            *distribution_guard = revalidate.distribution_guard.take();
+            self.settle_marking_outcome(group_jid, &devices_to_mark, &outcome, chain);
+            match outcome {
+                MarkingOutcome::Committed => MarkedDevicesState::Marked(if record {
+                    devices_to_mark.to_vec()
+                } else {
+                    Vec::new()
+                }),
+                MarkingOutcome::CommittedFiltered(marked) => {
+                    MarkedDevicesState::Marked(if record { marked } else { Vec::new() })
                 }
+                MarkingOutcome::Cleared => MarkedDevicesState::Marked(Vec::new()),
+                // The write may have committed before the error surfaced, and
+                // retirement failed to clear it. Re-reading the candidate
+                // rows under the caller's distribution guard separates the
+                // committed subset from the rest. A failed reread keeps the
+                // uncertainty explicit for rollback to reconcile again.
+                MarkingOutcome::Uncertain if record => {
+                    match self
+                        .warm_marked_candidates(group_jid, &devices_to_mark)
+                        .await
+                    {
+                        Some(warm) => MarkedDevicesState::Marked(warm),
+                        None => MarkedDevicesState::Uncertain(devices_to_mark.to_vec()),
+                    }
+                }
+                MarkingOutcome::Uncertain => MarkedDevicesState::Uncertain(Vec::new()),
             }
-            MarkingOutcome::Uncertain => MarkedDevicesState::Uncertain(Vec::new()),
-        }
+        })
     }
 
     #[inline(never)]
