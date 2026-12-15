@@ -1307,14 +1307,14 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
         registry: Arc::clone(&client.group_metadata_inflight),
         seq: notice_seq,
     };
-    let client = Arc::clone(client);
-    let runtime = client.runtime.clone();
-    runtime
+    let drain_client = Arc::clone(client);
+    client
+        .runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;
             futures::stream::iter(groups)
                 .map(|jid| {
-                    let client = Arc::clone(&client);
+                    let client = Arc::clone(&drain_client);
                     async move {
                         debug!(
                             target: "Client/Group",
