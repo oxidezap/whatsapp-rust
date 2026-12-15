@@ -1736,7 +1736,7 @@ async fn seed_warm_snapshot(client: &crate::Client, group: &Jid, participants: V
         .await;
 }
 
-async fn spawn_refresh(
+fn spawn_refresh(
     client: &Arc<crate::Client>,
     group: &Jid,
 ) -> tokio::task::JoinHandle<
@@ -1781,7 +1781,7 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
     // detached drain starts. The query below begins after it.
     let notice_seq = client.note_groups_dirty();
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,
@@ -1837,7 +1837,7 @@ async fn a_refresh_begun_before_groups_dirty_is_invalidated_by_the_drain() {
 
     // The query is on the wire before the notice checkpoint is recorded.
     // Its answer lands after the checkpoint and publishes before the drain.
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     let notice_seq = client.note_groups_dirty();
 
@@ -1870,7 +1870,7 @@ async fn a_second_groups_dirty_invalidates_a_refresh_from_between_notices() {
 
     let first_notice = client.note_groups_dirty();
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,
@@ -1945,7 +1945,7 @@ async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
 
     let notice_seq = client.note_groups_dirty();
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,
@@ -1991,7 +1991,7 @@ async fn a_duplicate_drain_turn_for_one_notice_spares_the_same_refresh() {
 
     let notice_seq = client.note_groups_dirty();
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,
@@ -2050,7 +2050,7 @@ async fn a_failed_put_records_no_proof_and_the_drain_drops_the_stale_blob() {
     let notice_seq = client.note_groups_dirty();
     failing.store(true, Ordering::Release);
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,
@@ -2089,7 +2089,7 @@ async fn refresh_after_two_notices_survives_both_drains(reverse: bool) {
     let first = client.note_groups_dirty();
     let second = client.note_groups_dirty();
 
-    let query = spawn_refresh(&client, &group).await;
+    let query = spawn_refresh(&client, &group);
     let id = pending_query_id(&transport, 0).await;
     crate::test_utils::answer_iq(
         &client,

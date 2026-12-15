@@ -3483,7 +3483,7 @@ impl<'a> Groups<'a> {
                         }
                     }
                     None => {
-                        metadata.publish(Arc::clone(&info)).await;
+                        let _ = metadata.publish(Arc::clone(&info)).await;
                     }
                 }
                 return Ok(info);
