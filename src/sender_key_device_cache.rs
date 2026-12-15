@@ -1090,7 +1090,7 @@ mod tests {
         // Reconciliation alone does not settle the owed cleanup.
         state.confirm(group, std::slice::from_ref(&dev), PendingSettle::Reconciled);
         assert!(state.has_pending(group));
-        assert!(futures::poll!(&mut rx).is_pending());
+        assert!(matches!(rx.try_recv(), Ok(None)));
 
         // Re-pend the reconciliation; delivery settles owed only,
         // so the device still flips cold on map load.
@@ -1101,10 +1101,7 @@ mod tests {
             PendingSettle::Delivery(None),
         );
         assert!(!state.has_pending(group));
-        assert!(matches!(
-            futures::poll!(&mut rx),
-            std::task::Poll::Ready(Ok(()))
-        ));
+        assert!(matches!(rx.try_recv(), Ok(Some(()))));
         let map = SenderKeyDeviceMap::from_db_rows(&[("111:5@lid".to_string(), true)]);
         state.apply_pending(group, &map);
         assert_eq!(
@@ -1140,7 +1137,7 @@ mod tests {
         counter.store(4, Ordering::Release);
         state.retire_stale_waiters();
         assert!(
-            matches!(futures::poll!(&mut rx), std::task::Poll::Ready(Err(_))),
+            rx.try_recv().is_err(),
             "the retired waiter's channel closes"
         );
         assert_eq!(state.pending_devices(group), vec![dev]);

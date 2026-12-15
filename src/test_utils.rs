@@ -1054,6 +1054,7 @@ pub(crate) async fn answer_iq(
         ResponseWaiter::Stream(sink) => sink(StreamedResponse::Node(&delivered)),
         ResponseWaiter::Phash(_)
         | ResponseWaiter::GroupPhash(_, _)
+        | ResponseWaiter::TimedAck(_)
         | ResponseWaiter::StatusSkdm(_) => {
             panic!("answer_iq received a message acknowledgement waiter for {request_id}");
         }
