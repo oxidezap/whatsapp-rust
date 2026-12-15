@@ -121,7 +121,10 @@ struct PendingQueueState {
 /// product, which a removal re-retained on every failed flush
 /// would otherwise pay per retry.
 fn merge_removals(kept: &mut Vec<(u16, Option<u32>)>, incoming: Vec<(u16, Option<u32>)>) {
-    if kept.len() < 16 {
+    if incoming.is_empty() {
+        return;
+    }
+    if incoming.len() == 1 || kept.len() + incoming.len() <= 16 {
         for removal in incoming {
             if !kept.contains(&removal) {
                 kept.push(removal);
@@ -591,6 +594,11 @@ impl PendingDeviceSync {
         state
             .cleanup
             .retain(|entry| !(entry.in_flight && users.contains(&entry.user)));
+        if state.cleanup.is_empty() && remaining.is_empty() {
+            state.cleanup = Vec::new();
+            state.cleanup_index = HashMap::new();
+            return;
+        }
         Self::rebuild_cleanup_index(state);
         if self.is_sealed() {
             return;
@@ -1267,6 +1275,19 @@ mod tests {
             vec![(7, None), (8, None), (9, None)],
             "re-retained removals merge once, in order"
         );
+
+        pending.settle_cleanup(
+            &want_set,
+            Vec::new(),
+            Some(&account),
+            epoch,
+            revision,
+            || (Some(account.clone()), 0),
+        );
+        let guard = pending.lock();
+        let state = guard.as_ref().unwrap();
+        assert_eq!(state.cleanup_index.capacity(), 0);
+        assert_eq!(state.cleanup.capacity(), 0);
     }
 
     #[test]
