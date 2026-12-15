@@ -1623,7 +1623,7 @@ impl Client {
         }
     }
 
-    #[cfg(any(test, feature = "bench-harness"))]
+    #[cfg(test)]
     pub(crate) async fn update_device_lists_guarded_with_account_types(
         &self,
         records: Vec<wacore::store::traits::DeviceListRecord>,
