@@ -3623,18 +3623,21 @@ impl CallEngine {
                         .media_stats
                         .auxiliary_rtp_authenticated
                         .saturating_add(1);
+                    // Count the carrier before splitting off audio and removing media padding.
+                    let repair_bytes = (wire_header.payload_type == RTP_PAYLOAD_TYPE_VIDEO_FEC)
+                        .then(|| super::rtp::received_payload_len(pkt, &payload));
                     piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
                     // The peer's video FEC: rebuild what its video lost. An accepted repair's own
                     // payload counts as received bytes on the media stream; whatever it rebuilds
                     // does not, so the loss it covers stays settled as lost in the report.
-                    if wire_header.payload_type == RTP_PAYLOAD_TYPE_VIDEO_FEC
+                    if let Some(payload_bytes) = repair_bytes
                         && let Some(v) = m.video.as_mut()
                     {
-                        let media_ssrc = v.pipe.inbound_ssrc();
-                        let payload_bytes = super::rtp::received_payload_len(pkt, &payload);
-                        if v.active {
+                        if v.active
+                            && let Some(media_ssrc) = v.pipe.inbound_ssrc()
+                        {
                             let (completed, accepted) = v.pipe.repair_video(&payload, now);
-                            if accepted && let Some(media_ssrc) = media_ssrc {
+                            if accepted {
                                 v.reception.count_payload(media_ssrc, payload_bytes, now);
                             }
                             fold_recovered_video(v, &mut self.media_stats);
@@ -3645,13 +3648,12 @@ impl CallEngine {
                                 self.peer_video_orientation,
                             );
                             repaired = Some(v.pipe.take_reassembly_stats());
-                        } else if let Some(media_ssrc) = media_ssrc
+                        } else if let Some(media_ssrc) = v.reception.ssrc()
                             && crate::voip::fec::FecHeader::parse(&payload)
                                 .is_some_and(|(header, _)| header.protected_ssrc == media_ssrc)
                         {
-                            // The plane is off but the stream is known. The repair's wire bytes
-                            // still count toward reception history, as media packets arriving
-                            // while disabled do. Nothing is rebuilt or decoded.
+                            // Reception history outlives the depacketizer across a pause and
+                            // resume. Until a picture arrives, count matching repairs only.
                             v.reception.count_payload(media_ssrc, payload_bytes, now);
                         }
                     }
@@ -11658,8 +11660,7 @@ mod tests {
         eng.handle_input(RTCP_MS + 10, Input::RelayPacket(&forged));
         eng.handle_input(RTCP_MS + 11, Input::RelayPacket(&video));
         eng.handle_input(RTCP_MS + 12, Input::RelayPacket(&audio));
-        // The carrier contributes its entire authenticated payload, including embedded RTP.
-        // The audio stream independently counts the embedded codec payload.
+        // The video and audio reports each count their own media payload.
         let carried_audio = plain_peer_audio(
             parse_rtp_header(&audio).unwrap().payload_type,
             10,
@@ -11686,7 +11687,7 @@ mod tests {
         let _ = drain(&mut eng);
         eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
         let (outs, _) = drain(&mut eng);
-        let added_video = 4 + carried_audio.len() as u32;
+        let added_video = 4;
         // Sample estimator at the default 1000 ms window: the carrier arrival at 1520 ms moved
         // the video sample to the full total, so the rate reads zero until the next sample ages.
         check_report(&outs, local_video_ssrc, 101 + added_video, 0);
@@ -13698,6 +13699,90 @@ mod tests {
         );
         let stats = lossy.media_stats();
         assert_eq!(stats.last_video_report_bytes_received, lossy_bytes);
+    }
+
+    fn repair_for_video_stream(ssrc: u32) -> Vec<u8> {
+        use crate::voip::rtp::{RTP_PAYLOAD_TYPE_H264, RtpHeader, encode_rtp_header};
+        let packet = |sequence_number, byte| {
+            let mut rtp = encode_rtp_header(&RtpHeader {
+                marker: true,
+                payload_type: RTP_PAYLOAD_TYPE_H264,
+                sequence_number,
+                timestamp: 9000,
+                ssrc,
+                extension_word: None,
+                video_extension: None,
+            });
+            rtp.extend_from_slice(&[0x65, byte]);
+            rtp
+        };
+        crate::voip::fec::encode_fec_payload(&[&packet(7, 0x10), &packet(8, 0x12)]).unwrap()
+    }
+
+    #[test]
+    fn fec_carrier_excludes_embedded_audio_and_strips_padding_once() {
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        use crate::voip::rtp::RTP_PAYLOAD_TYPE_MLOW_SEPARATE;
+        let audio = plain_peer_audio(RTP_PAYLOAD_TYPE_MLOW_SEPARATE, 1, &mlow_tone_frames(1)[0]);
+        for padded in [false, true] {
+            let (mut eng, peer) = video_engine_with_inbound_stream();
+            let mut repair = repair_for_video_stream(peer.send_ssrc());
+            // The last parity byte also looks like a valid padding length.
+            assert_eq!(repair.last(), Some(&2));
+            let bytes = repair.len() as u32;
+            if padded {
+                repair.extend_from_slice(&[0, 0, 0, 4]);
+            }
+            let carrier = peer_packet_carrying_audio_with_padding(
+                RTP_PAYLOAD_TYPE_VIDEO_FEC,
+                0x0bad_f00d,
+                1,
+                &repair,
+                &audio,
+                padded,
+            );
+            eng.handle_input(201, Input::RelayPacket(&carrier));
+            eng.handle_input(1 + RTCP_MS, Input::Timeout);
+            let stats = eng.media_stats();
+            assert_eq!(stats.piggybacked_audio_received, 1);
+            assert_eq!(stats.last_video_report_bytes_received, 101 + bytes);
+        }
+    }
+
+    #[test]
+    fn second_pause_counts_only_repairs_for_the_current_reception_stream() {
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        let (mut eng, peer) = video_engine_with_inbound_stream();
+        eng.disable_video();
+        assert!(eng.enable_video());
+        eng.disable_video();
+        let repair = repair_for_video_stream(peer.send_ssrc());
+        let other = repair_for_video_stream(peer.send_ssrc() ^ 1);
+        for (seq, payload) in [(1, &other), (2, &repair)] {
+            let packet = peer_packet_carrying_audio(
+                RTP_PAYLOAD_TYPE_VIDEO_FEC,
+                0x0bad_f00d,
+                seq,
+                payload,
+                &[],
+            );
+            eng.handle_input(200 + u64::from(seq), Input::RelayPacket(&packet));
+        }
+        assert!(eng.enable_video());
+        eng.handle_input(1 + RTCP_MS, Input::Timeout);
+        assert_eq!(
+            eng.media_stats().last_video_report_bytes_received,
+            101 + repair.len() as u32
+        );
+        let resumed =
+            peer_packet_carrying_audio(RTP_PAYLOAD_TYPE_VIDEO_FEC, 0x0bad_f00d, 3, &repair, &[]);
+        eng.handle_input(2 + RTCP_MS, Input::RelayPacket(&resumed));
+        eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
+        assert_eq!(
+            eng.media_stats().last_video_report_bytes_received,
+            101 + 2 * repair.len() as u32
+        );
+        assert_eq!(eng.media_stats().video_fec_recovered, 0);
     }
 
     #[test]
