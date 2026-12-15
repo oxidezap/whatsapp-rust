@@ -5238,6 +5238,7 @@ impl Client {
     /// before the fetch starts. When `scheduler` is present, its admission
     /// step runs after holders were waited out and reservations taken,
     /// under the scheduler's own lock, immediately before the fetch starts.
+    #[inline(never)]
     async fn sync_collections_batched_impl_outcome(
         &self,
         collections: &mut Vec<WAPatchName>,
@@ -8196,6 +8197,7 @@ impl Client {
     /// events came from a full sync — the base passed `false` there, and
     /// this PR is observability-only, so the events must keep saying
     /// `false` too. Separate names so the two can never be confused again.
+    #[inline(never)]
     async fn dispatch_app_state_mutation_inner(
         &self,
         m: &mut crate::appstate_sync::Mutation,
