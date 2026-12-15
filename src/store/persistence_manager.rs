@@ -437,6 +437,7 @@ pub(crate) struct DeviceOwnershipGuard<'a> {
 /// by unrelated admitted work such as a mapping repair (a flush with
 /// nothing to save must not wait for that work's storage I/O).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum DeviceSaveState {
     Clean = 0,
     Dirty = 1,

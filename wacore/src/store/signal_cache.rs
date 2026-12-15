@@ -29,6 +29,7 @@ pub enum SessionCheckoutError {
 /// `ProofFailed` means the live cached anchors did not prove the move.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GuardedIdentityMove {
     NotApplied,
     Moved,

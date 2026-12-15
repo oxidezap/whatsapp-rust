@@ -537,9 +537,8 @@ async fn finish_send(
         .expect("send task")
 }
 
-/// Wait until a second caller owns a clone of the registered lid flight
-/// (map entry plus leader lease plus joiner), so answering the leader's
-/// query cannot race the joiner's claim.
+/// Wait until a second caller has joined the registered lid flight,
+/// so answering the leader's query cannot race the joiner's claim.
 async fn wait_for_lid_joiner(client: &Client) {
     crate::test_utils::poll_until("a second send to join the lid flight", || {
         client
@@ -548,7 +547,7 @@ async fn wait_for_lid_joiner(client: &Client) {
             .lock()
             .unwrap()
             .values()
-            .any(|flight| Arc::strong_count(flight) > 2)
+            .any(|flight| flight.joiners.load(std::sync::atomic::Ordering::SeqCst) > 0)
     })
     .await;
 }

@@ -594,15 +594,34 @@ impl LidPnCache {
         // rides the persisted-marker cache under a prefixed key
         // (phone numbers are digits, so it cannot collide).
         if let Some(cache) = &self.persisted {
-            let key: Arc<str> = Arc::from(format!("pending:{phone}"));
-            if pending {
-                cache.insert(key, Arc::from(lid)).await;
-            } else if cache
-                .get(&*key)
-                .await
-                .is_some_and(|stored| stored.as_ref() == lid)
-            {
-                cache.invalidate(&*key).await;
+            // Stack-buffered key for ordinary numbers (see
+            // migration_pending_marker); an insert still owns its key.
+            let mut buf = [0u8; 40];
+            match pending_marker_key(phone, &mut buf) {
+                Some(key) if pending => {
+                    cache.insert(Arc::from(key), Arc::from(lid)).await;
+                }
+                Some(key) => {
+                    if cache
+                        .get(key)
+                        .await
+                        .is_some_and(|stored| stored.as_ref() == lid)
+                    {
+                        cache.invalidate(key).await;
+                    }
+                }
+                None => {
+                    let key: Arc<str> = Arc::from(format!("pending:{phone}"));
+                    if pending {
+                        cache.insert(key, Arc::from(lid)).await;
+                    } else if cache
+                        .get(&*key)
+                        .await
+                        .is_some_and(|stored| stored.as_ref() == lid)
+                    {
+                        cache.invalidate(&*key).await;
+                    }
+                }
             }
         }
     }
