@@ -584,7 +584,11 @@ impl RtpReceptionStats {
     }
 
     fn adapt_window(&mut self, disorder: u32) {
+        // The window only grows. A smaller later disorder, a duplicate at zero disorder, and a
+        // settled late original all reach this adaption, and none of them may shrink the lag
+        // that an earlier, larger disorder proved the stream needs.
         self.reorder_window = disorder
+            .max(self.reorder_window)
             .max(self.config.reorder_window_min)
             .min(self.config.reorder_window_max);
     }
@@ -1805,6 +1809,146 @@ mod tests {
                 "minimum {min}"
             );
         }
+    }
+
+    #[test]
+    fn successive_smaller_disorder_does_not_shrink_the_reorder_window() {
+        let mut reception = RtpReceptionStats::default();
+        for sequence in 1..=20u16 {
+            reception.observe(0x1111, sequence, 0, 800 + u64::from(sequence) * 10, 90_000);
+        }
+        let _ = reception.report(1_000).expect("a stream");
+        for (sequence, at) in [(21u16, 1_100u64), (29, 1_140), (22, 1_180), (28, 1_220)] {
+            reception.observe(0x1111, sequence, 0, at, 90_000);
+        }
+        let first = reception.report(1_220).expect("a stream");
+        assert_eq!(
+            (first.fraction_lost, first.cumulative_lost),
+            (199, 7),
+            "the first interval settles the same gaps either way"
+        );
+        assert_eq!(
+            reception.reorder_window, 7,
+            "22 arrived seven behind 29, and 28 arriving one behind it does not shrink that"
+        );
+        for (sequence, at) in [(30u16, 1_260u64), (32, 1_300), (33, 1_340), (34, 1_380)] {
+            reception.observe(0x1111, sequence, 0, at, 90_000);
+        }
+        let second = reception.report(1_380).expect("a stream");
+        assert_eq!(
+            (second.fraction_lost, second.cumulative_lost),
+            (0, 7),
+            "the preserved window holds 31 open instead of settling it as lost behind the smaller disorders"
+        );
+        assert_eq!(reception.reorder_window, 7);
+    }
+
+    #[test]
+    fn largest_reorder_window_survives_a_wrap_and_a_duplicate() {
+        let mut reception = RtpReceptionStats::default();
+        let mut at = 1_000u64;
+        let mut arrive = |reception: &mut RtpReceptionStats, sequence: u16| {
+            at += 10;
+            reception.observe(0x1111, sequence, 0, at, 90_000)
+        };
+        for sequence in [65_532u16, 65_533, 65_534, 65_535] {
+            assert!(arrive(&mut reception, sequence));
+        }
+        assert!(
+            !arrive(&mut reception, 65_531),
+            "65531 arrives four behind the maximum after its sequence already settled"
+        );
+        assert_eq!(reception.reorder_window, 4);
+        assert!(arrive(&mut reception, 0), "sequence zero crosses the wrap");
+        assert!(
+            !arrive(&mut reception, 0),
+            "a duplicate of the wrapped maximum settles nothing again"
+        );
+        assert_eq!(
+            reception.reorder_window, 4,
+            "zero disorder from a duplicate does not shrink the window"
+        );
+        assert!(arrive(&mut reception, 2));
+        assert!(
+            arrive(&mut reception, 1),
+            "1 arrives while the preserved window still holds it open"
+        );
+        let report = reception.report(at + 10).expect("a stream");
+        assert_eq!(
+            (
+                report.fraction_lost,
+                report.cumulative_lost,
+                report.extended_highest_sequence
+            ),
+            (0, 0, 65_538),
+            "65532..=2 all arrived once across the wrap"
+        );
+    }
+
+    #[test]
+    fn reorder_window_clamps_resets_on_ssrc_change_and_survives_a_jump() {
+        let mut reception = RtpReceptionStats::new(ReceptionConfig {
+            reorder_window_min: 5,
+            reorder_window_max: 10,
+            ..Default::default()
+        });
+        assert!(reception.observe(0x1111, 10, 0, 1_000, 90_000));
+        assert!(!reception.observe(0x1111, 10, 0, 1_010, 90_000));
+        assert_eq!(
+            reception.reorder_window, 5,
+            "a duplicate lifts a fresh window to the configured minimum"
+        );
+        assert!(reception.observe(0x1111, 11, 0, 1_020, 90_000));
+        assert!(!reception.observe(0x1111, 10, 0, 1_030, 90_000));
+        assert_eq!(
+            reception.reorder_window, 5,
+            "one behind stays at the minimum"
+        );
+        assert!(reception.observe(0x1111, 25, 0, 1_040, 90_000));
+        assert!(
+            !reception.observe(0x1111, 13, 0, 1_050, 90_000),
+            "13 settled as part of the skipped range when 25 arrived, but its distance still widens the window"
+        );
+        assert_eq!(
+            reception.reorder_window, 10,
+            "twelve behind clamps to the configured maximum"
+        );
+        assert!(reception.observe(0x1111, 24, 0, 1_060, 90_000));
+        assert_eq!(
+            reception.reorder_window, 10,
+            "one behind does not shrink the clamped maximum"
+        );
+        let settled_before_jump = (reception.accounted_expected, reception.accounted_received);
+        assert!(reception.observe(0x1111, 200, 0, 1_070, 90_000));
+        assert_eq!(
+            (reception.accounted_expected, reception.accounted_received),
+            settled_before_jump,
+            "a jump past the reorder ring settles none of the skipped range"
+        );
+        assert_eq!(
+            reception.reorder_window, 10,
+            "the jump restarts settling at the new sequence and keeps the window"
+        );
+        assert!(reception.observe(0x2222, 7, 0, 1_080, 90_000));
+        assert_eq!(
+            (reception.ssrc, reception.reorder_window, reception.cursor),
+            (Some(0x2222), 0, 7),
+            "a new SSRC is a new stream with a fresh window"
+        );
+        let report = reception.report(1_090).expect("the new stream");
+        assert_eq!(
+            (
+                report.ssrc,
+                report.cumulative_lost,
+                report.extended_highest_sequence
+            ),
+            (0x2222, 0, 7)
+        );
+        assert!(!reception.observe(0x2222, 7, 0, 1_100, 90_000));
+        assert_eq!(
+            reception.reorder_window, 5,
+            "the configured minimum survives the SSRC change"
+        );
     }
 
     #[test]
