@@ -3404,6 +3404,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown,
+            account_binding: None,
         };
         let (ticket, token) = pm
             .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)

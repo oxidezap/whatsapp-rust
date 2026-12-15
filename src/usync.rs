@@ -8,6 +8,16 @@ use log::{debug, warn};
 use wacore::iq::usync::{DeviceListResponse, DeviceListSpec};
 use wacore_binary::{Jid, JidExt as _};
 
+/// Spawn one follow-up offline flush. A free function so the flush
+/// future does not recursively contain its own opaque type through
+/// the requeue guard, which would make it `!Send`.
+fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
+    let runtime = std::sync::Arc::clone(&client.runtime);
+    runtime.spawn_detached(Box::pin(async move {
+        client.flush_pending_device_sync().await;
+    }));
+}
+
 /// Re-retains unfinished retained cleanup on drop, so an error or
 /// cancellation mid-drain cannot lose work whose roster already
 /// committed and therefore cannot be replanned.
@@ -4533,7 +4543,7 @@ impl Client {
     ) -> Vec<crate::pending_device_sync::RetainedDeviceCleanup> {
         use crate::pending_device_sync::{RetainedDeviceCleanup, RetainedIdentityReset};
         let mut entries: Vec<RetainedDeviceCleanup> = Vec::new();
-        let mut entry_for = |entries: &mut Vec<RetainedDeviceCleanup>, user: &Jid| {
+        let entry_for = |entries: &mut Vec<RetainedDeviceCleanup>, user: &Jid| {
             let user = user.to_non_ad();
             match entries.iter().position(|entry| entry.user == user) {
                 Some(index) => index,
@@ -4844,10 +4854,7 @@ impl Client {
                     // One follow-up drain on the live connection picks
                     // the requeued users up; a failure there requeues
                     // under the live generation and wakes nothing.
-                    let client = std::sync::Arc::clone(&client);
-                    client.runtime.spawn_detached(Box::pin(async move {
-                        client.flush_pending_device_sync().await;
-                    }));
+                    spawn_pending_device_sync_flush(std::sync::Arc::clone(&client));
                 }
             },
         );
