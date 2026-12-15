@@ -2404,7 +2404,7 @@ mod tests {
         // Admitted repair work holds ownership across its storage I/O.
         // A clean terminal flush must not wait behind it.
         let owner = pm.lock_device_ownership().await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), pm.flush())
+        tokio::time::timeout(Duration::from_secs(5), pm.flush())
             .await
             .expect("clean flush must not wait for device ownership")
             .unwrap();
@@ -2429,7 +2429,7 @@ mod tests {
 
         // Second cycle: clean again under a fresh ownership hold.
         let owner = pm.lock_device_ownership().await;
-        tokio::time::timeout(std::time::Duration::from_secs(5), pm.flush())
+        tokio::time::timeout(Duration::from_secs(5), pm.flush())
             .await
             .expect("clean flush must not wait for device ownership")
             .unwrap();

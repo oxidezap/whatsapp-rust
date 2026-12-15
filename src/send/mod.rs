@@ -1866,7 +1866,9 @@ struct ColdLidScopeRef<'a> {
 /// learning path, which has no account scope to retire.
 pub(crate) enum ColdLidAdmission<'a> {
     Unscoped,
-    Scoped(crate::store::persistence_manager::PublishedSnapshot<'a>),
+    Scoped {
+        _snapshot: crate::store::persistence_manager::PublishedSnapshot<'a>,
+    },
 }
 
 impl ColdLidScopeRef<'_> {
@@ -4752,7 +4754,9 @@ impl Client {
                 published.device().pn.as_ref(),
                 published.device().lid.as_ref(),
             ))
-        .then_some(ColdLidAdmission::Scoped(published))
+        .then_some(ColdLidAdmission::Scoped {
+            _snapshot: published,
+        })
     }
 
     /// Validity predicate for migration mutation points. An absent
