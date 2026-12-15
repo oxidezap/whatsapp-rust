@@ -14,7 +14,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use wacore::protocol::retry::SenderRetryCountBucket;
-use wacore::runtime::Runtime;
 use wacore::telemetry::{
     DiagBadMacRetryOutcome, DiagEncKind, DiagPrepareOutcome, DiagRecoveryOutcome,
 };
@@ -121,28 +120,32 @@ impl GuardStageSink {
 /// summary. `finish` emits on the normal and error paths. Dropping the
 /// guard without finishing means the preparation future was cancelled, and
 /// the drop emits the total with the `cancelled` outcome from whatever
-/// partial maxima the summary holds. Emission is counter increments only.
+/// partial maxima the summary holds. The summary carries the same outcome
+/// label, so only `ok` summaries hold maxima over every account. Error and
+/// cancelled summaries are partial, because a stage interrupted mid-await
+/// never published its duration. Emission is counter increments only.
 pub(crate) struct PrepareDiagGuard {
     start: Instant,
     mode: &'static str,
     size_bucket: &'static str,
-    runtime: Arc<dyn Runtime>,
+    now: Arc<dyn Fn() -> Instant + Send + Sync>,
     summary: Arc<Mutex<PrepareSummary>>,
     finished: AtomicBool,
 }
 
 impl PrepareDiagGuard {
     pub(crate) fn new(
-        runtime: Arc<dyn Runtime>,
+        now: Arc<dyn Fn() -> Instant + Send + Sync>,
         mode: &'static str,
         size_bucket: &'static str,
         summary: Arc<Mutex<PrepareSummary>>,
     ) -> Self {
+        let start = now();
         Self {
-            start: runtime.monotonic_time(),
+            start,
             mode,
             size_bucket,
-            runtime,
+            now,
             summary,
             finished: AtomicBool::new(false),
         }
@@ -156,16 +159,14 @@ impl PrepareDiagGuard {
     }
 
     fn emit(&self, outcome: DiagPrepareOutcome) {
-        let wall = self
-            .runtime
-            .monotonic_time()
-            .saturating_duration_since(self.start);
+        let wall = (self.now)().saturating_duration_since(self.start);
         wacore::telemetry::diag_prepare_total(self.mode, self.size_bucket, outcome, wall);
         if wall >= PREPARE_SLOW_WALL {
             let summary = self.summary.lock().unwrap_or_else(|p| p.into_inner());
             wacore::telemetry::diag_prepare_slow(
                 self.mode,
                 self.size_bucket,
+                outcome,
                 duration_bucket(summary.max_guard_session),
                 duration_bucket(summary.max_guard_mapping),
                 duration_bucket(summary.max_identity_read),
@@ -756,6 +757,11 @@ mod tests {
             return;
         }
         let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .set_buckets_for_metric(
+                metrics_exporter_prometheus::Matcher::Full("wa_diag_prepare_seconds".to_owned()),
+                &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+            )
+            .expect("non-empty buckets")
             .install_recorder()
             .unwrap();
         wacore::telemetry::diag_pairwise_badmac(
@@ -777,6 +783,7 @@ mod tests {
         wacore::telemetry::diag_prepare_slow(
             "group",
             prepare_size_bucket(441),
+            DiagPrepareOutcome::Ok,
             duration_bucket(Duration::from_secs(9)),
             duration_bucket(Duration::from_millis(4)),
             duration_bucket(Duration::from_millis(200)),
@@ -807,12 +814,16 @@ mod tests {
             "mode=\"group\"",
             "size_bucket=\"401+\"",
             "wa_diag_prepare_slow_total",
+            "outcome=\"ok\"",
             "guard_session_bucket=\"gt5s\"",
             "guard_mapping_bucket=\"lt10ms\"",
             "identity_read_bucket=\"100ms-1s\"",
             "bootstrap_bucket=\"lt10ms\"",
             "buffered_queue_bucket=\"gt5s\"",
             "wa_diag_prepare_seconds_sum",
+            "wa_diag_prepare_seconds_bucket",
+            "le=\"60\"",
+            "le=\"+Inf\"",
             "wa_diag_prepare_stage_seconds_sum",
             "stage=\"buffered_queue\"",
             "wa_diag_device_guard_stage_seconds_sum",
@@ -824,5 +835,113 @@ mod tests {
                 "missing {expected} in:\n{rendered}"
             );
         }
+        assert!(
+            !rendered.contains("wa_diag_prepare_seconds{"),
+            "bucket-configured histogram must not render as a summary:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn prepare_guard_marks_incomplete_slow_summaries() {
+        const CHILD_ENV: &str = "WA_DIAG_PREPARE_GUARD_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let module = module_path!().split_once("::").unwrap().1;
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("{module}::prepare_guard_marks_incomplete_slow_summaries"),
+                    "--test-threads=1",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "isolated prepare guard fixture must pass");
+            return;
+        }
+        let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .install_recorder()
+            .unwrap();
+        let nanos = Arc::new(AtomicU64::new(0));
+        let now: Arc<dyn Fn() -> Instant + Send + Sync> = {
+            let nanos = nanos.clone();
+            Arc::new(move || Instant::ZERO + Duration::from_nanos(nanos.load(Ordering::Relaxed)))
+        };
+        let advance = |secs: u64| {
+            nanos.fetch_add(
+                Duration::from_secs(secs).as_nanos() as u64,
+                Ordering::Relaxed,
+            );
+        };
+        // Cancelled while a member waits on its session lock. No stage
+        // completed, so every maximum stays at zero despite 10 seconds of
+        // wall time in the unfinished wait.
+        {
+            let guard = PrepareDiagGuard::new(
+                now.clone(),
+                "group",
+                prepare_size_bucket(50),
+                Arc::new(Mutex::new(PrepareSummary::default())),
+            );
+            advance(10);
+            drop(guard);
+        }
+        // One member fails and interrupts the accounts still in flight.
+        {
+            let guard = PrepareDiagGuard::new(
+                now.clone(),
+                "group",
+                prepare_size_bucket(50),
+                Arc::new(Mutex::new(PrepareSummary::default())),
+            );
+            advance(3);
+            guard.finish(DiagPrepareOutcome::Error);
+        }
+        // Completed preparation whose longest session wait took 1.5 seconds.
+        {
+            let preset = PrepareSummary {
+                max_guard_session: Duration::from_millis(1500),
+                ..PrepareSummary::default()
+            };
+            let guard = PrepareDiagGuard::new(
+                now.clone(),
+                "group",
+                prepare_size_bucket(50),
+                Arc::new(Mutex::new(preset)),
+            );
+            advance(2);
+            guard.finish(DiagPrepareOutcome::Ok);
+        }
+        let rendered = handle.render();
+        let slow_line = |outcome: &str| {
+            rendered.lines().find(|line| {
+                line.starts_with("wa_diag_prepare_slow_total")
+                    && line.contains(&format!("outcome=\"{outcome}\""))
+            })
+        };
+        let cancelled = slow_line("cancelled")
+            .unwrap_or_else(|| panic!("missing cancelled slow summary:\n{rendered}"));
+        assert!(
+            cancelled.contains("guard_session_bucket=\"lt10ms\""),
+            "{cancelled}"
+        );
+        let error =
+            slow_line("error").unwrap_or_else(|| panic!("missing error slow summary:\n{rendered}"));
+        assert!(error.contains("guard_session_bucket=\"lt10ms\""), "{error}");
+        let ok = slow_line("ok").unwrap_or_else(|| panic!("missing ok slow summary:\n{rendered}"));
+        assert!(ok.contains("guard_session_bucket=\"1-5s\""), "{ok}");
+        for outcome in ["cancelled", "error", "ok"] {
+            assert!(
+                rendered.lines().any(|line| {
+                    line.starts_with("wa_diag_prepare_total")
+                        && line.contains(&format!("outcome=\"{outcome}\""))
+                }),
+                "missing prepare total for {outcome}:\n{rendered}"
+            );
+        }
+        assert!(
+            rendered.contains("wa_diag_prepare_seconds_sum"),
+            "missing prepare wall histogram:\n{rendered}"
+        );
     }
 }

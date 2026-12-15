@@ -44,20 +44,53 @@ and `bootstrap` per account, plus `prefetch` and `parked_persist` as wall
 time for the whole refresh. `wa_diag_device_guard_stage_seconds` splits guard
 acquisition into `guard_alias`, `guard_session` and `guard_mapping`, emitted
 by the preparation caller after the guards are released. Per-account stage
-histograms are summed by the recorder, so their sums overlap up to the
-preparation concurrency of 8 and are not wall time. Read `buffered_queue`
-against the guard stages to tell waiting for one of the 8 buffered slots
+histograms are summed by the recorder, so their sums are not wall time.
+Active-work stages overlap only up to the preparation concurrency. Group
+refreshes run 8 accounts at a time and strict refreshes run 1, so summed
+`identity_read`, `bootstrap` and guard-stage durations stay within 8 times
+wall time in group mode and within wall time in strict mode.
+`buffered_queue` does not follow that bound. Every account measures from the
+one phase start shared by the whole refresh, including accounts waiting
+outside the active slots. Eighty accounts in ten one-second waves sum to
+about 360 seconds of queue delay over ten seconds of wall time. Read
+`buffered_queue` against the guard stages to tell waiting for an active slot
 while earlier accounts execute from waiting on a guard. It is not a lock
 wait. Read `identity_read` and `bootstrap` means against the guard stages to
 tell cached reads and cold bootstrap from lock waits. Averages cannot explain
 one slow refresh, so a preparation whose wall time reaches 1 second also
 emits one `wa_diag_prepare_slow_total` increment. Its labels are the mode,
-the size bucket, and a closed duration bucket (`lt10ms`, `10-100ms`,
-`100ms-1s`, `1-5s`, `gt5s`) holding the per-refresh maximum of
+the size bucket, the outcome, and a closed duration bucket (`lt10ms`,
+`10-100ms`, `100ms-1s`, `1-5s`, `gt5s`) holding the per-refresh maximum of
 `guard_session`, `guard_mapping`, `identity_read`, `bootstrap` and
 `buffered_queue`, so the maxima on one series all come from that same
-refresh. A slow refresh whose maxima are all small is spending its time
-outside these stages. Two PromQL shapes cover most questions.
+refresh. The outcome label matches `wa_diag_prepare_total`. Only
+`outcome="ok"` summaries hold maxima over every account. On error a failing
+member stops the refresh and interrupts accounts still in flight, and on
+cancellation the preparation future is dropped mid-work, so error and
+cancelled summaries hold partial maxima. A stage interrupted mid-await never
+published its duration, so read those buckets as lower bounds rather than
+measured fast waits. A completed slow refresh whose maxima are all small is
+spending its time outside these stages.
+
+Version 0.19.0 of `metrics-exporter-prometheus` renders histograms as
+summaries by default, so `wa_diag_prepare_seconds` has no `_bucket` series
+until buckets are set. Configure buckets for this metric on the builder
+before `install_recorder`.
+
+```rust
+let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+    .set_buckets_for_metric(
+        metrics_exporter_prometheus::Matcher::Full("wa_diag_prepare_seconds".to_owned()),
+        &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+    )
+    .expect("non-empty buckets")
+    .install_recorder()
+    .expect("install prometheus recorder");
+```
+
+The p90 query below reads the resulting `wa_diag_prepare_seconds_bucket`
+series. Without this step the query returns no data. Two PromQL shapes cover
+most questions.
 
 ```promql
 sum by (mode, size_bucket) (wa_diag_prepare_total{outcome="error"})

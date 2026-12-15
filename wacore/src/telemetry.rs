@@ -256,8 +256,11 @@ mod imp {
         }
     }
     /// One timed device-list preparation stage duration in seconds.
-    /// Per-account stages are summed by the recorder, so their sums overlap
-    /// up to the preparation concurrency and are not wall time.
+    /// Per-account stages are summed by the recorder, so their sums are not
+    /// wall time. Active-work stages overlap only up to the preparation
+    /// concurrency, while `QueueDelay` measures each account from the shared
+    /// phase start, including accounts outside the active slots, so its sum
+    /// is cumulative queue delay and is not bounded by that concurrency.
     pub fn diag_prepare_stage(stage: super::DiagPrepareStage, duration: std::time::Duration) {
         histogram!("wa_diag_prepare_stage_seconds", "stage" => stage.label())
             .record(duration.as_secs_f64());
@@ -301,11 +304,17 @@ mod imp {
     }
     /// One slow device-list preparation summary. Every label is a closed
     /// duration bucket holding the per-refresh maximum of one stage, so the
-    /// maxima in one series all come from the same refresh.
+    /// maxima in one series all come from the same refresh. Only an `ok`
+    /// outcome holds maxima over every account. On `error` a failing member
+    /// stops the refresh and interrupts accounts still in flight, and on
+    /// `cancelled` the preparation future was dropped mid-work, so those
+    /// summaries hold partial maxima. Stages that never finished contribute
+    /// nothing to them.
     #[allow(clippy::too_many_arguments)]
     pub fn diag_prepare_slow(
         mode: &'static str,
         size_bucket: &'static str,
+        outcome: super::DiagPrepareOutcome,
         guard_session_bucket: &'static str,
         guard_mapping_bucket: &'static str,
         identity_read_bucket: &'static str,
@@ -316,6 +325,7 @@ mod imp {
             "wa_diag_prepare_slow_total",
             "mode" => mode,
             "size_bucket" => size_bucket,
+            "outcome" => outcome.label(),
             "guard_session_bucket" => guard_session_bucket,
             "guard_mapping_bucket" => guard_mapping_bucket,
             "identity_read_bucket" => identity_read_bucket,
