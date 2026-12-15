@@ -4987,7 +4987,6 @@ impl Client {
     /// is owed; queue the planned users under the origin binding for
     /// the next offline flush instead of failing the caller.
     #[inline(never)]
-    #[inline(never)]
     fn requeue_planned_for_cache_repair(
         &self,
         planned_users: &[Jid],
@@ -5097,7 +5096,6 @@ impl Client {
     /// checks (has, begin, settle) instead of rebuilding it or
     /// scanning a user list per retained entry. An empty input
     /// returns an empty set without allocating.
-    #[inline(never)]
     #[inline(never)]
     async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> std::collections::HashSet<Jid> {
         let mut seen = std::collections::HashSet::with_capacity(users.len());
