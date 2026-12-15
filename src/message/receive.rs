@@ -3499,7 +3499,8 @@ impl Client {
                 let _release = release;
                 if let Some(scope) = &scope
                     && scope.is_live(&_release)
-                    && let Err(e) = _release.get_user_devices_scoped(&[user_jid], scope).await
+                    && let Err(e) =
+                        Box::pin(_release.get_user_devices_scoped(&[user_jid], scope)).await
                 {
                     log::warn!("Immediate device sync failed: {e:?}");
                 }

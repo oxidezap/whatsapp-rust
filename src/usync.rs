@@ -1468,7 +1468,9 @@ impl Client {
                         .await;
                     let refreshed = match refreshed {
                         Ok(devices) => devices,
-                        Err(error) => self.recover_ordinary_adv_identity(error, scope).await?,
+                        Err(error) => {
+                            Box::pin(self.recover_ordinary_adv_identity(error, scope)).await?
+                        }
                     };
                     if failure.response.device_lists.len() == 1 {
                         return Ok(refreshed);
@@ -2034,8 +2036,9 @@ impl Client {
         // group response callers, just as the guarded publication body is shared.
         Box::pin(async move {
             let prepared = DeviceListAuthentication {
-                prepared: self
-                    .prepare_device_list_identities(response, mode, scope)
+                // Boxed: identity preparation is a large cold state
+                // machine; embedding it inflates every apply future.
+                prepared: Box::pin(self.prepare_device_list_identities(response, mode, scope))
                     .await?,
                 primary_epoch: authentication_epoch,
                 scope: scope.cloned(),
@@ -2474,14 +2477,14 @@ impl Client {
                 None
             } else {
                 Some(
-                    self.stage_device_list_identities(
+                    Box::pin(self.stage_device_list_identities(
                         response,
                         mode,
                         &identities,
                         &mapping_guard,
                         &registry_guard,
                         maintenance.is_none(),
-                    )
+                    ))
                     .await?,
                 )
             };
@@ -3661,8 +3664,12 @@ impl Client {
         let identity = match cached {
             Ok(Some(identity)) => Ok(identity),
             Ok(None) => {
-                self.ensure_adv_account_identity_for_refresh(&user, mode.is_group(), scope)
-                    .await
+                Box::pin(self.ensure_adv_account_identity_for_refresh(
+                    &user,
+                    mode.is_group(),
+                    scope,
+                ))
+                .await
             }
             Err(error) => Err(error),
         };
@@ -4723,6 +4730,7 @@ impl Client {
     /// so work queued PN-only still drains after the LID arrives.
     /// The bound account identity and manager account revision read
     /// as one coherent snapshot pair.
+    #[inline(never)]
     pub(crate) fn device_sync_account_and_revision(&self) -> (Option<Jid>, u64) {
         let (snapshot, revision) = self
             .persistence_manager
@@ -4739,6 +4747,7 @@ impl Client {
     /// may still act. The snapshot identity and revision must still
     /// match, and no bind or terminal clear may have advanced the
     /// epoch since the claim.
+    #[inline(never)]
     pub(crate) fn device_sync_binding_current(
         &self,
         account: &Option<Jid>,
@@ -4754,6 +4763,7 @@ impl Client {
     /// Capture the scope for one refresh claimed under `account` at
     /// `epoch`. `None` when no authenticated connection is live to bind
     /// to, in which case the refresh must not invalidate or query.
+    #[inline(never)]
     pub(crate) fn capture_device_refresh_scope(
         &self,
         account: &Option<Jid>,
@@ -4883,19 +4893,19 @@ impl Client {
             if !scope.is_live(self) {
                 return;
             }
-            let devices = match self
-                .get_user_devices_scoped(&guard.0[deferred..chunk_end], &scope)
-                .await
-            {
-                Ok(devices) => devices,
-                Err(e) => {
-                    warn!(
-                        "Pending device sync failed, {} users stay queued: {e:?}",
-                        guard.0.len()
-                    );
-                    return;
-                }
-            };
+            let devices =
+                match Box::pin(self.get_user_devices_scoped(&guard.0[deferred..chunk_end], &scope))
+                    .await
+                {
+                    Ok(devices) => devices,
+                    Err(e) => {
+                        warn!(
+                            "Pending device sync failed, {} users stay queued: {e:?}",
+                            guard.0.len()
+                        );
+                        return;
+                    }
+                };
             if !scope.is_live(self) {
                 warn!(
                     "Pending device sync finished after its connection retired, {} users stay queued",

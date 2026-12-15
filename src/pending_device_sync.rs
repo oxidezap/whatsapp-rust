@@ -315,6 +315,7 @@ impl PendingDeviceSync {
     /// Returns whether the entries were accepted back under the live
     /// binding, so a retiring flush can tell requeued work (which a
     /// replacement connection still owes a drain) from dropped work.
+    #[inline(never)]
     pub(crate) fn requeue_offline(&self, jids: &[Jid], epoch: u64, revision: u64) -> bool {
         let mut guard = self.lock();
         if self.is_sealed() {
@@ -337,6 +338,7 @@ impl PendingDeviceSync {
     /// account moved is rejected like [`Self::add_offline`]: its
     /// cleanup belongs to the old account's store. Entries for a user
     /// merge, so repeated failures keep one record per user.
+    #[inline(never)]
     pub(crate) fn retain_cleanup(
         &self,
         entries: Vec<RetainedDeviceCleanup>,
@@ -388,6 +390,7 @@ impl PendingDeviceSync {
     /// this binding, without removing it. Lets a drain skip the
     /// maintenance/registry waits when nothing is owed, and take the
     /// work only once those waits are done.
+    #[inline(never)]
     pub(crate) fn has_cleanup(
         &self,
         users: &[Jid],
@@ -408,6 +411,7 @@ impl PendingDeviceSync {
                 .any(|entry| users.contains(&entry.user))
     }
 
+    #[inline(never)]
     pub(crate) fn take_cleanup(
         &self,
         users: &[Jid],
