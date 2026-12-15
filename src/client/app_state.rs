@@ -5918,6 +5918,10 @@ impl Client {
             .await
     }
 
+    // Outlined with `log_mutation_dispatched`: both are cold, large
+    // state machines cloned into every sync caller when inlined, which
+    // pushed this branch over the per-PR .text budget.
+    #[inline(never)]
     async fn process_app_state_sync_task_in_scope(
         &self,
         name: WAPatchName,
@@ -7832,6 +7836,7 @@ struct MutationLine {
     total: usize,
 }
 
+#[inline(never)]
 fn log_mutation_dispatched(
     cursor: MutationLine,
     log_full_sync: bool,
