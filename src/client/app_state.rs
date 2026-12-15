@@ -3718,7 +3718,12 @@ impl Client {
                 && let Some(client) = weak_client.upgrade()
                 && !client.is_terminal()
             {
-                let remaining_floor = retry_floor_remaining(&runtime, &shared);
+                let remaining_floor = shared
+                    .not_before_for(name)
+                    .map(|deadline| {
+                        deadline.saturating_duration_since(runtime.monotonic_time())
+                    })
+                    .unwrap_or(Duration::ZERO);
                 debug!(target: "Client/AppState", "App state task for {name:?} exhausted with a late duplicate pending; scheduling its successor");
                 client.schedule_app_state_task_retry_with_delay_floor(
                     name,
@@ -4417,6 +4422,10 @@ impl Client {
                     // is held, wait client-free for the earliest floor
                     // instead of spending a round deferring.
                     let now = runtime.monotonic_time();
+                    // Eligible extras join before the partition, so an
+                    // ordinary name folded into this owner is not held
+                    // behind a sibling's floor until the fetch runs.
+                    shared.merge_extra_into(&mut pending, now);
                     pending.retain(|&name| {
                         let floored = shared
                             .not_before_for(name)
@@ -4432,8 +4441,15 @@ impl Client {
                             .filter_map(|&name| shared.not_before_for(name))
                             .min()
                             .expect("held names carry a floor deadline");
+                        // Sliced so eligible work joining during the
+                        // sleep repartitions within a second instead
+                        // of waiting out a sibling's whole floor.
                         runtime
-                            .sleep(earliest.saturating_duration_since(now))
+                            .sleep(
+                                earliest
+                                    .saturating_duration_since(now)
+                                    .min(Duration::from_secs(1)),
+                            )
                             .await;
                         continue 'attempts;
                     }
