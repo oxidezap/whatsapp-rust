@@ -4508,6 +4508,134 @@ mod mark_full_distribution_list {
         (ss, is)
     }
 
+    /// A frozen `(wire PN, verified LID)` pair binds cold planning to the
+    /// verified account: with only a PN session stored (which a remap may
+    /// have made another account's) and no LID session, planning must not
+    /// reuse the PN session, and the cold bundle fetch must name the frozen
+    /// LID — the resolver only answers a bundle under that identity, so a
+    /// fetch by wire PN would come back empty. The installed identity and
+    /// session land under the frozen LID, the wire device stays the
+    /// reported recipient, and a second, warm plan keeps the binding even
+    /// though the phone now maps to a newer LID.
+    #[tokio::test]
+    async fn frozen_device_never_reuses_wire_session_and_fetches_by_frozen_lid() {
+        let wire: Jid = "5511000099998:0@s.whatsapp.net".parse().unwrap();
+        let lold: Jid = "200000000000099:0@lid".parse().unwrap();
+        let lnew: Jid = "200000000000100:0@lid".parse().unwrap();
+        // Only the wire PN has a session; the verified LID is cold.
+        let (mut sessions, mut identities) = established_stores(&wire).await;
+        let wire_session_before = sessions
+            .0
+            .lock()
+            .unwrap()
+            .get(&wire.to_protocol_address())
+            .cloned()
+            .expect("seeded wire session");
+        let bundle = signed_prekey_bundle();
+        let bundle_identity = *bundle.identity_key().expect("bundle identity");
+        let resolver = MockSendContextResolver::new().with_bundle(lold.clone(), bundle);
+        let frozen = [(wire.clone(), lold.clone())];
+        let devices = [wire.clone()];
+
+        // Shared handles cloned before `stores` borrows both stores, so
+        // the assertions below can inspect them between plans.
+        let sessions_map = sessions.0.clone();
+        let known_identities = identities.known.clone();
+        let mut sender_keys = MemSenderKeyStore::default();
+        let mut prekeys = UnusedPreKeyStore;
+        let signed_prekeys = UnusedSignedPreKeyStore;
+        let mut stores = SignalStores {
+            sender_key_store: &mut sender_keys,
+            session_store: &mut sessions,
+            identity_store: &mut identities,
+            prekey_store: &mut prekeys,
+            signed_prekey_store: &signed_prekeys,
+        };
+        let plan = ensure_sessions_for_devices_guarded(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            &devices,
+            SessionSignalAddressing::Frozen(&frozen),
+            crate::client::context::SessionLockGuard::none(),
+        )
+        .await
+        .expect("cold frozen planning");
+        assert!(
+            resolver.captured_unkeyable().is_empty(),
+            "the frozen device was keyed, not dropped: {:?}",
+            resolver.captured_unkeyable()
+        );
+        assert_eq!(
+            known_identities
+                .lock()
+                .unwrap()
+                .get(&lold.to_protocol_address()),
+            Some(&bundle_identity),
+            "the fetched identity is installed under the frozen LID"
+        );
+        let raw = encrypt_for_devices_with_sessions_raw(
+            &TokioTestRuntime,
+            &mut stores,
+            &devices,
+            b"payload",
+            plan,
+        )
+        .await;
+        assert_eq!(raw.devices.len(), 1, "the frozen device encrypts");
+        assert_eq!(raw.devices[0].device_jid, wire, "wire addressing is kept");
+        {
+            let stored = sessions_map.lock().unwrap();
+            assert_eq!(
+                stored.get(&wire.to_protocol_address()),
+                Some(&wire_session_before),
+                "the wire PN session must not be reused for the frozen member"
+            );
+            assert!(
+                stored.contains_key(&lold.to_protocol_address()),
+                "a session was established under the frozen LID"
+            );
+            assert!(
+                !stored.contains_key(&lnew.to_protocol_address()),
+                "no session under the remapped LID"
+            );
+        }
+
+        // Second plan, now warm under the frozen LID, with the phone mapping
+        // pointing at the newer LID and no bundle on offer: the binding
+        // holds and nothing is fetched or rebound.
+        let resolver = MockSendContextResolver::new().with_phone_to_lid(&wire.user, &lnew.user);
+        let plan = ensure_sessions_for_devices_guarded(
+            &TokioTestRuntime,
+            &mut stores,
+            &resolver,
+            &devices,
+            SessionSignalAddressing::Frozen(&frozen),
+            crate::client::context::SessionLockGuard::none(),
+        )
+        .await
+        .expect("warm frozen planning");
+        let raw = encrypt_for_devices_with_sessions_raw(
+            &TokioTestRuntime,
+            &mut stores,
+            &devices,
+            b"payload",
+            plan,
+        )
+        .await;
+        assert_eq!(raw.devices.len(), 1, "the warm frozen device encrypts");
+        let stored = sessions_map.lock().unwrap();
+        assert_eq!(
+            stored.get(&wire.to_protocol_address()),
+            Some(&wire_session_before),
+            "the wire PN session stays untouched on the warm plan too"
+        );
+        assert!(
+            !stored.contains_key(&lnew.to_protocol_address()),
+            "the remap never acquires a session for this member"
+        );
+    }
+
     #[tokio::test]
     async fn primary_group_pkmsg_omits_identity_for_explicit_profile() {
         for (role, account_present, existing_sender_key) in [

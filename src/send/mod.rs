@@ -1789,6 +1789,102 @@ enum ColdLidOutcome {
     Failed,
 }
 
+/// One cold LID lookup in flight, shared by every concurrent send to the
+/// same PN peer on the same connection. The leader fetches and publishes
+/// the outcome here before its lease retires the registry entry, so a
+/// joiner reads the same verdict the leader got. Nothing is kept past
+/// the live fetch: the next sequential send claims a flight of its own
+/// and asks again. Mirrors `AdvBootstrapFlight` in `prekeys.rs`.
+pub(crate) struct LidQueryFlight {
+    #[cfg(test)]
+    joined: std::sync::atomic::AtomicBool,
+    result: std::sync::Mutex<Option<ColdLidOutcome>>,
+    /// Closed when the leader lease drops, on completion or on
+    /// cancellation alike, so a joiner can never wait on a dead leader.
+    released: async_channel::Receiver<std::convert::Infallible>,
+}
+
+enum ColdLidClaim {
+    Leader(LidQueryLease),
+    Joined(std::sync::Arc<LidQueryFlight>),
+}
+
+/// The claim that owns one registered flight. Dropping it retires the
+/// entry and releases joiners, whatever the fetch reached.
+struct LidQueryLease {
+    registry: std::sync::Arc<crate::prekeys::AdvBootstrapRegistry>,
+    key: crate::prekeys::LidFlightKey,
+    flight: std::sync::Arc<LidQueryFlight>,
+    _release: async_channel::Sender<std::convert::Infallible>,
+}
+
+impl Drop for LidQueryLease {
+    fn drop(&mut self) {
+        let mut flights = self
+            .registry
+            .lid_flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if flights
+            .get(&self.key)
+            .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+        crate::client::release_after_burst_map(&mut flights);
+    }
+}
+
+/// The account, generation and connection a cold lookup started under,
+/// captured once for the life of one send's lookup. A flight result is
+/// only ever used while this scope is still current. Generation moving,
+/// own PN/LID changing under the same generation, or the connection
+/// signal firing each stop the original send with the stale-connection
+/// error. Only a genuinely new send captures a fresh scope.
+#[derive(Clone)]
+pub(crate) struct ColdLidScope {
+    generation: u64,
+    account_revision: u64,
+    account_pn: Option<Jid>,
+    account_lid: Option<Jid>,
+    shutdown: wacore::runtime::ShutdownSignal,
+}
+
+/// Borrowed branch scope: identity fields reference the device snapshot
+/// the send already read, so capturing and validating it clones no
+/// Jids on the warm path. Owned keys materialize only on a cache miss,
+/// at flight claim and at learn time.
+struct ColdLidScopeRef<'a> {
+    generation: u64,
+    account_revision: u64,
+    account_pn: Option<&'a Jid>,
+    account_lid: Option<&'a Jid>,
+    shutdown: wacore::runtime::ShutdownSignal,
+}
+
+/// Admission token for one synchronous migration mutation. `Scoped`
+/// holds the published snapshot against the next paired-identity
+/// publication until the mutation lands; `Unscoped` is the unrelated
+/// learning path, which has no account scope to retire.
+pub(crate) enum ColdLidAdmission<'a> {
+    Unscoped,
+    Scoped {
+        _snapshot: crate::store::persistence_manager::PublishedSnapshot<'a>,
+    },
+}
+
+impl ColdLidScopeRef<'_> {
+    fn to_owned(&self) -> ColdLidScope {
+        ColdLidScope {
+            generation: self.generation,
+            account_revision: self.account_revision,
+            account_pn: self.account_pn.map(|jid| jid.to_non_ad()),
+            account_lid: self.account_lid.map(|jid| jid.to_non_ad()),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+}
+
 impl Client {
     pub(crate) fn new_message_id_at(&self, sent_at: SendInstant) -> crate::MessageId {
         let device = self.persistence_manager.get_device_snapshot();
@@ -4218,18 +4314,11 @@ impl Client {
                 Option<GroupDeviceSnapshot>,
                 Option<Vec<Jid>>,
             ) = if force_skdm {
-                (
-                    refreshed_devices.map(|all| {
-                        GroupDeviceSnapshot::Owned(wacore::send::ResolvedGroupDevices::new(all))
-                    }),
-                    None,
-                )
+                (refreshed_devices.map(GroupDeviceSnapshot::Owned), None)
             } else {
                 let initial_targets = match refreshed_devices {
                     Some(all) => {
-                        let all = GroupDeviceSnapshot::Owned(
-                            wacore::send::ResolvedGroupDevices::new(all),
-                        );
+                        let all = GroupDeviceSnapshot::Owned(all);
                         let cached_map = self.skdm_device_map(&to_str).await;
                         let needs = self.filter_skdm_targets(
                             &to_str,
@@ -4311,14 +4400,14 @@ impl Client {
             let addressed = match all_devices_for_phash {
                 Some(GroupDeviceSnapshot::Shared(all)) => all,
                 Some(GroupDeviceSnapshot::Owned(all)) => std::sync::Arc::new(all),
-                None => std::sync::Arc::new(wacore::send::ResolvedGroupDevices::new(
+                None => std::sync::Arc::new(
                     self.resolve_group_devices_uncached(
                         &group_info,
                         &own_sending_jid,
                         crate::cache::Freshness::CachePreferred,
                     )
                     .await?,
-                )),
+                ),
             };
             let skdm_target_devices = match skdm_target_devices {
                 Some(targets) => targets,
@@ -4515,50 +4604,431 @@ impl Client {
         })
     }
 
-    async fn cold_query_lid_for_pn(&self, to: &Jid) -> ColdLidOutcome {
+    #[cfg(test)]
+    fn cold_lid_scope(&self) -> ColdLidScope {
+        let (device, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        self.cold_lid_scope_from_snapshot(&device, account_revision)
+            .to_owned()
+    }
+
+    /// Scope bound to one published snapshot, so a DM send's fanout
+    /// identity and its LID lookup always describe the same account even
+    /// if the live device changes during the cache await. Borrows the
+    /// snapshot fields and copies only the revision; clones no Jids.
+    fn cold_lid_scope_from_snapshot<'a>(
+        &self,
+        device: &'a crate::store::Device,
+        account_revision: u64,
+    ) -> ColdLidScopeRef<'a> {
+        ColdLidScopeRef {
+            generation: self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            account_revision,
+            account_pn: device.pn.as_ref(),
+            account_lid: device.lid.as_ref(),
+            shutdown: self.connection_shutdown_signal(),
+        }
+    }
+
+    /// The one scope validity check: generation and account revision
+    /// unchanged, identity fields unchanged against the live snapshot,
+    /// and the captured connection signal not fired. Reads the live
+    /// published snapshot once.
+    #[inline(never)]
+    fn cold_lid_scope_is_current(
+        &self,
+        generation: u64,
+        account_revision: u64,
+        account_pn: Option<&Jid>,
+        account_lid: Option<&Jid>,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
+        if shutdown.is_fired() {
+            return false;
+        }
+        let published = self.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        self.connection_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == generation
+            && published.account_revision() == account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
+                account_pn,
+                account_lid,
+                device.pn.as_ref(),
+                device.lid.as_ref(),
+            )
+    }
+
+    fn ensure_cold_lid_scope_ref_current(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<(), SendError> {
+        if self.cold_lid_scope_is_current(
+            scope.generation,
+            scope.account_revision,
+            scope.account_pn,
+            scope.account_lid,
+            &scope.shutdown,
+        ) {
+            Ok(())
+        } else {
+            Err(ClientError::StaleConnectionGeneration.into())
+        }
+    }
+
+    /// Claim the live flight for this scope and peer, or register a new
+    /// one as its leader. The registry lock covers only the map lookup
+    /// and insert. Keying by generation and account means a reconnect
+    /// or an account replacement makes flights under the old scope
+    /// unjoinable, and their lease drops remove them for good.
+    fn claim_cold_lid_query(&self, scope: &ColdLidScopeRef<'_>, to: &Jid) -> ColdLidClaim {
+        let registry = std::sync::Arc::clone(self.adv_bootstrap());
+        let key = crate::prekeys::LidFlightKey {
+            generation: scope.generation,
+            account_revision: scope.account_revision,
+            account_pn: scope.account_pn.map(|jid| jid.to_non_ad()),
+            account_lid: scope.account_lid.map(|jid| jid.to_non_ad()),
+            peer: to.to_non_ad(),
+        };
+        let (flight, release) = {
+            let mut flights = registry
+                .lid_flights
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(flight) = flights.get(&key) {
+                #[cfg(test)]
+                flight
+                    .joined
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return ColdLidClaim::Joined(std::sync::Arc::clone(flight));
+            }
+            let (release, released) = async_channel::bounded(1);
+            let flight = std::sync::Arc::new(LidQueryFlight {
+                #[cfg(test)]
+                joined: std::sync::atomic::AtomicBool::new(false),
+                result: std::sync::Mutex::new(None),
+                released,
+            });
+            flights.insert(key.clone(), std::sync::Arc::clone(&flight));
+            (flight, release)
+        };
+        ColdLidClaim::Leader(LidQueryLease {
+            registry,
+            key,
+            flight,
+            _release: release,
+        })
+    }
+
+    /// Admission for a synchronous cache mutation: validates the scope
+    /// against the published snapshot and returns the snapshot guard,
+    /// which the mutation holds until it lands so a paired-identity
+    /// publication cannot straddle check and mutation. An absent scope
+    /// (unrelated learning callers) admits unguarded. Generation and
+    /// shutdown are point checks: a same-account reconnect landing
+    /// during the synchronous mutation does not change which account
+    /// the entries belong to.
+    #[inline(never)]
+    pub(crate) fn cold_lid_scope_admission<'a>(
+        &'a self,
+        scope: Option<&ColdLidScope>,
+    ) -> Option<ColdLidAdmission<'a>> {
+        let Some(scope) = scope else {
+            return Some(ColdLidAdmission::Unscoped);
+        };
+        if scope.shutdown.is_fired()
+            || self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != scope.generation
+        {
+            return None;
+        }
+        let published = self.persistence_manager.lock_published_snapshot();
+        (published.account_revision() == scope.account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
+                scope.account_pn.as_ref(),
+                scope.account_lid.as_ref(),
+                published.device().pn.as_ref(),
+                published.device().lid.as_ref(),
+            ))
+        .then_some(ColdLidAdmission::Scoped {
+            _snapshot: published,
+        })
+    }
+
+    /// Validity predicate for migration mutation points. An absent
+    /// scope (unrelated learning callers) is always valid.
+    #[inline(never)]
+    pub(crate) fn cold_lid_scope_valid(&self, scope: Option<&ColdLidScope>) -> bool {
+        match scope {
+            None => true,
+            Some(scope) => self.cold_lid_scope_is_current(
+                scope.generation,
+                scope.account_revision,
+                scope.account_pn.as_ref(),
+                scope.account_lid.as_ref(),
+                &scope.shutdown,
+            ),
+        }
+    }
+
+    /// The stop every scope check shares: generation or account moved,
+    /// or the captured connection signal fired. The original send must
+    /// not restart under a successor scope or fall back on a verdict
+    /// from the retired connection.
+    pub(crate) fn ensure_cold_lid_scope_current(
+        &self,
+        scope: &ColdLidScope,
+    ) -> Result<(), SendError> {
+        if self.cold_lid_scope_is_current(
+            scope.generation,
+            scope.account_revision,
+            scope.account_pn.as_ref(),
+            scope.account_lid.as_ref(),
+            &scope.shutdown,
+        ) {
+            Ok(())
+        } else {
+            Err(ClientError::StaleConnectionGeneration.into())
+        }
+    }
+
+    /// Completes with the stale error when this scope retires. Each round
+    /// registers on the shared save notification before checking scope,
+    /// so a publish landing in between is seen by that check. A wakeup
+    /// only prompts the next check: fresh work that captured the new
+    /// revision after the snapshot swap keeps waiting even if the notify
+    /// call lands later, unrelated publishes rearm and keep waiting,
+    /// and a round trip back to the same identity still fails on the
+    /// revision.
+    async fn wait_cold_lid_scope_retired(&self, scope: &ColdLidScopeRef<'_>) -> SendError {
+        use futures::FutureExt as _;
+        loop {
+            let changed = self.persistence_manager.save_notification().listen();
+            if let Err(error) = self.ensure_cold_lid_scope_ref_current(scope) {
+                return error;
+            }
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {}
+                _ = changed.fuse() => {}
+            }
+        }
+    }
+
+    /// PN-to-LID resolution for one DM send. Outlined from
+    /// `send_dm_branch` so the cold path's locals do not live across
+    /// the whole send state machine.
+    #[inline(never)]
+    async fn resolve_cold_lid_for_dm_send(
+        &self,
+        to: &Jid,
+        device_snapshot: &crate::store::Device,
+        account_revision: u64,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        use futures::FutureExt as _;
+        // The scope is bound to the snapshot the send branch already
+        // read, before the cache await, and revalidated after it: a
+        // stale cache hit must not proceed with this sender after a
+        // move.
+        let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+        // Race the cache read against retirement like the cold
+        // query: a host-supplied remote cache can stall, and a
+        // retired scope must not wait on it. The post-read
+        // check still runs on both hits and misses.
+        let read = self
+            .lid_pn_cache
+            .get_current_lid_and_persisted(&to.user)
+            .fuse();
+        futures::pin_mut!(read);
+        let cached = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                return Err(error);
+            }
+            cached = read.as_mut() => cached,
+        };
+        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        match cached {
+            None => {
+                return Ok(Some(
+                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
+                ));
+            }
+            Some((lid, persisted, migration_pending)) if !persisted || migration_pending => {
+                // Mapping landed but its discovery migration
+                // is still pending (skipped or interrupted
+                // under a retired scope, or failed
+                // transiently), or the mapping itself is not
+                // durable yet. Resume under this send's scope
+                // instead of treating the hit as fully
+                // learned. Admission is nonblocking and the
+                // worker revalidates that the pair is still
+                // current and reciprocal, so a send never
+                // queues behind another learn and a stale
+                // alias is never replayed over a newer
+                // mapping; unfinished work stays pending for
+                // the next send. The wait races retirement
+                // like the cold query; the detached worker
+                // keeps running.
+                let resume = self
+                    .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
+                    .fuse();
+                futures::pin_mut!(resume);
+                let outcome = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    outcome = resume.as_mut() => outcome,
+                };
+                match outcome {
+                    Ok(()) => {}
+                    Err(crate::client::ScopedLearnError::Stale) => {
+                        return Err(ClientError::StaleConnectionGeneration.into());
+                    }
+                    Err(crate::client::ScopedLearnError::Learn(e)) => {
+                        log::warn!("Failed to resume LID migration for {}: {e:?}", to.observe());
+                    }
+                }
+                self.ensure_cold_lid_scope_ref_current(&scope)?;
+            }
+            Some(_) => {}
+        }
+        Ok(None)
+    }
+
+    /// Cold PN-to-LID lookup with live sharing: concurrent sends to the
+    /// same PN peer under the same scope join one fetch instead of each
+    /// spending their own identical usync IQ. The caller captures the
+    /// scope once and every response is checked against it before anything
+    /// is learned, published or returned. A moved or retired scope
+    /// stops this send with `StaleConnectionGeneration`. The loop
+    /// retries only on same-scope leader cancellation, where the
+    /// leader died without publishing and this scope still stands. A
+    /// genuinely new send captures its own fresh scope and proceeds
+    /// independently. Nothing outlives the fetch itself.
+    async fn cold_query_lid_for_pn(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<ColdLidOutcome, SendError> {
+        use futures::FutureExt as _;
+        loop {
+            // Before any flight admission, including takeover claims.
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            match self.claim_cold_lid_query(scope, to) {
+                ColdLidClaim::Leader(lease) => {
+                    // Race the fetch against scope retirement, biased to
+                    // retirement. Dropping the fetch future here never
+                    // cancels the detached learn worker if it was already
+                    // spawned; the lease drop on return wakes joiners
+                    // unpublished.
+                    let fetch = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse();
+                    futures::pin_mut!(fetch);
+                    let outcome = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
+                        }
+                        result = fetch.as_mut() => result?,
+                    };
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    *lease
+                        .flight
+                        .result
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                    return Ok(outcome);
+                }
+                ColdLidClaim::Joined(flight) => {
+                    let published = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
+                        }
+                        _ = flight.released.recv().fuse() =>
+                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
+                    };
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    if let Some(outcome) = published {
+                        return Ok(outcome);
+                    }
+                    // Same-scope leader died without publishing. Its
+                    // lease has already retired the entry, so the next
+                    // claim under this unchanged scope leads a fresh
+                    // fetch instead of spinning on this flight.
+                }
+            }
+        }
+    }
+
+    async fn fetch_cold_lid_for_pn(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<ColdLidOutcome, SendError> {
         let sid = self.generate_request_id();
         let spec = wacore::iq::usync::LidQuerySpec::new(vec![to.to_non_ad()], sid);
         // Best-effort: WA Web also catches and warns on failure
         match self.execute(spec).await {
             Ok(resp) => {
+                // Recheck on receiving the IQ, before learning anything
+                // from it. An answer that arrives after the scope moved
+                // belongs to a connection and account this send no
+                // longer runs under.
+                self.ensure_cold_lid_scope_ref_current(scope)?;
                 // A per-user `<lid>` error is a failed lookup for this
                 // number, not an answered-empty mapping: the parser returns
                 // it as an empty success unless the caller checks.
                 if resp.errored_jids.iter().any(|j| j.user == to.user) {
-                    return ColdLidOutcome::Failed;
+                    return Ok(ColdLidOutcome::Failed);
                 }
                 let resolved = resp
                     .lid_mappings
                     .iter()
                     .any(|mapping| mapping.phone_number == to.user);
                 for mapping in &resp.lid_mappings {
-                    if let Err(e) = self
-                        .add_lid_pn_mapping(
+                    // Scoped admission inside the worker revalidates
+                    // after its lock queue wait, before recording.
+                    match self
+                        .add_lid_pn_mapping_scoped(
                             &mapping.lid,
                             &mapping.phone_number,
                             crate::lid_pn_cache::LearningSource::Usync,
+                            scope.to_owned(),
                         )
                         .await
                     {
-                        log::warn!(
-                            "Failed to persist LID mapping {} -> {}: {e:?}",
-                            ObservedJid::from(&mapping.phone_number),
-                            mapping.lid
-                        );
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to persist LID mapping {} -> {}: {e:?}",
+                                ObservedJid::from(&mapping.phone_number),
+                                ObservedJid::from(&mapping.lid)
+                            );
+                        }
                     }
+                    // Recheck before each next mapping. A scope move
+                    // during one mapping write stops the rest instead
+                    // of learning on under the new account or connection.
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
                 }
-                if resolved {
+                Ok(if resolved {
                     ColdLidOutcome::Resolved
                 } else {
                     ColdLidOutcome::AnsweredNoLid
-                }
+                })
             }
             Err(e) => {
                 log::warn!(
                     "LID query failed for {}, falling back to PN: {e:?}",
                     to.observe()
                 );
-                ColdLidOutcome::Failed
+                Ok(ColdLidOutcome::Failed)
             }
         }
     }
@@ -4638,7 +5108,10 @@ impl Client {
                 }
             }
 
-            let device_snapshot = self.persistence_manager.get_device_snapshot();
+            let (device_snapshot_owned, account_revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let device_snapshot = &device_snapshot_owned;
             let own_jid = device_snapshot
                 .pn
                 .as_ref()
@@ -4656,11 +5129,12 @@ impl Client {
                 });
             }
 
-            // PN→LID mapping (WA Web: ManagePhoneNumberMappingJob)
-            let mut cold_lid_outcome = None;
-            if to.is_pn() && self.lid_pn_cache.get_current_lid(&to.user).await.is_none() {
-                cold_lid_outcome = Some(Box::pin(self.cold_query_lid_for_pn(to)).await);
-            }
+            let cold_lid_outcome = if to.is_pn() {
+                self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
+                    .await?
+            } else {
+                None
+            };
 
             // The LID-vs-PN wire namespace is an account-level decision: the
             // server 400-nacks LID-addressed DMs from accounts that are not
@@ -14793,6 +15267,452 @@ mod tests {
                 .await
                 .is_none(),
             "a stale addressing mode must force a full group re-query"
+        );
+    }
+
+    /// Issue #2388: a LID-mode group whose roster carries a legacy
+    /// PN-addressed participant resolves that member's devices in the PN
+    /// namespace. Refreshing the group metadata does not change the roster
+    /// shape, so the PN devices rode every stanza under
+    /// `addressing_mode="lid"` and the server nacked 421 forever, with a
+    /// full SKDM redistribution on each attempt. WA Web drops the
+    /// unconvertible devices before sending; the stanza must therefore
+    /// carry only LID recipients, and the follow-up send must be warm
+    /// (no `<participants>` redistribution at all).
+    #[tokio::test]
+    async fn lid_group_send_never_emits_pn_recipients() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let legacy_pn = Jid::pn("5511000099999");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(legacy_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(legacy_pn.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &legacy_pn).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut lid_to_pn_map = std::collections::HashMap::new();
+        for participant in &cached.participants {
+            if let Some(pn) = cached.phone_jid_for_lid_user(&participant.user) {
+                lid_to_pn_map.insert(participant.user.clone(), pn.clone());
+            }
+        }
+        let mut participants = cached.participants.clone();
+        participants.push(legacy_pn.clone());
+        client
+            .get_group_cache()
+            .insert(
+                fixture.group.clone(),
+                Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+                    participants,
+                    AddressingMode::Lid,
+                    lid_to_pn_map,
+                )),
+            )
+            .await;
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED1"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED1");
+        let stanza = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("stanza must reach the wire")
+        .expect("capture must resolve");
+        assert_eq!(
+            stanza.attrs().optional_string("addressing_mode").as_deref(),
+            Some("lid")
+        );
+        let participants = stanza
+            .get_optional_child("participants")
+            .expect("cold send distributes");
+        let targets = participants.children().expect("participant targets");
+        assert!(!targets.is_empty(), "cold send targets the LID members");
+        for target in targets {
+            let jid = target.attrs().optional_jid("jid").expect("target jid");
+            assert!(
+                jid.is_lid(),
+                "LID-mode stanza must not carry PN recipients, got {jid}"
+            );
+            assert_ne!(jid.user, legacy_pn.user);
+        }
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the cold send distributed and marked the LID member"
+        );
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED2"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED2");
+        let warm = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("warm stanza must reach the wire")
+        .expect("capture must resolve");
+        assert!(
+            warm.get_optional_child("participants").is_none(),
+            "the follow-up send is warm: no SKDM redistribution storm"
+        );
+    }
+
+    /// PR #2392 review thread: in a PN-mode group, a roster member addressed
+    /// by LID whose pair verifies reciprocally (`Lold`/`P`) is normalized to
+    /// its PN wire device at resolve time. A remap of `P` to a newer LID
+    /// landing between that verification and session planning must not
+    /// rebind the member: the SKDM stays encrypted under the verified
+    /// `Lold` session, while the wire `<to>` keeps the PN roster form.
+    /// Split into the same steps a send performs (resolve, remap, prepare)
+    /// so the interleaving is deterministic.
+    #[tokio::test]
+    async fn pn_group_converted_member_keeps_verified_lid_session_after_remap() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lold.user.to_string(),
+                phone.user.to_string(),
+                1,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            resolved.devices().iter().all(|d| !d.is_lid()),
+            "PN-mode fan-out stays PN on the wire, got {:?}",
+            resolved.devices()
+        );
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+
+        // The remap lands after verification, before planning.
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE1",
+                force_distribution: false,
+                distribution_targets: Some(vec![wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].attrs().optional_jid("jid"),
+            Some(wire_phone),
+            "wire addressing keeps the PN roster form"
+        );
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "SKDM must encrypt under the verified Lold session"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+    }
+
+    /// Same verified member, wider distribution list: an uncovered plain PN
+    /// device rides along in the same SKDM fan-out. Its presence must not
+    /// discard the converted member's frozen binding, and the uncovered
+    /// device itself keeps planning's per-device LID upgrade lookup.
+    #[tokio::test]
+    async fn pn_group_frozen_binding_survives_an_uncovered_distribution_target() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        async fn has_session(client: &Arc<Client>, jid: &Jid) -> bool {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .is_some()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        let extra_lid = Jid::lid("200000000000098");
+        let extra_phone = Jid::pn("5511000099997");
+        for (lid, pn, ts) in [
+            (lold.user.to_string(), phone.user.to_string(), 1),
+            (extra_lid.user.to_string(), extra_phone.user.to_string(), 1),
+        ] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    pn,
+                    ts,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                ))
+                .await;
+        }
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+        crate::test_utils::seed_peer_session(client, &extra_lid).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        let extra_wire = extra_phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            !resolved.devices().contains(&extra_wire),
+            "the uncovered device is outside the resolved phash set"
+        );
+        assert_eq!(
+            resolved.frozen_signal_for(&wire_phone),
+            Some(&lold),
+            "the converted member froze its verified LID at resolve time"
+        );
+        assert_eq!(resolved.frozen_signal_for(&extra_wire), None);
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+        let extra_before = session_bytes(client, &extra_lid).await;
+
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE2",
+                force_distribution: false,
+                distribution_targets: Some(vec![extra_wire.clone(), wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 2);
+        let mut wire_targets: Vec<Jid> = targets
+            .iter()
+            .map(|target| target.attrs().optional_jid("jid").expect("target jid"))
+            .collect();
+        wire_targets.sort_by(|a, b| a.user.cmp(&b.user));
+        let mut expected = vec![extra_wire.clone(), wire_phone.clone()];
+        expected.sort_by(|a, b| a.user.cmp(&b.user));
+        assert_eq!(wire_targets, expected, "wire addressing is unchanged");
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "the uncovered target must not discard the frozen Lold binding"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+        assert_ne!(
+            session_bytes(client, &extra_lid).await,
+            extra_before,
+            "the uncovered PN device keeps its LID upgrade lookup"
+        );
+        assert!(
+            !has_session(client, &extra_phone).await,
+            "the uncovered device encrypts under its LID session, not a new PN one"
         );
     }
 

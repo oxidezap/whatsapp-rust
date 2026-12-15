@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::traits::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::error::Result;
 
@@ -28,6 +28,10 @@ pub(crate) struct ProbeBackend {
     pub(crate) entered: Option<async_channel::Sender<()>>,
     pub(crate) gate_method: &'static str,
     pub(crate) gate_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) second_gate: Option<async_channel::Receiver<()>>,
+    pub(crate) second_entered: Option<async_channel::Sender<()>>,
+    pub(crate) second_gate_method: &'static str,
+    pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
@@ -39,9 +43,27 @@ pub(crate) struct ProbeBackend {
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
+    /// Matching calls to let through before the gate parks one, for a
+    /// method an earlier step of the same flow also calls.
+    pub(crate) gate_skip: usize,
+    pub(crate) noop_group_metadata_put: bool,
     gate_taken: AtomicBool,
+    gate_seen: AtomicUsize,
+    pub(crate) second_gate_once: bool,
+    second_gate_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
+}
+
+struct GateCall<'a> {
+    gate_method: &'static str,
+    gate_enabled: &'a Option<Arc<AtomicBool>>,
+    gate_once: bool,
+    gate_taken: &'a AtomicBool,
+    gate_seen: Option<&'a AtomicUsize>,
+    gate_skip: usize,
+    entered: &'a Option<async_channel::Sender<()>>,
+    gate: &'a Option<async_channel::Receiver<()>>,
 }
 
 impl ProbeBackend {
@@ -58,6 +80,10 @@ impl ProbeBackend {
                 entered: None,
                 gate_method: "save",
                 gate_enabled: None,
+                second_gate: None,
+                second_entered: None,
+                second_gate_method: "",
+                second_gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
                 fail_before_reads: None,
@@ -66,7 +92,12 @@ impl ProbeBackend {
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
+                gate_skip: 0,
+                noop_group_metadata_put: false,
                 gate_taken: AtomicBool::new(false),
+                gate_seen: AtomicUsize::new(0),
+                second_gate_once: false,
+                second_gate_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
             },
@@ -84,23 +115,59 @@ impl ProbeBackend {
     }
 
     pub(crate) async fn before_call(&self, method: &str) {
-        if method != self.gate_method {
+        self.gate_call(
+            method,
+            GateCall {
+                gate_method: self.gate_method,
+                gate_enabled: &self.gate_enabled,
+                gate_once: self.gate_once,
+                gate_taken: &self.gate_taken,
+                gate_seen: Some(&self.gate_seen),
+                gate_skip: self.gate_skip,
+                entered: &self.entered,
+                gate: &self.gate,
+            },
+        )
+        .await;
+        self.gate_call(
+            method,
+            GateCall {
+                gate_method: self.second_gate_method,
+                gate_enabled: &self.second_gate_enabled,
+                gate_once: self.second_gate_once,
+                gate_taken: &self.second_gate_taken,
+                gate_seen: None,
+                gate_skip: 0,
+                entered: &self.second_entered,
+                gate: &self.second_gate,
+            },
+        )
+        .await;
+    }
+
+    async fn gate_call(&self, method: &str, call: GateCall<'_>) {
+        if method != call.gate_method {
             return;
         }
-        if self
+        if call
             .gate_enabled
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
             return;
         }
-        if self.gate_once && self.gate_taken.swap(true, Ordering::SeqCst) {
+        if let Some(seen) = call.gate_seen
+            && seen.fetch_add(1, Ordering::SeqCst) < call.gate_skip
+        {
             return;
         }
-        if let Some(entered) = &self.entered {
+        if call.gate_once && call.gate_taken.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if let Some(entered) = call.entered {
             entered.send(()).await.expect("announce I/O");
         }
-        if let Some(gate) = &self.gate {
+        if let Some(gate) = call.gate {
             gate.recv().await.expect("unpark I/O");
         }
     }
