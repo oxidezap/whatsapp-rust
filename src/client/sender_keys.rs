@@ -243,16 +243,64 @@ impl Client {
         group_jid: &str,
         device_jids: &[Jid],
     ) -> Result<(), wacore::store::error::StoreError> {
-        // Serialized with sends and ack marking under the distribution lock:
-        // a cold mark landing between an ack's epoch check and its warm
-        // writes would be overwritten by the older ack.
-        let _distribution_guard = match group_jid.parse::<Jid>() {
-            Ok(group) => Some(self.group_distribution_lock(&group).await),
-            Err(_) => None,
-        };
         if group_jid == Jid::status_broadcast().to_string() {
             self.response_waiters_guard().bump_status_forget_epoch();
         }
+        // Serialized with sends and ack marking under the distribution lock:
+        // a cold mark landing between an ack's epoch check and its warm
+        // writes would be overwritten by the older ack. The wait is
+        // bounded: a stalled marking pass retaining the lane must not
+        // hang every retry repair behind it. On timeout the cold mark
+        // is owed (warm reads treat the devices as cold meanwhile, so
+        // the retransmission still redistributes) and a detached
+        // continuation lands it under the lane when it frees.
+        let group = group_jid.parse::<Jid>().ok();
+        let _distribution_guard = match &group {
+            Some(group) => match self.group_distribution_lock_bounded(group).await {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    let snapshot = self.persistence_manager.get_device_snapshot();
+                    let owed: Vec<Jid> = device_jids
+                        .iter()
+                        .filter(|jid| {
+                            !snapshot
+                                .lid
+                                .as_ref()
+                                .is_some_and(|own| own.user == jid.user)
+                                && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
+                        })
+                        .cloned()
+                        .collect();
+                    let generation = self
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire);
+                    self.pend_sender_key_cold(group_jid, &owed, generation, None, None);
+                    if let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+                        let group = group.clone();
+                        let group_jid = group_jid.to_string();
+                        let runtime = std::sync::Arc::clone(&self.runtime);
+                        runtime.spawn_detached(Box::pin(async move {
+                            client
+                                .sender_key_device_cache
+                                .mark_forgotten(&group_jid, owed.iter())
+                                .await;
+                            let _guard = client.group_distribution_lock(&group).await;
+                            match client
+                                .set_sender_key_status_for_devices(&group_jid, &owed, false, true)
+                                .await
+                            {
+                                Ok(()) => client.confirm_sender_key_cold(&group_jid, &owed),
+                                Err(error) => {
+                                    log::warn!("deferred sender-key cold mark failed: {error:?}")
+                                }
+                            }
+                        }));
+                    }
+                    return Ok(());
+                }
+            },
+            None => None,
+        };
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;
         Ok(())

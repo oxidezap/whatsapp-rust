@@ -74,6 +74,8 @@ pub(crate) enum RetryPrepareError {
     HistoryBundleExpired,
     #[error("connection changed while preparing history retransmission")]
     HistoryConnectionChanged,
+    #[error("timed out waiting for group routing during history retransmission")]
+    HistoryRoutingTimeout,
     #[error("cannot retransmit status without a device LID")]
     StatusMissingDeviceLid,
     #[error("cannot retransmit a status to the sending device itself")]
@@ -717,6 +719,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
     fn sent(&self) {}
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedRetransmission {
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
     pub(crate) route: RetransmissionRoute,
@@ -2175,11 +2178,25 @@ impl Client {
                 })?;
             let routing = match prepared_routing {
                 Some(routing) => routing,
-                None => {
-                    groups
-                        .routing_info_with_freshness_bounded(chat, crate::cache::Freshness::Refresh)
-                        .await?
-                }
+                None => match groups
+                    .routing_info_with_freshness_bounded(chat, crate::cache::Freshness::Refresh)
+                    .await
+                {
+                    Ok(routing) => routing,
+                    Err(crate::GroupError::Internal(source))
+                        if source
+                            .downcast_ref::<crate::send::SendInternalError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    crate::send::SendInternalError::GroupDistributionLockTimeout
+                                )
+                            }) =>
+                    {
+                        return Err(RetryPrepareError::HistoryRoutingTimeout.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                },
             };
             let deadline = match provenance.kind {
                 HistoryPayloadKind::Bundle => {
@@ -2221,6 +2238,68 @@ impl Client {
     }
 
     pub(crate) async fn retransmit_message_prepared(
+        &self,
+        request: PreparedRetransmission,
+    ) -> Result<(), SendError> {
+        // An automatic history retry whose routing refresh times out
+        // on the group lane is not dropped: the caller wait stays
+        // bounded and a detached continuation re-runs the whole
+        // preparation, rechecking authorization and bundle expiry
+        // before it sends.
+        let continuation = request.clone();
+        match self.retransmit_message_prepared_inner(request).await {
+            Err(error)
+                if matches!(
+                    &error,
+                    SendError::Internal(source)
+                        if source
+                            .downcast_ref::<RetryPrepareError>()
+                            .is_some_and(|error| {
+                                matches!(error, RetryPrepareError::HistoryRoutingTimeout)
+                            })
+                ) =>
+            {
+                let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+                    return Err(error);
+                };
+                let runtime = Arc::clone(&self.runtime);
+                runtime.spawn_detached(Box::pin(async move {
+                    loop {
+                        match client
+                            .retransmit_message_prepared_inner(continuation.clone())
+                            .await
+                        {
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    SendError::Internal(source)
+                                        if source
+                                            .downcast_ref::<RetryPrepareError>()
+                                            .is_some_and(|error| {
+                                                matches!(
+                                                    error,
+                                                    RetryPrepareError::HistoryRoutingTimeout
+                                                )
+                                            })
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                log::warn!("deferred history retransmission failed: {error}");
+                                break;
+                            }
+                            Ok(()) => break,
+                        }
+                    }
+                }));
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    async fn retransmit_message_prepared_inner(
         &self,
         request: PreparedRetransmission,
     ) -> Result<(), SendError> {

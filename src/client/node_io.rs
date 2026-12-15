@@ -2986,7 +2986,7 @@ impl Client {
                     );
                 }
             });
-            let work = Box::pin(async {
+            let work = async {
                 if client.connection_generation.load(Ordering::Acquire) != generation {
                     return;
                 }
@@ -3001,15 +3001,15 @@ impl Client {
                         return;
                     }
                     let timeout = client.runtime.sleep(remaining);
-                    let repair = Box::pin(client.repair_group_message(
+                    let repair = client.repair_group_message(
                         &waiter.jid,
                         id,
                         devices,
                         resend_payload,
                         generation,
                         group_handle.as_ref(),
-                    ));
-                    futures::pin_mut!(timeout);
+                    );
+                    futures::pin_mut!(repair, timeout);
                     if let futures::future::Either::Left((Err(error), _)) =
                         futures::future::select(repair, timeout).await
                     {
@@ -3034,7 +3034,8 @@ impl Client {
                         resend,
                     )
                     .await;
-            });
+            };
+            futures::pin_mut!(work);
 
             let cancelled = wacore::runtime::wait_for_shutdown(&shutdown);
             futures::pin_mut!(cancelled);

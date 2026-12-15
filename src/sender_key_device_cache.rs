@@ -194,8 +194,8 @@ impl SenderKeyDeviceMap {
     }
 
     /// Single (user, device) lookup. Production resolves both lookups
-    /// via `device_and_primary_warm`; marking reconciliation reads this
-    /// per-device truth instead.
+    /// via `device_and_primary_warm`; tests read this per-device truth.
+    #[cfg(test)]
     pub fn device_has_key(&self, user: &str, device: u16) -> Option<bool> {
         Some(
             device_state(self.devices.get(user)?.as_slice(), device)?
