@@ -1157,9 +1157,15 @@ impl RetrySchedulerShared {
         }
         // Floored extras were not fetched by this admission; they stay
         // recorded for the round after their floor.
-        state.extra.retain(|&name| {
-            Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now)
-        });
+        let held: Vec<WAPatchName> = state
+            .extra
+            .iter()
+            .filter(|&&name| {
+                Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now)
+            })
+            .copied()
+            .collect();
+        state.extra = held;
         state.attempted = true;
         AdmissionStep::Admitted
     }
