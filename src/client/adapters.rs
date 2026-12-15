@@ -142,19 +142,30 @@ impl Client {
     /// the hook scope carries no permits and its flush is the raw
     /// cache flush that permit-holding paths already use. Outside
     /// the hook this is exactly [`Self::begin_signal_maintenance`].
+    /// `in_hook` carries the context across the detached mapping
+    /// worker, which loses the hook's poll-scoped marker.
     #[inline(never)]
     pub(crate) fn begin_signal_maintenance_for_migration(
         self: &Arc<Self>,
+        in_hook: bool,
     ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
         Box::pin(async move {
-            match self.ensure_signal_maintenance_context() {
-                Ok(()) => self.begin_signal_maintenance().await,
-                Err(SignalMaintenanceError::InInboundDurabilityHook) => Ok(SignalMaintenance {
+            let context = self.ensure_signal_maintenance_context();
+            if in_hook
+                || matches!(
+                    context,
+                    Err(SignalMaintenanceError::InInboundDurabilityHook)
+                )
+            {
+                return Ok(SignalMaintenance {
                     client: self.as_ref(),
                     _permits: Vec::new(),
                     connection_generation: self.connection_generation.load(Ordering::Acquire),
                     semaphore_generation: self.message_semaphore_generation.load(Ordering::SeqCst),
-                }),
+                });
+            }
+            match context {
+                Ok(()) => self.begin_signal_maintenance().await,
                 Err(error) => Err(error),
             }
         })

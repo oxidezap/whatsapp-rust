@@ -1653,7 +1653,9 @@ pub fn parse_message_info(
             ..Default::default()
         }
     } else {
-        let sender_alt = if from.server == Server::Lid {
+        // By family, not `Server::Lid`: a hosted (Cloud API) device sends from
+        // `@hosted.lid` and names its phone number in `sender_pn`.
+        let sender_alt = if from.server.is_lid_family() {
             attrs.optional_jid(MessageAttr::SenderPn)
         } else {
             attrs.optional_jid(MessageAttr::SenderLid)
@@ -2272,6 +2274,55 @@ mod parse_message_info_tests {
                 assert_eq!(info.source.sender, from.parse::<Jid>().unwrap());
                 assert_eq!(info.source.recipient_alt, info.peer_recipient_pn);
             }
+        }
+    }
+
+    #[test]
+    fn peer_dm_sender_alias_follows_the_sender_addressing_family() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let pn = "15550000002@s.whatsapp.net";
+        let lid = "100000000000002@lid";
+        for (from, sender_pn, sender_lid, expected) in [
+            ("100000000000002:3@lid", Some(pn), None, Some(pn)),
+            ("15550000002:3@s.whatsapp.net", None, Some(lid), Some(lid)),
+            // A hosted (Cloud API) device addresses its account in the same
+            // family as `lid`/`s.whatsapp.net`, so its alias comes from the
+            // other family's attribute.
+            ("100000000000002:99@hosted.lid", Some(pn), None, Some(pn)),
+            (
+                "100000000000002:99@hosted.lid",
+                Some(pn),
+                Some(lid),
+                Some(pn),
+            ),
+            ("100000000000002:99@hosted.lid", None, Some(lid), None),
+            ("15550000002:99@hosted", None, Some(lid), Some(lid)),
+            ("15550000002:99@hosted", Some(pn), Some(lid), Some(lid)),
+            ("15550000002:99@hosted", Some(pn), None, None),
+        ] {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "PEER-SENDER-ALIAS")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000");
+            if let Some(sender_pn) = sender_pn {
+                node = node.attr("sender_pn", sender_pn);
+            }
+            if let Some(sender_lid) = sender_lid {
+                node = node.attr("sender_lid", sender_lid);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            let from: Jid = from.parse().unwrap();
+            assert_eq!(
+                info.source.sender_alt,
+                expected.map(|alt| alt.parse().unwrap()),
+                "{from} {sender_pn:?} {sender_lid:?}"
+            );
+            assert!(!info.source.is_from_me);
+            assert_eq!(info.source.chat, from.to_non_ad());
+            assert_eq!(info.source.sender, from);
         }
     }
 

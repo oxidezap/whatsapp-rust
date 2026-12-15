@@ -693,7 +693,10 @@ pub async fn encrypt_for_devices_into(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
         pq_fanout,
     )
@@ -922,6 +925,28 @@ pub async fn ensure_sessions_for_devices(
     ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, None).await
 }
 
+/// How session planning obtains each device's Signal address.
+///
+/// - `Lookup`: resolve per device, as before.
+/// - `Parallel`: the caller resolved every device (`slice[i]` is what
+///   `devices[i]` encrypts under, itself when no upgrade applies), so no
+///   mapping is looked up. A slice not parallel to `devices` degrades to
+///   `Lookup` inside planning, where resolving per device is always correct.
+/// - `Frozen`: sparse `(wire device, frozen Signal address)` overrides,
+///   sorted by the canonical device key of the wire device. A listed device
+///   is bound to its frozen address end to end — session probe, cold bundle
+///   fetch, account check and installation all name the frozen address, and
+///   a session stored under the wire device is never substituted, because
+///   the wire identity may have been remapped to another account since the
+///   pair was verified. Every other device resolves per device exactly as
+///   `Lookup` does, so one device without a frozen entry never discards
+///   another device's.
+pub(crate) enum SessionSignalAddressing<'a> {
+    Lookup,
+    Parallel(&'a [Jid]),
+    Frozen(&'a [(Jid, Jid)]),
+}
+
 /// [`ensure_sessions_for_devices`] for a caller that already resolved each
 /// device's Signal address: `signal_addresses[i]` is what `devices[i]`
 /// encrypts under (the device itself when no LID upgrade applies), so no
@@ -938,7 +963,10 @@ pub async fn ensure_sessions_for_devices_resolved(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
     )
     .await
@@ -950,7 +978,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<SessionPlan, SessionSetupError> {
     ensure_sessions_for_devices_scoped(
@@ -958,7 +986,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        signal_addressing,
         session_guard,
         false,
     )
@@ -975,15 +1003,29 @@ async fn ensure_sessions_for_devices_scoped(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
     pq_fanout: bool,
 ) -> Result<SessionPlan, SessionSetupError> {
-    // A list that is not parallel to `devices` cannot be indexed by device;
-    // resolving per device is always correct, so that is the fallback in
-    // every build rather than a debug-only assertion that would make a
+    // A parallel list that is not parallel to `devices` cannot be indexed by
+    // device; resolving per device is always correct, so that is the fallback
+    // in every build rather than a debug-only assertion that would make a
     // malformed caller panic in tests and silently degrade in release.
-    let signal_addresses = signal_addresses.filter(|addrs| addrs.len() == devices.len());
+    let signal_addressing = match signal_addressing {
+        SessionSignalAddressing::Parallel(addresses) if addresses.len() == devices.len() => {
+            SessionSignalAddressing::Parallel(addresses)
+        }
+        SessionSignalAddressing::Frozen(pairs) => SessionSignalAddressing::Frozen(pairs),
+        _ => SessionSignalAddressing::Lookup,
+    };
+    // The frozen address for a wire device, when this fan-out froze one.
+    // A binary search over the sparse slice, paid only in `Frozen` mode.
+    let frozen_for = |device: &Jid| match signal_addressing {
+        SessionSignalAddressing::Frozen(pairs) => {
+            resolved_devices::frozen_signal_for_pairs(pairs, device)
+        }
+        _ => None,
+    };
     // Per-device LID upgrade map: encryption_overrides[i] mirrors devices[i].
     // None = use devices[i] as-is; Some(jid) = use this LID-upgraded version.
     // The Vec replaces a HashMap<&Jid, Jid> that paid hash + alloc per insert
@@ -1007,16 +1049,26 @@ async fn ensure_sessions_for_devices_scoped(
     // upgrade", the same answer the lookup gives.
     let mut lid_upgrades = SmallVec::<[Option<Cow<'_, Jid>>; 1]>::with_capacity(devices.len());
     for (idx, device_jid) in devices.iter().enumerate() {
-        lid_upgrades.push(match signal_addresses {
-            Some(addrs) => {
-                let addr = &addrs[idx];
-                (addr != device_jid).then_some(Cow::Borrowed(addr))
+        // A frozen entry wins with no lookup. Every other device, frozen
+        // slice or not, keeps the per-device lookup: in `Parallel` mode the
+        // caller already resolved it (itself means no upgrade), and in
+        // `Lookup` and uncovered `Frozen` cases a PN device upgrades through
+        // the current mapping.
+        let frozen = frozen_for(device_jid);
+        lid_upgrades.push(if let Some(addr) = frozen {
+            Some(Cow::Borrowed(addr))
+        } else {
+            match signal_addressing {
+                SessionSignalAddressing::Parallel(addrs) => {
+                    let addr = &addrs[idx];
+                    (addr != device_jid).then_some(Cow::Borrowed(addr))
+                }
+                _ if device_jid.is_pn() => resolver
+                    .get_lid_for_phone(&device_jid.user)
+                    .await
+                    .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
+                _ => None,
             }
-            None if device_jid.is_pn() => resolver
-                .get_lid_for_phone(&device_jid.user)
-                .await
-                .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
-            None => None,
         });
     }
 
@@ -1105,14 +1157,22 @@ async fn ensure_sessions_for_devices_scoped(
             continue;
         }
 
-        if has_session_or_report(stores.session_store, &candidates[idx], resolver, devices).await? {
+        // A frozen device never falls back to a session stored under its
+        // wire address: that session may belong to the account the wire
+        // identity was remapped to after verification.
+        if frozen_for(device_jid).is_none()
+            && has_session_or_report(stores.session_store, &candidates[idx], resolver, devices)
+                .await?
+        {
             effective_addresses.push(candidates[idx].clone());
             continue;
         }
 
-        // No session found - need to fetch prekeys and create session.
-        // Keep device_jid for prekey fetch (server returns bundles keyed by this),
-        // but normalize to LID for the actual session creation.
+        // No session found - need to fetch prekeys and create session. The
+        // fetch names the frozen address for a frozen device (below), so the
+        // bundle the server returns is that account's by construction; other
+        // devices fetch by their wire JID and normalize to LID for session
+        // creation.
         if let (Some(lid_jid), Some(lid_addr_idx)) = (
             lid_upgrades[idx].clone().map(Cow::into_owned),
             lid_addr_of[idx],
@@ -1138,9 +1198,16 @@ async fn ensure_sessions_for_devices_scoped(
         // Materialize the Jid slice for the resolver call. fetch_prekeys
         // wants &[Jid]; same per-device clone count as the previous Vec
         // model, just sourced from the indices.
+        // Fetch identities, parallel to `indices_needing_prekeys`: the frozen
+        // address where one is frozen, the wire device otherwise. Naming the
+        // wire PN for a frozen device would let a post-verification remap
+        // hand back another account's bundle to install under the frozen
+        // address; naming the frozen address binds the fetched key material,
+        // its account check and its installation to the verified account.
+        // The wire device stays the reported identity for drops/rejections.
         let jids_for_fetch: Vec<Jid> = indices_needing_prekeys
             .iter()
-            .map(|&i| devices[i].clone())
+            .map(|&i| frozen_for(&devices[i]).unwrap_or(&devices[i]).clone())
             .collect();
         // Devices whose drop the fetch already counted, so the per-device
         // branch below does not report one drop twice: a rejection *is* the
@@ -1197,12 +1264,22 @@ async fn ensure_sessions_for_devices_scoped(
                             }
                         }
                     }
+                    // Rejections name fetch identities; report the wire
+                    // device, which is what device-list invalidation keys on.
                     rejected_devices.extend(
                         outcome
                             .rejected
                             .iter()
                             .filter(|device| device.code == UNREGISTERED_DEVICE_CODE)
-                            .map(|device| device.jid.clone()),
+                            .map(|device| {
+                                jids_for_fetch
+                                    .iter()
+                                    .position(|fetch| fetch == &device.jid)
+                                    .map_or_else(
+                                        || device.jid.clone(),
+                                        |pos| devices[indices_needing_prekeys[pos]].clone(),
+                                    )
+                            }),
                     );
                     if !rejected_devices.is_empty() {
                         log::debug!(
@@ -1260,6 +1337,8 @@ async fn ensure_sessions_for_devices_scoped(
 
         // Account locks owned by the host cover this recheck and every spawned
         // installation. A bundle authenticated before a rotation is discarded.
+        // `jid` is the fetch identity, so a frozen device's bundle is checked
+        // against the frozen account, never the wire identity.
         for jid in &jids_for_fetch {
             if let Some(bundle) = prekey_bundles.get(jid)
                 && let Err(error) = resolver.validate_prekey_account_identity(jid, bundle).await
@@ -1292,16 +1371,19 @@ async fn ensure_sessions_for_devices_scoped(
             let chunk_end = (chunk_idx + 1) * total / num_chunks;
             // The 'static task can't borrow devices/encryption_overrides.
             // `encryption_jid` is `None` when the device keys under its own
-            // address, so the common case clones one `Jid`, not two.
-            let jobs: Vec<(Jid, Option<Jid>, bool)> = (chunk_start..chunk_end)
+            // address. A job carries both identities when they differ: the
+            // fetch identity keys the bundle map, the wire device is what a
+            // drop reports; when they are the same JID only one clone rides.
+            let jobs: Vec<(Jid, Option<Jid>, Option<Jid>, bool)> = (chunk_start..chunk_end)
                 .map(|spawn_idx| {
                     let idx = indices_needing_prekeys[spawn_idx];
-                    let lookup_jid = devices[idx].clone();
+                    let lookup_jid = jids_for_fetch[spawn_idx].clone();
+                    let wire_jid = (devices[idx] != lookup_jid).then(|| devices[idx].clone());
                     let encryption_jid =
                         encryption_override_at(&encryption_overrides, idx).cloned();
                     let counted_at_fetch =
                         batch_refused || server_named.iter().any(|device| device.jid == lookup_jid);
-                    (lookup_jid, encryption_jid, counted_at_fetch)
+                    (lookup_jid, wire_jid, encryption_jid, counted_at_fetch)
                 })
                 .collect();
             let bundles = prekey_bundles.clone();
@@ -1314,7 +1396,7 @@ async fn ensure_sessions_for_devices_scoped(
                 let mut addr = crate::types::jid::make_reusable_protocol_address();
                 let mut rng = rand::make_rng::<rand::rngs::StdRng>();
                 let mut out = Vec::with_capacity(jobs.len());
-                for (lookup_jid, encryption_jid, counted_at_fetch) in jobs {
+                for (lookup_jid, wire_jid, encryption_jid, counted_at_fetch) in jobs {
                     encryption_jid
                         .as_ref()
                         .unwrap_or(&lookup_jid)
@@ -1328,7 +1410,7 @@ async fn ensure_sessions_for_devices_scoped(
                             addr
                         );
                         out.push(SessionOutcome::Dropped {
-                            jid: lookup_jid,
+                            jid: wire_jid.unwrap_or(lookup_jid),
                             reason: (!counted_at_fetch).then_some(UnkeyableDevice::NoBundle),
                             error: None,
                         });
@@ -1367,7 +1449,7 @@ async fn ensure_sessions_for_devices_scoped(
                                     .then(|| (encryption_jid.unwrap_or(lookup_jid), change)),
                             ),
                             Err(error) => SessionOutcome::Dropped {
-                                jid: lookup_jid,
+                                jid: wire_jid.unwrap_or(lookup_jid),
                                 reason: Some(UnkeyableDevice::SessionSetup),
                                 error: Some(Box::new(DeviceEncryptionError::SessionSetup {
                                     address: addr.to_string(),
