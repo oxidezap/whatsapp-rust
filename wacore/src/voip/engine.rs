@@ -3492,15 +3492,14 @@ impl CallEngine {
                     }
                     Err(error) => Err(error),
                 },
-                // Keep carried audio while picture decoding is inactive. Reception still
-                // tracks the stream, so its sequence history stays aligned if the peer
-                // wraps the sequence space during the pause.
+                // A resume clears the depacketizer's SSRC. If the next pause comes
+                // before another picture, reception still knows which stream to count.
                 Some(v) => v
                     .pipe
                     .unprotect_without_picture(pkt)
                     .map(|(header, mut payload)| {
                         let payload_bytes = super::rtp::received_payload_len(pkt, &payload);
-                        if v.pipe.inbound_ssrc() == Some(header.ssrc)
+                        if v.reception.ssrc() == Some(header.ssrc)
                             && v.reception.observe(
                                 header.ssrc,
                                 header.sequence_number,
@@ -10140,6 +10139,27 @@ mod tests {
     }
 
     #[test]
+    fn a_second_video_pause_ignores_packets_from_the_retired_stream() {
+        let (mut eng, mut departed) = video_engine_with_inbound_stream();
+        let mut live = peer_video_pipe_with_ssrc(departed.send_ssrc() ^ 0x5a5a5a5a);
+        let first = live.protect_video(&video_au(100)).pop().unwrap();
+        eng.handle_input(200, Input::RelayPacket(&first));
+        eng.disable_video();
+        assert!(eng.enable_video());
+        eng.disable_video();
+
+        let late = departed.protect_video(&video_au(100)).pop().unwrap();
+        eng.handle_input(300, Input::RelayPacket(&late));
+        let second = live.protect_video(&video_au(100)).pop().unwrap();
+        eng.handle_input(400, Input::RelayPacket(&second));
+        let video = eng.media.as_mut().unwrap().video.as_mut().unwrap();
+        assert_eq!(video.pipe.inbound_ssrc(), None);
+        let report = video.reception.report(500).unwrap();
+        assert_eq!(report.ssrc, live.send_ssrc());
+        assert_eq!(report.bytes_received, 202);
+    }
+
+    #[test]
     fn group_sender_reports_update_only_the_matching_reception_stream() {
         let (mut eng, epoch) = group_engine(true);
         let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
@@ -13094,6 +13114,8 @@ mod tests {
             send_one(&mut eng, &mut peer, now);
             now += 1;
         }
+        eng.disable_video();
+        assert!(eng.enable_video());
         eng.disable_video();
         for _ in 0..65_533 {
             send_one(&mut eng, &mut peer, now);
