@@ -46,7 +46,7 @@ async fn app_state_async_frames_fit_small_heap_blocks() {
         ),
         (
             "sync_inner",
-            size_of_val(&client.sync_collections_batched_inner(
+            size_of_val(&client.sync_collections_batched_inner_impl(
                 vec![WAPatchName::Regular],
                 scope,
                 false,

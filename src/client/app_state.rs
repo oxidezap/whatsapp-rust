@@ -5322,8 +5322,26 @@ impl Client {
     /// before the fetch starts. When `scheduler` is present, its admission
     /// step runs after holders were waited out and reservations taken,
     /// under the scheduler's own lock, immediately before the fetch starts.
-    #[inline(never)]
-    async fn sync_collections_batched_impl_outcome(
+    // Boxed so the batched-sync state machine is polled out of line
+    // once instead of being cloned into each caller's frame.
+    fn sync_collections_batched_impl_outcome<'a>(
+        &'a self,
+        collections: &'a mut Vec<WAPatchName>,
+        scope: SyncScope,
+        request: BatchedSyncRequest,
+        scheduler: Option<&'a RetrySchedulerShared>,
+        guard: Option<&'a BoundConnection<'a>>,
+    ) -> wacore::runtime::BoxFuture<'a, (BatchedSyncOutcome, Option<AppStateSyncFailure>)> {
+        Box::pin(self.sync_collections_batched_impl_outcome_inner(
+            collections,
+            scope,
+            request,
+            scheduler,
+            guard,
+        ))
+    }
+
+    async fn sync_collections_batched_impl_outcome_inner(
         &self,
         collections: &mut Vec<WAPatchName>,
         scope: SyncScope,
@@ -5601,7 +5619,28 @@ impl Client {
         }
     }
 
-    async fn sync_collections_batched_inner(
+    // Boxed for the same reason as the impl-outcome wrapper above:
+    // one out-of-line poll for every batched-sync caller.
+    fn sync_collections_batched_inner<'a>(
+        &'a self,
+        pending: Vec<WAPatchName>,
+        scope: SyncScope,
+        rebuild: bool,
+        outcome: &'a mut BatchedSyncOutcome,
+        guard: Option<&'a BoundConnection<'a>>,
+        key_recovery: bool,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), AppStateSyncFailure>> {
+        Box::pin(self.sync_collections_batched_inner_impl(
+            pending,
+            scope,
+            rebuild,
+            outcome,
+            guard,
+            key_recovery,
+        ))
+    }
+
+    async fn sync_collections_batched_inner_impl(
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
@@ -6202,11 +6241,27 @@ impl Client {
             .await
     }
 
-    // Outlined with `log_mutation_dispatched`: both are cold, large
-    // state machines cloned into every sync caller when inlined, which
-    // pushed this branch over the per-PR .text budget.
-    #[inline(never)]
-    async fn process_app_state_sync_task_in_scope(
+    // Boxed with `log_mutation_dispatched` outlined: both are cold,
+    // large state machines cloned into every sync caller when inlined,
+    // which pushed this branch over the per-PR .text budget.
+    fn process_app_state_sync_task_in_scope<'a>(
+        &'a self,
+        name: WAPatchName,
+        full_sync: bool,
+        guard: Option<&'a BoundConnection<'a>>,
+        attempted: Option<&'a AtomicBool>,
+        key_recovery: bool,
+    ) -> wacore::runtime::BoxFuture<'a, Result<SyncOutcome, AppStateSyncFailure>> {
+        Box::pin(self.process_app_state_sync_task_in_scope_inner(
+            name,
+            full_sync,
+            guard,
+            attempted,
+            key_recovery,
+        ))
+    }
+
+    async fn process_app_state_sync_task_in_scope_inner(
         &self,
         name: WAPatchName,
         full_sync: bool,
