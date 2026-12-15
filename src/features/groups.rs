@@ -10,7 +10,7 @@ use crate::features::group_history::{
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use thiserror::Error;
@@ -107,12 +107,37 @@ pub(crate) enum GroupRefreshError {
     StaleScope,
 }
 
-fn bulk_result_id(result: &RawBatchResult) -> Jid {
+fn bulk_result_id(result: &RawBatchResult) -> &Jid {
     match result {
-        RawBatchResult::Full(info) => info.id.clone(),
-        RawBatchResult::Truncated { id, .. } => id.clone(),
-        RawBatchResult::Forbidden(id) | RawBatchResult::NotFound(id) => id.clone(),
+        RawBatchResult::Full(info) => &info.id,
+        RawBatchResult::Truncated { id, .. } => id,
+        RawBatchResult::Forbidden(id) | RawBatchResult::NotFound(id) => id,
     }
+}
+
+/// Collapse identical duplicate rows to their first occurrence and reject
+/// conflicting rows for one group, before anything publishes. One copy of
+/// the check serves both bulk answers.
+fn checked_bulk_rows(
+    rows: Vec<RawBatchResult>,
+    conflict: &'static str,
+) -> Result<Vec<RawBatchResult>, GroupRefreshError> {
+    let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
+    let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
+    for row in rows {
+        match first_index.get(bulk_result_id(&row)) {
+            Some(&first) => {
+                if !same_bulk_outcome(&deduped[first], &row) {
+                    return Err(GroupRefreshError::Incomplete(conflict));
+                }
+            }
+            None => {
+                first_index.insert(bulk_result_id(&row).clone(), deduped.len());
+                deduped.push(row);
+            }
+        }
+    }
+    Ok(deduped)
 }
 
 /// Whether two rows for one group agree on everything publication uses:
@@ -1625,6 +1650,7 @@ impl Drop for MetadataLease {
 }
 
 impl GroupMetadataRegistry {
+    #[inline(never)]
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, Option<Box<RegistryInner>>> {
         // Nothing in these critical sections can unwind, so honouring poison
         // would strand a group with no way to ever query it again.
@@ -3361,60 +3387,36 @@ impl<'a> Groups<'a> {
         // picking the first would publish a guessed roster and clean. A
         // forbidden, missing or empty row anywhere in the reply rejects
         // the whole reply, so no row publishes ahead of the failure.
-        {
-            let mut first_outcomes: HashMap<Jid, &RawBatchResult> = HashMap::new();
-            for entry in &entries {
-                match entry {
-                    RawBatchResult::Full(info) if info.participants.is_empty() => {
-                        return Err(GroupRefreshError::Incomplete(
-                            "participating answer carried a group with no participants",
-                        ));
-                    }
-                    RawBatchResult::Forbidden(_) | RawBatchResult::NotFound(_) => {
-                        return Err(GroupRefreshError::Incomplete(
-                            "participating answer carried a forbidden or missing group",
-                        ));
-                    }
-                    _ => {}
+        for entry in &entries {
+            match entry {
+                RawBatchResult::Full(info) if info.participants.is_empty() => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "participating answer carried a group with no participants",
+                    ));
                 }
-                let id = bulk_result_id(entry);
-                match first_outcomes.entry(id) {
-                    std::collections::hash_map::Entry::Occupied(first) => {
-                        if !same_bulk_outcome(first.get(), entry) {
-                            return Err(GroupRefreshError::Incomplete(
-                                "participating answer carried conflicting rows for one group",
-                            ));
-                        }
-                    }
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        slot.insert(entry);
-                    }
+                RawBatchResult::Forbidden(_) | RawBatchResult::NotFound(_) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "participating answer carried a forbidden or missing group",
+                    ));
                 }
+                _ => {}
             }
         }
+        let entries = checked_bulk_rows(
+            entries,
+            "participating answer carried conflicting rows for one group",
+        )?;
 
         let mut published: Vec<(Jid, Arc<GroupRoutingInfo>)> = Vec::new();
         let mut truncated: Vec<(Jid, u32)> = Vec::new();
-        let mut seen: HashSet<Jid> = HashSet::new();
         for entry in entries {
             match entry {
                 RawBatchResult::Full(info) => {
-                    let jid = info.id.clone();
-                    if !seen.insert(jid.clone()) {
-                        continue;
-                    }
-                    if info.participants.is_empty() {
-                        return Err(GroupRefreshError::Incomplete(
-                            "participating answer carried a group with no participants",
-                        ));
-                    }
                     self.publish_refreshed_group(*info, checkpoint, scope, nscope, &mut published)
                         .await?;
                 }
                 RawBatchResult::Truncated { id, size } => {
-                    if seen.insert(id.clone()) {
-                        truncated.push((id, size));
-                    }
+                    truncated.push((id, size));
                 }
                 RawBatchResult::Forbidden(_) | RawBatchResult::NotFound(_) => {
                     return Err(GroupRefreshError::Incomplete(
@@ -3521,16 +3523,14 @@ impl<'a> Groups<'a> {
         {
             return Ok(());
         }
-        let expected = serde_json::to_vec(info.as_ref()).map_err(|source| {
-            GroupMetadataStoreError::Serialize {
-                jid: jid.clone(),
-                source,
-            }
-        })?;
+        let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
         // A matching deserialized custom-cache copy is retention by itself:
         // no backend read is needed, whatever durable storage holds.
         if cached.as_ref().is_some_and(|current| {
-            serde_json::to_vec(current.as_ref()).ok().as_deref() == Some(expected.as_slice())
+            GroupMetadataGuard::serialize(current.as_ref(), jid)
+                .ok()
+                .as_deref()
+                == Some(expected.as_slice())
         }) {
             return Ok(());
         }
@@ -3599,14 +3599,12 @@ impl<'a> Groups<'a> {
             {
                 continue;
             }
-            let expected = serde_json::to_vec(info.as_ref()).map_err(|source| {
-                GroupMetadataStoreError::Serialize {
-                    jid: jid.clone(),
-                    source,
-                }
-            })?;
+            let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
             if cached.as_ref().is_some_and(|current| {
-                serde_json::to_vec(current.as_ref()).ok().as_deref() == Some(expected.as_slice())
+                GroupMetadataGuard::serialize(current.as_ref(), jid)
+                    .ok()
+                    .as_deref()
+                    == Some(expected.as_slice())
             }) {
                 continue;
             }
@@ -3665,6 +3663,7 @@ impl<'a> Groups<'a> {
     /// Refresh admission: sync scope, per-connection signal, and teardown
     /// all still current. Generation alone misses a connection that ended
     /// through its shutdown signal without a generation change.
+    #[inline(never)]
     fn refresh_admits(
         &self,
         scope: wacore::sync_engine::app_state::SyncScope,
@@ -3721,21 +3720,13 @@ impl<'a> Groups<'a> {
             .execute_bound_iq(BatchGetGroupInfoIq::new(&batch), bound, scope, nscope)
             .await?;
 
+        let results = checked_bulk_rows(
+            results,
+            "batch refetch carried conflicting rows for one group",
+        )?;
         let mut by_id: HashMap<Jid, RawBatchResult> = HashMap::with_capacity(results.len());
         for result in results {
-            let id = bulk_result_id(&result);
-            match by_id.entry(id) {
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(result);
-                }
-                std::collections::hash_map::Entry::Occupied(first) => {
-                    if !same_bulk_outcome(first.get(), &result) {
-                        return Err(GroupRefreshError::Incomplete(
-                            "batch refetch carried conflicting rows for one group",
-                        ));
-                    }
-                }
-            }
+            by_id.insert(bulk_result_id(&result).clone(), result);
         }
 
         // Every requested row must be a usable full roster before the
