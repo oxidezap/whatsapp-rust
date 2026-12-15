@@ -2033,6 +2033,80 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
     );
 }
 
+/// A `load_identity` failure in the cold learn's discovery migration
+/// keeps the pair pending. The next send finds the pair in cache,
+/// resumes the migration without another usync query, and completes
+/// the identity move.
+#[tokio::test]
+async fn identity_load_failure_resumes_on_next_send_without_a_second_lid_query() {
+    use crate::store::release::tests::ProbeBackend;
+
+    let (mut probe, _) = ProbeBackend::new();
+    let raw = probe.backend.clone();
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    probe.fail_before_method = Some(("load_identity", fail.clone()));
+    let (client, transport, peer_pn) =
+        pn_recipient_client_with_runtime_backend(Arc::new(probe), Arc::new(crate::TokioRuntime))
+            .await;
+    let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
+    let pn_addr = peer_pn.to_protocol_address();
+    let lid_addr = peer_lid.to_protocol_address();
+    let backend = client.persistence_manager.backend();
+    // The seeded PN identity is durable and cached. The destination
+    // read is not cached, so the armed failure lands inside the
+    // migration's identity step.
+    client.signal_cache.flush(backend.as_ref()).await.unwrap();
+    let seeded_identity = raw
+        .load_identity(pn_addr.as_str())
+        .await
+        .unwrap()
+        .expect("seeded PN identity is durable");
+    fail.store(true, std::sync::atomic::Ordering::Release);
+
+    let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_IDENT_RESUME_1");
+    let leader_query = request_id_of(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &leader_query,
+        &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
+    )
+    .await;
+    // The outcome does not matter here. The scoped learn is awaited by
+    // the cold query, so its migration verdict is final by now.
+    let _ = finish_send(send1).await;
+    let (current, persisted, pending) = client
+        .lid_pn_cache
+        .get_current_lid_and_persisted(PEER_PN)
+        .await
+        .expect("the cold learn cached the pair");
+    assert_eq!(current.as_str(), PEER_LID);
+    assert!(persisted, "the mapping itself is durable");
+    assert!(pending, "the failed identity migration must stay pending");
+    assert_eq!(raw.load_identity(lid_addr.as_str()).await.unwrap(), None);
+
+    fail.store(false, std::sync::atomic::Ordering::Release);
+    let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_IDENT_RESUME_2");
+    let second = finish_send(send2).await;
+    assert!(second.is_ok(), "the resumed send must succeed: {second:?}");
+    assert_eq!(
+        count_lid_queries(&transport).await,
+        1,
+        "resuming from cache must not re-query the mapping"
+    );
+    let (_, _, pending) = client
+        .lid_pn_cache
+        .get_current_lid_and_persisted(PEER_PN)
+        .await
+        .expect("the pair stays cached");
+    assert!(!pending, "the resumed migration clears pending");
+    assert_eq!(
+        raw.load_identity(lid_addr.as_str()).await.unwrap(),
+        Some(seeded_identity),
+        "the resume moves the seeded identity"
+    );
+    assert_eq!(raw.load_identity(pn_addr.as_str()).await.unwrap(), None);
+}
+
 /// Session migration parked inside its checkout backend read, then the
 /// connection retires: the stale return must restore the checkout so a
 /// later PN checkout succeeds with the original record and no LID

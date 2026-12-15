@@ -199,6 +199,36 @@ struct MappingLearningMode {
     resume_only: bool,
 }
 
+/// How one address-family sweep ended. `Finished` reached the last
+/// device. `Incomplete` stopped early on a transient failure or a
+/// refused admission, so unvisited slots may still hold source state.
+/// `Superseded` stopped because the captured pair no longer owns the
+/// namespaces. Moving its remaining slots would touch a successor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationSweepEnd {
+    Finished,
+    Incomplete,
+    Superseded,
+}
+
+/// One family's public counts plus its sweep termination, kept apart so
+/// completion is never inferred from the counts alone. An early stop
+/// can leave every count at zero with work unvisited.
+struct MigrationSweep {
+    outcome: crate::features::SignalSessionMigration,
+    end: MigrationSweepEnd,
+}
+
+impl MigrationSweep {
+    /// Whether the sweep leaves nothing pending for this pair. It ran
+    /// to the end or was superseded, and no lookup was skipped.
+    fn pending_complete(self) -> bool {
+        self.end != MigrationSweepEnd::Incomplete
+            && self.outcome.skipped == 0
+            && self.outcome.skipped_identities == 0
+    }
+}
+
 /// Outcome of one migration iteration's identity-key step.
 enum IdentityMigrationStep {
     Migrated,
@@ -1576,13 +1606,13 @@ impl Client {
                 scope,
             )
             .await;
-        let needs_flush = standard.has_state_changes()
-            || hosted.has_state_changes()
+        let needs_flush = standard.outcome.has_state_changes()
+            || hosted.outcome.has_state_changes()
             || self
                 .signal_cache
                 .has_pending_pairwise_writes_for_user(pn)
                 .await;
-        let moved = standard.migrated != 0 || hosted.migrated != 0;
+        let moved = standard.outcome.migrated != 0 || hosted.outcome.migrated != 0;
         // Retirement during the scan leaves sessions unmoved with
         // zero skipped counts; that is not completion.
         if !self.cold_lid_scope_valid(scope) {
@@ -1598,10 +1628,7 @@ impl Client {
             }
         }
         (
-            standard.skipped == 0
-                && hosted.skipped == 0
-                && standard.skipped_identities == 0
-                && hosted.skipped_identities == 0,
+            standard.pending_complete() && hosted.pending_complete(),
             moved,
         )
     }
@@ -1641,6 +1668,7 @@ impl Client {
     ) -> crate::features::SignalSessionMigration {
         self.migrate_signal_sessions_with_backend_inner(from, to, backend, false, None)
             .await
+            .outcome
     }
 
     /// One migration iteration's identity-key step, outlined from the
@@ -1775,7 +1803,7 @@ impl Client {
         backend: &dyn SignalStore,
         discovery: bool,
         scope: Option<&crate::send::ColdLidScope>,
-    ) -> crate::features::SignalSessionMigration {
+    ) -> MigrationSweep {
         use log::{info, warn};
         use wacore::types::jid::JidExt;
 
@@ -1852,23 +1880,37 @@ impl Client {
                     continue;
                 }
                 let Some(mapping_guard) = mapping_guard.as_ref() else {
-                    return outcome;
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
                 };
                 let current = self
                     .discovery_pair_is_current_guarded(&from.user, &to.user, mapping_guard)
                     .await;
                 match current {
                     Ok(true) => {}
-                    Ok(false) => return outcome,
+                    Ok(false) => {
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Superseded,
+                        };
+                    }
                     Err(error) => {
                         warn!(
                             "Skipping discovery migration after ownership lookup failure: {error:#}"
                         );
-                        return outcome;
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Incomplete,
+                        };
                     }
                 }
                 if !self.cold_lid_scope_valid(scope) {
-                    return outcome;
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
                 }
             }
 
@@ -1893,7 +1935,10 @@ impl Client {
                         )
                         .await;
                     if !applied {
-                        return outcome;
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Incomplete,
+                        };
                     }
                     outcome.total += 1;
                     outcome.migrated += 1;
@@ -1959,11 +2004,19 @@ impl Client {
                 IdentityMigrationStep::Discarded => outcome.discarded_identities += 1,
                 IdentityMigrationStep::Skipped => outcome.skipped_identities += 1,
                 IdentityMigrationStep::Absent => {}
-                IdentityMigrationStep::NotApplied => return outcome,
+                IdentityMigrationStep::NotApplied => {
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
+                }
             }
         }
 
-        outcome
+        MigrationSweep {
+            outcome,
+            end: MigrationSweepEnd::Finished,
+        }
     }
 
     /// Look up the LID↔phone mapping for a JID. Cache-aside: falls back to
@@ -4240,6 +4293,205 @@ mod tests {
                 raw.get_lid_mapping(&lid.user).await.unwrap().is_some(),
                 case == "foreign"
             );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// A failed ownership read is transient, not a superseded pair. The
+    /// sweep stops before moving anything either way, but only the
+    /// foreign owner may report completion. A read error proves nothing
+    /// about ownership and must leave the pair pending for a retry.
+    #[tokio::test]
+    async fn discovery_completion_distinguishes_ownership_error_from_foreign_owner() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::libsignal::protocol::SessionRecord;
+        use wacore::types::jid::JidExt as _;
+
+        for case in ["warm_only", "foreign", "read_error"] {
+            let (mut probe, _) = ProbeBackend::new();
+            let raw = probe.backend.clone();
+            let fail = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("get_lid_mapping", fail.clone()));
+            let (client, _) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !client.lid_pn_cache.startup_finished_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+                drop(client.lid_pn_cache.lock_mutation().await);
+            })
+            .await
+            .unwrap();
+            let phone = Jid::pn("12025550201");
+            let other = Jid::pn("12025550202");
+            let lid = Jid::lid("100000000000201");
+            // Offline warm pair: reciprocal in cache, nothing durable yet.
+            client
+                .learn_lid_pn_mapping_fast(
+                    &lid.user,
+                    &phone.user,
+                    LearningSource::PeerLidMessage,
+                    true,
+                )
+                .await;
+            let source = phone.to_protocol_address();
+            let target = lid.to_protocol_address();
+            for (address, registration) in [(&source, 101), (&target, 201)] {
+                client
+                    .signal_cache
+                    .put_session(
+                        address,
+                        SessionRecord::deserialize(&tagged_session_blob(registration)).unwrap(),
+                    )
+                    .await;
+            }
+            let backend = client.persistence_manager.backend();
+            client.signal_cache.flush(backend.as_ref()).await.unwrap();
+            if case == "foreign" {
+                raw.put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.user.to_string(),
+                    phone_number: other.user.to_string(),
+                    created_at: client.runtime.wall_time_secs(),
+                    updated_at: client.runtime.wall_time_secs(),
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+            }
+            fail.store(case == "read_error", Ordering::Release);
+            let (complete, moved) = client
+                .migrate_signal_sessions_on_lid_discovery_scoped(&phone.user, &lid.user, None)
+                .await;
+            assert_eq!(
+                (complete, moved),
+                match case {
+                    "warm_only" => (true, true),
+                    "foreign" => (true, false),
+                    _ => (false, false),
+                },
+                "case {case}"
+            );
+            assert_eq!(
+                client
+                    .signal_cache
+                    .peek_session(&target, backend.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .remote_registration_id()
+                    .unwrap(),
+                if case == "warm_only" { 101 } else { 201 },
+                "case {case} must not move the session"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// A real `load_identity` failure during discovery migration keeps
+    /// the pair migration-pending when it is the only family with work,
+    /// in both the standard and the hosted namespace. The next learn of
+    /// the cached pair completes the identity move and clears pending.
+    #[tokio::test]
+    async fn identity_load_failure_keeps_pending_until_the_next_learn() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::types::jid::JidExt as _;
+
+        for (pn_server, lid_server, phone, lid) in [
+            (Server::Pn, Server::Lid, "12025550211", "100000000000211"),
+            (
+                Server::Hosted,
+                Server::HostedLid,
+                "12025550212",
+                "100000000000212",
+            ),
+        ] {
+            let (mut probe, _) = ProbeBackend::new();
+            let raw = probe.backend.clone();
+            let fail = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("load_identity", fail.clone()));
+            let (client, _) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            crate::test_utils::wait_for_lid_pn_startup(&client).await;
+            let backend = client.persistence_manager.backend();
+            let source = Jid::new(phone, pn_server)
+                .with_device(0)
+                .to_protocol_address();
+            let destination = Jid::new(lid, lid_server)
+                .with_device(0)
+                .to_protocol_address();
+            // Durable only: the migration must reach the backend read.
+            raw.put_identity(source.as_str(), [7; 32]).await.unwrap();
+            // Warm the other family's absent slots while reads succeed,
+            // so the armed failure is the only skip in the failing
+            // family and cannot hide behind the other family's counts.
+            let clean_server = if pn_server == Server::Hosted {
+                Server::Pn
+            } else {
+                Server::Hosted
+            };
+            for device_id in 0..MIGRATION_DEVICE_RANGE {
+                let clean = Jid::new(phone, clean_server)
+                    .with_device(device_id)
+                    .to_protocol_address();
+                assert_eq!(
+                    client
+                        .signal_cache
+                        .get_identity(&clean, backend.as_ref())
+                        .await
+                        .unwrap(),
+                    None
+                );
+                if let Some(status) = wacore::types::jid::status_session_address(&clean) {
+                    assert_eq!(
+                        client
+                            .signal_cache
+                            .get_identity(&status, backend.as_ref())
+                            .await
+                            .unwrap(),
+                        None
+                    );
+                }
+            }
+
+            fail.store(true, Ordering::Release);
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(
+                raw.load_identity(source.as_str()).await.unwrap(),
+                Some([7; 32]),
+                "the PN identity must stay put"
+            );
+            assert_eq!(raw.load_identity(destination.as_str()).await.unwrap(), None);
+            let (current, persisted, pending) = client
+                .lid_pn_cache
+                .get_current_lid_and_persisted(phone)
+                .await
+                .expect("the pair is cached");
+            assert_eq!(current.as_str(), lid);
+            assert!(persisted, "the mapping itself is durable");
+            assert!(pending, "the failed identity migration stays pending");
+
+            fail.store(false, Ordering::Release);
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(
+                raw.load_identity(destination.as_str()).await.unwrap(),
+                Some([7; 32]),
+                "the retry moves the identity"
+            );
+            assert_eq!(raw.load_identity(source.as_str()).await.unwrap(), None);
+            let (_, _, pending) = client
+                .lid_pn_cache
+                .get_current_lid_and_persisted(phone)
+                .await
+                .expect("the pair is cached");
+            assert!(!pending, "the completed retry clears pending");
             client.signal_shutdown_sync();
         }
     }
