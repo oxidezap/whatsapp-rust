@@ -312,6 +312,18 @@ impl Client {
                                     Err(_) => continue,
                                 }
                             };
+                            // Recheck after the wait: a rotation
+                            // during it must not let the stale
+                            // continuation write under the new
+                            // connection. The debt stays pended.
+                            if shutdown.is_fired()
+                                || client
+                                    .connection_generation
+                                    .load(std::sync::atomic::Ordering::Acquire)
+                                    != generation
+                            {
+                                return;
+                            }
                             // A newer send may have redistributed and
                             // settled this debt while the continuation
                             // queued: only devices still owed get the

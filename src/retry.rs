@@ -2696,6 +2696,23 @@ impl Client {
                             Err(_) => continue,
                         }
                     };
+                    // The connection may have rotated while the
+                    // lane wait was parked: the locked path reads
+                    // the current account and socket, so a stale
+                    // retry must stop instead of sending through
+                    // the replacement connection.
+                    if client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != generation
+                    {
+                        client
+                            .pending_retries
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .release_deferred(&key, owner);
+                        return;
+                    }
                     if let Err(error) = client
                         .retransmit_status_message_locked(
                             chat,
