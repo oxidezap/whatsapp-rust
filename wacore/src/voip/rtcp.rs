@@ -2,16 +2,42 @@
 //! The SR's NTP timestamp is taken as a `now_ms` argument so this stays
 //! pure/no-clock (caller passes `wacore::time`).
 
-/// Default window for the current-receive-bitrate calculation, in milliseconds. This is the
-/// initial value of the Web setting `rtcp_cur_rx_bitrate_calc_win_sz` before per-account
-/// overrides, and it is a parameter of the estimator only. It is not the RTCP report interval:
-/// conflating the two is what produced the artificial pause reset this replaces.
-pub(crate) const DEFAULT_CUR_RX_BITRATE_WINDOW_MS: u64 = 1000;
-/// The window estimator keeps this many buckets, each a tenth of the window wide.
+/// The bucket estimator keeps this many buckets, each a tenth of the window wide.
 const RATE_BUCKET_COUNT: usize = 10;
-/// The window estimator reports nothing until the retained buckets span this many buckets. Web
+/// The bucket estimator reports nothing until the retained buckets span this many buckets. Web
 /// initialises the threshold to one less than the bucket count.
 const RATE_BUCKET_FULL_THRESHOLD: u8 = (RATE_BUCKET_COUNT - 1) as u8;
+
+/// Parameters of one reception-statistics stream, fixed when the stream's statistics are built.
+///
+/// The defaults are the Web initial values before per-account overrides, which no settings source
+/// in this crate carries yet. Production builders pass [`ReceptionConfig::default`] explicitly, so
+/// a future settings source has one place to enter and no setter has to exist for tests to use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ReceptionConfig {
+    /// Smallest disorder window, in packets, the loss accounting adapts within.
+    pub reorder_window_min: u32,
+    /// Largest disorder window, in packets.
+    pub reorder_window_max: u32,
+    /// Send the loss fraction through transport feedback instead of the report block.
+    pub loss_via_transport_feedback: bool,
+    /// Bitrate estimator window in milliseconds. Not the report interval.
+    pub bitrate_window_ms: u64,
+    /// Use the bucket estimator over the sample estimator.
+    pub use_bucket_bitrate: bool,
+}
+
+impl Default for ReceptionConfig {
+    fn default() -> Self {
+        Self {
+            reorder_window_min: 0,
+            reorder_window_max: 20,
+            loss_via_transport_feedback: false,
+            bitrate_window_ms: 1000,
+            use_bucket_bitrate: false,
+        }
+    }
+}
 /// How many recent sequence numbers are remembered to ignore repeats in reception statistics.
 const SEEN_SEQUENCE_BITS: usize = 2048;
 const SEEN_SEQUENCE_WORDS: usize = SEEN_SEQUENCE_BITS / 64;
@@ -282,14 +308,56 @@ pub(crate) struct RtcpReceptionReport {
 }
 
 #[derive(Debug)]
+enum BitrateState {
+    Samples(SampleState),
+    Buckets(BucketState),
+}
+
+#[derive(Debug, Default)]
+struct SampleState {
+    time_ms: Option<u64>,
+    bytes: u64,
+    prev_time_ms: Option<u64>,
+    prev_bytes: u64,
+}
+
+#[derive(Debug)]
+struct BucketState {
+    bits: [u32; RATE_BUCKET_COUNT],
+    start_ms: Option<u64>,
+    retained_bits: u32,
+    current: u8,
+    oldest: u8,
+}
+
+impl Default for BucketState {
+    fn default() -> Self {
+        Self {
+            bits: [0; RATE_BUCKET_COUNT],
+            start_ms: None,
+            retained_bits: 0,
+            current: 0,
+            oldest: 0,
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct RtpReceptionStats {
     ssrc: Option<u32>,
-    base_sequence: u16,
     max_sequence: u16,
     sequence_cycles: u32,
-    received: u32,
-    expected_prior: u32,
-    received_prior: u32,
+    /// Packets the loss accounting has settled as received and expected. A sequence settles when
+    /// the accounting cursor passes it, which trails the newest sequence by the disorder window.
+    accounted_received: u32,
+    accounted_expected: u32,
+    accounted_received_prior: u32,
+    accounted_expected_prior: u32,
+    /// Extended sequence of the next packet not yet settled.
+    cursor: u64,
+    /// Current disorder window in packets, adapted on out-of-order arrivals between the
+    /// configured minimum and maximum.
+    reorder_window: u32,
     transit: Option<u32>,
     /// The last RTP timestamp seen, so consecutive packets can be differenced.
     ///
@@ -307,189 +375,112 @@ pub(crate) struct RtpReceptionStats {
     /// arrival of the stream adds here, duplicates included. Packets rebuilt from FEC never reach
     /// this total; they are recovery, not reception.
     payload_bytes: u64,
-    /// Bit `i` marks `max_sequence - i` as already counted for the received/expected interval, so
-    /// a repeat does not add to `received` a second time. Its bytes still count above.
+    /// Bit `i` marks `max_sequence - i` as arrived, so settling can tell a present packet from a
+    /// gap. A repeat settles nothing twice. Its bytes still count above.
     seen_sequences: [u64; SEEN_SEQUENCE_WORDS],
-    /// Estimator parameters, kept apart from the report cadence. The window is the Web
-    /// `rtcp_cur_rx_bitrate_calc_win_sz` setting and the flag selects the window estimator over
-    /// the sample estimator (Web `rtcp_use_new_cur_bitrate`). Neither has a settings source in
-    /// this crate yet, so the defaults are the Web initial values: a 1000 ms window and the
-    /// sample estimator. A caller with real settings sets both through
-    /// [`Self::set_bitrate_config`] without touching the estimators.
-    bitrate_window_ms: u64,
-    use_window_bitrate: bool,
-    /// Sample estimator state: the newest sample taken on an arrival, and the one before it.
-    /// A sample is taken when the previous sample is older than the window.
-    sample_time_ms: Option<u64>,
-    sample_bytes: u64,
-    prev_sample_time_ms: Option<u64>,
-    prev_sample_bytes: u64,
-    /// Window estimator state: ten buckets of bits, a tenth of the window each, with the current
-    /// and oldest bucket indices of the retained span.
-    buckets_bits: [u32; RATE_BUCKET_COUNT],
-    bucket_start_ms: Option<u64>,
-    bucket_retained_bits: u32,
-    bucket_current: u8,
-    bucket_oldest: u8,
+    config: ReceptionConfig,
+    bitrate: BitrateState,
 }
 
 impl Default for RtpReceptionStats {
     fn default() -> Self {
-        Self {
-            ssrc: None,
-            base_sequence: 0,
-            max_sequence: 0,
-            sequence_cycles: 0,
-            received: 0,
-            expected_prior: 0,
-            received_prior: 0,
-            transit: None,
-            last_rtp_timestamp: None,
-            frame_span: None,
-            jitter_q4: 0,
-            last_sender_report: 0,
-            last_sender_report_at_ms: None,
-            payload_bytes: 0,
-            seen_sequences: [0; SEEN_SEQUENCE_WORDS],
-            bitrate_window_ms: DEFAULT_CUR_RX_BITRATE_WINDOW_MS,
-            use_window_bitrate: false,
-            sample_time_ms: None,
-            sample_bytes: 0,
-            prev_sample_time_ms: None,
-            prev_sample_bytes: 0,
-            buckets_bits: [0; RATE_BUCKET_COUNT],
-            bucket_start_ms: None,
-            bucket_retained_bits: 0,
-            bucket_current: 0,
-            bucket_oldest: 0,
-        }
+        Self::new(ReceptionConfig::default())
     }
 }
 
-impl RtpReceptionStats {
-    /// Set the bitrate estimator parameters. Changing the window invalidates samples and buckets
-    /// aligned to the old one, so both estimators restart.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_bitrate_config(&mut self, window_ms: u64, use_window_estimator: bool) {
-        self.bitrate_window_ms = window_ms;
-        self.use_window_bitrate = use_window_estimator;
-        self.sample_time_ms = None;
-        self.sample_bytes = 0;
-        self.prev_sample_time_ms = None;
-        self.prev_sample_bytes = 0;
-        self.buckets_bits = [0; RATE_BUCKET_COUNT];
-        self.bucket_start_ms = None;
-        self.bucket_retained_bits = 0;
-        self.bucket_current = 0;
-        self.bucket_oldest = 0;
-    }
-
-    /// Counts the payload bytes of one authenticated wire arrival of the current stream and feeds
-    /// both bitrate estimators at the arrival instant. Duplicates count here even though
-    /// [`Self::observe`] rejects them for the received interval, matching the Web counter, which
-    /// adds bytes before its duplicate check.
-    pub(crate) fn count_payload(&mut self, ssrc: u32, bytes: usize, arrival_ms: u64) {
-        if self.ssrc != Some(ssrc) {
-            return;
-        }
-        self.payload_bytes = self.payload_bytes.saturating_add(bytes as u64);
-        self.window_update((bytes as u32).wrapping_mul(8), arrival_ms);
-        self.sample_update(arrival_ms);
-    }
-
-    fn sample_update(&mut self, now_ms: u64) {
-        if let Some(sampled_at) = self.sample_time_ms
-            && now_ms.saturating_sub(sampled_at) <= self.bitrate_window_ms
+impl SampleState {
+    fn update(&mut self, window_ms: u64, payload_bytes: u64, now_ms: u64) {
+        if let Some(sampled_at) = self.time_ms
+            && now_ms.saturating_sub(sampled_at) <= window_ms
         {
             return;
         }
-        self.prev_sample_time_ms = self.sample_time_ms;
-        self.prev_sample_bytes = self.sample_bytes;
-        self.sample_bytes = self.payload_bytes;
-        self.sample_time_ms = Some(now_ms);
+        self.prev_time_ms = self.time_ms;
+        self.prev_bytes = self.bytes;
+        self.bytes = payload_bytes;
+        self.time_ms = Some(now_ms);
     }
 
-    fn sample_rate_bps(&self, now_ms: u64) -> u32 {
-        let Some(sampled_at) = self.sample_time_ms else {
+    fn rate_bps(&self, window_ms: u64, payload_bytes: u64, now_ms: u64) -> u32 {
+        let Some(sampled_at) = self.time_ms else {
             return 0;
         };
-        let (mut at, mut bytes) = (sampled_at, self.sample_bytes);
-        if now_ms.saturating_sub(sampled_at) < self.bitrate_window_ms
-            && let Some(prev_at) = self.prev_sample_time_ms
+        let (mut at, mut bytes) = (sampled_at, self.bytes);
+        if now_ms.saturating_sub(sampled_at) < window_ms
+            && let Some(prev_at) = self.prev_time_ms
         {
             at = prev_at;
-            bytes = self.prev_sample_bytes;
+            bytes = self.prev_bytes;
         }
-        if self.payload_bytes <= bytes {
+        if payload_bytes <= bytes {
             return 0;
         }
         let elapsed = now_ms.saturating_sub(at);
-        if elapsed <= self.bitrate_window_ms / 2 {
+        if elapsed <= window_ms / 2 {
             return 0;
         }
-        ((u128::from(self.payload_bytes - bytes) * 8000) / u128::from(elapsed))
-            .min(u128::from(u32::MAX)) as u32
+        ((u128::from(payload_bytes - bytes) * 8000) / u128::from(elapsed)).min(u128::from(u32::MAX))
+            as u32
+    }
+}
+
+impl BucketState {
+    fn reset(&mut self, now_ms: u64, bucket_ms: u64) {
+        self.bits = [0; RATE_BUCKET_COUNT];
+        self.current = 0;
+        self.oldest = 0;
+        self.retained_bits = 0;
+        self.start_ms = Some(now_ms.saturating_add(bucket_ms));
     }
 
-    fn reset_window(&mut self, now_ms: u64, bucket_ms: u64) {
-        self.buckets_bits = [0; RATE_BUCKET_COUNT];
-        self.bucket_current = 0;
-        self.bucket_oldest = 0;
-        self.bucket_retained_bits = 0;
-        self.bucket_start_ms = Some(now_ms.saturating_add(bucket_ms));
-    }
-
-    fn window_update(&mut self, bits: u32, now_ms: u64) {
-        let bucket_ms = self.bitrate_window_ms / RATE_BUCKET_COUNT as u64;
+    fn update(&mut self, window_ms: u64, bits: u32, now_ms: u64) {
+        let bucket_ms = window_ms / RATE_BUCKET_COUNT as u64;
         if bucket_ms == 0 {
-            self.reset_window(now_ms, 0);
-            self.buckets_bits[0] = bits;
-            self.bucket_retained_bits = bits;
+            self.reset(now_ms, 0);
+            self.bits[0] = bits;
+            self.retained_bits = bits;
             return;
         }
-        let Some(mut start) = self.bucket_start_ms else {
-            self.reset_window(now_ms, bucket_ms);
-            self.buckets_bits[0] = bits;
-            self.bucket_retained_bits = bits;
+        let Some(mut start) = self.start_ms else {
+            self.reset(now_ms, bucket_ms);
+            self.bits[0] = bits;
+            self.retained_bits = bits;
             return;
         };
         if start <= now_ms && now_ms - start >= bucket_ms * RATE_BUCKET_COUNT as u64 {
-            self.reset_window(now_ms, bucket_ms);
-            self.buckets_bits[0] = bits;
-            self.bucket_retained_bits = bits;
+            self.reset(now_ms, bucket_ms);
+            self.bits[0] = bits;
+            self.retained_bits = bits;
             return;
         }
         while start < now_ms {
-            self.bucket_current = (self.bucket_current + 1) % RATE_BUCKET_COUNT as u8;
-            if self.bucket_current == self.bucket_oldest {
-                let oldest = self.bucket_oldest as usize;
-                self.bucket_retained_bits = self
-                    .bucket_retained_bits
-                    .saturating_sub(self.buckets_bits[oldest]);
-                self.buckets_bits[oldest] = 0;
-                self.bucket_oldest = (self.bucket_oldest + 1) % RATE_BUCKET_COUNT as u8;
+            self.current = (self.current + 1) % RATE_BUCKET_COUNT as u8;
+            if self.current == self.oldest {
+                let oldest = self.oldest as usize;
+                self.retained_bits = self.retained_bits.saturating_sub(self.bits[oldest]);
+                self.bits[oldest] = 0;
+                self.oldest = (self.oldest + 1) % RATE_BUCKET_COUNT as u8;
             }
             start = start.saturating_add(bucket_ms);
         }
-        self.bucket_start_ms = Some(start);
-        let current = self.bucket_current as usize;
-        self.buckets_bits[current] = self.buckets_bits[current].saturating_add(bits);
-        self.bucket_retained_bits = self.bucket_retained_bits.saturating_add(bits);
+        self.start_ms = Some(start);
+        let current = self.current as usize;
+        self.bits[current] = self.bits[current].saturating_add(bits);
+        self.retained_bits = self.retained_bits.saturating_add(bits);
     }
 
-    fn window_rate_bps(&mut self, now_ms: u64) -> u32 {
-        self.window_update(0, now_ms);
-        let bucket_ms = self.bitrate_window_ms / RATE_BUCKET_COUNT as u64;
+    fn rate_bps(&mut self, window_ms: u64, now_ms: u64) -> u32 {
+        self.update(window_ms, 0, now_ms);
+        let bucket_ms = window_ms / RATE_BUCKET_COUNT as u64;
         if bucket_ms == 0 {
             return 0;
         }
-        let span = (self.bucket_current + RATE_BUCKET_COUNT as u8 - self.bucket_oldest)
-            % RATE_BUCKET_COUNT as u8
-            + 1;
+        let span =
+            (self.current + RATE_BUCKET_COUNT as u8 - self.oldest) % RATE_BUCKET_COUNT as u8 + 1;
         if span < RATE_BUCKET_FULL_THRESHOLD {
             return 0;
         }
-        let start = self.bucket_start_ms.unwrap_or(now_ms);
+        let start = self.start_ms.unwrap_or(now_ms);
         let in_current = start.saturating_sub(now_ms);
         let effective = u64::from(span) * bucket_ms;
         let Some(duration) = effective.checked_sub(in_current) else {
@@ -498,8 +489,104 @@ impl RtpReceptionStats {
         if duration == 0 {
             return 0;
         }
-        ((u128::from(self.bucket_retained_bits) * 1000) / u128::from(duration))
-            .min(u128::from(u32::MAX)) as u32
+        ((u128::from(self.retained_bits) * 1000) / u128::from(duration)).min(u128::from(u32::MAX))
+            as u32
+    }
+}
+
+impl RtpReceptionStats {
+    pub(crate) fn new(config: ReceptionConfig) -> Self {
+        Self {
+            ssrc: None,
+            max_sequence: 0,
+            sequence_cycles: 0,
+            accounted_received: 0,
+            accounted_expected: 0,
+            accounted_received_prior: 0,
+            accounted_expected_prior: 0,
+            cursor: 0,
+            reorder_window: 0,
+            transit: None,
+            last_rtp_timestamp: None,
+            frame_span: None,
+            jitter_q4: 0,
+            last_sender_report: 0,
+            last_sender_report_at_ms: None,
+            payload_bytes: 0,
+            seen_sequences: [0; SEEN_SEQUENCE_WORDS],
+            bitrate: if config.use_bucket_bitrate {
+                BitrateState::Buckets(BucketState::default())
+            } else {
+                BitrateState::Samples(SampleState::default())
+            },
+            config,
+        }
+    }
+
+    /// Counts the payload bytes of one authenticated wire arrival of the current stream and feeds
+    /// the configured bitrate estimator at the arrival instant. Duplicates count here even though
+    /// [`Self::observe`] rejects them for the settled interval, matching the Web counter, which
+    /// adds bytes before its duplicate check.
+    pub(crate) fn count_payload(&mut self, ssrc: u32, bytes: usize, arrival_ms: u64) {
+        if self.ssrc != Some(ssrc) {
+            return;
+        }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes as u64);
+        let window_ms = self.config.bitrate_window_ms;
+        match &mut self.bitrate {
+            BitrateState::Samples(state) => state.update(window_ms, self.payload_bytes, arrival_ms),
+            BitrateState::Buckets(state) => {
+                state.update(window_ms, (bytes as u32).wrapping_mul(8), arrival_ms)
+            }
+        }
+    }
+
+    fn bitrate_bps(&mut self, now_ms: u64) -> u32 {
+        let window_ms = self.config.bitrate_window_ms;
+        match &mut self.bitrate {
+            BitrateState::Samples(state) => state.rate_bps(window_ms, self.payload_bytes, now_ms),
+            BitrateState::Buckets(state) => state.rate_bps(window_ms, now_ms),
+        }
+    }
+
+    fn extended_max(&self) -> u64 {
+        u64::from(self.sequence_cycles) | u64::from(self.max_sequence)
+    }
+
+    fn present_at(&self, extended: u64) -> bool {
+        let behind = self.extended_max().saturating_sub(extended);
+        behind < SEEN_SEQUENCE_BITS as u64 && self.is_seen(behind as usize)
+    }
+
+    fn settle(&mut self) {
+        let max_ext = self.extended_max();
+        let distance = max_ext.saturating_sub(self.cursor);
+        if distance > u64::from(self.reorder_window) {
+            let target = max_ext - u64::from(self.reorder_window);
+            while self.cursor < target {
+                self.accounted_expected = self.accounted_expected.wrapping_add(1);
+                if self.present_at(self.cursor) {
+                    self.accounted_received = self.accounted_received.wrapping_add(1);
+                }
+                self.cursor += 1;
+            }
+        } else if distance > u64::from(self.config.reorder_window_min) {
+            let target = max_ext - u64::from(self.config.reorder_window_min);
+            while self.cursor < target {
+                if !self.present_at(self.cursor) {
+                    break;
+                }
+                self.accounted_expected = self.accounted_expected.wrapping_add(1);
+                self.accounted_received = self.accounted_received.wrapping_add(1);
+                self.cursor += 1;
+            }
+        }
+    }
+
+    fn adapt_window(&mut self, disorder: u32) {
+        self.reorder_window = disorder
+            .max(self.config.reorder_window_min)
+            .min(self.config.reorder_window_max);
     }
 
     fn mark_seen(&mut self, offset: usize) {
@@ -535,8 +622,10 @@ impl RtpReceptionStats {
         }
     }
 
-    /// Records one packet of the stream. Returns `false` for a sequence already counted, so a
-    /// duplicate or an original arriving after its FEC rebuild is not counted a second time.
+    /// Records one packet of the stream. Returns `false` for a sequence the accounting has
+    /// already settled, whether as received or as lost, so a repeat or a late original after its
+    /// sequence settled changes no settled total. Its bytes still count through
+    /// [`Self::count_payload`], which the caller invokes for every wire arrival.
     pub(crate) fn observe(
         &mut self,
         ssrc: u32,
@@ -548,44 +637,60 @@ impl RtpReceptionStats {
         // Whether this packet is the newest of the stream, which decides below whether it may move
         // the timestamp baseline. A fresh stream's first packet is newest by definition.
         let is_newest;
+        let mut already_settled = false;
         if self.ssrc != Some(ssrc) {
-            // A new stream restarts every counter and estimator, but the bitrate parameters are
-            // configuration, not stream state, so they survive the renumbering.
-            let bitrate_config = (self.bitrate_window_ms, self.use_window_bitrate);
-            *self = Self {
-                ssrc: Some(ssrc),
-                base_sequence: sequence,
-                max_sequence: sequence,
-                received: 1,
-                bitrate_window_ms: bitrate_config.0,
-                use_window_bitrate: bitrate_config.1,
-                ..Self::default()
-            };
+            // A new stream restarts every counter and estimator, but the configuration is not
+            // stream state, so it survives the renumbering.
+            let config = self.config;
+            *self = Self::new(config);
+            self.ssrc = Some(ssrc);
+            self.max_sequence = sequence;
+            self.cursor = u64::from(sequence);
             self.mark_seen(0);
             is_newest = true;
         } else {
             let ahead = sequence.wrapping_sub(self.max_sequence);
             if ahead == 0 {
+                self.adapt_window(0);
+                self.settle();
                 return false;
             }
             if ahead < 0x8000 {
-                self.advance_seen(usize::from(ahead));
-                if sequence < self.max_sequence {
-                    self.sequence_cycles = self.sequence_cycles.wrapping_add(1 << 16);
+                if u32::from(ahead) > 99 {
+                    // A jump past the reorder ring starts the accounting over at the new
+                    // sequence without settling the skipped range as lost.
+                    if sequence < self.max_sequence {
+                        self.sequence_cycles = self.sequence_cycles.wrapping_add(1 << 16);
+                    }
+                    self.max_sequence = sequence;
+                    self.seen_sequences = [0; SEEN_SEQUENCE_WORDS];
+                    self.mark_seen(0);
+                    self.cursor = self.extended_max();
+                } else {
+                    self.advance_seen(usize::from(ahead));
+                    if sequence < self.max_sequence {
+                        self.sequence_cycles = self.sequence_cycles.wrapping_add(1 << 16);
+                    }
+                    self.max_sequence = sequence;
+                    self.mark_seen(0);
+                    self.settle();
                 }
-                self.max_sequence = sequence;
-                self.mark_seen(0);
-                self.received = self.received.wrapping_add(1);
                 is_newest = true;
             } else {
                 let behind = usize::from(self.max_sequence.wrapping_sub(sequence));
+                let extended = self.extended_max().checked_sub(u64::from(behind as u32));
+                if extended.is_none_or(|extended| extended < self.cursor) {
+                    already_settled = true;
+                } else if behind < SEEN_SEQUENCE_BITS && self.is_seen(behind) {
+                    self.adapt_window(behind as u32);
+                    self.settle();
+                    return false;
+                }
                 if behind < SEEN_SEQUENCE_BITS {
-                    if self.is_seen(behind) {
-                        return false;
-                    }
                     self.mark_seen(behind);
                 }
-                self.received = self.received.wrapping_add(1);
+                self.adapt_window(behind as u32);
+                self.settle();
                 is_newest = false;
             }
         }
@@ -632,7 +737,7 @@ impl RtpReceptionStats {
             // The baseline is deliberately NOT touched: it still tracks the newest packet.
             self.frame_span = None;
         }
-        true
+        !already_settled
     }
 
     /// The SSRC of the stream currently being tracked, if any.
@@ -675,29 +780,28 @@ impl RtpReceptionStats {
 
     pub(crate) fn report(&mut self, now_ms: u64) -> Option<RtcpReceptionReport> {
         let ssrc = self.ssrc?;
-        let expected = self
-            .sequence_cycles
-            .wrapping_add(self.max_sequence as u32)
-            .wrapping_sub(self.base_sequence as u32)
-            .wrapping_add(1);
-        let expected_interval = expected.wrapping_sub(self.expected_prior);
-        let received_interval = self.received.wrapping_sub(self.received_prior);
+        let expected_interval = self
+            .accounted_expected
+            .wrapping_sub(self.accounted_expected_prior);
+        let received_interval = self
+            .accounted_received
+            .wrapping_sub(self.accounted_received_prior);
         let lost_interval = expected_interval as i64 - received_interval as i64;
-        let fraction_lost = if expected_interval == 0 || lost_interval <= 0 {
+        let fraction_lost = if self.config.loss_via_transport_feedback
+            || expected_interval == 0
+            || lost_interval <= 0
+        {
             0
         } else {
             ((lost_interval * 256) / expected_interval as i64).min(255) as u8
         };
-        self.expected_prior = expected;
-        self.received_prior = self.received;
-        let receive_rate_bps = if self.use_window_bitrate {
-            self.window_rate_bps(now_ms)
-        } else {
-            self.sample_rate_bps(now_ms)
-        };
+        self.accounted_expected_prior = self.accounted_expected;
+        self.accounted_received_prior = self.accounted_received;
+        let receive_rate_bps = self.bitrate_bps(now_ms);
 
-        let cumulative_lost =
-            (expected as i64 - self.received as i64).clamp(-0x80_0000, 0x7f_ffff) as i32;
+        let cumulative_lost = (i64::from(self.accounted_expected)
+            - i64::from(self.accounted_received))
+        .clamp(0, 0x7f_ffff) as i32;
         let delay_since_last_sender_report = self
             .last_sender_report_at_ms
             .map(|at| {
@@ -1475,8 +1579,10 @@ mod tests {
 
     #[test]
     fn reception_stats_sample_mode_matches_the_pause_vector() {
-        let mut reception = RtpReceptionStats::default();
-        reception.set_bitrate_config(1_500, false);
+        let mut reception = RtpReceptionStats::new(ReceptionConfig {
+            bitrate_window_ms: 1_500,
+            ..Default::default()
+        });
         reception.observe(0x1111, 1, 0, 1_000, 90_000);
         reception.count_payload(0x1111, 1_000, 1_000);
         let first = reception.report(1_000).expect("a stream");
@@ -1512,8 +1618,11 @@ mod tests {
         // the two window sizes disagree, which is the point: neither window approximates the
         // other, so both stay explicit parameters.
         for (window_ms, expected) in [(1_500, [0, 0, 0, 170_666]), (1_000, [0, 16_000, 0, 0])] {
-            let mut reception = RtpReceptionStats::default();
-            reception.set_bitrate_config(window_ms, true);
+            let mut reception = RtpReceptionStats::new(ReceptionConfig {
+                bitrate_window_ms: window_ms,
+                use_bucket_bitrate: true,
+                ..Default::default()
+            });
             let mut rates = Vec::new();
             for (sequence, at, bytes) in [
                 (1u16, 1_000u64, 1_000usize),
@@ -1536,8 +1645,10 @@ mod tests {
     fn reception_stats_separate_wire_arrivals_from_recovery() {
         // Each case runs the same arrival series with one element changed.
         let series = |case: &str| -> RtcpReceptionReport {
-            let mut reception = RtpReceptionStats::default();
-            reception.set_bitrate_config(1_500, false);
+            let mut reception = RtpReceptionStats::new(ReceptionConfig {
+                bitrate_window_ms: 1_500,
+                ..Default::default()
+            });
             for sequence in 1..=20u16 {
                 let at = 800 + u64::from(sequence) * 10;
                 reception.observe(0x1111, sequence, 0, at, 90_000);
@@ -1601,7 +1712,11 @@ mod tests {
             late.bytes_received, 2_437,
             "the late original adds its 100 bytes"
         );
-        assert_eq!(late.cumulative_lost, 0, "and fills the expected range");
+        assert_eq!(
+            late.cumulative_lost, 1,
+            "sequence 22 settled as lost when 23 arrived, so the late original cannot reopen it"
+        );
+        assert_eq!(late.fraction_lost, 85);
         assert_eq!(late.receive_rate_bps, 11_062);
 
         let duplicate = series("duplicate");
@@ -1618,6 +1733,202 @@ mod tests {
     }
 
     #[test]
+    fn settled_loss_stays_lost_for_every_reorder_window_configuration() {
+        for (min, max) in [(0, 20), (1, 20), (0, 0), (1, 0)] {
+            let mut reception = RtpReceptionStats::new(ReceptionConfig {
+                reorder_window_min: min,
+                reorder_window_max: max,
+                bitrate_window_ms: 1_500,
+                ..Default::default()
+            });
+            fn arrive(reception: &mut RtpReceptionStats, sequence: u16, at: u64) {
+                reception.observe(0x1111, sequence, 0, at, 90_000);
+                reception.count_payload(0x1111, 100, at);
+            }
+            for sequence in 1..=20u16 {
+                arrive(&mut reception, sequence, 800 + u64::from(sequence) * 10);
+            }
+            let _ = reception.report(1_000).expect("a stream");
+            arrive(&mut reception, 21, 1_100);
+            arrive(&mut reception, 23, 1_300);
+            let gap = reception.report(1_400).expect("a stream");
+            assert_eq!(
+                (gap.fraction_lost, gap.cumulative_lost),
+                (85, 1),
+                "min {min} max {max}: 23 settles 22 as lost"
+            );
+            arrive(&mut reception, 22, 1_450);
+            let late = reception.report(2_500).expect("a stream");
+            assert_eq!(
+                (
+                    late.fraction_lost,
+                    late.cumulative_lost,
+                    late.bytes_received
+                ),
+                (0, 1, 2_300),
+                "min {min} max {max}: the late original counts bytes only"
+            );
+            arrive(&mut reception, 24, 2_600);
+            arrive(&mut reception, 25, 2_700);
+            let next = reception.report(3_800).expect("a stream");
+            assert_eq!(
+                (next.fraction_lost, next.cumulative_lost),
+                (0, 1),
+                "min {min} max {max}: settled loss never goes backwards"
+            );
+        }
+    }
+
+    #[test]
+    fn reorder_window_minimum_delays_settling() {
+        // With a minimum of one, settling trails the newest sequence by one more packet, so the
+        // interval ending at 23 has settled one packet less than with a minimum of zero.
+        for (min, fraction) in [(0, 85), (1, 128)] {
+            let mut reception = RtpReceptionStats::new(ReceptionConfig {
+                reorder_window_min: min,
+                bitrate_window_ms: 1_500,
+                ..Default::default()
+            });
+            for sequence in 1..=20u16 {
+                reception.observe(0x1111, sequence, 0, 800 + u64::from(sequence) * 10, 90_000);
+                reception.count_payload(0x1111, 100, 800 + u64::from(sequence) * 10);
+            }
+            let _ = reception.report(1_000).expect("a stream");
+            for (sequence, at) in [(22u16, 1_100u64), (21, 1_200), (23, 1_300)] {
+                reception.observe(0x1111, sequence, 0, at, 90_000);
+                reception.count_payload(0x1111, 100, at);
+            }
+            let report = reception.report(2_500).expect("a stream");
+            assert_eq!(
+                (report.fraction_lost, report.cumulative_lost),
+                (fraction, 1),
+                "minimum {min}"
+            );
+        }
+    }
+
+    #[test]
+    fn sequence_jump_past_the_reorder_ring_restarts_settling_without_loss() {
+        let mut reception = RtpReceptionStats::default();
+        for sequence in 1..=10u16 {
+            reception.observe(0x1111, sequence, 0, 800 + u64::from(sequence) * 10, 90_000);
+        }
+        let _ = reception.report(1_000).expect("a stream");
+        reception.observe(0x1111, 200, 0, 1_100, 90_000);
+        let jumped = reception.report(2_500).expect("a stream");
+        assert_eq!(
+            (
+                jumped.fraction_lost,
+                jumped.cumulative_lost,
+                jumped.extended_highest_sequence
+            ),
+            (0, 0, 200),
+            "the skipped range is not settled as lost"
+        );
+        reception.observe(0x1111, 201, 0, 2_600, 90_000);
+        let next = reception.report(3_500).expect("a stream");
+        assert_eq!(
+            (next.cumulative_lost, next.extended_highest_sequence),
+            (0, 201)
+        );
+    }
+
+    #[test]
+    fn wrap_gap_settles_and_a_late_original_does_not_reopen_it() {
+        let mut reception = RtpReceptionStats::default();
+        for (n, sequence) in [65_534u16, 65_535, 0, 1, 3].iter().enumerate() {
+            reception.observe(0x1111, *sequence, 0, 800 + n as u64 * 10, 90_000);
+            reception.count_payload(0x1111, 100, 800 + n as u64 * 10);
+        }
+        let gap = reception.report(2_500).expect("a stream");
+        assert_eq!(
+            (
+                gap.fraction_lost,
+                gap.cumulative_lost,
+                gap.extended_highest_sequence
+            ),
+            (51, 1, 65_539)
+        );
+        reception.observe(0x1111, 2, 0, 2_600, 90_000);
+        reception.count_payload(0x1111, 100, 2_600);
+        let late = reception.report(3_500).expect("a stream");
+        assert_eq!(
+            (
+                late.fraction_lost,
+                late.cumulative_lost,
+                late.bytes_received
+            ),
+            (0, 1, 600)
+        );
+    }
+
+    #[test]
+    fn packet_from_before_the_stream_start_settles_nothing() {
+        let mut reception = RtpReceptionStats::default();
+        assert!(reception.observe(0x1111, 10, 0, 1_000, 90_000));
+        assert!(!reception.observe(0x1111, 65_535, 0, 1_010, 90_000));
+        let report = reception.report(2_000).expect("a stream");
+        assert_eq!(
+            (
+                report.fraction_lost,
+                report.cumulative_lost,
+                report.extended_highest_sequence
+            ),
+            (0, 0, 10)
+        );
+    }
+
+    #[test]
+    fn loss_fraction_stays_zero_when_it_goes_through_transport_feedback() {
+        let mut reception = RtpReceptionStats::new(ReceptionConfig {
+            loss_via_transport_feedback: true,
+            bitrate_window_ms: 1_500,
+            ..Default::default()
+        });
+        for sequence in 1..=20u16 {
+            reception.observe(0x1111, sequence, 0, 800 + u64::from(sequence) * 10, 90_000);
+            reception.count_payload(0x1111, 100, 800 + u64::from(sequence) * 10);
+        }
+        let _ = reception.report(1_000).expect("a stream");
+        reception.observe(0x1111, 21, 0, 1_100, 90_000);
+        reception.observe(0x1111, 23, 0, 1_300, 90_000);
+        let report = reception.report(2_500).expect("a stream");
+        assert_eq!((report.fraction_lost, report.cumulative_lost), (0, 1));
+    }
+
+    #[test]
+    fn ssrc_change_keeps_the_reception_configuration_and_restarts_the_counters() {
+        let mut reception = RtpReceptionStats::new(ReceptionConfig {
+            reorder_window_min: 1,
+            bitrate_window_ms: 1_500,
+            ..Default::default()
+        });
+        let swap_series = |reception: &mut RtpReceptionStats, ssrc: u32| {
+            for sequence in 1..=20u16 {
+                reception.observe(ssrc, sequence, 0, 800 + u64::from(sequence) * 10, 90_000);
+                reception.count_payload(ssrc, 100, 800 + u64::from(sequence) * 10);
+            }
+            let _ = reception.report(1_000).expect("a stream");
+            for (sequence, at) in [(22u16, 1_100u64), (21, 1_200), (23, 1_300)] {
+                reception.observe(ssrc, sequence, 0, at, 90_000);
+                reception.count_payload(ssrc, 100, at);
+            }
+            reception.report(2_500).expect("a stream")
+        };
+        let first = swap_series(&mut reception, 0x1111);
+        assert_eq!(
+            (first.ssrc, first.fraction_lost, first.cumulative_lost),
+            (0x1111, 128, 1)
+        );
+        let second = swap_series(&mut reception, 0x2222);
+        assert_eq!(
+            (second.ssrc, second.fraction_lost, second.cumulative_lost),
+            (0x2222, 128, 1),
+            "the minimum survives the renumbering and the settled totals restart"
+        );
+    }
+
+    #[test]
     fn duplicate_sequences_are_not_counted_again() {
         let mut reception = RtpReceptionStats::default();
         assert!(reception.observe(0x1111, 10, 0, 1_000, 90_000));
@@ -1625,7 +1936,10 @@ mod tests {
         assert!(!reception.observe(0x1111, 11, 0, 1_020, 90_000));
         assert!(!reception.observe(0x1111, 10, 0, 1_030, 90_000));
         assert!(reception.observe(0x1111, 13, 0, 1_040, 90_000));
-        assert!(reception.observe(0x1111, 12, 0, 1_050, 90_000));
+        assert!(
+            reception.observe(0x1111, 12, 0, 1_050, 90_000),
+            "12 arrived while the widened window still held it open"
+        );
         assert!(!reception.observe(0x1111, 12, 0, 1_060, 90_000));
         let report = reception.report(2_000).expect("a stream");
         assert_eq!(report.fraction_lost, 0, "10..=13 all arrived once");
@@ -1643,7 +1957,10 @@ mod tests {
 
         let report = reception.report(1_680).expect("observed RTP source");
         assert_eq!(report.ssrc, 0x1234_5678);
-        assert_eq!(report.fraction_lost, 64);
+        assert_eq!(
+            report.fraction_lost, 85,
+            "the settled interval is sequences 65534, 65535 and lost 0"
+        );
         assert_eq!(report.cumulative_lost, 1);
         assert_eq!(report.extended_highest_sequence, 0x0001_0001);
         assert_eq!(report.jitter, 0);

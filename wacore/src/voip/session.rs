@@ -257,6 +257,12 @@ impl SrtpReplayWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SrtcpSenderConfig {
+    profile_extension: bool,
+    force_sender_report: bool,
+}
+
 /// Per-stream RTCP Sender-Report state.
 struct SrtcpSender {
     keys: E2eSrtpKeys,
@@ -267,8 +273,8 @@ struct SrtcpSender {
     profile_extension: bool,
     /// Always send a Sender Report, even in an interval with no transmission. Web takes this
     /// from a stream setting (its rtcp config byte 120); no settings source reaches this crate
-    /// yet, so it defaults off and callers with a real configuration set it explicitly. It is
-    /// not the profile-extension bit, which only marks the packet layout.
+    /// yet, so production builds it off. It is not the profile-extension bit, which only marks
+    /// the packet layout.
     force_sender_report: bool,
     /// Transmitted packet total as of the last interval whose Sender Report was committed.
     /// An interval that transmitted anything sends an SR; a silent one sends an RR.
@@ -284,19 +290,19 @@ impl SrtcpSender {
         call_key: &[u8],
         self_lid: &str,
         cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
-        profile_extension: bool,
+        config: SrtcpSenderConfig,
     ) -> Option<Self> {
         Some(Self::from_keys(
             derive_srtcp_keys(call_key, &format_e2e_srtp_participant_id(self_lid))?,
             cname,
-            profile_extension,
+            config,
         ))
     }
 
     fn from_keys(
         keys: E2eSrtpKeys,
         cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
-        profile_extension: bool,
+        config: SrtcpSenderConfig,
     ) -> Self {
         Self {
             keys,
@@ -305,8 +311,8 @@ impl SrtcpSender {
             index: 1,
             packets_sent: 0,
             octets_sent: 0,
-            profile_extension,
-            force_sender_report: false,
+            profile_extension: config.profile_extension,
+            force_sender_report: config.force_sender_report,
             last_report_tx_total: 0,
             sender_report_pending: false,
         }
@@ -390,11 +396,6 @@ impl SrtcpSender {
             self.sender_report_pending = false;
         }
     }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn set_force_sender_report(&mut self, force: bool) {
-        self.force_sender_report = force;
-    }
 }
 
 /// Composes the outbound (protect) and inbound (unprotect) media pipeline for E2E 1:1.
@@ -458,6 +459,21 @@ impl MediaPipeline {
         p: &MediaPipelineParams<'_>,
         rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
     ) -> Option<Self> {
+        Self::new_with_rtcp_cname_and_config(
+            p,
+            rtcp_cname,
+            SrtcpSenderConfig {
+                profile_extension: false,
+                force_sender_report: false,
+            },
+        )
+    }
+
+    pub(crate) fn new_with_rtcp_cname_and_config(
+        p: &MediaPipelineParams<'_>,
+        rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
+        sender_config: SrtcpSenderConfig,
+    ) -> Option<Self> {
         // The WARP MI tag is sliced from the 20-byte HMAC-SHA1 digest; a relay-advertised length
         // above 20 (or zero) would panic on the first packet, so reject it at setup instead.
         if !(1..=20).contains(&p.warp_mi_tag_len) {
@@ -472,7 +488,7 @@ impl MediaPipeline {
             recv_streams: SrtpRecvStreams::default(),
             aux_recv_streams: SrtpRecvStreams::default(),
             video_recv_streams: SrtpRecvStreams::default(),
-            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, false)?,
+            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, sender_config)?,
             audio_clock_anchor: None,
             recv_srtcp_keys: derive_srtcp_keys(
                 p.call_key,
@@ -522,12 +538,6 @@ impl MediaPipeline {
     /// Close the audio report interval after its reports for this tick went out.
     pub(crate) fn finish_audio_report_interval(&mut self) {
         self.srtcp.finish_report_interval();
-    }
-
-    /// Force Sender Reports for audio even in silent intervals. See [`SrtcpSender`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_force_audio_sender_report(&mut self, force: bool) {
-        self.srtcp.set_force_sender_report(force);
     }
 
     /// Our audio's RTP timestamp at `monotonic_ms`, for [`Self::audio_sender_report`].
@@ -1029,6 +1039,21 @@ impl VideoPipeline {
         p: &VideoPipelineParams<'_>,
         rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
     ) -> Option<Self> {
+        Self::new_with_rtcp_cname_and_config(
+            p,
+            rtcp_cname,
+            SrtcpSenderConfig {
+                profile_extension: true,
+                force_sender_report: false,
+            },
+        )
+    }
+
+    pub(crate) fn new_with_rtcp_cname_and_config(
+        p: &VideoPipelineParams<'_>,
+        rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
+        sender_config: SrtcpSenderConfig,
+    ) -> Option<Self> {
         // A zero stride would leave every AU at timestamp 0 (an unusable stream); reject it at
         // setup rather than emit a frozen clock.
         if !(1..=20).contains(&p.warp_mi_tag_len) || p.ts_stride == 0 {
@@ -1057,7 +1082,7 @@ impl VideoPipeline {
             recovered_audio: Vec::new(),
             recovered_video_packets: Vec::new(),
             pkt_scratch: PacketizedAu::default(),
-            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, true)?,
+            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, sender_config)?,
             fec: None,
             capture_times: std::collections::VecDeque::new(),
             clock_anchor: None,
@@ -1122,12 +1147,6 @@ impl VideoPipeline {
     /// Close the video report interval after its reports for this tick went out.
     pub(crate) fn finish_video_report_interval(&mut self) {
         self.srtcp.finish_report_interval();
-    }
-
-    /// Force Sender Reports for video even in silent intervals. See [`SrtcpSender`].
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn set_force_video_sender_report(&mut self, force: bool) {
-        self.srtcp.set_force_sender_report(force);
     }
 
     /// Our video's RTP timestamp at `monotonic_ms`, for [`Self::video_sender_report`].
@@ -2924,8 +2943,16 @@ mod tests {
         assert_eq!(silent_again[1], RTCP_PT_RR, "the SR committed its TX total");
         tx.finish_video_report_interval();
 
-        tx.set_force_video_sender_report(true);
-        let forced = plain(&mut tx, 5_500);
+        let mut forced_tx = VideoPipeline::new_with_rtcp_cname_and_config(
+            &video_params(&key, a, b),
+            [0u8; WHATSAPP_RTCP_CNAME_LEN],
+            SrtcpSenderConfig {
+                profile_extension: true,
+                force_sender_report: true,
+            },
+        )
+        .unwrap();
+        let forced = plain(&mut forced_tx, 5_500);
         assert_eq!(
             forced[1], RTCP_PT_SR,
             "forcing overrides the silent interval"
