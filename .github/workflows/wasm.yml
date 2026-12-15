@@ -55,13 +55,19 @@ jobs:
           forge build -p whatsapp-rust --lib --release
           --target wasm32-unknown-unknown
           --no-default-features
+      - name: Build the consumer driver
+        run: forge build --locked -p whatsapp-xtask
+      # Run the driver outside Forge on purpose. Forge prepends the direct
+      # toolchain bin directory to the child PATH, and direct Cargo rejects
+      # the `+toolchain` selector the isolated consumer spawns rely on. The
+      # rustup proxy on the plain PATH handles it.
       - name: Build and execute isolated API consumers for wasm32
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
           # The hosted image supplies a matching Chrome/ChromeDriver pair.
           export CHROMEDRIVER="${CHROMEWEBDRIVER}/chromedriver"
-          forge xt ci consumers run --lane wasm --toolchain 1.100.1
+          target/debug/whatsapp-xtask ci consumers run --lane wasm --toolchain 1.100.1
       # The SQLite store reaches wasm through `storages/sqlite-storage/src/pool.rs`,
       # which swaps r2d2 and tokio's blocking pool for a single connection behind a
       # lock. Both of those type-check on wasm and only fail when a thread is actually
