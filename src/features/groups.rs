@@ -11406,6 +11406,9 @@ mod tests {
         let (release_tx, release_rx) = async_channel::bounded(1);
         probe.gate_method = "get_group_metadata";
         probe.gate_once = true;
+        // The preservation read before publishing passes; the retention
+        // readback after it is the read that parks.
+        probe.gate_skip = 1;
         probe.entered = Some(entered_tx);
         probe.gate = Some(release_rx);
         let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
@@ -11460,6 +11463,9 @@ mod tests {
         let (release_tx, release_rx) = async_channel::bounded(1);
         probe.gate_method = "get_group_metadata";
         probe.gate_once = true;
+        // The preservation read before publishing passes; the retention
+        // readback after it is the read that parks.
+        probe.gate_skip = 1;
         probe.entered = Some(entered_tx);
         probe.gate = Some(release_rx);
         let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
@@ -11706,6 +11712,9 @@ mod tests {
         let (release_tx, release_rx) = async_channel::bounded(1);
         probe.gate_method = "get_group_metadata";
         probe.gate_once = true;
+        // The preservation read before publishing passes; the retention
+        // readback after it is the read that parks.
+        probe.gate_skip = 1;
         probe.entered = Some(entered_tx);
         probe.gate = Some(release_rx);
         // The durable put retains nothing, so the custom cache copy is
