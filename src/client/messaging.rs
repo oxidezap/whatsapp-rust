@@ -91,6 +91,14 @@ impl Client {
                     if retired.as_mut().poll(cx).is_ready() {
                         return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
                     }
+                    // The capacity wait can span a same-account
+                    // reconnect: binding retirement never fires, but
+                    // the captured socket/generation is dead. Recheck
+                    // liveness per poll so the frame is refused here
+                    // instead of enqueued to a retired socket.
+                    if admission.ensure_current().is_err() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                    }
                     let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
                         let snapshot = self.persistence_manager.lock_published_snapshot();
                         if !admission.account_binding_matches(&snapshot) {

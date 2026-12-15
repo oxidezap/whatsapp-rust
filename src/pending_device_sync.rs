@@ -144,7 +144,7 @@ impl PendingDeviceSync {
             *state = PendingQueueState {
                 account: current.cloned(),
                 account_revision: current_revision,
-                epoch: state.epoch + 1,
+                epoch: state.epoch.saturating_add(1),
                 ..Default::default()
             };
         }

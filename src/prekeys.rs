@@ -492,6 +492,16 @@ impl AdvBootstrapRegistry {
         now: wacore::time::Instant,
     ) -> Option<([u8; 32], Option<u64>)> {
         let mut parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+        // An expired entry is unusable by any generation: drop it
+        // even on mismatch so mismatched callers cannot pin it in
+        // the map forever.
+        if parked
+            .get(primary)
+            .is_some_and(|entry| entry.expires_at <= now)
+        {
+            parked.remove(primary);
+            return None;
+        }
         // A generation mismatch leaves the entry parked for its own
         // connection: a retired bootstrap must not consume, or even
         // remove, a key a replacement connection parked.
@@ -502,7 +512,7 @@ impl AdvBootstrapRegistry {
             return None;
         }
         let entry = parked.remove(primary)?;
-        (entry.expires_at > now).then_some((entry.key, entry.epoch))
+        Some((entry.key, entry.epoch))
     }
 
     /// Whether any batch answer is waiting, so a warm refresh pays one
