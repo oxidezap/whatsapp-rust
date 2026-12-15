@@ -315,6 +315,36 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         Box::pin(client.chat_assignments().prepare(mutations, replace, state)).await
     }
 
+    async fn prepare_business_assignments_at(
+        &self,
+        mutations: &[crate::appstate_sync::Mutation],
+        replace: bool,
+        state: &wacore::appstate::hash::HashState,
+        delivery_offset: u32,
+    ) -> wacore::store::error::Result<Option<wacore::appstate_sync::PreparedBusinessAssignments>>
+    {
+        let client = self.client.upgrade().ok_or_else(|| {
+            wacore::store::error::StoreError::Io(std::io::Error::other(
+                "client dropped before assignment preparation",
+            ))
+        })?;
+        Box::pin(
+            client
+                .chat_assignments()
+                .prepare_at(mutations, replace, state, delivery_offset),
+        )
+        .await
+    }
+
+    async fn confirm_business_assignments(&self, version: u64, total: u32) {
+        if let Some(client) = self.client.upgrade() {
+            client
+                .chat_assignments()
+                .confirm_business_commit(version, total)
+                .await;
+        }
+    }
+
     async fn publish_business_replacement(&self, attempt: u64) {
         if let Some(client) = self.client.upgrade() {
             Box::pin(client.chat_assignments().publish_replacement(attempt)).await;
