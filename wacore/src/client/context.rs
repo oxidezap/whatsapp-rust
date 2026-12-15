@@ -152,6 +152,26 @@ fn serialize_lid_pn<S: serde::Serializer>(
     map.end()
 }
 
+/// Process-wide source of publication tokens. Zero never issues, so a
+/// snapshot decoded from storage written before the field existed reads
+/// as carrying no publication identity.
+static NEXT_PUBLICATION_TOKEN: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+
+fn next_publication_token() -> u64 {
+    loop {
+        let token = NEXT_PUBLICATION_TOKEN
+            .fetch_add(1, portable_atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        if token != 0 {
+            return token;
+        }
+    }
+}
+
+fn publication_token_is_zero(token: &u64) -> bool {
+    *token == 0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(from = "GroupRoutingInfoDe")]
 pub struct GroupRoutingInfo {
@@ -180,6 +200,16 @@ pub struct GroupRoutingInfo {
     /// 48 the reverse `HashMap` spent re-storing both identifier strings.
     #[serde(skip)]
     pn_order: Box<[u32]>,
+    /// Identity of one publication of this snapshot. Constructors mint a
+    /// fresh token, clones keep the token of the publication they copy,
+    /// and a decoded value carries the token its bytes were written
+    /// with, so a reread from a serializing cache still names the same
+    /// publication. Zero means the bytes predate the field. This is
+    /// process-local evidence only. Serialized so it survives the
+    /// custom cache round trip, it is an additive optional field that
+    /// older decoders ignore and older blobs omit.
+    #[serde(default, skip_serializing_if = "publication_token_is_zero")]
+    publication_token: u64,
 }
 
 /// Deserialization shadow: rebuilds the derived reverse index. Old blobs
@@ -193,12 +223,15 @@ struct GroupRoutingInfoDe {
     is_community_announce: Option<bool>,
     #[serde(default)]
     lid_to_pn_map: HashMap<CompactString, Jid>,
+    #[serde(default)]
+    publication_token: u64,
 }
 
 impl From<GroupRoutingInfoDe> for GroupRoutingInfo {
     fn from(d: GroupRoutingInfoDe) -> Self {
         let mut info = Self::with_lid_to_pn_map(d.participants, d.addressing_mode, d.lid_to_pn_map);
         info.is_community_announce = d.is_community_announce;
+        info.publication_token = d.publication_token;
         info
     }
 }
@@ -216,7 +249,32 @@ impl GroupRoutingInfo {
             is_community_announce: None,
             lid_pn: Box::default(),
             pn_order: Box::default(),
+            publication_token: next_publication_token(),
         }
+    }
+
+    /// The publication identity this snapshot value carries. Zero means
+    /// the value was decoded from bytes written before publication
+    /// tokens existed.
+    pub fn publication_token(&self) -> u64 {
+        self.publication_token
+    }
+
+    /// Mint a fresh publication identity, for a value built by editing
+    /// a copy that is about to be published as its own publication.
+    pub fn refresh_publication_token(&mut self) {
+        self.publication_token = next_publication_token();
+    }
+
+    /// Whether both values carry the same roster content, publication
+    /// identity aside. Retention checks use this where a reread or a
+    /// later promotion may hold the same roster under a different
+    /// publication.
+    pub fn same_roster(&self, other: &Self) -> bool {
+        self.participants == other.participants
+            && self.addressing_mode == other.addressing_mode
+            && self.is_community_announce == other.is_community_announce
+            && self.lid_pn == other.lid_pn
     }
 
     /// Create a [`GroupRoutingInfo`] and populate the LID-to-phone mapping.
@@ -234,6 +292,7 @@ impl GroupRoutingInfo {
             is_community_announce: None,
             lid_pn,
             pn_order,
+            publication_token: next_publication_token(),
         }
     }
 

@@ -1099,6 +1099,7 @@ pub(crate) async fn handle_group_notification(
                                     ModifyAction::Preserve => (info, false),
                                     ModifyAction::Replace { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.remove_participants(&[old.user.as_str()]);
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
@@ -1108,6 +1109,7 @@ pub(crate) async fn handle_group_notification(
                                     }
                                     ModifyAction::Backfill { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
                                             Some(phone),

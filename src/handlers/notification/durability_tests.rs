@@ -1707,8 +1707,7 @@ async fn pending_query_id(
     // Notification processing can put an ACK frame ahead of the query, so
     // scan frames in wire order for the first group query at or after the
     // caller's index instead of assuming the query owns a fixed slot.
-    let mut frame_index = index;
-    for _ in 0..64 {
+    for frame_index in (index..).take(64) {
         let sent = crate::test_utils::decode_sent_iq(transport, frame_index).await;
         let node = sent.get();
         if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
@@ -1718,7 +1717,6 @@ async fn pending_query_id(
                 .expect("an IQ carries an id")
                 .to_string();
         }
-        frame_index += 1;
     }
     panic!("no w:g2 query within 64 frames of index {index}");
 }
