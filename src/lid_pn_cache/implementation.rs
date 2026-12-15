@@ -377,11 +377,21 @@ impl LidPnCache {
     }
 
     pub(crate) async fn lock_mutation(&self) -> LidPnMutationGuard<'_> {
+        // RAII so a cancelled wait still decrements the test counter.
         #[cfg(test)]
-        self.mutation_waiters.fetch_add(1, Ordering::AcqRel);
+        struct Waiter<'a>(&'a std::sync::atomic::AtomicUsize);
+        #[cfg(test)]
+        impl Drop for Waiter<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        #[cfg(test)]
+        let _waiter = {
+            self.mutation_waiters.fetch_add(1, Ordering::AcqRel);
+            Waiter(&self.mutation_waiters)
+        };
         let guard = self.mutation.lock().await;
-        #[cfg(test)]
-        self.mutation_waiters.fetch_sub(1, Ordering::AcqRel);
         LidPnMutationGuard { _guard: guard }
     }
 

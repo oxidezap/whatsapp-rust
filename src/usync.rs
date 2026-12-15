@@ -272,16 +272,15 @@ impl DeviceListFlights {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Users per distinct flight, by flight identity.
-        let mut flight_users: Vec<(usize, usize)> = Vec::new();
+        let mut flight_users: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
         for flight in flights
             .values()
             .flat_map(|by_generation| by_generation.values())
         {
-            let key = std::sync::Arc::as_ptr(flight) as usize;
-            match flight_users.iter_mut().find(|(seen, _)| *seen == key) {
-                Some((_, count)) => *count += 1,
-                None => flight_users.push((key, 1)),
-            }
+            *flight_users
+                .entry(std::sync::Arc::as_ptr(flight) as usize)
+                .or_default() += 1;
         }
         wacore::stats::hash_table_bytes(
             flights.capacity(),
@@ -305,8 +304,8 @@ impl DeviceListFlights {
             })
             .sum::<usize>()
             + flight_users
-                .iter()
-                .map(|&(_, users)| {
+                .values()
+                .map(|&users| {
                     // The flight itself, once, plus its lease backing array:
                     // refcount header and one inline Jid slot per user.
                     size_of::<DeviceListFlight>()
