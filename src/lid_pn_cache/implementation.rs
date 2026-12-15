@@ -21,7 +21,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use wacore_binary::CompactString;
 
@@ -40,6 +40,17 @@ fn pack_contact_hash(hash: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
 }
 
+fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
+    let prefix = b"pending:";
+    let total = prefix.len() + phone.len();
+    if total > buf.len() {
+        return Cow::Owned(format!("pending:{phone}"));
+    }
+    buf[..prefix.len()].copy_from_slice(prefix);
+    buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
+    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
+}
+
 #[inline]
 fn contact_hash_key(user: &str) -> u32 {
     pack_contact_hash(wacore::crypto::contact_notification_hash(user))
@@ -52,8 +63,15 @@ struct CachedMapping {
     phone_number: Arc<str>,
     created_at: i64,
     learning_source: LearningSource,
+    /// `FLAG_PERSISTED`: the mapping row is durable.
+    /// `FLAG_MIGRATION_PENDING`: discovery migration for this pair
+    /// has not completed. Tracked apart from durability: a durable
+    /// mapping whose registry/Signal migration was skipped by scope
+    /// retirement or failed transiently stays pending so a later
+    /// send or re-learn resumes it. One byte for both flags keeps
+    /// the entry's existing padding; the layout test pins the size.
     #[serde(skip)]
-    persisted: AtomicBool,
+    flags: AtomicU8,
     #[cfg(target_pointer_width = "64")]
     #[serde(skip)]
     lid_hash: [u8; 3],
@@ -71,7 +89,7 @@ impl From<LidPnEntry> for CachedMapping {
                 phone_number: entry.phone_number,
                 created_at: entry.created_at,
                 learning_source: entry.learning_source,
-                persisted: AtomicBool::new(false),
+                flags: AtomicU8::new(0),
                 lid_hash: [0; 3],
                 phone_hash: [0; 3],
             }
@@ -83,7 +101,42 @@ impl From<LidPnEntry> for CachedMapping {
     }
 }
 
+const FLAG_PERSISTED: u8 = 1;
+const FLAG_MIGRATION_PENDING: u8 = 2;
+
 impl CachedMapping {
+    fn is_persisted(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_PERSISTED != 0
+    }
+
+    fn set_persisted(&self, persisted: bool) {
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                Some(if persisted {
+                    flags | FLAG_PERSISTED
+                } else {
+                    flags & !FLAG_PERSISTED
+                })
+            });
+    }
+
+    fn is_migration_pending(&self) -> bool {
+        self.flags.load(Ordering::Acquire) & FLAG_MIGRATION_PENDING != 0
+    }
+
+    fn set_migration_pending(&self, pending: bool) {
+        let _ = self
+            .flags
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |flags| {
+                Some(if pending {
+                    flags | FLAG_MIGRATION_PENDING
+                } else {
+                    flags & !FLAG_MIGRATION_PENDING
+                })
+            });
+    }
+
     fn new(
         entry: LidPnEntry,
         persisted: bool,
@@ -113,7 +166,7 @@ impl CachedMapping {
             phone_number: entry.phone_number,
             created_at: entry.created_at,
             learning_source: entry.learning_source,
-            persisted: AtomicBool::new(persisted),
+            flags: AtomicU8::new(if persisted { FLAG_PERSISTED } else { 0 }),
         }
     }
 
@@ -376,7 +429,6 @@ impl LidPnCache {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
@@ -415,6 +467,7 @@ impl LidPnCache {
     /// the LID map no longer holds (transient eviction asymmetry), keeping
     /// every entry counted exactly once. `Arc<T>`'s `HeapSize` already
     /// includes `size_of::<CachedMapping>()`.
+    #[inline(never)]
     pub async fn memory_stats(&self) -> LidPnMemory {
         use wacore::stats::HeapSize;
         // Dedup by heap address as `usize`, not `*const CachedMapping`: a raw-pointer
@@ -434,7 +487,7 @@ impl LidPnCache {
         let pn = self
             .pn_to_entry
             .memory_stats(|_, v| {
-                inline_persisted += u64::from(v.persisted.load(Ordering::Acquire));
+                inline_persisted += u64::from(v.is_persisted());
                 if lid_ptrs.contains(&(Arc::as_ptr(v) as usize)) {
                     0
                 } else {
@@ -450,7 +503,20 @@ impl LidPnCache {
         // the whole process lifetime, which is why they are reported at all.
         let contact_hash = self.contact_hash_to_lid.structural_stats().await;
         let persisted = match &self.persisted {
-            Some(cache) => cache.structural_stats().await,
+            // Persisted markers share the entry's strings, but
+            // migration-pending markers allocate their own prefixed
+            // key and LID value; charge those payloads here.
+            Some(cache) => {
+                cache
+                    .memory_stats(|key, value| {
+                        if key.starts_with("pending:") {
+                            key.len() + value.len()
+                        } else {
+                            0
+                        }
+                    })
+                    .await
+            }
             None => wacore::stats::CollectionStats::new(inline_persisted, 0),
         };
         LidPnMemory {
@@ -492,6 +558,70 @@ impl LidPnCache {
             .map(|e| CompactString::from(&*e.lid))
     }
 
+    /// Current LID, whether the pair is durably persisted, and
+    /// whether its discovery migration is still pending. The two
+    /// are tracked apart so the send path can resume unfinished
+    /// migration without rewriting a durable mapping.
+    pub(crate) async fn get_current_lid_and_persisted(
+        &self,
+        phone: &str,
+    ) -> Option<(CompactString, bool, bool)> {
+        let entry = self.pn_to_entry.get(phone).await?;
+        let persisted = match &self.persisted {
+            Some(cache) => cache
+                .get(phone)
+                .await
+                .is_some_and(|stored| stored.as_ref() == &*entry.lid),
+            None => entry.is_persisted(),
+        };
+        let pending =
+            entry.is_migration_pending() || self.migration_pending_marker(phone, &entry.lid).await;
+        Some((CompactString::from(&*entry.lid), persisted, pending))
+    }
+
+    /// Mark whether `phone -> lid`'s discovery migration is still
+    /// pending. No-op when the cached pair has moved on.
+    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, pending: bool) {
+        if let Some(entry) = self.pn_to_entry.get(phone).await
+            && &*entry.lid == lid
+        {
+            entry.set_migration_pending(pending);
+        }
+        // Mirror into process-local state when a separate marker
+        // cache exists: with a custom store each read decodes a
+        // fresh entry whose flag is cleared, so the entry flag
+        // alone would forget unfinished migration. The marker
+        // rides the persisted-marker cache under a prefixed key
+        // (phone numbers are digits, so it cannot collide).
+        if let Some(cache) = &self.persisted {
+            let mut buf = [0; 40];
+            let key = pending_marker_key(phone, &mut buf);
+            if pending {
+                cache.insert(Arc::from(key.as_ref()), Arc::from(lid)).await;
+            } else if cache
+                .get(&*key)
+                .await
+                .is_some_and(|stored| stored.as_ref() == lid)
+            {
+                cache.invalidate(&*key).await;
+            }
+        }
+    }
+
+    async fn migration_pending_marker(&self, phone: &str, lid: &str) -> bool {
+        match &self.persisted {
+            Some(cache) => {
+                let mut buf = [0; 40];
+                let key = pending_marker_key(phone, &mut buf);
+                cache
+                    .get(key.as_ref())
+                    .await
+                    .is_some_and(|stored| stored.as_ref() == lid)
+            }
+            None => false,
+        }
+    }
+
     /// Whether the learn fast path can skip re-recording `phone <-> lid`: the
     /// pair is durably persisted AND resolvable in BOTH cache directions.
     /// Requiring both directions means skipping never leaves the reverse
@@ -511,7 +641,14 @@ impl LidPnCache {
             }
             None => self.is_persisted(phone, lid).await,
         };
+        let migration_pending = self
+            .pn_to_entry
+            .get(phone)
+            .await
+            .is_some_and(|entry| &*entry.lid == lid && entry.is_migration_pending())
+            || self.migration_pending_marker(phone, lid).await;
         persisted
+            && !migration_pending
             && self
                 .lid_to_entry
                 .get(lid)
@@ -678,9 +815,9 @@ impl LidPnCache {
         // One shared copy of the entry; the keys clone the entry's own
         // Arc<str> allocations, so each identifier lives once per mapping.
         if write_lid || should_update_pn {
-            let persisted = previous_pn.as_ref().is_some_and(|previous| {
-                !mapping_changed && previous.persisted.load(Ordering::Acquire)
-            });
+            let persisted = previous_pn
+                .as_ref()
+                .is_some_and(|previous| !mapping_changed && previous.is_persisted());
             let shared = match (&previous_lid, &previous_pn) {
                 (Some(lid), Some(phone))
                     if !mapping_changed
@@ -780,11 +917,11 @@ impl LidPnCache {
                 .get(phone)
                 .await
                 .is_some_and(|stored| stored.as_ref() == lid),
-            None => {
-                self.pn_to_entry.get(phone).await.is_some_and(|entry| {
-                    &*entry.lid == lid && entry.persisted.load(Ordering::Acquire)
-                })
-            }
+            None => self
+                .pn_to_entry
+                .get(phone)
+                .await
+                .is_some_and(|entry| &*entry.lid == lid && entry.is_persisted()),
         }
     }
 
@@ -792,7 +929,7 @@ impl LidPnCache {
         if let Some(cache) = &self.persisted {
             cache.invalidate(phone).await;
         } else if let Some(current) = current {
-            current.persisted.store(false, Ordering::Release);
+            current.set_persisted(false);
         }
     }
 
@@ -802,7 +939,7 @@ impl LidPnCache {
         } else if let Some(entry) = self.pn_to_entry.get(&**phone).await
             && &entry.lid == lid
         {
-            entry.persisted.store(true, Ordering::Release);
+            entry.set_persisted(true);
         }
     }
 
@@ -1655,6 +1792,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_marker_lookup_handles_both_sides_of_the_stack_limit() {
+        let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 8), None);
+        let lid = "100000000000001";
+        for len in [15, 32, 33] {
+            let phone = "1".repeat(len);
+            let mut buf = [0; 40];
+            let key = pending_marker_key(&phone, &mut buf);
+            assert_eq!(matches!(key, Cow::Borrowed(_)), len <= 32);
+            assert_eq!(key, format!("pending:{phone}"));
+            cache.set_migration_pending(&phone, lid, true).await;
+            cache
+                .set_migration_pending(&phone, "100000000000002", false)
+                .await;
+            assert!(cache.migration_pending_marker(&phone, lid).await);
+            assert!(
+                !cache
+                    .migration_pending_marker(&phone, "100000000000002")
+                    .await
+            );
+            cache.set_migration_pending(&phone, lid, false).await;
+            assert!(!cache.migration_pending_marker(&phone, lid).await);
+        }
+    }
+
+    #[tokio::test]
     async fn persisted_marker_is_pair_specific() {
         let cache = LidPnCache::new();
         let pn = "559980000099";
@@ -1725,8 +1887,8 @@ mod tests {
                 &entry.phone_number
             ))
         );
-        assert!(!cached.persisted.load(Ordering::Relaxed));
-        cached.persisted.store(true, Ordering::Relaxed);
+        assert!(!cached.is_persisted());
+        cached.set_persisted(true);
         assert_eq!(serde_json::to_vec(&cached).unwrap(), bytes);
     }
 
