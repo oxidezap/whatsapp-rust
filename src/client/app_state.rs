@@ -18725,7 +18725,15 @@ mod retry_scheduler_coalescing_tests {
                 Some((SyncSettles::InitialSync, live_generation))
             );
             assert_eq!(state.stranded_generation, Some(live_generation));
-            assert_eq!(state.not_before, Some(floor));
+            assert_eq!(
+                state.not_before, None,
+                "the named floor stays per-collection instead of widening to the owner"
+            );
+            assert_eq!(
+                state.floors,
+                [(WAPatchName::Regular, floor)],
+                "the live generation floor transfers to the successor for its named collection"
+            );
             assert!(
                 state
                     .settlement
@@ -20969,8 +20977,11 @@ mod retry_scheduler_coalescing_tests {
     }
 
     /// A floor raised while the owner waits out a later holder is honoured
-    /// after that wait, before any fetch. The deferred attempt spends no
-    /// server attempt and holds no reservation against free writers.
+    /// for the collection it names after that wait. The named collection
+    /// spends no server attempt ahead of its floor and holds no reservation
+    /// against free writers while it waits. Its unfloored sibling fetches in
+    /// the same round, and the named collection fetches alone after the
+    /// floor expires.
     #[cfg(all(
         feature = "instance-clock",
         feature = "tokio-runtime",
@@ -21029,16 +21040,24 @@ mod retry_scheduler_coalescing_tests {
             Duration::from_secs(10),
         );
 
-        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
         drop(held_low);
-        crate::test_utils::poll_until("the floor sleep to register", || {
+        crate::test_utils::poll_until("the unfloored sibling frame", || {
+            !transport.sent().is_empty()
+        })
+        .await;
+        assert_eq!(asked_collections(&transport, 0).await, ["regular_low"]);
+        let sleeps_before = clock.sleeps.load(Ordering::Relaxed);
+        answer_frame_at(&client, &transport, 0, &[("regular_low", None)]).await;
+        crate::test_utils::poll_until("the owner to park again", || {
             clock.sleeps.load(Ordering::Relaxed) > sleeps_before
         })
         .await;
         clock.inner.advance(Duration::from_secs(9)).unwrap();
-        assert!(
-            transport.sent().is_empty(),
-            "no frame may leave ahead of the raised floor"
+        spin_yields(1000).await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "no regular frame may leave ahead of the raised floor"
         );
         let writer = client
             .app_state_syncing
@@ -21047,24 +21066,15 @@ mod retry_scheduler_coalescing_tests {
         drop(writer);
 
         clock.inner.advance(Duration::from_secs(1)).unwrap();
-        crate::test_utils::poll_until("the floored fetch frame", || !transport.sent().is_empty())
+        crate::test_utils::poll_until("the floored fetch frame", || transport.sent().len() >= 2)
             .await;
-        assert_eq!(
-            asked_collections(&transport, 0).await,
-            ["regular", "regular_low"]
-        );
-        answer_frame_at(
-            &client,
-            &transport,
-            0,
-            &[("regular", None), ("regular_low", None)],
-        )
-        .await;
+        assert_eq!(asked_collections(&transport, 1).await, ["regular"]);
+        answer_frame_at(&client, &transport, 1, &[("regular", None)]).await;
         crate::test_utils::poll_until("the claim to be released", || {
             batched_owner_count(&client) == 0
         })
         .await;
-        assert_eq!(transport.sent().len(), 1);
+        assert_eq!(transport.sent().len(), 2);
     }
 
     /// A name first covered after the owner's first IQ is on the wire
