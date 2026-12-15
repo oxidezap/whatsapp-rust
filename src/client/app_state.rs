@@ -1303,6 +1303,7 @@ impl RetrySchedulerShared {
 
     /// The latest floor deadline this owner carries, owner-wide or
     /// per-collection.
+    #[cfg(test)]
     fn not_before(&self) -> Option<wacore::time::Instant> {
         let state = self.lock_state();
         state
@@ -3407,7 +3408,9 @@ impl Client {
         if floor.is_zero() {
             return;
         }
-        let not_before = retry_not_before(&self.runtime, floor);
+        let Some(not_before) = retry_not_before(&self.runtime, floor) else {
+            return;
+        };
         let claims = self
             .app_state_syncing
             .state
@@ -3426,7 +3429,7 @@ impl Client {
                 }),
             ] {
                 if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
-                    let _ = owner.merge_floor(name, not_before.expect("floor checked nonzero"));
+                    let _ = owner.merge_floor(name, not_before);
                 }
             }
         }
@@ -3891,14 +3894,13 @@ impl Client {
             // its next send waits the server hint out without renewing
             // its budget; the batched partition above still owns the
             // settlement slice for the name.
-            if not_before.is_some() {
+            if let Some(not_before) = not_before {
                 for &name in &collections {
                     for full_sync in [true, false] {
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Task { name, full_sync });
                         if let Some(SyncRegistryEntry::Claim(task_owner)) = claims.entries.get(&key)
                         {
-                            let _ = task_owner
-                                .merge_floor(name, not_before.expect("floor checked present"));
+                            let _ = task_owner.merge_floor(name, not_before);
                         }
                     }
                 }
