@@ -1788,6 +1788,14 @@ impl GroupMetadataRegistry {
     }
 }
 
+/// What replacing the stored roster owes retirement preservation,
+/// decided by the read half before any write starts.
+enum RetirementPreservation {
+    NotNeeded,
+    RecordIntent,
+    Blocked,
+}
+
 /// Serializes one group's metadata publication with participant mutations and
 /// sender-key distribution, reusing the client's existing per-group lane.
 /// Keeping the guard in the type prevents persistence and cache publication
@@ -2003,21 +2011,37 @@ impl GroupMetadataGuard<'_> {
     /// leaves no durable duty: the caller must not overwrite the rejected
     /// blob, which is then the only surviving evidence.
     async fn preserve_retirement_on_replacement(&self, new_mode: AddressingMode) -> bool {
+        match self.retirement_preservation(new_mode).await {
+            RetirementPreservation::NotNeeded => true,
+            RetirementPreservation::Blocked => false,
+            RetirementPreservation::RecordIntent => self.record_preservation().await,
+        }
+    }
+
+    /// The read half of preservation, split out so a caller holding
+    /// lanes can cancel the read on connection retirement and recheck
+    /// admission before the intent write starts.
+    async fn retirement_preservation(&self, new_mode: AddressingMode) -> RetirementPreservation {
         // A failed read cannot prove the blob is absent, so it must not
         // fall through and overwrite what may be the only surviving
         // evidence of an unfinished retirement.
         let blob = match self.read_group_metadata_logged("before publish").await {
             Ok(Some(blob)) => blob,
-            Ok(None) => return true,
-            Err(_) => return false,
+            Ok(None) => return RetirementPreservation::NotNeeded,
+            Err(_) => return RetirementPreservation::Blocked,
         };
         let rejected = match serde_json::from_slice::<GroupRoutingInfo>(&blob) {
             Ok(old) => old.addressing_mode != new_mode,
             Err(_) => true,
         };
         if !rejected {
-            return true;
+            return RetirementPreservation::NotNeeded;
         }
+        RetirementPreservation::RecordIntent
+    }
+
+    /// The write half: once started it runs to completion under the lane.
+    async fn record_preservation(&self) -> bool {
         recovery_state::rotation_remember(self.client, self.jid);
         // Suppress the superseded blob and warm roster before the intent
         // await, so a blocked or cancelled put cannot leave either
@@ -3500,10 +3524,26 @@ impl<'a> Groups<'a> {
         // would let a redelivered Remove skip the required key reset.
         // Failing here leaves the groups dirty marker pending, so the
         // refresh is retried instead of cleaning over the evidence.
-        if !metadata
-            .preserve_retirement_on_replacement(info.addressing_mode)
+        // The preservation read is idle time under the lane and the bulk
+        // gate: retirement cancels it instead of blocking a replacement
+        // connection's refresh behind a read nobody will publish from.
+        // The intent write, once started, runs to completion.
+        let Some(preservation) = nscope
+            .run(
+                self.client,
+                metadata.retirement_preservation(info.addressing_mode),
+            )
             .await
-        {
+        else {
+            return Err(GroupRefreshError::StaleScope);
+        };
+        self.check_publishable(&jid, checkpoint, scope, nscope)?;
+        let preserved = match preservation {
+            RetirementPreservation::NotNeeded => true,
+            RetirementPreservation::Blocked => false,
+            RetirementPreservation::RecordIntent => metadata.record_preservation().await,
+        };
+        if !preserved {
             metadata.reject_marks();
             metadata.evict_current().await;
             return Err(GroupRefreshError::Incomplete(
@@ -3577,9 +3617,14 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         };
         if !confirmed_absent {
+            // Suppress the stale warm entry before attempting removal:
+            // a failed eviction must not leave it servable while the
+            // matching durable blob stays usable cold.
+            recovery_state::warm_rejected_remember(self.client, jid);
             metadata.evict_cache().await.map_err(|_| {
                 GroupRefreshError::Incomplete("stale cached roster could not be evicted")
             })?;
+            recovery_state::warm_rejected_forget(self.client, jid);
         }
         if blob_matches {
             return Ok(());
@@ -3615,35 +3660,58 @@ impl<'a> Groups<'a> {
             let Some(cached) = nscope.run(self.client, metadata.current()).await else {
                 return Err(GroupRefreshError::StaleScope);
             };
-            if cached
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(current, info))
-            {
-                continue;
-            }
             let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
-            if cached.as_ref().is_some_and(|current| {
-                GroupMetadataGuard::serialize(current.as_ref(), jid)
-                    .ok()
-                    .as_deref()
-                    == Some(expected.as_slice())
-            }) {
+            let cache_matches = cached.as_ref().is_some_and(|current| {
+                Arc::ptr_eq(current, info)
+                    || GroupMetadataGuard::serialize(current.as_ref(), jid)
+                        .ok()
+                        .as_deref()
+                        == Some(expected.as_slice())
+            });
+            if cache_matches {
+                // Reinstall under the lane so a cache-only roster's
+                // TTL runs from this completion pass, not from its
+                // earlier publish.
+                if self
+                    .client
+                    .get_group_cache()
+                    .try_insert(jid.clone(), Arc::clone(info))
+                    .await
+                    .is_err()
+                {
+                    return Err(GroupRefreshError::Incomplete(
+                        "published roster was not retained at refresh completion",
+                    ));
+                }
                 continue;
             }
             if cached.is_some() {
+                // The mismatching warm entry shadows the published
+                // roster; suppress it before withholding the clean.
+                recovery_state::warm_rejected_remember(self.client, jid);
                 return Err(GroupRefreshError::Incomplete(
                     "published roster was not retained at refresh completion",
                 ));
             }
-            let jid_string = jid.to_string();
+            // A cache read that came back empty may be a failed custom
+            // get hiding a newer snapshot: only confirmed absence lets
+            // the durable blob count, and a blob an invalidation marked
+            // rejected is not retained however well its bytes match.
+            let cache = self.client.get_group_cache().clone();
             let backend = self.client.persistence_manager.backend();
-            let Some(blob) = nscope
-                .run(self.client, backend.get_group_metadata(&jid_string))
-                .await
-            else {
+            let jid_string = jid.to_string();
+            let verification = async {
+                let confirmed_absent = matches!(cache.contains_key_checked(jid).await, Ok(false));
+                let blob = backend.get_group_metadata(&jid_string).await;
+                (confirmed_absent, blob)
+            };
+            let Some((confirmed_absent, blob)) = nscope.run(self.client, verification).await else {
                 return Err(GroupRefreshError::StaleScope);
             };
-            if !matches!(blob, Ok(Some(bytes)) if bytes == expected) {
+            if !confirmed_absent
+                || recovery_state::blob_contains(self.client, jid)
+                || !matches!(blob, Ok(Some(bytes)) if bytes == expected)
+            {
                 return Err(GroupRefreshError::Incomplete(
                     "published roster was not retained at refresh completion",
                 ));
