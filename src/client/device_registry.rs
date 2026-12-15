@@ -2574,6 +2574,94 @@ mod tests {
         );
     }
 
+    /// A remapped PN keeps a stale reverse row for its old LID. Absorbing
+    /// that old LID must prune only the old LID family. It must not prune
+    /// the PN family through the stale reverse row, because the PN now
+    /// resolves to a different LID. The reciprocal pair control prunes
+    /// both families as before.
+    #[tokio::test]
+    async fn remove_superseded_stale_reverse_row_keeps_current_pn_family() {
+        let client = create_test_client().await;
+        let pn_digits = "15550108881";
+        let pn = Jid::pn(pn_digits);
+        let new_lid = Jid::lid("100000000000881");
+        let old_lid = Jid::lid("100000000000882");
+        setup_lid_pn(&client, &old_lid.user, pn_digits).await;
+        setup_lid_pn(&client, &new_lid.user, pn_digits).await;
+        assert_eq!(
+            client.device_list_identity_alias(&pn).await,
+            Some(new_lid.clone())
+        );
+        assert_eq!(
+            client.device_list_identity_alias(&old_lid).await,
+            Some(pn.clone())
+        );
+
+        let mut cached = [
+            pn.with_device(5),
+            Jid::new(pn_digits, Server::Hosted).with_device(6),
+            old_lid.with_device(7),
+            old_lid.with_device_hosting(8, true),
+            new_lid.with_device(9),
+            new_lid.with_device_hosting(10, true),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[old_lid.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [
+                pn.with_device(5),
+                Jid::new(pn_digits, Server::Hosted).with_device(6),
+                new_lid.with_device(9),
+                new_lid.with_device_hosting(10, true),
+            ],
+            "absorbing the stale LID prunes only its own family"
+        );
+
+        let control_pn_digits = "15550108882";
+        let control_pn = Jid::pn(control_pn_digits);
+        let control_lid = Jid::lid("100000000000883");
+        setup_lid_pn(&client, &control_lid.user, control_pn_digits).await;
+        let mut cached = [
+            control_pn.with_device(5),
+            Jid::new(control_pn_digits, Server::Hosted).with_device(6),
+            control_lid.with_device(7),
+            control_lid.with_device_hosting(8, true),
+            pn.with_device(3),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[control_lid.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn.with_device(3)],
+            "a reciprocal LID fetch still prunes the PN family"
+        );
+
+        let mut cached = [
+            control_pn.with_device(5),
+            Jid::new(control_pn_digits, Server::Hosted).with_device(6),
+            control_lid.with_device(7),
+            control_lid.with_device_hosting(8, true),
+            pn.with_device(3),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[control_pn.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn.with_device(3)],
+            "a reciprocal PN fetch still prunes the LID family"
+        );
+    }
+
     /// Issue #2388: a LID-mode group whose roster still carries a PN-addressed
     /// participant (never migrated, or a stale roster snapshot) resolves that
     /// member's devices in the PN namespace. The group map cannot convert

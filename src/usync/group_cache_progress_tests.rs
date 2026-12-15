@@ -1349,6 +1349,98 @@ async fn group_generation_change_rereads_cached_sibling_before_fetch() {
     client.signal_shutdown_sync();
 }
 
+/// Production-caller twin of the direct `reread_cold_input` hosted
+/// test below. A warm sibling whose record carries an ordinary primary
+/// and a hosted companion is recaptured after a generation move: the
+/// reread replaces the first probe wholesale, so the replacement
+/// companion replaces the stale one and every device appears once.
+#[tokio::test]
+async fn group_generation_change_recaptures_warm_hosted_companion_once() {
+    use wacore::types::jid::JidExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let refused = Jid::pn("12025550581");
+    let warm = Jid::pn("12025550582");
+    let hosted_record = |companion: u16| DeviceListRecord {
+        user: warm.user.as_str().into(),
+        devices: [
+            DeviceInfo::new(0, None),
+            DeviceInfo::new(companion, Some(1)).with_hosting(true),
+        ]
+        .into(),
+        raw_id: Some(1),
+        timestamp: 2,
+        phash: None,
+    };
+    let count = |devices: &[Jid], jid: &Jid| devices.iter().filter(|device| *device == jid).count();
+    client.update_device_list(hosted_record(7)).await.unwrap();
+    let users = vec![refused.clone(), warm.clone()];
+    let mut requests = 0usize;
+    let (first, kinds) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        users.clone(),
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert_eq!(kinds, ["usync", "bundle", "identity"]);
+    let (first_devices, _) = first.unwrap();
+    assert_eq!(count(&first_devices, &warm.with_device(0)), 1);
+    assert_eq!(
+        count(&first_devices, &warm.with_device_hosting(7, true)),
+        1,
+        "warm hosted companion served once before the move: {first_devices:?}"
+    );
+
+    let lock = client
+        .session_lock_for(refused.to_protocol_address().as_str())
+        .await;
+    let guard = lock.lock().await;
+    let baseline = Arc::strong_count(&lock);
+    let running = client.clone();
+    let driving_transport = transport.clone();
+    let drive_users = users.clone();
+    let driving = tokio::spawn(async move {
+        let mut requests = 3usize;
+        drive_refused_group_resolve(
+            &running,
+            &driving_transport,
+            drive_users,
+            &mut requests,
+            RefusedIdentityAnswer::Absent,
+        )
+        .await
+    });
+    crate::test_utils::wait_for_lock_waiter(&lock, baseline).await;
+    client.update_device_list(hosted_record(9)).await.unwrap();
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(guard);
+    let (second, kinds) = driving.await.unwrap();
+    assert_eq!(
+        kinds,
+        ["usync", "bundle", "identity"],
+        "the stale sample loses only the skip, on the live generation"
+    );
+    let (devices, complete) = second.unwrap();
+    assert!(!complete);
+    let warm_devices: Vec<&Jid> = devices
+        .iter()
+        .filter(|device| device.user == warm.user)
+        .collect();
+    assert_eq!(
+        warm_devices.len(),
+        2,
+        "warm sibling recaptured with each device exactly once: {devices:?}"
+    );
+    assert_eq!(count(&devices, &warm.with_device(0)), 1);
+    assert_eq!(count(&devices, &warm.with_device_hosting(9, true)), 1);
+    assert_eq!(count(&devices, &warm.with_device_hosting(7, true)), 0);
+    assert!(devices.contains(&refused.to_non_ad()));
+    client.signal_shutdown_sync();
+}
+
 /// The same barrier with the shutdown signal fired and no generation
 /// move. The pre-claim restart must not claim a replacement fetch on the
 /// fired signal. The operation stops with the connection error and

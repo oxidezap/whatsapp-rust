@@ -728,7 +728,7 @@ async fn narrower_lid_retry_setup(
     let leader = tokio::spawn({
         let running = client.clone();
         let mut users = vec![subject.clone(), b_pn.clone()];
-        if matches!(case, RetryCase::BothRequested) {
+        if matches!(case, RetryCase::BothRequested | RetryCase::Contradictory) {
             users.push(a_lid.clone());
         }
         async move { running.get_user_devices_owned(users).await }
@@ -879,6 +879,86 @@ async fn joiner_inherits_lid_retry_refusal_under_the_requested_address() {
         assert_eq!(transport.sent_count(), next, "joiner spends no IQ");
         client.signal_shutdown_sync();
     }
+}
+
+/// Both namespaces of one proven pair were requested. The setup's PN
+/// joiner and a second LID joiner each inherit the LID retry refusal,
+/// so neither spends an IQ of its own.
+#[tokio::test]
+async fn both_requested_forms_joiners_inherit_lid_retry_refusal() {
+    let (client, transport, a_pn, a_lid, leader, pn_joiner, retry_iq, next_index) =
+        narrower_lid_retry_setup(RetryCase::BothRequested).await;
+    let lid_joiner = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a_lid.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_joins(&client, &a_pn, 2).await;
+    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+    let leader_error = leader.await.unwrap().unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=503"),
+        "{leader_error}"
+    );
+    for joiner in [pn_joiner, lid_joiner] {
+        let joiner_error = joiner.await.unwrap().unwrap_err();
+        assert!(
+            joiner_error.to_string().contains("code=503"),
+            "joiner inherits the translated refusal: {joiner_error}"
+        );
+        assert!(
+            joiner_error.to_string().contains("backoff=Some(45)"),
+            "backoff preserved: {joiner_error}"
+        );
+    }
+    assert_eq!(
+        transport.sent_count(),
+        next_index,
+        "neither joiner spends an IQ"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Both namespaces were requested, but contradictory mappings make
+/// the LID-to-PN association ambiguous. The refusal stays on the LID
+/// retry subject: the added LID joiner inherits it, while the setup's
+/// PN joiner fetches for itself with exactly one extra IQ.
+#[tokio::test]
+async fn contradictory_mapping_keeps_refusal_on_retry_form_of_a_pair() {
+    let (client, transport, a_pn, a_lid, leader, pn_joiner, retry_iq, next_index) =
+        narrower_lid_retry_setup(RetryCase::Contradictory).await;
+    let lid_joiner = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a_lid.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_joins(&client, &a_pn, 2).await;
+    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+    let leader_error = leader.await.unwrap().unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=503"),
+        "{leader_error}"
+    );
+    let lid_error = lid_joiner.await.unwrap().unwrap_err();
+    assert!(
+        lid_error.to_string().contains("code=503"),
+        "LID joiner inherits the untranslated refusal: {lid_error}"
+    );
+    let iq = decode_sent_iq(&transport, next_index).await;
+    let requested = answer_usync_request(&client, &iq).await;
+    assert_eq!(
+        requested,
+        vec![a_pn.clone()],
+        "PN joiner fetches for itself when attribution is ambiguous"
+    );
+    let devices = pn_joiner.await.unwrap().unwrap();
+    assert_devices_for(&devices, &[&a_pn]);
+    assert_eq!(
+        transport.sent_count(),
+        next_index + 1,
+        "only the untranslated PN joiner spends an IQ"
+    );
+    client.signal_shutdown_sync();
 }
 
 /// Contradictory mappings (one LID, two PNs) cannot misattribute the
@@ -1035,14 +1115,14 @@ fn refusal_translation_scopes_lid_subjects_to_lid_mappings() {
     let refusal = scoped_refusal_for_translation(vec![x_lid.clone()], true);
     let translated = translate_refusal_subjects(
         refusal,
-        &[a_pn.clone(), x_lid.clone()],
+        std::slice::from_ref(&a_pn),
         &[
             lid_mapping(x_lid.user.as_str(), a_pn.user.as_str()),
             lid_mapping("100000000000722", x_lid.user.as_str()),
         ],
     );
     let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
-    assert_eq!(users, vec![x_lid, a_pn]);
+    assert_eq!(users, vec![a_pn]);
     assert!(targeted_recovery);
     assert_eq!(backoff, Some(45));
 }
@@ -1057,14 +1137,14 @@ fn refusal_translation_scopes_pn_subjects_to_pn_mappings() {
     let refusal = scoped_refusal_for_translation(vec![x_pn.clone()], false);
     let translated = translate_refusal_subjects(
         refusal,
-        &[a_lid.clone(), x_pn.clone()],
+        std::slice::from_ref(&a_lid),
         &[
             lid_mapping(a_lid.user.as_str(), x_pn.user.as_str()),
             lid_mapping(x_pn.user.as_str(), "12025550732"),
         ],
     );
     let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
-    assert_eq!(users, vec![x_pn, a_lid]);
+    assert_eq!(users, vec![a_lid]);
     assert!(!targeted_recovery);
     assert_eq!(backoff, Some(45));
 }
@@ -1088,4 +1168,99 @@ fn refusal_translation_keeps_same_namespace_ambiguity() {
     );
     let (users, _, _) = refusal_translation_parts(&translated);
     assert_eq!(users, vec![x_lid]);
+}
+
+/// A counterpart requested in both its ordinary and hosted forms keeps
+/// both forms, for the retry subject's own family too. Returning only
+/// one match would leave the other form's joiner to spend its own
+/// refused IQ.
+#[test]
+fn refusal_translation_keeps_ordinary_and_hosted_counterpart_forms() {
+    let pn = Jid::pn("12025550761");
+    let hosted_pn = Jid::new(pn.user.as_str(), wacore_binary::Server::Hosted);
+    let lid = Jid::lid("100000000000761");
+    let hosted_lid = Jid::new(lid.user.as_str(), wacore_binary::Server::HostedLid);
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![lid.clone()], false),
+        &[
+            pn.clone(),
+            hosted_pn.clone(),
+            lid.clone(),
+            hosted_lid.clone(),
+        ],
+        &[lid_mapping(lid.user.as_str(), pn.user.as_str())],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![lid.clone(), hosted_lid, pn.clone(), hosted_pn]);
+}
+
+/// Equal digits across namespaces name different accounts. Without a
+/// mapping proof, a PN refusal never attributes to a LID original with
+/// the same digits, and a LID original requested next to the PN adds
+/// nothing.
+#[test]
+fn refusal_translation_does_not_mix_namespaces_on_equal_digits_without_proof() {
+    let pn = Jid::pn("100000000000781");
+    let lid_same_digits = Jid::lid("100000000000781");
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![pn.clone()], false),
+        &[pn.clone(), lid_same_digits.clone()],
+        &[],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![pn.clone()]);
+
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![pn.clone()], false),
+        std::slice::from_ref(&lid_same_digits),
+        &[],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![pn]);
+}
+
+/// An ambiguous mapping propagates nowhere, even when both forms of
+/// the pair were requested. The requested retry form keeps the
+/// refusal on its own, so a joiner for the other form fetches itself.
+#[test]
+fn refusal_translation_ambiguous_mapping_does_not_propagate_to_either_form() {
+    let pn = Jid::pn("12025550791");
+    let lid = Jid::lid("100000000000791");
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![lid.clone()], false),
+        &[pn.clone(), lid.clone()],
+        &[
+            lid_mapping(lid.user.as_str(), pn.user.as_str()),
+            lid_mapping(lid.user.as_str(), "12025550799"),
+        ],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![lid]);
+}
+
+/// A proven counterpart requested only in its hosted form attributes
+/// to that hosted original, not to the unrequested ordinary retry
+/// subject. The retry subject rides along only when no requested
+/// form matched.
+#[test]
+fn refusal_translation_attributes_counterpart_to_hosted_original_only() {
+    let hosted_pn = Jid::new("12025550801", wacore_binary::Server::Hosted);
+    let lid = Jid::lid("100000000000801");
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![lid.clone()], false),
+        std::slice::from_ref(&hosted_pn),
+        &[lid_mapping(lid.user.as_str(), hosted_pn.user.as_str())],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![hosted_pn]);
+
+    let hosted_lid = Jid::new("100000000000802", wacore_binary::Server::HostedLid);
+    let pn = Jid::pn("12025550802");
+    let translated = translate_refusal_subjects(
+        scoped_refusal_for_translation(vec![pn.clone()], false),
+        std::slice::from_ref(&hosted_lid),
+        &[lid_mapping(hosted_lid.user.as_str(), pn.user.as_str())],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![hosted_lid]);
 }
