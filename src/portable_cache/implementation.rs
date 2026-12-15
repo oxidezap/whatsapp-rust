@@ -434,24 +434,34 @@ pub(crate) struct SyncTtlGuard<'a, K, V> {
 impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
     pub(crate) fn get(&mut self, key: &K) -> Option<&mut V> {
         let hash = self.inner.hash_of(key);
-        let entry = self.inner.table.find(hash, |slot| &slot.key == key)?;
-        if self
-            .ttl
-            .is_some_and(|ttl| self.now.saturating_duration_since(entry.inserted_at) >= ttl)
-        {
-            self.inner.remove_key(key);
-            self.inner.shrink_if_empty();
-            return None;
+        let ttl = self.ttl;
+        let now = self.now;
+        // An empty table releases its buckets here instead of in the expired
+        // branch below. That branch removes through the same table borrow
+        // the live branch returns from, so the table cannot be borrowed again
+        // in this call. The next lookup, removal or maintenance pass shrinks.
+        self.inner.shrink_if_empty();
+        let CacheInner { table, order, .. } = &mut *self.inner;
+        // One probe serves the expiry check and the live reference. The
+        // previous shape probed with find to read the timestamp, dropped the
+        // shared reference, and probed again with find_mut for the value.
+        match table.find_entry(hash, |slot| &slot.key == key) {
+            Ok(entry) => {
+                if ttl.is_some_and(|ttl| {
+                    now.saturating_duration_since(entry.get().inserted_at) >= ttl
+                }) {
+                    let (slot, _) = entry.remove();
+                    order.remove(&slot.seq);
+                    None
+                } else {
+                    let slot = entry.into_mut();
+                    slot.referenced
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                    Some(&mut slot.value)
+                }
+            }
+            Err(_) => None,
         }
-        self.inner
-            .table
-            .find_mut(hash, |slot| &slot.key == key)
-            .map(|entry| {
-                entry
-                    .referenced
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                &mut entry.value
-            })
     }
 
     /// The caller must have observed a miss under this same exclusive guard.
