@@ -584,13 +584,7 @@ impl Client {
     pub(crate) fn try_register_timed_ack_waiter(
         &self,
         message_id: &str,
-    ) -> Option<(
-        futures::channel::oneshot::Receiver<(
-            Arc<wacore_binary::OwnedNodeRef>,
-            wacore::time::Instant,
-        )>,
-        NonZeroU64,
-    )> {
+    ) -> Option<(TimedAckReceiver, NonZeroU64)> {
         let (tx, rx) = futures::channel::oneshot::channel();
         let generation = self
             .response_waiters_guard()

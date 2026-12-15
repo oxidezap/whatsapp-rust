@@ -1077,6 +1077,10 @@ pub(crate) struct PendingRetries {
     /// key, with their owner token. One per key: a second deferral
     /// for the same receipt coalesces into the running one instead
     /// of accumulating retained requests behind a stalled lane.
+    // Boxed lazily and dropped when empty, like `entries`: an idle
+    // client retains no deferred table (the connected-retention
+    // gate measures this).
+    #[allow(clippy::box_collection)]
     deferred: Option<Box<std::collections::HashMap<String, u64>>>,
     next_owner: u64,
 }

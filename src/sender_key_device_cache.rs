@@ -364,14 +364,14 @@ pub(crate) struct PendingColdState {
     /// when a group entry empties: a send's captured sequence must
     /// stay older than every debt pended after it, even one that
     /// recreates a removed entry.
-    next_seq: portable_atomic::AtomicU64,
+    next_seq: AtomicU64,
 }
 
 impl PendingColdState {
     pub(crate) fn new() -> Self {
         Self {
             groups: std::sync::Mutex::new(None),
-            next_seq: portable_atomic::AtomicU64::new(0),
+            next_seq: AtomicU64::new(0),
         }
     }
 
@@ -1099,7 +1099,7 @@ mod tests {
         let state = PendingColdState::new();
         let group = "120363000000000001@g.us";
         let dev: Jid = "111:5@lid".parse().unwrap();
-        let counter = Arc::new(portable_atomic::AtomicU64::new(3));
+        let counter = Arc::new(AtomicU64::new(3));
         let (tx, mut rx) = futures::channel::oneshot::channel();
         state.pend(
             group,
@@ -1150,7 +1150,7 @@ mod tests {
         let state = PendingColdState::new();
         let group = "120363000000000001@g.us";
         let dev: Jid = "111:5@lid".parse().unwrap();
-        let counter = Arc::new(portable_atomic::AtomicU64::new(3));
+        let counter = Arc::new(AtomicU64::new(3));
         let sent_before_forget = state.global_pending_seq();
         state.pend(
             group,
@@ -1202,7 +1202,7 @@ mod tests {
         let state = PendingColdState::new();
         let group = "120363000000000001@g.us";
         let dev: Jid = "111:5@lid".parse().unwrap();
-        let counter = Arc::new(portable_atomic::AtomicU64::new(3));
+        let counter = Arc::new(AtomicU64::new(3));
         let (tx, mut rx) = futures::channel::oneshot::channel();
         state.pend(
             group,

@@ -590,6 +590,13 @@ struct SkdmUpdate {
     sender: Jid,
 }
 
+struct MarkingPassRequest<'a> {
+    topology_generation: u64,
+    group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
+    record: bool,
+    sender: Option<&'a Jid>,
+}
+
 /// One send branch's result: the wire stanza plus the state the shared
 /// epilogue of `send_message_impl` consumes. Each branch runs as its own
 /// boxed future, so a DM send never pays for the group branch's frame.
@@ -3040,10 +3047,12 @@ impl Client {
         self.update_sender_key_devices_inner(
             group_jid,
             devices,
-            topology_generation,
-            group_info,
-            false,
-            None,
+            MarkingPassRequest {
+                topology_generation,
+                group_info,
+                record: false,
+                sender: None,
+            },
             &mut guard,
         )
         .await;
@@ -3064,10 +3073,12 @@ impl Client {
         self.update_sender_key_devices_inner(
             group_jid,
             devices,
-            topology_generation,
-            group_info,
-            false,
-            sender,
+            MarkingPassRequest {
+                topology_generation,
+                group_info,
+                record: false,
+                sender,
+            },
             distribution_guard,
         )
         .await;
@@ -3192,12 +3203,15 @@ impl Client {
         &self,
         group_jid: &str,
         devices: &[Jid],
-        topology_generation: u64,
-        group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
-        record: bool,
-        sender: Option<&Jid>,
+        marking: MarkingPassRequest<'_>,
         distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
     ) -> MarkedDevicesState {
+        let MarkingPassRequest {
+            topology_generation,
+            group_info,
+            record,
+            sender,
+        } = marking;
         if devices.is_empty() {
             return MarkedDevicesState::Marked(Vec::new());
         }
@@ -3430,10 +3444,12 @@ impl Client {
             .update_sender_key_devices_inner(
                 &update.to_str,
                 &update.devices,
-                update.topology_generation,
-                Some(std::sync::Arc::clone(&update.group_info)),
-                record.is_some(),
-                Some(&update.sender),
+                MarkingPassRequest {
+                    topology_generation: update.topology_generation,
+                    group_info: Some(std::sync::Arc::clone(&update.group_info)),
+                    record: record.is_some(),
+                    sender: Some(&update.sender),
+                },
                 distribution_guard,
             )
             .await;
@@ -7929,6 +7945,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, _) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8032,6 +8049,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, peer_lid) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8137,6 +8155,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8278,6 +8297,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let expected_peer = peer.clone();
         client
@@ -8522,6 +8542,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8575,6 +8596,7 @@ mod tests {
         use wacore::iq::abprops::web::SCHEDULED_MESSAGES_SENDER_ENABLED;
 
         let (client, _) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8637,6 +8659,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -8744,6 +8767,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new_lid(2).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
@@ -9165,6 +9189,7 @@ mod tests {
     #[tokio::test]
     async fn repeat_unschedule_after_accepted_returns_first_result_without_sending() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
 
@@ -9199,6 +9224,7 @@ mod tests {
     #[tokio::test]
     async fn unschedule_retry_after_rejected_sends_again() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
 
@@ -9225,6 +9251,7 @@ mod tests {
     #[tokio::test]
     async fn unschedule_retry_after_indeterminate_sends_again() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
 
@@ -9248,6 +9275,7 @@ mod tests {
     #[tokio::test]
     async fn unschedule_with_a_different_reveal_key_id_sends_again() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
 
@@ -9273,6 +9301,7 @@ mod tests {
     #[tokio::test]
     async fn unschedule_repeat_after_accept_stays_bound_to_its_account() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
@@ -9316,6 +9345,7 @@ mod tests {
     #[tokio::test]
     async fn unschedule_accepted_mid_flight_account_change_is_not_recorded() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let account_a = client.require_pn().unwrap();
@@ -9352,6 +9382,7 @@ mod tests {
     #[tokio::test]
     async fn concurrent_unschedules_remember_the_first_completed_result() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
         let scheduled = client.scheduled();
@@ -9466,6 +9497,7 @@ mod tests {
     #[tokio::test]
     async fn group_unschedule_replays_from_prepared_ref_to_result_ref_in_lid_group() {
         let fixture = GroupSendFixture::new_lid(2).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let (prepared, published) = publish_group_schedule(&fixture).await;
         let reveal_key_id = prepared.reveal_key_id().to_string();
 
@@ -9489,6 +9521,7 @@ mod tests {
     #[tokio::test]
     async fn group_unschedule_replays_from_result_ref_to_prepared_ref_in_pn_group() {
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let (prepared, published) = publish_group_schedule(&fixture).await;
         let reveal_key_id = prepared.reveal_key_id().to_string();
 
@@ -9575,6 +9608,7 @@ mod tests {
     #[tokio::test]
     async fn dm_unschedule_replays_across_sender_spellings() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let target = unschedule_target(&peer);
 
@@ -15779,6 +15813,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_dm_phash_mismatch_refreshes_devices_when_the_caller_gets_the_ack() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -15830,6 +15865,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
@@ -15914,6 +15950,7 @@ mod tests {
 
         for fail_during_write in [false, true] {
             let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            crate::test_utils::authenticate_iq_test_client(&client);
             let (peer, _) = seed_dm_wire_namespace_state(&client).await;
             let id = MessageId::new("SCHEDULE-TO-CANCEL").unwrap();
             let generation = client
@@ -15948,6 +15985,7 @@ mod tests {
     #[tokio::test]
     async fn scheduled_unschedule_cancels_repairs_before_its_ack_and_survives_caller_drop() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         let id = crate::MessageId::new("SCHEDULE-WAITING-FOR-CANCEL-ACK").unwrap();
         let generation = client
@@ -16159,6 +16197,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -16726,6 +16765,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
@@ -16799,6 +16839,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
@@ -16888,6 +16929,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -16945,6 +16987,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -17029,6 +17072,7 @@ mod tests {
         use wacore::store::traits::MsgSecretEntry;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -17158,6 +17202,7 @@ mod tests {
         use wacore::store::traits::MsgSecretEntry;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -17320,6 +17365,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -17466,6 +17512,7 @@ mod tests {
             ));
         }
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -17690,6 +17737,7 @@ mod tests {
         let cold_toggle = Arc::new(AtomicBool::new(false));
         probe.fail_before_method = Some(("set_sender_key_status", cold_toggle.clone()));
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         let group_str = fixture.group.to_string();
         let (prepared, unrelated, generation_before) =
@@ -17860,6 +17908,7 @@ mod tests {
         let cold_toggle = Arc::new(AtomicBool::new(false));
         probe.fail_before_method = Some(("set_sender_key_status", cold_toggle.clone()));
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         let group_str = fixture.group.to_string();
         fixture.send_with_id("WARMUP").await;
@@ -17958,6 +18007,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         let group_str = fixture.group.to_string();
         let (_prepared, unrelated, _generation) =
@@ -18112,6 +18162,7 @@ mod tests {
         probe.gate2 = Some(parked_mark);
         probe.entered2 = Some(entered_mark_tx);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         let group_str = fixture.group.to_string();
         fixture.send_with_id("WARMUP").await;
@@ -18207,6 +18258,7 @@ mod tests {
         probe.fail_before_method = Some(("delete_sender_key", Arc::new(AtomicBool::new(true))));
         probe.fail_before_method_2 = Some(("get_sender_key_devices", reread_toggle.clone()));
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         // The own primary is never a marking candidate, so its warm row
         // must survive a targeted rollback untouched.
@@ -18330,6 +18382,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18464,6 +18517,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18549,6 +18603,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18650,6 +18705,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18834,6 +18890,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18902,6 +18959,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -18985,6 +19043,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         client
             .ab_props()
@@ -19161,6 +19220,7 @@ mod tests {
         probe.gate = Some(parked);
         probe.entered = Some(entered);
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = Arc::clone(&fixture.client);
         let unrelated = client
             .get_group_cache()
@@ -19809,6 +19869,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
         client
             .ab_props()
@@ -19917,6 +19978,7 @@ mod tests {
         use wacore::iq::abprops::web;
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
@@ -19992,6 +20054,7 @@ mod tests {
         use wacore::store::traits::{DeviceInfo, DeviceListRecord};
 
         let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
         let client = &fixture.client;
         client
             .ab_props()
