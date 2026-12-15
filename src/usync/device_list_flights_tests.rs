@@ -907,20 +907,29 @@ fn retained_bytes_charge_each_flight_once_regardless_of_batch_size() {
         .collect();
     let claim = |users| registry.claim_device_list_flights(1, users, topology.current(), &topology);
     let batch = claim(users.clone());
-    let shared = flights.retained_bytes();
+    let (scratch, shared) = crate::test_alloc::heap_sample(|| flights.retained_bytes());
+    assert_eq!(
+        scratch.allocations, 0,
+        "one shared flight needs no scratch table"
+    );
     let joined = claim(users.clone());
     assert_eq!(flights.retained_bytes(), shared);
     drop((joined, batch));
     assert_eq!(flights.retained_bytes(), 0);
 
-    let separate: Vec<_> = users.into_iter().map(|user| claim(vec![user])).collect();
     let per_flight = size_of::<DeviceListFlight>() + 4 * size_of::<usize>();
-    assert_eq!(
-        flights.retained_bytes(),
-        shared + (separate.len() - 1) * per_flight
-    );
-    drop(separate);
-    assert_eq!(flights.retained_bytes(), 0);
+    for batch_size in [16, 1] {
+        let batches: Vec<_> = users
+            .chunks(batch_size)
+            .map(|batch| claim(batch.to_vec()))
+            .collect();
+        assert_eq!(
+            flights.retained_bytes(),
+            shared + (batches.len() - 1) * per_flight
+        );
+        drop(batches);
+        assert_eq!(flights.retained_bytes(), 0);
+    }
 }
 
 /// A drained burst leaves no flight state behind. The per-generation table

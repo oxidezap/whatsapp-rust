@@ -268,46 +268,42 @@ impl DeviceListFlights {
     /// allocation behind a stored refusal is deliberately not estimated,
     /// as in `AdvBootstrapRegistry`.
     pub(crate) fn retained_bytes(&self) -> usize {
-        use wacore::stats::HeapSize as _;
+        use wacore::stats::{HeapSize as _, hash_table_bytes};
+
+        // Keep the first flight inline so reporting one shared batch allocates nothing.
+        let mut first = None;
+        let mut others = std::collections::HashSet::new();
         let flights = self
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // One traversal under the lock: table bytes, key bytes, and
-        // users per distinct flight by flight identity.
-        let mut bytes = wacore::stats::hash_table_bytes(
+        let mut bytes = hash_table_bytes(
             flights.capacity(),
             size_of::<(
                 u64,
                 std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>,
             )>(),
         );
-        let mut flight_users: std::collections::HashMap<*const DeviceListFlight, usize> =
-            std::collections::HashMap::new();
         for by_generation in flights.values() {
-            bytes += wacore::stats::hash_table_bytes(
+            bytes += hash_table_bytes(
                 by_generation.capacity(),
                 size_of::<(Jid, std::sync::Arc<DeviceListFlight>)>(),
             );
             for (user, flight) in by_generation {
-                // The map key string and the lease list element string.
-                bytes += 2 * user.heap_bytes();
-                *flight_users
-                    .entry(std::sync::Arc::as_ptr(flight))
-                    .or_default() += 1;
+                // The lease has one inline Jid per key. Both copies own the user string.
+                bytes += size_of::<Jid>() + 2 * user.heap_bytes();
+                let id = std::sync::Arc::as_ptr(flight);
+                if id != *first.get_or_insert(id) {
+                    others.insert(id);
+                }
             }
         }
-        bytes
-            + flight_users
-                .values()
-                .map(|&users| {
-                    // Arc<DeviceListFlight> and Arc<[Jid]> are separate allocations.
-                    let header = 2 * size_of::<usize>();
-                    let flight = header + size_of::<DeviceListFlight>();
-                    let user_list = header + users * size_of::<Jid>();
-                    flight + user_list
-                })
-                .sum::<usize>()
+        drop(flights);
+
+        // Arc<DeviceListFlight> and Arc<[Jid]> are separate allocations.
+        let header = 2 * size_of::<usize>();
+        let count = usize::from(first.is_some()) + others.len();
+        bytes + count * (size_of::<DeviceListFlight>() + 2 * header)
     }
 
     /// Joiners recorded for the flight covering `user` in `generation`.
