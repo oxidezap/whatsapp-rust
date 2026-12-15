@@ -1712,7 +1712,7 @@ async fn registry_migration_records_topology_when_retired_after_backend_update()
     let raw = probe.backend.clone();
     let (release, gate) = async_channel::unbounded();
     let (entered, arrived) = async_channel::unbounded();
-    probe.gate_method = "after:update_device_list";
+    probe.gate_method = "after:update_device_list_with_account_type";
     probe.gate_once = true;
     probe.gate = Some(gate);
     probe.entered = Some(entered);

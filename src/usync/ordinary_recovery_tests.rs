@@ -129,6 +129,193 @@ impl wacore::store::CacheStore for OwnershipCallbackCache {
     }
 }
 
+/// Device cache store that parks every armed `set` call until the
+/// test releases it, so phased publication interleaves are fully
+/// deterministic.
+struct ParkSetsCache {
+    rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    sets: std::sync::atomic::AtomicUsize,
+    armed: std::sync::atomic::AtomicBool,
+    entered: async_channel::Sender<usize>,
+    release: async_channel::Receiver<()>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::store::CacheStore for ParkSetsCache {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&(namespace.into(), key.into()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        use std::sync::atomic::Ordering;
+        let call = self.sets.fetch_add(1, Ordering::Relaxed) + 1;
+        if self.armed.load(Ordering::Acquire) {
+            self.entered.send(call).await.unwrap();
+            self.release.recv().await.unwrap();
+        }
+        self.rows
+            .lock()
+            .unwrap()
+            .insert((namespace.into(), key.into()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .remove(&(namespace.into(), key.into()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|(stored, _), _| stored != namespace);
+        Ok(())
+    }
+}
+
+/// Custom mapping cache whose first `get` runs a one-shot host hook
+/// before answering. Arms the reentrant mapping-learn reproductions:
+/// the hook stands in for an embedder whose cache read learns a pair.
+struct GetHookCache {
+    rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    get_hook: std::sync::Mutex<Option<DeleteHook>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::store::CacheStore for GetHookCache {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        let hook = self.get_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook()
+                .await
+                .map_err(|error| crate::CacheError::from_boxed(error.into_boxed_dyn_error()))?;
+        }
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&(namespace.into(), key.into()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .insert((namespace.into(), key.into()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .remove(&(namespace.into(), key.into()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|(stored, _), _| stored != namespace);
+        Ok(())
+    }
+}
+
+/// Client whose LID-PN mapping cache is the given custom store, so a
+/// mapping resolution awaits host code exactly as embedded stores do.
+async fn mapping_get_hook_client(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+    store: Arc<GetHookCache>,
+) -> Arc<Client> {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        lid_pn_cache: Some(store),
+        ..Default::default()
+    });
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    client
+}
+
+/// Seed the signed ADV primary identity an Add verifies against.
+async fn seed_add_pair(
+    client: &Arc<Client>,
+    backend: &Arc<dyn wacore::store::traits::Backend>,
+    pn: &Jid,
+    lid: &Jid,
+) {
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(client, pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+}
+
+fn signed_add_info(timestamp: i64) -> wacore::stanza::devices::KeyIndexInfo {
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(u64::try_from(timestamp).unwrap());
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    wacore::stanza::devices::KeyIndexInfo {
+        timestamp,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    }
+}
+
 async fn check_hosted_cache_callback_ownership(cold_fill: bool, callback_enabled: bool) {
     use crate::cache_config::{CacheConfig, CacheStores};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -351,6 +538,1514 @@ async fn adv_registry_cold_read_does_not_invoke_a_reentrant_host_set() {
     assert_eq!(record.raw_id, Some(1));
     assert_eq!(store.sets.load(Ordering::Acquire), 0);
     assert!(store.set_hook.lock().unwrap().is_some());
+    client.signal_shutdown_sync();
+}
+
+/// A custom device-cache `set` callback that reenters
+/// `add_lid_pn_mapping` for an already persisted pair must not
+/// deadlock against the Add publication holding the mapping guard.
+#[tokio::test]
+async fn add_cache_set_reentrant_same_pair_relearn_does_not_deadlock() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550187");
+    let lid = Jid::lid("100000000000187");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    client
+        .persistence_manager
+        .backend()
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    let weak = Arc::downgrade(&client);
+    let hook_lid = lid.user.clone();
+    let hook_pn = pn.user.clone();
+    *store.set_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .add_lid_pn_mapping(
+                    &hook_lid,
+                    &hook_pn,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant relearn failed: {error}"))?;
+            Ok(())
+        })
+    }));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against its own cache callback");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Add must publish at the canonical LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 9));
+    client.signal_shutdown_sync();
+}
+
+/// A cache set callback that learns a brand-new pair must not
+/// deadlock against Add publication either. The learn needs both
+/// guards for its registry migration.
+#[tokio::test]
+async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550188");
+    let lid = Jid::lid("100000000000188");
+    let pn2 = Jid::pn("12025550189");
+    let lid2 = Jid::lid("100000000000189");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    for user in [&pn, &pn2] {
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+
+    let weak = Arc::downgrade(&client);
+    let hook_lid = lid2.user.clone();
+    let hook_pn = pn2.user.clone();
+    *store.set_hook.lock().unwrap() = Some(Box::new(move || {
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .add_lid_pn_mapping(
+                    &hook_lid,
+                    &hook_pn,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant new-pair learn failed: {error}"))?;
+            Ok(())
+        })
+    }));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against a new-pair callback learn");
+    assert!(applied);
+    assert!(
+        backend.get_devices(&lid.user).await.unwrap().is_some(),
+        "the Add must publish at its canonical row"
+    );
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+async fn callback_cache_client(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+) -> (
+    Arc<OwnershipCallbackCache>,
+    Arc<Client>,
+    Arc<crate::transport::mock::CapturingMockTransport>,
+) {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    (store, client, transport)
+}
+
+fn learn_hook(weak: std::sync::Weak<Client>, lid: &str, pn: &str) -> DeleteHook {
+    let hook_lid = lid.to_owned();
+    let hook_pn = pn.to_owned();
+    Box::new(move || {
+        let weak = weak.clone();
+        let hook_lid = hook_lid.clone();
+        let hook_pn = hook_pn.clone();
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .add_lid_pn_mapping(
+                    &hook_lid,
+                    &hook_pn,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant learn failed: {error}"))?;
+            Ok(())
+        })
+    })
+}
+
+fn flush_hook(weak: std::sync::Weak<Client>) -> DeleteHook {
+    Box::new(move || {
+        let weak = weak.clone();
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .flush_pending_signal_state()
+                .await
+                .map_err(|error| anyhow::anyhow!("reentrant flush failed: {error}"))?;
+            Ok(())
+        })
+    })
+}
+
+/// In drain mode Signal maintenance holds every processing permit, so
+/// an Add whose cache confirmation learns a new pair must release
+/// maintenance before the callback: the learn worker's migration
+/// takes the same permits.
+#[tokio::test]
+async fn add_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550201");
+    let lid = Jid::lid("100000000000201");
+    let pn2 = Jid::pn("12025550202");
+    let lid2 = Jid::lid("100000000000202");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    for user in [&pn, &pn2] {
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    *store.set_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against its own cache callback in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Add must publish at the canonical LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 9));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Same drain-mode release for Remove publication.
+#[tokio::test]
+async fn remove_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550203");
+    let lid = Jid::lid("100000000000203");
+    let pn2 = Jid::pn("12025550204");
+    let lid2 = Jid::lid("100000000000204");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the Remove must not deadlock against its own cache callback in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Remove must publish at the canonical LID row");
+    assert!(
+        !record.devices.iter().any(|device| device.device_id() == 9),
+        "device 9 must be removed from the canonical roster"
+    );
+    assert!(record.devices.iter().any(|device| device.device_id() == 0));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn add_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550211");
+    let lid = Jid::lid("100000000000211");
+    let pn2 = Jid::pn("12025550212");
+    let lid2 = Jid::lid("100000000000212");
+    seed_add_pair(&client, &backend, &pn, &lid).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let info = signed_add_info(200);
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against its own mapping-cache get in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Add must publish at the canonical LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 9));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn update_mapping_get_reentrant_same_pair_relearn_does_not_deadlock() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550213");
+    let lid = Jid::lid("100000000000213");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid.user, &pn.user));
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(2),
+        lid: None,
+    };
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_update(&pn.user, &elem),
+    )
+    .await
+    .expect("the Update must not deadlock against its own mapping-cache get");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Update must publish at the canonical LID row");
+    assert_eq!(
+        record
+            .devices
+            .iter()
+            .find(|device| device.device_id() == 9)
+            .and_then(|device| device.key_index()),
+        Some(2),
+        "the key index update must land"
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn remove_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550214");
+    let lid = Jid::lid("100000000000214");
+    let pn2 = Jid::pn("12025550215");
+    let lid2 = Jid::lid("100000000000215");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the Remove must not deadlock against its own mapping-cache get in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Remove must publish at the canonical LID row");
+    assert!(
+        !record.devices.iter().any(|device| device.device_id() == 9),
+        "device 9 must be removed from the canonical roster"
+    );
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn migration_currency_mapping_get_reentrant_relearn_does_not_deadlock() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = "12025550216";
+    let lid = "100000000000216";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() = Some(learn_hook(Arc::downgrade(&client), lid, pn));
+
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the migration must not deadlock against its own mapping-cache get");
+    assert!(migrated);
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the migration must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted"
+    );
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn migration_maintenance_refusal_keeps_pair_pending_until_retry_moves_it() {
+    use crate::lid_pn_cache::PersistedPairState;
+
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        crate::cache_config::CacheConfig::default(),
+    )
+    .await;
+    let pn = "12025550217";
+    let lid = "100000000000217";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Persisted,
+        "setup: the learn must complete the pair"
+    );
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    client.enter_drain_mode_for_tests();
+    let outer_scope = client.begin_signal_maintenance().await.unwrap();
+    let migration_client = Arc::clone(&client);
+    let migration = tokio::spawn(async move {
+        migration_client
+            .migrate_device_registry_on_lid_discovery(pn, lid)
+            .await
+    });
+    // The migration marks the pair pending, then parks on the permits
+    // the outer scope holds. That state is the signal it is waiting.
+    let parked = tokio::time::timeout(Duration::from_secs(10), async {
+        while client.lid_pn_cache.persisted_pair_state(pn, lid).await
+            != PersistedPairState::RegistryPending
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        parked.is_ok(),
+        "the migration must preserve pending work before waiting for maintenance"
+    );
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(outer_scope);
+    let refused = tokio::time::timeout(Duration::from_secs(10), migration)
+        .await
+        .expect("the refused migration must finish once permits release")
+        .unwrap();
+    assert!(!refused, "maintenance refusal must report no move");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::RegistryPending,
+        "the refusal must leave the pair retryable, not complete"
+    );
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_some(),
+        "the PN roster must stay put until a confirmed move"
+    );
+
+    let retried = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the retry must finish");
+    assert!(retried, "the retry must move the roster");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Persisted,
+        "the confirmed move completes the pair"
+    );
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the retry must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted by the retry"
+    );
+
+    // A superseded pair gains nothing from a later migration attempt:
+    // remapping the phone number completes the new pair, and the old
+    // pair stays unpersisted instead of regaining pending status.
+    let lid2 = "100000000000218";
+    client
+        .add_lid_pn_mapping(lid2, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    let superseded = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the superseded migration attempt must finish");
+    assert!(superseded, "a superseded pair has nothing left to move");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Unpersisted,
+        "the superseded pair must not regain pending status"
+    );
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid2).await,
+        PersistedPairState::Persisted,
+        "the current pair stays complete"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// In drain mode migration maintenance holds every permit, so its
+/// cache insert callback must run after release: a host set that
+/// awaits `flush_pending_signal_state` needs those permits.
+#[tokio::test]
+async fn migration_cache_insert_flush_callback_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = "12025550205";
+    let lid = "100000000000205";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() = Some(flush_hook(Arc::downgrade(&client)));
+
+    client.enter_drain_mode_for_tests();
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the migration must not deadlock against its own cache callback in drain mode");
+    assert!(migrated);
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the migration must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted"
+    );
+    let cached = client
+        .device_registry_cache
+        .get(lid)
+        .await
+        .expect("the migrated roster must be confirmed in cache");
+    assert!(cached.devices.iter().any(|device| device.device_id() == 7));
+    assert!(client.device_registry_cache.get(pn).await.is_none());
+    client.signal_shutdown_sync();
+}
+
+/// A failed PN-row delete during migration still returns false for
+/// retry, and the deferred cache callbacks run without the permits
+/// the flush callback needs.
+#[tokio::test]
+async fn migration_pn_delete_failure_releases_callbacks_for_flush_and_retries() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    probe.fail_before_method = Some(("delete_devices", failing.clone()));
+    let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = "12025550206";
+    let lid = "100000000000206";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.set_hook.lock().unwrap() = Some(flush_hook(Arc::downgrade(&client)));
+
+    failing.store(true, Ordering::SeqCst);
+    client.enter_drain_mode_for_tests();
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the failed migration must not deadlock against its cache callback");
+    assert!(
+        !migrated,
+        "the failed PN delete must withhold completion for retry"
+    );
+    assert!(
+        backend.get_devices(lid).await.unwrap().is_some(),
+        "the durable LID write landed before the delete failed"
+    );
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_some(),
+        "the PN row survives the failed delete"
+    );
+    assert!(
+        client.device_registry_cache.get(pn).await.is_none(),
+        "no PN cache row may be served after the deferred invalidate"
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the retry must complete");
+    assert!(migrated);
+    assert!(backend.get_devices(pn).await.unwrap().is_none());
+    client.signal_shutdown_sync();
+}
+
+/// A failed durable write during Remove publication repairs through
+/// cache invalidates after maintenance release, withholds the
+/// acknowledgement, and the retry converges.
+#[tokio::test]
+async fn remove_persist_failure_releases_maintenance_before_repair_callbacks() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let failing = Arc::new(AtomicBool::new(false));
+    let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+    // A canonical flip rewrites the Preserve update as a typed
+    // clear, so fail both spellings of the durable write.
+    probe.fail_before_method = Some(("update_device_list", failing.clone()));
+    probe.fail_before_method_2 = Some(("update_device_list_with_account_type", failing.clone()));
+    let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+    let (store, client, _transport) = callback_cache_client(backend.clone()).await;
+    let pn = Jid::pn("12025550207");
+    let lid = Jid::lid("100000000000207");
+    let pn2 = Jid::pn("12025550208");
+    let lid2 = Jid::lid("100000000000208");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.delete_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    failing.store(true, Ordering::SeqCst);
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the repair invalidates must not deadlock against their cache callback");
+    assert!(
+        !applied,
+        "the failed durable write must withhold acknowledgement"
+    );
+    let surviving = backend
+        .get_devices(&pn.user)
+        .await
+        .unwrap()
+        .expect("the PN row must survive the failed write");
+    assert!(
+        surviving
+            .devices
+            .iter()
+            .any(|device| device.device_id() == 9)
+    );
+
+    failing.store(false, Ordering::SeqCst);
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the retry must converge");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the retry must publish at the canonical LID row");
+    assert!(!record.devices.iter().any(|device| device.device_id() == 9));
+    client.signal_shutdown_sync();
+}
+
+/// While an Add publication is inside its cache callback, a
+/// concurrent registry migration for another pair takes Mapping then
+/// Registry. The Add must not reacquire Mapping under Registry and
+/// invert that order.
+#[tokio::test]
+async fn add_publication_does_not_invert_against_concurrent_migration() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550190");
+    let lid = Jid::lid("100000000000190");
+    let pn2 = Jid::pn("12025550191");
+    let lid2 = Jid::lid("100000000000191");
+    for (l, p) in [(&lid, &pn), (&lid2, &pn2)] {
+        client
+            .add_lid_pn_mapping(&l.user, &p.user, crate::lid_pn_cache::LearningSource::Usync)
+            .await
+            .unwrap();
+    }
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    for user in [&pn, &pn2] {
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+
+    let (hook_entered_tx, hook_entered_rx) = async_channel::bounded(1);
+    let (release_tx, release_rx) = async_channel::bounded(1);
+    *store.set_hook.lock().unwrap() = Some(Box::new(move || {
+        let entered_tx = hook_entered_tx.clone();
+        let release_rx = release_rx.clone();
+        Box::pin(async move {
+            entered_tx.send(()).await.unwrap();
+            release_rx.recv().await.unwrap();
+            Ok(())
+        })
+    }));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let add_client = client.clone();
+    let add_user = pn.user.clone();
+    let mut add_task = tokio::spawn(async move {
+        add_client
+            .patch_device_add(&add_user, &elem, Some(&info))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), hook_entered_rx.recv())
+        .await
+        .expect("the cache callback must be entered")
+        .unwrap();
+    // Hold Registry so the migration parks while holding Mapping:
+    // the Mapping-acquired checkpoint below is then stable state,
+    // not a timing assumption.
+    let registry_guard = client.device_topology.lock_registry().await;
+    let migrate_client = client.clone();
+    let migrate_pn = pn2.user.clone();
+    let migrate_lid = lid2.user.clone();
+    let mut migrate_task = tokio::spawn(async move {
+        migrate_client
+            .migrate_device_registry_on_lid_discovery(&migrate_pn, &migrate_lid)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while client.lid_pn_cache.try_lock_mutation().is_some() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the migration must acquire Mapping");
+    release_tx.send(()).await.unwrap();
+    drop(registry_guard);
+    let applied = tokio::time::timeout(Duration::from_secs(10), &mut add_task)
+        .await
+        .expect("the Add must not invert lock order against the migration");
+    assert!(applied.unwrap());
+    let migrated = tokio::time::timeout(Duration::from_secs(10), &mut migrate_task)
+        .await
+        .expect("the migration must complete");
+    assert!(migrated.unwrap());
+    assert!(
+        backend.get_devices(&lid.user).await.unwrap().is_some(),
+        "the Add must publish at its canonical row"
+    );
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the migration must move the other pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// When phased publication aborts and repairs, a concurrent writer
+/// for the same account landing during the repair callbacks must
+/// not be overwritten by a stale snapshot reinsert. Repair is
+/// invalidation only, so the next read reloads durable state.
+#[tokio::test]
+async fn phased_repair_does_not_overwrite_concurrent_writer() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let (entered, _arrived) = async_channel::unbounded();
+    let store = Arc::new(OwnershipCallbackCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        manager: std::sync::Mutex::new(Default::default()),
+        enabled: AtomicBool::new(false),
+        delete_enabled: AtomicBool::new(false),
+        read_error: AtomicBool::new(false),
+        delete_hook: std::sync::Mutex::new(None),
+        set_hook: std::sync::Mutex::new(None),
+        retain_deleted: AtomicBool::new(false),
+        taken: AtomicBool::new(false),
+        sets: AtomicUsize::new(0),
+        cancelled: AtomicBool::new(false),
+        entered,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550192");
+    let lid1 = Jid::lid("100000000000192");
+    let lid2 = Jid::lid("100000000000193");
+    client
+        .add_lid_pn_mapping(
+            &lid1.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // First set callback: remap pn to lid2, then park so the test can
+    // arm the delete hook before releasing the publication.
+    let (set_entered_tx, set_entered_rx) = async_channel::bounded(1);
+    let (set_release_tx, set_release_rx) = async_channel::bounded(1);
+    let weak = Arc::downgrade(&client);
+    let hook_lid2 = lid2.user.clone();
+    let hook_pn = pn.user.clone();
+    *store.set_hook.lock().unwrap() = Some(Box::new(move || {
+        let weak = weak.clone();
+        let entered_tx = set_entered_tx.clone();
+        let release_rx = set_release_rx.clone();
+        Box::pin(async move {
+            let client = weak.upgrade().expect("client alive during callback");
+            client
+                .add_lid_pn_mapping(
+                    &hook_lid2,
+                    &hook_pn,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .map_err(|error| anyhow::anyhow!("remap during callback failed: {error}"))?;
+            entered_tx.send(()).await.unwrap();
+            release_rx.recv().await.unwrap();
+            Ok(())
+        })
+    }));
+
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(200);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    };
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let add_client = client.clone();
+    let add_user = pn.user.clone();
+    let mut add_task = tokio::spawn(async move {
+        add_client
+            .patch_device_add(&add_user, &elem, Some(&info))
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(5), set_entered_rx.recv())
+        .await
+        .expect("the set callback must be entered")
+        .unwrap();
+
+    // Arm the delete hook so the repair invalidation parks while a
+    // concurrent writer for the same account completes.
+    let (del_entered_tx, del_entered_rx) = async_channel::bounded(1);
+    let (del_release_tx, del_release_rx) = async_channel::bounded(1);
+    *store.delete_hook.lock().unwrap() = Some(Box::new(move || {
+        let entered_tx = del_entered_tx.clone();
+        let release_rx = del_release_rx.clone();
+        Box::pin(async move {
+            entered_tx.send(()).await.unwrap();
+            release_rx.recv().await.unwrap();
+            Ok(())
+        })
+    }));
+    set_release_tx.send(()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), del_entered_rx.recv())
+        .await
+        .expect("the repair invalidation must be entered")
+        .unwrap();
+
+    let guard = client.device_topology.lock_registry().await;
+    client
+        .update_device_list_guarded_with_account_type(
+            DeviceListRecord {
+                user: lid2.user.clone().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+                timestamp: 300,
+                phash: None,
+                raw_id: Some(1),
+            },
+            wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+            &guard,
+        )
+        .await
+        .unwrap();
+    drop(guard);
+    del_release_tx.send(()).await.unwrap();
+
+    let applied = tokio::time::timeout(Duration::from_secs(10), &mut add_task)
+        .await
+        .expect("the remapped Add must complete its repair");
+    assert!(
+        applied.unwrap(),
+        "the Add durable commit stands; the remap only retires its cache confirmation"
+    );
+    assert!(
+        client.device_registry_cache.get(&lid1.user).await.is_none(),
+        "the abandoned lid1 cache entry must be absent after repair"
+    );
+    assert!(
+        client.device_registry_cache.get(&pn.user).await.is_none(),
+        "repair must invalidate only, never reinsert the stale snapshot row"
+    );
+    let cached_lid2 = client
+        .device_registry_cache
+        .get(&lid2.user)
+        .await
+        .expect("the concurrent writer row must survive repair");
+    assert!(
+        cached_lid2
+            .devices
+            .iter()
+            .any(|device| device.device_id() == 9),
+        "the concurrent writer cache row must not be overwritten: {:?}",
+        cached_lid2.devices
+    );
+    assert_eq!(
+        cached_lid2.timestamp, 300,
+        "the cached lid2 row must be the concurrent writer's exact row"
+    );
+    let durable_lid2 = backend.get_devices(&lid2.user).await.unwrap().unwrap();
+    assert_eq!(
+        durable_lid2.timestamp, 300,
+        "the durable lid2 row must be the concurrent writer's exact row"
+    );
+    assert!(
+        durable_lid2
+            .devices
+            .iter()
+            .any(|device| device.device_id() == 9),
+        "the concurrent writer durable row must survive"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Two same-account Adds interleave through phased publication.
+/// A publishes its cache touch first. B then snapshots that touch,
+/// loads the old durable row, and parks inside its own cache publish.
+/// A revalidates and commits durably. B must observe A's durable
+/// publication on revalidation and withhold its stale write, or the
+/// second acknowledgement would silently lose the first device.
+#[tokio::test]
+async fn phased_same_key_writers_cannot_both_ack_lost_update() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::bounded(16);
+    let store = Arc::new(ParkSetsCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        sets: AtomicUsize::new(0),
+        armed: AtomicBool::new(false),
+        entered: entered_tx,
+        release: release_rx,
+    });
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        device_registry_cache: Some(store.clone()),
+        ..Default::default()
+    });
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    let pn = Jid::pn("12025550193");
+    let lid = Jid::lid("100000000000194");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: lid.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    client
+        .device_registry_cache
+        .raw_insert_for_tests(
+            lid.user.clone().into(),
+            Arc::new(DeviceListRecord {
+                user: lid.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            }),
+        )
+        .await;
+    store.sets.store(0, Ordering::SeqCst);
+    store.armed.store(true, Ordering::Release);
+
+    let signed_info = |device: u16, valid: Vec<u32>| {
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(u32::from(device));
+        details.valid_indexes = valid;
+        wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        }
+    };
+    let elem_for = |device: u16| wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(device),
+        key_index: Some(u32::from(device)),
+        lid: None,
+    };
+
+    let client_a = client.clone();
+    let pn_a = pn.user.clone();
+    let elem_a = elem_for(9);
+    let info_a = signed_info(9, vec![9]);
+    let mut task_a = tokio::spawn(async move {
+        client_a
+            .patch_device_add(&pn_a, &elem_a, Some(&info_a))
+            .await
+    });
+    let first = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("A must park inside its cache confirmation")
+        .unwrap();
+    assert_eq!(first, 1, "the first parked set must be A's confirmation");
+
+    let client_b = client.clone();
+    let pn_b = pn.user.clone();
+    let elem_b = elem_for(10);
+    let info_b = signed_info(10, vec![9, 10]);
+    let mut task_b = tokio::spawn(async move {
+        client_b
+            .patch_device_add(&pn_b, &elem_b, Some(&info_b))
+            .await
+    });
+    let second = tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("B must park inside its cache confirmation")
+        .unwrap();
+    assert_eq!(second, 2, "the second parked set must be B's confirmation");
+
+    // Release A only. Its durable commit already landed before the
+    // confirmation parked, so B loaded A's committed row and built
+    // on it. A's confirmation then lands its snapshot row and the
+    // revision check invalidates instead of leaving it in front.
+    release_tx.send(()).await.unwrap();
+    let applied_a = tokio::time::timeout(Duration::from_secs(10), &mut task_a)
+        .await
+        .expect("A must finish its confirmation");
+    assert!(applied_a.unwrap(), "A must acknowledge its durable commit");
+
+    // While B is still parked in its confirmation, reads must already
+    // see the merged roster (repaired cache or durable fallback). A
+    // readable stale [0, 9] row here would resurrect after B lands.
+    let mid_flight = client
+        .load_device_record_for_jid(&lid)
+        .await
+        .expect("registry must answer while B is parked");
+    assert_eq!(
+        mid_flight
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "mid-confirmation reads must not serve A's stale snapshot"
+    );
+
+    // Release B. Its confirmation writes the merged row last.
+    release_tx.send(()).await.unwrap();
+    let applied_b = tokio::time::timeout(Duration::from_secs(10), &mut task_b)
+        .await
+        .expect("B must finish after release");
+    assert!(
+        applied_b.unwrap(),
+        "B built on A's committed row, so both acknowledgements are honest"
+    );
+    let durable = backend.get_devices(&lid.user).await.unwrap().unwrap();
+    assert_eq!(
+        durable
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "both committed devices must survive in durable storage"
+    );
+    let cached = client
+        .load_device_record_for_jid(&lid)
+        .await
+        .expect("cache or durable reload must answer after confirmation");
+    assert_eq!(
+        cached
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9, 10],
+        "cache must agree with disk after both confirmations"
+    );
     client.signal_shutdown_sync();
 }
 
@@ -1411,6 +3106,1012 @@ async fn adv_review_round7_hosted_cache_preferred_iq_cannot_restore_a_retired_pr
     }
 }
 
+/// An unsigned primary-only reply begun before a primary retirement
+/// must stay terminal like the signed hosted path: it cannot flip a
+/// stored HOSTED roster back to E2EE or collapse it to device 0.
+#[tokio::test]
+async fn unsigned_stale_reply_after_primary_retirement_keeps_hosted_roster() {
+    use wacore::store::traits::DeviceAccountTypeUpdate;
+    use waproto::whatsapp::ADVEncryptionType as Type;
+
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::pn("12025550186");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    client.flush_signal_cache_batch_safe().await.unwrap();
+    let backend = client.persistence_manager.backend();
+    backend
+        .update_device_list_with_account_type(
+            DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            },
+            DeviceAccountTypeUpdate::Store(Type::HOSTED),
+        )
+        .await
+        .unwrap();
+
+    let operation = {
+        let client = client.clone();
+        let user = user.clone();
+        tokio::spawn(async move { client.fetch_user_devices(vec![user]).await })
+    };
+    let iq = decode_sent_iq(&transport, 0).await;
+
+    // Retire the primary epoch by publishing the rotated HOSTED
+    // roster [0, 7, 9] under a new account key while the fetch above
+    // is still in flight.
+    let next_pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(1_700_000_000);
+    details.current_index = Some(9);
+    details.valid_indexes = vec![1, 9];
+    details.account_type = Some(Type::HOSTED);
+    let details_bytes = waproto::codec::adv_key_index_list_to_vec(&details);
+    let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+    signed.details = Some(details_bytes.clone());
+    signed.account_signature_key = Some(next_pair.public_key.public_key_bytes().to_vec());
+    signed.account_signature = Some(
+        next_pair
+            .private_key
+            .calculate_signature(
+                &[&[6, 2], details_bytes.as_slice()].concat(),
+                &mut rand::make_rng::<rand::rngs::StdRng>(),
+            )
+            .unwrap()
+            .to_vec(),
+    );
+    let rotation = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(7, Some(1)).with_hosting(true),
+                wacore::usync::UsyncDevice::new(9, Some(9)).with_hosting(true),
+            ],
+            phash: None,
+            key_index_bytes: Some(waproto::codec::adv_signed_key_index_list_to_vec(&signed)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&rotation, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        backend.get_device_account_type(&user.user).await.unwrap(),
+        Some(Type::HOSTED),
+        "setup: the rotation must publish HOSTED"
+    );
+
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list")
+                .children([NodeBuilder::new("user")
+                    .attr("jid", user.to_string())
+                    .children([NodeBuilder::new("devices")
+                        .children([NodeBuilder::new("device-list")
+                            .children([NodeBuilder::new("device").attr("id", "0").build()])
+                            .build()])
+                        .build()])
+                    .build()])
+                .build()])
+            .build()])
+        .build();
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    answer_iq(&client, &id, &response).await;
+    let result = tokio::time::timeout(Duration::from_secs(5), operation)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        result.is_err(),
+        "a stale unsigned reply after retirement must stay terminal: {result:?}"
+    );
+    assert_eq!(
+        backend.get_device_account_type(&user.user).await.unwrap(),
+        Some(Type::HOSTED),
+        "the stale unsigned reply must not flip the stored type"
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(
+        record
+            .devices
+            .iter()
+            .map(|device| device.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 7, 9],
+        "the stale unsigned reply must not collapse the rotated roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+fn signed_details(ts: u64, valid: Vec<u32>, current: u32) -> Vec<u8> {
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(ts);
+    details.current_index = Some(current);
+    details.valid_indexes = valid;
+    crate::test_utils::sign_adv_key_index(waproto::codec::adv_key_index_list_to_vec(&details))
+}
+
+/// The signed bound is monotonic across Add and USync: Add 200, then a
+/// signed USync 100 must not regress the bound (or the roster), and a
+/// delayed Add 150 stays rejected. A prior wall-clock timestamp (a
+/// first unsigned write carries no raw_id) is not signed evidence and
+/// must not block a later signed snapshot.
+#[tokio::test]
+async fn signed_bound_is_monotonic_across_add_and_usync() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550187");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: user.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // Add at signed 200.
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 200,
+        signed_bytes: Some(signed_details(200, vec![9], 9)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem, Some(&info))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200, "setup: Add must stamp signed 200");
+    assert!(record.devices.iter().any(|d| d.device_id() == 9));
+
+    // Signed USync at 100 carrying only the primary must not regress.
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user.clone(),
+            devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![1], 1)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(
+        record.timestamp, 200,
+        "stale USync must not regress the bound"
+    );
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 9),
+        "stale USync must not collapse the roster"
+    );
+
+    // Delayed Add at 150 stays rejected against the 200 bound.
+    let elem10 = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(10),
+        key_index: Some(10),
+        lid: None,
+    };
+    let info150 = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 150,
+        signed_bytes: Some(signed_details(150, vec![10], 10)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem10, Some(&info150))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200);
+    assert!(
+        !record.devices.iter().any(|d| d.device_id() == 10),
+        "the delayed Add must stay rejected"
+    );
+
+    // Wall-clock prior (no raw_id) does not bound signed evidence.
+    let wall_user = Jid::pn("12025550188");
+    crate::test_utils::seed_adv_primary(&client, &wall_user).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: wall_user.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1000,
+            phash: None,
+            raw_id: None,
+        })
+        .await
+        .unwrap();
+    let fresh = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: wall_user.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(8, Some(8)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(200, vec![8], 8)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&fresh, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&wall_user.user).await.unwrap().unwrap();
+    assert_eq!(
+        record.timestamp, 200,
+        "signed evidence replaces the wall stamp"
+    );
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 8),
+        "signed 200 must apply over a wall-clock 1000 prior"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Pre-PR rows stored the local wall time beside a verified raw_id.
+/// That wall stamp must not bound a still-current signed list whose
+/// signed time predates the fetch, while a row actually stamped by a
+/// signed write still bounds later stale evidence.
+#[tokio::test]
+async fn legacy_wall_timestamp_with_raw_id_does_not_bound_signed_list() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+
+    let legacy = Jid::pn("12025550189");
+    crate::test_utils::seed_adv_primary(&client, &legacy).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: legacy.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 1_700_000_100,
+            phash: Some("2:abcdef".into()),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let current = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: legacy.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(8, Some(8)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(1_700_000_000, vec![8], 8)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&current, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&legacy.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 1_700_000_000);
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 8),
+        "signed evidence must apply over a legacy wall stamp that carries a raw_id"
+    );
+
+    let stamped = Jid::pn("12025550190");
+    crate::test_utils::seed_adv_primary(&client, &stamped).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: stamped.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: stamped.clone(),
+            devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![1], 1)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&stamped.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200, "a signed-stamped row still bounds");
+    assert!(
+        record.devices.iter().any(|d| d.device_id() == 9),
+        "the stale signed row must not collapse the roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Duplicate rows for one account in a single response order against
+/// what the batch already accepted: a stale last duplicate must not
+/// erase the accepted update from storage or from the returned list,
+/// in either order.
+#[tokio::test]
+async fn duplicate_signed_rows_stale_duplicate_does_not_erase_accepted() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let seed_bound = |user: &Jid| {
+        let user = user.clone();
+        let backend = backend.clone();
+        async move {
+            backend
+                .update_device_list(DeviceListRecord {
+                    user: user.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+                    timestamp: 200,
+                    phash: Some(mark_signed_phash(Some("2:abcdef"))),
+                    raw_id: Some(1),
+                })
+                .await
+                .unwrap();
+        }
+    };
+    let row = |user: &Jid, ts: u64, companions: &[u16]| wacore::usync::UserDeviceList {
+        user: user.clone(),
+        devices: std::iter::once(wacore::usync::UsyncDevice::new(0, None))
+            .chain(
+                companions
+                    .iter()
+                    .map(|&id| wacore::usync::UsyncDevice::new(id, Some(u32::from(id)))),
+            )
+            .collect(),
+        phash: None,
+        key_index_bytes: Some(signed_details(
+            ts,
+            companions.iter().map(|&id| u32::from(id)).collect(),
+            companions
+                .iter()
+                .map(|&id| u32::from(id))
+                .max()
+                .unwrap_or(1),
+        )),
+    };
+    let fetched_ids = |fetched: &[Jid], user: &Jid| {
+        let mut ids: Vec<u16> = fetched
+            .iter()
+            .filter(|jid| jid.user == user.user)
+            .map(|jid| jid.device)
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    let forward = Jid::pn("12025550191");
+    crate::test_utils::seed_adv_primary(&client, &forward).await;
+    seed_bound(&forward).await;
+    let response = DeviceListResponse {
+        device_lists: vec![row(&forward, 300, &[9, 10]), row(&forward, 100, &[])],
+        lid_mappings: Vec::new(),
+    };
+    let fetched = client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&forward.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert_eq!(
+        fetched_ids(&fetched, &forward),
+        vec![0, 9, 10],
+        "the returned list must be the accepted 300 roster exactly once"
+    );
+
+    let reverse = Jid::pn("12025550192");
+    crate::test_utils::seed_adv_primary(&client, &reverse).await;
+    seed_bound(&reverse).await;
+    let response = DeviceListResponse {
+        device_lists: vec![row(&reverse, 100, &[]), row(&reverse, 300, &[9, 11])],
+        lid_mappings: Vec::new(),
+    };
+    let fetched = client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&reverse.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert_eq!(
+        fetched_ids(&fetched, &reverse),
+        vec![0, 9, 11],
+        "the later accepted row must win in either order"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A mixed signed/unsigned batch for one account publishes the final
+/// unsigned row, which inherits its type from the signed row. The
+/// final record must carry that row's signed timestamp and raw_id or
+/// a later delayed Add is no longer bounded.
+#[tokio::test]
+async fn mixed_signed_unsigned_final_row_keeps_signed_bound() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550197");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![7], 7)),
+            },
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: None,
+            },
+        ],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300, "final row keeps the signed bound");
+    assert_eq!(record.raw_id, Some(1), "final row keeps the signed raw_id");
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: user.with_device(10),
+        key_index: Some(10),
+        lid: None,
+    };
+    let info = wacore::stanza::devices::KeyIndexInfo {
+        timestamp: 150,
+        signed_bytes: Some(signed_details(150, vec![10], 10)),
+    };
+    assert!(
+        client
+            .patch_device_add(&user.user, &elem, Some(&info))
+            .await
+    );
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+    assert!(
+        !record.devices.iter().any(|d| d.device_id() == 10),
+        "the delayed Add must stay bounded by the mixed batch's signed row"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// The mixed signed/unsigned final-row bound applies on the group
+/// path too: the planner is shared, but group staging and retirement
+/// differ, so the final record is checked through the group entry.
+#[tokio::test]
+async fn mixed_signed_unsigned_final_row_keeps_signed_bound_on_group_path() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user = Jid::pn("12025550200");
+    crate::test_utils::seed_adv_primary(&client, &user).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![7], 7)),
+            },
+            wacore::usync::UserDeviceList {
+                user: user.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(7, Some(7)),
+                ],
+                phash: None,
+                key_index_bytes: None,
+            },
+        ],
+        lid_mappings: Vec::new(),
+    };
+    let users = vec![user.clone()];
+    client
+        .try_process_group_device_list_response(&response, &users, client.device_topology.current())
+        .await
+        .unwrap()
+        .expect("the group batch must publish");
+    let record = backend.get_devices(&user.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300, "final row keeps the signed bound");
+    assert_eq!(record.raw_id, Some(1), "final row keeps the signed raw_id");
+    assert!(
+        signed_timestamp_bound(&record).is_some(),
+        "the final row must carry signed provenance for later Adds"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A verified but stale reply on the non-group path must not learn
+/// its proposed LID mapping; the prior roster stays available. A
+/// current signed row still authorizes its mapping.
+#[tokio::test]
+async fn stale_signed_reply_does_not_learn_mapping_on_non_group_path() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let pn = Jid::pn("12025550198");
+    let lid = Jid::lid("100000000000298");
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let stale = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![9], 9)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn.user.clone(),
+            lid: lid.user.clone(),
+        }],
+    };
+    let fetched = client
+        .process_device_list_response(&stale, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert!(
+        fetched
+            .iter()
+            .any(|jid| jid.user == pn.user && jid.device == 9),
+        "the prior roster stays available to the caller: {fetched:?}"
+    );
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn.user)
+            .await
+            .is_none(),
+        "the stale row's mapping must not be learned"
+    );
+    let record = backend.get_devices(&pn.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 200);
+
+    let pn2 = Jid::pn("12025550199");
+    let lid2 = Jid::lid("100000000000299");
+    crate::test_utils::seed_adv_primary(&client, &pn2).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 200,
+            phash: Some(mark_signed_phash(Some("2:abcdef"))),
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    let current = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn2.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(5, Some(5)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(300, vec![5], 5)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn2.user.clone(),
+            lid: lid2.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&current, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn2.user)
+            .await
+            .map(|learned| learned.to_string()),
+        Some(lid2.user.to_string()),
+        "a valid current row still authorizes its mapping"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Mapping acceptance follows the fresh row, not the stale
+/// duplicate: signed 300 plus signed 100 against a bound of 200 in
+/// one response learns the mapping the 300 row authorized, while a
+/// response whose only row is stale learns nothing.
+#[tokio::test]
+async fn fresh_signed_row_authorizes_mapping_despite_stale_duplicate() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let seed_bound = |user: &Jid| {
+        let user = user.clone();
+        let backend = backend.clone();
+        async move {
+            backend
+                .update_device_list(DeviceListRecord {
+                    user: user.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+                    timestamp: 200,
+                    phash: Some(mark_signed_phash(Some("2:abcdef"))),
+                    raw_id: Some(1),
+                })
+                .await
+                .unwrap();
+        }
+    };
+
+    let pn = Jid::pn("12025550202");
+    let lid = Jid::lid("100000000000302");
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    seed_bound(&pn).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: pn.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(5, Some(5)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![5], 5)),
+            },
+            wacore::usync::UserDeviceList {
+                user: pn.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: Some(signed_details(100, vec![1], 1)),
+            },
+        ],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn.user.clone(),
+            lid: lid.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn.user)
+            .await
+            .map(|learned| learned.to_string()),
+        Some(lid.user.to_string()),
+        "the fresh 300 row must authorize the mapping"
+    );
+    let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+
+    let pn2 = Jid::pn("12025550203");
+    let lid2 = Jid::lid("100000000000303");
+    crate::test_utils::seed_adv_primary(&client, &pn2).await;
+    seed_bound(&pn2).await;
+    let response = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn2.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![9], 9)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn2.user.clone(),
+            lid: lid2.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn2.user)
+            .await
+            .is_none(),
+        "a response whose only row is stale learns nothing"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A group contact whose signed timestamp exceeds the i64 storage
+/// range is rejected alone, with its proposed mapping; valid peers in
+/// the same batch still publish.
+#[tokio::test]
+async fn group_signed_timestamp_overflow_rejects_only_that_contact() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let bad = Jid::pn("12025550193");
+    let bad_lid = Jid::lid("100000000000293");
+    let good = Jid::pn("12025550194");
+    for user in [&bad, &good] {
+        crate::test_utils::seed_adv_primary(&client, user).await;
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: bad.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: Some(signed_details(u64::MAX, vec![1], 1)),
+            },
+            wacore::usync::UserDeviceList {
+                user: good.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(5, Some(5)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(200, vec![5], 5)),
+            },
+        ],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: bad.user.clone(),
+            lid: bad_lid.user.clone(),
+        }],
+    };
+    let users = vec![bad.clone(), good.clone()];
+    let applied = client
+        .try_process_group_device_list_response(&response, &users, client.device_topology.current())
+        .await
+        .unwrap()
+        .expect("the group batch must publish its valid contact");
+    assert!(
+        applied.iter().any(|d| d.user == good.user && d.device == 5),
+        "the valid peer must publish"
+    );
+    let bad_record = backend.get_devices(&bad.user).await.unwrap().unwrap();
+    assert_eq!(
+        bad_record.timestamp, 100,
+        "the overflow contact's prior record must be untouched"
+    );
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&bad.user)
+            .await
+            .is_none(),
+        "the overflow contact's proposed mapping must be rejected with it"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A topology-conflicted signed batch must be refetched, never replayed
+/// through the unchecked fallback: an epoch change for one account must
+/// not let a stale signed snapshot roll back another account's roster
+/// published while the IQ was in flight.
+#[tokio::test]
+async fn topology_conflicted_signed_reply_refetches_instead_of_replaying() {
+    let (client, transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let user_a = Jid::pn("12025550195");
+    let user_b = Jid::pn("12025550196");
+    for user in [&user_a, &user_b] {
+        crate::test_utils::seed_adv_primary(&client, user).await;
+        backend
+            .update_device_list(DeviceListRecord {
+                user: user.user.clone().into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 100,
+                phash: None,
+                raw_id: Some(1),
+            })
+            .await
+            .unwrap();
+    }
+    client.flush_signal_cache_batch_safe().await.unwrap();
+
+    let operation = {
+        let client = client.clone();
+        let users = vec![user_a.clone(), user_b.clone()];
+        tokio::spawn(async move { client.fetch_user_devices(users).await })
+    };
+    let iq = decode_sent_iq(&transport, 0).await;
+
+    // Concurrent publishes while the IQ is in flight: A gains device 9
+    // under its existing key; B rotates to a new hosted primary.
+    let a_fresh = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user_a.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(300, vec![9], 9)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&a_fresh, Freshness::Refresh)
+        .await
+        .unwrap();
+    let next_pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+    let b_signed = |ts: u64, valid: Vec<u32>, current: u32| {
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(ts);
+        details.current_index = Some(current);
+        details.valid_indexes = valid;
+        details.account_type = Some(waproto::whatsapp::ADVEncryptionType::HOSTED);
+        let details_bytes = waproto::codec::adv_key_index_list_to_vec(&details);
+        let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+        signed.details = Some(details_bytes.clone());
+        signed.account_signature_key = Some(next_pair.public_key.public_key_bytes().to_vec());
+        signed.account_signature = Some(
+            next_pair
+                .private_key
+                .calculate_signature(
+                    &[&[6, 2], details_bytes.as_slice()].concat(),
+                    &mut rand::make_rng::<rand::rngs::StdRng>(),
+                )
+                .unwrap()
+                .to_vec(),
+        );
+        waproto::codec::adv_signed_key_index_list_to_vec(&signed)
+    };
+    let b_rotation = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: user_b.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(7, Some(1)).with_hosting(true),
+                wacore::usync::UsyncDevice::new(9, Some(9)).with_hosting(true),
+            ],
+            phash: None,
+            key_index_bytes: Some(b_signed(300, vec![1, 9], 9)),
+        }],
+        lid_mappings: Vec::new(),
+    };
+    client
+        .process_device_list_response(&b_rotation, Freshness::Refresh)
+        .await
+        .unwrap();
+
+    let wire_user = |user: &Jid, devices: &[u16], hosted: &[u16], ts: &str, sig: Vec<u8>| {
+        let mut nodes: Vec<wacore_binary::Node> = devices
+            .iter()
+            .map(|id| {
+                let mut node = NodeBuilder::new("device").attr("id", id.to_string());
+                if hosted.contains(id) {
+                    node = node.attr("is_hosted", "true");
+                }
+                if *id != 0 {
+                    node = node.attr("key-index", id.to_string());
+                }
+                node.build()
+            })
+            .collect();
+        let _ = &mut nodes;
+        NodeBuilder::new("user")
+            .attr("jid", user.to_string())
+            .children([NodeBuilder::new("devices")
+                .children([
+                    NodeBuilder::new("device-list").children(nodes).build(),
+                    NodeBuilder::new("key-index-list")
+                        .attr("ts", ts)
+                        .bytes(sig)
+                        .build(),
+                ])
+                .build()])
+            .build()
+    };
+    let wire = |a_devices: &[u16], a_sig: Vec<u8>, b_devices: &[u16], b_sig: Vec<u8>| {
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .children([NodeBuilder::new("usync")
+                .children([NodeBuilder::new("list")
+                    .children([
+                        wire_user(&user_a, a_devices, &[], "200", a_sig),
+                        wire_user(&user_b, b_devices, &[7, 9], "300", b_sig),
+                    ])
+                    .build()])
+                .build()])
+            .build()
+    };
+
+    // Answer the first IQ with A's stale [0] snapshot (signed 200) and
+    // B's rotated roster. The conflict must refetch, not replay.
+    let id0 = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    answer_iq(
+        &client,
+        &id0,
+        &wire(
+            &[0],
+            signed_details(200, vec![1], 1),
+            &[0, 7, 9],
+            b_signed(300, vec![1, 9], 9),
+        ),
+    )
+    .await;
+    let iq1 = decode_sent_iq(&transport, 1).await;
+    let id1 = iq1
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &id1,
+        &wire(
+            &[0, 9],
+            signed_details(300, vec![9], 9),
+            &[0, 7, 9],
+            b_signed(300, vec![1, 9], 9),
+        ),
+    )
+    .await;
+    let result = tokio::time::timeout(Duration::from_secs(10), operation)
+        .await
+        .expect("the refetched batch must complete")
+        .unwrap();
+    assert!(result.is_ok(), "the refetch must succeed: {result:?}");
+    let record_a = backend.get_devices(&user_a.user).await.unwrap().unwrap();
+    assert_eq!(
+        record_a
+            .devices
+            .iter()
+            .map(|d| d.device_id())
+            .collect::<Vec<_>>(),
+        vec![0, 9],
+        "A's concurrently published roster must survive the stale reply"
+    );
+    assert_eq!(record_a.timestamp, 300);
+    let record_b = backend.get_devices(&user_b.user).await.unwrap().unwrap();
+    assert!(
+        record_b.devices.iter().any(|d| d.device_id() == 9),
+        "B's rotated roster must survive"
+    );
+    client.signal_shutdown_sync();
+}
+
 /// A host callback can await a different task without reentering its manager.
 #[tokio::test]
 async fn adv_review_round7_hosted_publication_cannot_deadlock_an_async_device_modifier() {
@@ -1433,8 +4134,10 @@ async fn adv_review_round7_hosted_publication_cannot_deadlock_an_async_device_mo
         let backend: Arc<dyn crate::store::traits::Backend> = if fail_registry {
             let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
             probe.backend = backend;
-            probe.fail_before_method =
-                Some(("update_device_lists", Arc::new(AtomicBool::new(true))));
+            probe.fail_before_method = Some((
+                "update_device_lists_with_account_types",
+                Arc::new(AtomicBool::new(true)),
+            ));
             Arc::new(probe)
         } else {
             backend
@@ -2506,7 +5209,7 @@ async fn offline_device_add_does_not_publish_raw_id_before_durable_session_retir
                         lid: None,
                     },
                     Some(&KeyIndexInfo {
-                        timestamp: 100,
+                        timestamp: 1_700_000_000,
                         signed_bytes: Some(signed_key_index_bytes(vec![1], 1)),
                     }),
                 )
@@ -4478,7 +7181,7 @@ async fn companion_bootstrap_waits_for_publication_and_checks_the_known_alias() 
         let (mut probe, _) = ProbeBackend::new();
         let (release, gate) = async_channel::unbounded();
         let (entered, arrived) = async_channel::unbounded();
-        probe.gate_method = "update_device_lists";
+        probe.gate_method = "update_device_lists_with_account_types";
         probe.gate = Some(gate);
         probe.entered = Some(entered);
         let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
@@ -4601,7 +7304,7 @@ async fn migrated_primary_registry_failure_preserves_anchor_and_allows_retry() {
     use std::sync::atomic::{AtomicBool, Ordering};
     let failing = Arc::new(AtomicBool::new(false));
     let (mut probe, _) = ProbeBackend::new();
-    probe.fail_before_method = Some(("update_device_lists", failing.clone()));
+    probe.fail_before_method = Some(("update_device_lists_with_account_types", failing.clone()));
     let (client, _) = create_iq_test_client_with_backend(Arc::new(probe)).await;
     let pn = Jid::pn("12025550123");
     let lid = Jid::lid("100000000000123");

@@ -645,6 +645,14 @@ async fn inbound_hook_lookup_fetches_a_mixed_claim_without_joining() {
         .unwrap()
         .into_owned();
     answer_iq(&client, &id, &hosted_wire_response(&covered_user)).await;
+    let retry = decode_sent_iq(&transport, 2).await;
+    let retry_id = retry
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &retry_id, &hosted_wire_response(&covered_user)).await;
     let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
         .await
         .expect("leader must publish after the hook releases the permit")
@@ -784,6 +792,14 @@ async fn inbound_hook_lookup_fetches_covered_user_itself_and_frees_the_hosted_le
         .unwrap()
         .into_owned();
     answer_iq(&client, &id, &hosted_wire_response(&user)).await;
+    let retry = decode_sent_iq(&transport, 2).await;
+    let retry_id = retry
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &retry_id, &hosted_wire_response(&user)).await;
     let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
         .await
         .expect("leader must publish after the hook releases the permit")
@@ -796,7 +812,7 @@ async fn inbound_hook_lookup_fetches_covered_user_itself_and_frees_the_hosted_le
             .any(|device| device.user == user.user && device.device == 2 && device.is_hosted())
     );
     wait_for_flight_entries(&client, 0).await;
-    assert_eq!(transport.sent_count(), 2);
+    assert_eq!(transport.sent_count(), 3);
     client.signal_shutdown_sync();
 }
 
@@ -1834,7 +1850,7 @@ async fn leader_shutdown_during_gated_publication_retains_flight_until_settled()
     let (mut probe, _) = ProbeBackend::new();
     let (entered_tx, entered_rx) = async_channel::unbounded();
     let (release_tx, release_rx) = async_channel::unbounded();
-    probe.gate_method = "after:update_device_lists";
+    probe.gate_method = "after:update_device_lists_with_account_types";
     probe.gate_once = true;
     probe.entered = Some(entered_tx);
     probe.gate = Some(release_rx);

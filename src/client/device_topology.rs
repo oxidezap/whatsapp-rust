@@ -190,6 +190,38 @@ impl DeviceTopology {
         }
     }
 
+    /// Non-blocking [`lock_registry`](Self::lock_registry) for a
+    /// caller already holding the mapping guard: waiting there could
+    /// deadlock against a registry writer paused in a host cache
+    /// callback that reenters a mapping learn, so contention is
+    /// reported and the caller degrades conservatively instead.
+    pub(crate) fn try_lock_registry(&self) -> Option<DeviceRegistryMutationGuard<'_>> {
+        let lease = {
+            let mut slot = self
+                .registry_mutation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            let mutex = slot.upgrade().unwrap_or_else(|| {
+                let mutex = Arc::new(async_lock::Mutex::new(()));
+                *slot = Arc::downgrade(&mutex);
+                mutex
+            });
+            RegistryMutexLease {
+                slot: &self.registry_mutation,
+                mutex: Some(mutex),
+            }
+        };
+        let guard = lease
+            .mutex
+            .as_ref()
+            .expect("registry lease owns its mutex until release")
+            .try_lock_arc()?;
+        Some(DeviceRegistryMutationGuard {
+            _guard: guard,
+            _lease: lease,
+        })
+    }
+
     /// Record one topology change touching the given users (pass BOTH
     /// namespaces of an identity when known: a mapping change alters which
     /// canonical record either key resolves to).
@@ -319,6 +351,24 @@ impl DeviceTopology {
         )
     }
 
+    /// How many changes after `since` touched `members`, or `None`
+    /// when the log floor passed `since` and the count is unprovable.
+    /// Fingerprint collisions only ever inflate the count.
+    pub(crate) fn touch_count_since(&self, since: u64, members: &MemberIndex) -> Option<usize> {
+        let log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        if log.floor > since {
+            return None;
+        }
+        Some(
+            log.entries
+                .iter()
+                .rev()
+                .take_while(|entry| entry.generation() > since)
+                .filter(|entry| entry.intersects(members))
+                .count(),
+        )
+    }
+
     /// Whether every change after `since` only touched users outside
     /// `members`. `false` on any doubt (log overflow past `since`, a
     /// fingerprint collision), so callers recompute.
@@ -365,6 +415,10 @@ impl DeviceRegistryCache {
         Self { cache, topology }
     }
 
+    pub(crate) fn is_custom(&self) -> bool {
+        self.cache.is_custom()
+    }
+
     pub(crate) async fn get(
         &self,
         key: &str,
@@ -407,6 +461,105 @@ impl DeviceRegistryCache {
     pub(crate) async fn invalidate(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.cache.invalidate(key).await;
         self.topology.record_registry(guard, [key]);
+    }
+
+    /// Cache publication with no publication guards held. The custom
+    /// store `set` callback runs host code that may reenter mapping
+    /// learns and registry migrations, so callers that already hold
+    /// those guards must publish through here after releasing them
+    /// and revalidate before any durable write.
+    /// Checked unguarded publication. A failed host set evicts the
+    /// key so reads miss and fall back to the durable row, and
+    /// suppresses the key when that eviction also fails. Returns
+    /// whether the host store confirmed the write.
+    #[cfg(test)]
+    pub(crate) async fn insert_published<'a>(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+        touched: impl IntoIterator<Item = &'a str>,
+    ) -> bool {
+        self.insert_published_with_watermark(
+            key,
+            record,
+            touched,
+            crate::cache_store::suppression_watermark(),
+        )
+        .await
+    }
+
+    /// `watermark` is suppression evidence sampled before the
+    /// record snapshot was read, so this confirmation cannot clear
+    /// a suppression a newer writer recorded after that snapshot.
+    pub(crate) async fn insert_published_with_watermark<'a>(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+        touched: impl IntoIterator<Item = &'a str>,
+        watermark: u64,
+    ) -> bool {
+        let confirmed = match self
+            .cache
+            .try_insert_with_watermark(Arc::clone(&key), record, watermark)
+            .await
+        {
+            Ok(()) => true,
+            Err(_) => {
+                // Host error text is arbitrary and can carry the key;
+                // the observed key is the only identifier logged.
+                log::warn!(
+                    "device registry cache set failed for {}",
+                    wacore_binary::jid::ObservedJid::from(key.as_ref())
+                );
+                if self.cache.try_invalidate(key.as_ref()).await.is_err() {
+                    log::warn!(
+                        "device registry cache eviction after failed set failed for {}",
+                        wacore_binary::jid::ObservedJid::from(key.as_ref())
+                    );
+                    // The old entry is still in the host store and
+                    // must not be served until a confirmed replacement
+                    // or deletion lands.
+                    self.cache.suppress_key(key.as_ref());
+                }
+                false
+            }
+        };
+        self.topology.record(touched);
+        confirmed
+    }
+
+    /// Checked unguarded counterpart of [`invalidate`](Self::invalidate)
+    /// for cache effects deferred until after guarded publication.
+    /// Returns whether the host store confirmed deletion.
+    pub(crate) async fn invalidate_published(&self, key: &str) -> bool {
+        self.invalidate_published_with_watermark(key, crate::cache_store::suppression_watermark())
+            .await
+    }
+
+    pub(crate) async fn invalidate_published_with_watermark(
+        &self,
+        key: &str,
+        watermark: u64,
+    ) -> bool {
+        let confirmed = match self
+            .cache
+            .try_invalidate_with_watermark(key, watermark)
+            .await
+        {
+            Ok(()) => true,
+            Err(_) => {
+                log::warn!(
+                    "device registry cache delete failed for {}",
+                    wacore_binary::jid::ObservedJid::from(key)
+                );
+                // The undeleted entry must not be served as current
+                // until a confirmed replacement or deletion lands.
+                self.cache.suppress_key(key);
+                false
+            }
+        };
+        self.topology.record([key]);
+        confirmed
     }
 
     /// Batched [`invalidate`](Self::invalidate): every key is evicted
@@ -816,6 +969,135 @@ mod tests {
                 .touched_since(topology.current(), &[members(&["stable"])])
                 .unwrap(),
             [false]
+        );
+    }
+
+    /// A published row whose repair delete fails must stop being
+    /// served until a confirmed replacement lands, even though the
+    /// host store still holds its bytes.
+    #[tokio::test]
+    async fn failed_repair_delete_suppresses_until_confirmed_replacement() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        struct FailingDeleteStore {
+            rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+            fail_delete: AtomicBool,
+        }
+
+        #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+        #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+        impl wacore::store::cache::CacheStore for FailingDeleteStore {
+            async fn get(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .rows
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.into(), key.into()))
+                    .cloned())
+            }
+
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _: Option<std::time::Duration>,
+            ) -> crate::cache_store::CacheResult<()> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.into(), key.into()), value.to_vec());
+                Ok(())
+            }
+
+            async fn delete(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<()> {
+                if self.fail_delete.load(Ordering::Acquire) {
+                    return Err(std::io::Error::other("synthetic delete failure").into());
+                }
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.into(), key.into()));
+                Ok(())
+            }
+
+            async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .retain(|(stored, _), _| stored != namespace);
+                Ok(())
+            }
+        }
+
+        let store = Arc::new(FailingDeleteStore {
+            rows: std::sync::Mutex::new(Default::default()),
+            fail_delete: AtomicBool::new(false),
+        });
+        let cache = super::DeviceRegistryCache::new(
+            crate::cache_store::TypedCache::from_store(store.clone(), "device_registry", None),
+            DeviceTopology::new(),
+        );
+        // A second client over the same host store and namespace
+        // serves the same bytes through its own wrapper.
+        let other = super::DeviceRegistryCache::new(
+            crate::cache_store::TypedCache::from_store(store.clone(), "device_registry", None),
+            DeviceTopology::new(),
+        );
+        let key: Arc<str> = Arc::from("15551234567");
+        let record = |timestamp: i64| {
+            Arc::new(DeviceListRecord {
+                user: Arc::clone(&key),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp,
+                phash: None,
+                raw_id: None,
+            })
+        };
+
+        assert!(
+            cache
+                .insert_published(key.clone(), record(1), [key.as_ref()])
+                .await
+        );
+        assert!(cache.get(key.as_ref()).await.is_some());
+
+        store.fail_delete.store(true, Ordering::Release);
+        assert!(!cache.invalidate_published(key.as_ref()).await);
+        assert!(
+            cache.get(key.as_ref()).await.is_none(),
+            "a failed repair delete must not leave the row readable"
+        );
+        assert!(
+            other.get(key.as_ref()).await.is_none(),
+            "suppression is scoped to the shared store, not the wrapper"
+        );
+
+        store.fail_delete.store(false, Ordering::Release);
+        assert!(
+            cache
+                .insert_published(key.clone(), record(2), [key.as_ref()])
+                .await
+        );
+        assert_eq!(
+            cache.get(key.as_ref()).await.unwrap().timestamp,
+            2,
+            "a confirmed replacement clears the suppression"
+        );
+        assert_eq!(
+            other.get(key.as_ref()).await.unwrap().timestamp,
+            2,
+            "the confirmed replacement is readable through every wrapper"
         );
     }
 }
