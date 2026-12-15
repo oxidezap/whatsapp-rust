@@ -1597,7 +1597,13 @@ impl Client {
                 return (false, moved);
             }
         }
-        (standard.skipped == 0 && hosted.skipped == 0, moved)
+        (
+            standard.skipped == 0
+                && hosted.skipped == 0
+                && standard.skipped_identities == 0
+                && hosted.skipped_identities == 0,
+            moved,
+        )
     }
 
     pub(crate) async fn migrate_signal_sessions(
