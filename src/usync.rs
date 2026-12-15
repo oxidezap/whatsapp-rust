@@ -1542,13 +1542,28 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let probe = self.probe_device_registry_cache(&jids).await;
+        let external_scope = if self.device_memos_enabled {
+            None
+        } else {
+            Some(self.cold_scope_for_miss(generation_at_entry)?)
+        };
+        let probe = if let Some(scope) = &external_scope {
+            race_scope_shutdown(scope, self.probe_device_registry_cache(&jids)).await?
+        } else {
+            self.probe_device_registry_cache(&jids).await
+        };
         if probe.is_complete() {
             return Ok((probe.devices, true));
         }
         // Registry may stay locked through a storage ACK. Subscribe before
         // joining its queue, while keeping cache-only hits subscription-free.
-        let scope = self.cold_scope_for_miss(generation_at_entry)?;
+        let scope = match external_scope {
+            Some(scope) => {
+                scope.ensure_current(self)?;
+                scope
+            }
+            None => self.cold_scope_for_miss(generation_at_entry)?,
+        };
 
         // Concurrent cold resolves share one fetch per missing user through
         // the cold discovery registry: a caller leads the users no flight

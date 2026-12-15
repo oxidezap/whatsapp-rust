@@ -115,6 +115,90 @@ async fn warm_registry_hit_adds_no_allocations_to_the_cache_probe() {
 }
 
 #[tokio::test]
+async fn external_cache_probe_stops_on_connection_shutdown() {
+    use crate::cache_config::{CacheConfig, CacheStores};
+
+    struct GatedStore {
+        entered: async_channel::Sender<()>,
+        gate: async_channel::Receiver<()>,
+        active: std::sync::atomic::AtomicBool,
+    }
+    #[async_trait::async_trait]
+    impl wacore::store::CacheStore for GatedStore {
+        async fn get(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            if self.active.load(std::sync::atomic::Ordering::Acquire) {
+                self.entered.send(()).await.unwrap();
+                self.gate.recv().await.unwrap();
+            }
+            Ok(None)
+        }
+        async fn set(
+            &self,
+            _: &str,
+            _: &str,
+            _: &[u8],
+            _: Option<Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+        async fn delete(&self, _: &str, _: &str) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+        async fn clear(&self, _: &str) -> crate::cache_store::CacheResult<()> {
+            Ok(())
+        }
+    }
+    for mapping_store in [false, true] {
+        let (entered, waiting) = async_channel::bounded(1);
+        let (release, gate) = async_channel::bounded(1);
+        let store = Arc::new(GatedStore {
+            entered,
+            gate,
+            active: std::sync::atomic::AtomicBool::new(false),
+        });
+        let stores = if mapping_store {
+            CacheStores::default().with_lid_pn_cache(store.clone())
+        } else {
+            CacheStores::default().with_device_registry_cache(store.clone())
+        };
+        let config = CacheConfig::default().with_cache_stores(stores);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(wacore::store::in_memory::InMemoryBackend::new()),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        store
+            .active
+            .store(true, std::sync::atomic::Ordering::Release);
+        let lookup = tokio::spawn({
+            let client = client.clone();
+            async move {
+                client
+                    .get_user_devices_owned(vec![Jid::pn("12025550117")])
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        client.notify_connection_shutdown();
+        let result = tokio::time::timeout(Duration::from_secs(2), lookup)
+            .await
+            .expect("external cache must stop on shutdown")
+            .unwrap();
+        assert!(matches!(
+            result.unwrap_err().kind(),
+            DeviceSyncErrorKind::Iq(IqError::NotConnected)
+        ));
+        assert_eq!(transport.sent_count(), 0);
+        drop(release);
+        client.signal_shutdown_sync();
+    }
+}
+
+#[tokio::test]
 async fn initial_registry_wait_ends_on_shutdown_with_the_writer_still_held() {
     let (client, transport) = create_iq_test_client().await;
     let guard = client.device_topology.lock_registry().await;
