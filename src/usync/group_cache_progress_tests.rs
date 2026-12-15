@@ -1412,10 +1412,11 @@ fn hosted_wire_response(user: &Jid) -> wacore_binary::Node {
     adv_wire_response_with_hosting(user, bytes, 2, true)
 }
 
-/// A lookup inside the durability hook joins an outside hosted flight. The
-/// leader needs the processing permit the hook caller holds, so the hook
-/// lookup must fail fast. It must not wait for the leader, and the leader
-/// publishes only after the hook task has released the permit.
+/// A lookup inside the durability hook overlaps an outside hosted flight.
+/// The leader needs the processing permit the hook caller holds, so the
+/// hook leads its own fetch instead of waiting; the hosted reply still
+/// refuses inside the hook, and the leader publishes only after the hook
+/// task has released the permit.
 #[tokio::test]
 async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_leader() {
     let (client, transport) = create_iq_test_client().await;
@@ -1440,14 +1441,16 @@ async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_le
             .await
         }
     });
-    wait_for_flight_join(&client, &user).await;
-    let id = first
+    // The hook leads its own fetch instead of joining: its IQ is the
+    // second frame, and the hosted reply refuses inside the hook.
+    let hook_iq = decode_sent_iq(&transport, 1).await;
+    let hook_id = hook_iq
         .get()
         .attrs()
         .optional_string("id")
         .unwrap()
         .into_owned();
-    answer_iq(&client, &id, &hosted_wire_response(&user)).await;
+    answer_iq(&client, &hook_id, &hosted_wire_response(&user)).await;
     let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
         .await
         .expect("hook lookup must return instead of waiting on the leader")
@@ -1459,6 +1462,13 @@ async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_le
             .contains("cannot run inside an inbound durability hook"),
         "{error}"
     );
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&user)).await;
     let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
         .await
         .expect("leader must publish after the hook releases the permit")
@@ -1470,16 +1480,16 @@ async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_le
             .iter()
             .any(|device| device.user == user.user && device.device == 2 && device.is_hosted())
     );
-    assert_eq!(transport.sent_count(), 1);
+    assert_eq!(transport.sent_count(), 2);
     client.signal_shutdown_sync();
 }
 
 /// A mixed claim inside the hook covers one outside user and leads another.
-/// The lookup must reject before it fetches the uncovered user. That keeps
-/// the failed call free of partial registry effects, and dropping the
-/// claim must retire the uncovered flight so a later call can lead it.
+/// The hook fetches both itself on the metadata-only path instead of
+/// joining the covered flight, and the outside leader still publishes
+/// after the hook releases the permit.
 #[tokio::test]
-async fn inbound_hook_lookup_rejects_a_mixed_claim_before_fetching_uncovered_users() {
+async fn inbound_hook_lookup_fetches_a_mixed_claim_without_joining() {
     let (client, transport) = create_iq_test_client().await;
     let covered_user = Jid::pn("12025550912");
     let uncovered_user = Jid::pn("12025550913");
@@ -1505,31 +1515,22 @@ async fn inbound_hook_lookup_rejects_a_mixed_claim_before_fetching_uncovered_use
             .await
         }
     });
-    wait_for_flight_join(&client, &covered_user).await;
-    let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
-        .await
-        .expect("hook lookup must reject a mixed claim before waiting")
-        .unwrap();
-    let error = hook_result.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("cannot run inside an inbound durability hook"),
-        "{error}"
-    );
+    // The hook leads one fetch for both users instead of joining the
+    // covered user's flight or waiting on its publisher.
+    let hook_iq = decode_sent_iq(&transport, 1).await;
+    let requested = answer_usync_request(&client, &hook_iq).await;
     assert_eq!(
-        transport.sent_count(),
-        1,
-        "the rejected mixed claim must not fetch the uncovered user"
+        requested,
+        vec![uncovered_user.clone(), covered_user.clone()],
+        "the hook fetch covers the uncovered and covered users"
     );
-    assert!(
-        client
-            .load_device_record_for_jid(&uncovered_user)
-            .await
-            .is_none(),
-        "the rejected mixed claim must not publish the uncovered user"
-    );
-    wait_for_flight_entries(&client, 1).await;
+    let hook_devices = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must complete without waiting on the leader")
+        .unwrap()
+        .unwrap();
+    assert_devices_for(&hook_devices, &[&covered_user, &uncovered_user]);
+    assert_eq!(transport.sent_count(), 2);
     let id = first
         .get()
         .attrs()
@@ -1551,21 +1552,6 @@ async fn inbound_hook_lookup_rejects_a_mixed_claim_before_fetching_uncovered_use
                 && device.is_hosted())
     );
 
-    let outside = tokio::spawn({
-        let running = client.clone();
-        let users = vec![uncovered_user.clone()];
-        async move { running.get_user_devices_owned(users).await }
-    });
-    let second = decode_sent_iq(&transport, 1).await;
-    let requested = answer_usync_request(&client, &second).await;
-    assert_eq!(requested, vec![uncovered_user.clone()]);
-    let outside_devices = tokio::time::timeout(Duration::from_secs(5), outside)
-        .await
-        .expect("outside lookup must lead the user the hook claim dropped")
-        .unwrap()
-        .unwrap();
-    assert_devices_for(&outside_devices, &[&uncovered_user]);
-    assert_eq!(transport.sent_count(), 2);
     client.signal_shutdown_sync();
 }
 
