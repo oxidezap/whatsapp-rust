@@ -152,15 +152,10 @@ fn serialize_lid_pn<S: serde::Serializer>(
     map.end()
 }
 
-/// Source of publication identities. The namespace is drawn once per
-/// process, so identities minted by two processes sharing one cache, or
-/// by this process before and after a restart, collide only if two
-/// independent draws meet. The counter is unique inside the namespace.
-/// Zero never issues as a counter, so a snapshot decoded from bytes
-/// written before the counter field existed reads as carrying no
-/// publication identity. The draw runs on the first mint only. Decoding
-/// never mints, so a plain cache read pays no randomness and keeps the
-/// identity its bytes carry.
+/// A random namespace separates publications across processes and restarts.
+/// The counter repeats after `u64::MAX` publications in one namespace.
+/// It skips zero, which identifies legacy snapshots without a counter.
+/// Cache reads preserve the stored identity without minting a new one.
 struct PublicationTokenMint {
     namespace: u64,
     next_counter: portable_atomic::AtomicU64,
@@ -890,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn publication_mints_from_different_namespaces_never_meet() {
+    fn publication_identity_distinguishes_equal_counters_across_namespaces() {
         let first = PublicationTokenMint {
             namespace: 111,
             next_counter: portable_atomic::AtomicU64::new(0),
@@ -900,25 +895,20 @@ mod tests {
             next_counter: portable_atomic::AtomicU64::new(0),
         };
 
-        let first_identities: Vec<(u64, u64)> = (0..4).map(|_| first.mint()).collect();
-        for _ in 0..4 {
-            assert!(
-                !first_identities.contains(&second.mint()),
-                "the same counter under another namespace is another identity"
-            );
+        for counter in 1..=4 {
+            assert_eq!(first.mint(), (111, counter));
+            assert_eq!(second.mint(), (222, counter));
         }
+    }
 
-        let mut counters: Vec<u64> = first_identities
-            .iter()
-            .map(|(_, counter)| *counter)
-            .collect();
-        counters.sort_unstable();
-        counters.dedup();
-        assert_eq!(
-            counters.len(),
-            first_identities.len(),
-            "one namespace must not repeat a counter"
-        );
+    #[test]
+    fn publication_counter_skips_the_legacy_value_on_wrap() {
+        let mint = PublicationTokenMint {
+            namespace: 111,
+            next_counter: portable_atomic::AtomicU64::new(u64::MAX - 1),
+        };
+        assert_eq!(mint.mint(), (111, u64::MAX));
+        assert_eq!(mint.mint(), (111, 1));
     }
 
     #[test]
