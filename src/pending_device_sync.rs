@@ -112,6 +112,8 @@ struct PendingQueueState {
     cleanup: Vec<RetainedDeviceCleanup>,
 }
 
+/// Each `current_identity` callback runs under the queue mutex. Read only
+/// the current snapshot and generation. Do not perform I/O or reenter this queue.
 pub(crate) struct PendingDeviceSync {
     /// Sync lock: no critical section here does anything but set operations.
     state: std::sync::Mutex<Option<Box<PendingQueueState>>>,
@@ -144,16 +146,14 @@ impl PendingDeviceSync {
     /// Returns the binding epoch after the bind.
     fn bind(state: &mut PendingQueueState, current: Option<&Jid>, current_revision: u64) -> u64 {
         if state.account.as_ref() != current || state.account_revision != current_revision {
-            // Release the dropped tables' capacity too: a burst-sized
-            // queue from the old account must not stay pinned after a
-            // switch (the drain-side shrink pattern).
-            state.offline.clear();
-            crate::client::release_after_burst(&mut state.offline);
-            state.cleanup.clear();
-            state.cleanup.shrink_to_fit();
-            state.account = current.cloned();
-            state.account_revision = current_revision;
-            state.epoch += 1;
+            // Retire online claims even when their tasks still hold release
+            // guards. The new epoch protects any replacement claim.
+            *state = PendingQueueState {
+                account: current.cloned(),
+                account_revision: current_revision,
+                epoch: state.epoch + 1,
+                ..Default::default()
+            };
         }
         state.epoch
     }
@@ -824,6 +824,35 @@ mod tests {
             !fresh.has_allocated_state(),
             "rejected claim allocates no state"
         );
+    }
+
+    #[test]
+    fn rebind_retires_online_claims_before_old_guards_drop() {
+        let queue = PendingDeviceSync::new();
+        let first = Jid::pn("12025550801");
+        let second = Jid::pn("12025550802");
+        let user = Jid::pn("12025550811");
+        let queued = Jid::pn("12025550812");
+        let claim = |account: &Jid, revision| {
+            queue.add_online(&user, 7, Some(account), revision, || {
+                (Some(account.clone()), revision, 7)
+            })
+        };
+        let (old_epoch, ..) = claim(&first, 1).unwrap();
+        assert!(queue.add_offline(&queued, Some(&second), 1, || (Some(second.clone()), 1)));
+        assert!(!queue.contains_for_test(&user));
+        assert_eq!(queue.len(), 1);
+
+        let (new_epoch, ..) = claim(&second, 1).unwrap();
+        queue.remove_online(&user, 7, old_epoch);
+        assert!(claim(&second, 1).is_none());
+        assert_eq!(queue.len(), 2);
+
+        assert!(queue.add_offline(&queued, Some(&second), 2, || (Some(second.clone()), 2)));
+        assert_eq!(queue.len(), 1);
+        assert!(claim(&second, 2).is_some());
+        queue.remove_online(&user, 7, new_epoch);
+        assert!(claim(&second, 2).is_none());
     }
 
     /// A caller delayed between sampling generation 7 and taking the
