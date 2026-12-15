@@ -5239,12 +5239,23 @@ impl Client {
                 // judges by the evidence it carried from the
                 // consumed reset the same way, so a successor
                 // roster is never deleted as the doomed row.
-                let own_commit = |reset: &crate::pending_device_sync::RetainedIdentityReset| {
-                    PlannedDeviceRecord::from_record(&reset.previous).matches(current)
-                        || reset.replacement.as_ref().is_some_and(|replacement| {
+                // A reset with a replacement runs only once the saved
+                // row matches that replacement: while the row still
+                // matches `previous`, the replacement never landed
+                // (e.g. a rejected write) and clearing the previous
+                // sessions would strand the surviving roster. The
+                // retry query replans the reset if the replacement
+                // lands later. Reset-only entries (no replacement)
+                // keep the previous-row match.
+                let own_commit =
+                    |reset: &crate::pending_device_sync::RetainedIdentityReset| match &reset
+                        .replacement
+                    {
+                        Some(replacement) => {
                             PlannedDeviceRecord::from_record(replacement).matches(current)
-                        })
-                };
+                        }
+                        None => PlannedDeviceRecord::from_record(&reset.previous).matches(current),
+                    };
                 if entry.reset.as_ref().is_some_and(|reset| !own_commit(reset)) {
                     entry.reset = None;
                 }
