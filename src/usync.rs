@@ -1971,6 +1971,9 @@ impl Client {
                     unresolved.push(user.clone());
                 }
             }
+            // A user revalidated out of confirmed absence and then
+            // resolved by this fetch leaves the unresolved set.
+            unresolved.retain(|user| !fetched_keys.contains(&device_list_account(user)));
         }
         self.remove_superseded_raced(scope, all_devices, &fetched)
             .await?;
