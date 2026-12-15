@@ -115,16 +115,6 @@ type DeviceListFlightLease = std::sync::Arc<FlightLeaseInner>;
 /// A share of the leader lease handed to an admitted publication worker.
 type FlightLeaseShare = std::sync::Arc<FlightLeaseInner>;
 
-/// Cold subjects are already bare. WAWebDeviceListPk groups hosted
-/// devices with their account, but keeps phones and LIDs separate.
-fn flight_key(user: &Jid) -> std::borrow::Cow<'_, Jid> {
-    if user.server == user.server.user_server() {
-        std::borrow::Cow::Borrowed(user)
-    } else {
-        std::borrow::Cow::Owned(user.to_user_jid())
-    }
-}
-
 impl Drop for FlightLeaseInner {
     /// Remove only this lease's entries so a replacement flight for the same
     /// user is never erased, and release the generation table when its
@@ -141,12 +131,12 @@ impl Drop for FlightLeaseInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let drained = if let Some(by_generation) = flights.get_mut(&self.generation) {
             for user in self.users.iter() {
-                let key = flight_key(user);
+                let key = user.to_user_jid();
                 if by_generation
-                    .get(key.as_ref())
+                    .get(&key)
                     .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
                 {
-                    by_generation.remove(key.as_ref());
+                    by_generation.remove(&key);
                 }
             }
             if !by_generation.is_empty() {
@@ -224,7 +214,10 @@ impl crate::prekeys::AdvBootstrapRegistry {
         // would make a large group claim quadratic under the lock.
         let mut seen = std::collections::HashSet::new();
         for user in users {
-            match by_generation.get(flight_key(&user).as_ref()) {
+            // Standard and hosted forms are one wire account and
+            // share one flight; the caller's original form rides in
+            // covered/uncovered for reconstruction.
+            match by_generation.get(&user.to_user_jid()) {
                 Some(existing) => {
                     if seen.insert(std::sync::Arc::as_ptr(existing)) {
                         #[cfg(test)]
@@ -331,7 +324,7 @@ impl DeviceListFlights {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         flights
             .get(&generation)
-            .and_then(|by_generation| by_generation.get(flight_key(user).as_ref()))
+            .and_then(|by_generation| by_generation.get(user))
             .map_or(0, |flight| {
                 flight.joins.load(std::sync::atomic::Ordering::Relaxed)
             })
@@ -361,7 +354,7 @@ impl DeviceListFlights {
 #[inline(never)]
 async fn race_scope_shutdown<T>(
     scope: &ColdFetchScope,
-    future: impl Future<Output = T>,
+    future: wacore::runtime::BoxFuture<'_, T>,
 ) -> Result<T, DeviceSyncError> {
     use futures::FutureExt as _;
     futures::pin_mut!(future);
@@ -588,7 +581,7 @@ fn shared_refusal_for(
     still_missing: &[Jid],
     skip_targeted_recovery: bool,
 ) -> Option<std::sync::Arc<ServerRefusal>> {
-    let mut still_set = None;
+    let mut still_set: Option<std::collections::HashSet<Jid>> = None;
     flights.iter().find_map(|flight| {
         let refusal = flight
             .refusal
@@ -598,22 +591,16 @@ fn shared_refusal_for(
         if skip_targeted_recovery && refusal.targeted_recovery {
             return None;
         }
-        let still = still_set.get_or_insert_with(|| {
-            still_missing
-                .iter()
-                .map(device_list_account)
-                .collect::<std::collections::HashSet<_>>()
-        });
+        // Wire-form matching: standard and hosted forms of one
+        // account share the refusal, as they share the flight.
+        let still =
+            still_set.get_or_insert_with(|| still_missing.iter().map(Jid::to_user_jid).collect());
         refusal
             .users
             .iter()
-            .any(|user| still.contains(&device_list_account(user)))
+            .any(|user| still.contains(&user.to_user_jid()))
             .then_some(refusal)
     })
-}
-
-fn device_list_account(user: &Jid) -> (&str, wacore_binary::Server, u16) {
-    (&user.user, user.server.user_server(), user.integrator)
 }
 
 /// Rebuild the leader's typed server refusal for a joiner.
@@ -1542,12 +1529,30 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let probe = self.probe_device_registry_cache(&jids).await;
-        if probe.is_complete() {
-            return Ok((probe.devices, true));
+        // Race the probe against shutdown: a cold storage phase can
+        // park behind a writer holding the registry, and retirement
+        // must settle the lookup instead of waiting it out.
+        let shutdown = self.connection_shutdown_signal();
+        let probe = self.get_devices_from_registry_batch_ref(&jids);
+        futures::pin_mut!(probe);
+        let retired = wacore::runtime::wait_for_shutdown(&shutdown);
+        futures::pin_mut!(retired);
+        let (all_devices, mut outstanding) = match futures::future::select(probe, retired).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(((), _)) => {
+                return Err(not_connected_error());
+            }
+        };
+        if outstanding.is_empty() {
+            return Ok((all_devices, true));
         }
-        // Registry may stay locked through a storage ACK. Subscribe before
-        // joining its queue, while keeping cache-only hits subscription-free.
+        wacore::types::jid::sort_dedup_by_user(&mut outstanding);
+        // Cold misses only from here, and only cold work pays for the
+        // shutdown subscription: warm hits above allocate nothing. The
+        // captured scope must still be the generation the first read
+        // started under, or the operation stops before claiming anything,
+        // so partly cached records from a dead connection never pair with
+        // a fetch on its replacement.
         let scope = self.cold_scope_for_miss(generation_at_entry)?;
 
         // Concurrent cold resolves share one fetch per missing user through
@@ -1562,7 +1567,15 @@ impl Client {
         // `unresolved` and never re-enter `pending`. The captured scope is
         // rechecked after every wait and reread, before any claim, merge,
         // or return.
-        Box::pin(self.get_user_devices_cold(scope, jids, probe, probe_seq, group)).await
+        Box::pin(self.get_user_devices_cold(
+            scope,
+            jids,
+            all_devices,
+            outstanding,
+            probe_seq,
+            group,
+        ))
+        .await
     }
 
     /// Cold miss loop for `get_user_devices_cached_first`, behind one
@@ -1573,21 +1586,63 @@ impl Client {
         &self,
         mut scope: ColdFetchScope,
         jids: Vec<Jid>,
-        probe: crate::client::DeviceRegistryProbe,
+        mut all_devices: Vec<Jid>,
+        outstanding: Vec<Jid>,
         mut probe_seq: u64,
         group: bool,
     ) -> Result<(Vec<Jid>, bool), DeviceSyncError> {
-        let (mut all_devices, mut pending) =
-            race_scope_shutdown(&scope, self.complete_device_registry_probe(probe, None)).await?;
-        scope.ensure_current(self)?;
-        if pending.is_empty() {
-            return Ok((all_devices, true));
-        }
-        wacore::types::jid::sort_dedup_by_user(&mut pending);
+        let mut pending = outstanding;
         let mut unresolved: Vec<Jid> = Vec::new();
+        // Members the guarded confirmed-absence verdict already settled.
+        // They ride to the result directly below, with no second identity
+        // read outside those guards, and stay separate from `unresolved`,
+        // whose members still need the fallback identity check.
+        let mut confirmed_absent: Vec<Jid> = Vec::new();
         let mut claimed_any = false;
         let mut scope_refreshes = 0u32;
         loop {
+            if pending.is_empty() {
+                if group && (!unresolved.is_empty() || !confirmed_absent.is_empty()) {
+                    if !unresolved.is_empty() {
+                        // A primary fallback is still a partial view and
+                        // must not be memoized as complete.
+                        let candidates =
+                            Self::group_primary_fallback_candidates(&unresolved, &all_devices);
+                        let fallbacks = race_scope_shutdown(
+                            &scope,
+                            Box::pin(self.group_primary_fallback_devices(candidates)),
+                        )
+                        .await?;
+                        scope.ensure_current(self)?;
+                        all_devices.extend(fallbacks);
+                    }
+                    // The fallback reads above are awaits a verdict
+                    // invalidation can cross. Revalidate before
+                    // settling confirmed absences on the old verdict.
+                    if !confirmed_absent.is_empty()
+                        && !self
+                            .group_absent_confirmed(
+                                &confirmed_absent,
+                                scope.generation,
+                                &scope.shutdown,
+                            )
+                            .await
+                    {
+                        scope.ensure_current(self)?;
+                        unresolved.extend(confirmed_absent.iter().cloned());
+                        pending = std::mem::take(&mut confirmed_absent);
+                        continue;
+                    }
+                    // Partition invariant: confirmed users were registry
+                    // misses that this caller never led, so no device row
+                    // for them can already be in the result. Appending the
+                    // moved list preserves exactly one primary per member
+                    // with no scan and no clones.
+                    all_devices.extend(confirmed_absent);
+                    return Ok((all_devices, false));
+                }
+                return Ok((all_devices, true));
+            }
             // Confirmed absence skips the fetch only for the whole pending
             // batch, before any flight partitioning. On the first pass
             // `pending` is the whole original unresolved batch; on later
@@ -1595,43 +1650,15 @@ impl Client {
             // led, so a covered omission reaches the same verdict under
             // this caller's own group policy. Hosted namespaces and mixed
             // batches fail the check inside and fetch whole.
-            let confirmed_absent = group
-                && !pending.is_empty()
+            if group
                 && self.has_remembered_group_miss()
                 && self
                     .group_absent_confirmed(&pending, scope.generation, &scope.shutdown)
-                    .await;
-            if pending.is_empty() || confirmed_absent {
+                    .await
+            {
                 scope.ensure_current(self)?;
-                if !unresolved.is_empty() {
-                    let candidates =
-                        Self::group_primary_fallback_candidates(&unresolved, &all_devices);
-                    let fallbacks = race_scope_shutdown(
-                        &scope,
-                        Box::pin(self.group_primary_fallback_devices(candidates)),
-                    )
-                    .await?;
-                    scope.ensure_current(self)?;
-                    // A joined member can gain devices while we read a different
-                    // member's identity. Recover published rows before retrying
-                    // any users whose absence no longer holds.
-                    if confirmed_absent
-                        && !self
-                            .group_absent_confirmed(&pending, scope.generation, &scope.shutdown)
-                            .await
-                    {
-                        scope.ensure_current(self)?;
-                        (pending, probe_seq) = self
-                            .absorb_covered_devices(&scope, &mut all_devices, pending)
-                            .await?;
-                        scope.ensure_current(self)?;
-                        continue;
-                    }
-                    all_devices.extend(fallbacks);
-                }
-                // Neither primary fallback can be memoized as a complete list.
-                all_devices.extend(pending);
-                return Ok((all_devices, !confirmed_absent && unresolved.is_empty()));
+                confirmed_absent.extend(std::mem::take(&mut pending));
+                continue;
             }
             // A check that lost a generation race falls through to the
             // fetch under the live connection, as long as nothing has been
@@ -1650,6 +1677,7 @@ impl Client {
                         &mut all_devices,
                         &mut pending,
                         &mut unresolved,
+                        &mut confirmed_absent,
                     )
                     .await?;
                 scope.ensure_current(self)?;
@@ -1914,6 +1942,7 @@ impl Client {
         all_devices: &mut Vec<Jid>,
         pending: &mut Vec<Jid>,
         unresolved: &mut Vec<Jid>,
+        confirmed_absent: &mut Vec<Jid>,
     ) -> Result<u64, DeviceSyncError> {
         let probe_seq = self.device_topology.current();
         let (devices, mut still_missing) = race_scope_shutdown(
@@ -1925,6 +1954,7 @@ impl Client {
         *all_devices = devices;
         *pending = still_missing;
         unresolved.clear();
+        confirmed_absent.clear();
         Ok(probe_seq)
     }
 
@@ -1964,13 +1994,20 @@ impl Client {
         // Only the group fallback consumes `unresolved`; ordinary
         // lookups skip the scan entirely.
         if group {
-            let fetched_keys: std::collections::HashSet<_> =
-                fetched.iter().map(device_list_account).collect();
+            let fetched_keys: std::collections::HashSet<(&str, wacore_binary::Server)> = fetched
+                .iter()
+                .map(|device| (device.user.as_str(), device.server.user_server()))
+                .collect();
             for user in led_users {
-                if !fetched_keys.contains(&device_list_account(user)) {
+                if !fetched_keys.contains(&(user.user.as_str(), user.server.user_server())) {
                     unresolved.push(user.clone());
                 }
             }
+            // A user revalidated out of confirmed absence and then
+            // resolved by this fetch leaves the unresolved set.
+            unresolved.retain(|user| {
+                !fetched_keys.contains(&(user.user.as_str(), user.server.user_server()))
+            });
         }
         self.remove_superseded_raced(scope, all_devices, &fetched)
             .await?;
