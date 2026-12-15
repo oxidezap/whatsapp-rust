@@ -33,7 +33,7 @@ pub use wacore::store::cache::{CacheError, CacheResult, CacheStore};
 /// unconfirmed bytes it never resolved.
 type SuppressedEntries = Vec<(Weak<dyn CacheStore>, &'static str, String, u64)>;
 
-static SUPPRESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static SUPPRESSION_GENERATION: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
 
 static SUPPRESSED: std::sync::Mutex<Option<SuppressedEntries>> = std::sync::Mutex::new(None);
 static ANY_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -80,7 +80,9 @@ fn suppressed_insert(store: &Arc<dyn CacheStore>, namespace: &'static str, key: 
             .find(|(entry_store, entry_namespace, entry_key, _)| {
                 *entry_namespace == namespace && entry_key == key && entry_store.ptr_eq(&weak)
             }) {
-            Some(entry) => entry.3 = generation,
+            // A delayed insert must not lower a generation a
+            // concurrent suppressor already recorded for this key.
+            Some(entry) => entry.3 = entry.3.max(generation),
             None => entries.push((weak, namespace, key.to_string(), generation)),
         }
     });
@@ -88,7 +90,7 @@ fn suppressed_insert(store: &Arc<dyn CacheStore>, namespace: &'static str, key: 
 
 /// Watermark captured before a host operation starts; its success
 /// only proves suppressions recorded at or before this point.
-fn suppression_watermark() -> u64 {
+pub(crate) fn suppression_watermark() -> u64 {
     SUPPRESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
 }
 
@@ -304,6 +306,19 @@ where
     /// so they can evict or suppress the key and fall back to durable
     /// reads until a confirmed replacement lands.
     pub(crate) async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
+        self.try_insert_with_watermark(key, value, suppression_watermark())
+            .await
+    }
+
+    /// Confirmation tied to evidence sampled before the snapshot
+    /// being written was read: a suppression recorded after that
+    /// evidence survives this set, however fresh the set itself is.
+    pub(crate) async fn try_insert_with_watermark(
+        &self,
+        key: K,
+        value: V,
+        watermark: u64,
+    ) -> CacheResult<()> {
         match &self.inner {
             Inner::Local(cache) => {
                 cache.insert(key, value).await;
@@ -316,7 +331,6 @@ where
                 ..
             } => {
                 let key_str = key.to_string();
-                let watermark = suppression_watermark();
                 match serde_json::to_vec(&value) {
                     Ok(bytes) => {
                         if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
@@ -358,13 +372,25 @@ where
         K: Borrow<Q>,
         Q: std::hash::Hash + Eq + Display + ?Sized,
     {
+        self.try_invalidate_with_watermark(key, suppression_watermark())
+            .await
+    }
+
+    pub(crate) async fn try_invalidate_with_watermark<Q>(
+        &self,
+        key: &Q,
+        watermark: u64,
+    ) -> CacheResult<()>
+    where
+        K: Borrow<Q>,
+        Q: std::hash::Hash + Eq + Display + ?Sized,
+    {
         match &self.inner {
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
-                let watermark = suppression_watermark();
                 if let Err(error) = store.delete(namespace, &key_str).await {
                     log::warn!(
                         "TypedCache[{namespace}]: delete failed for {}",
@@ -477,6 +503,8 @@ mod tests {
         entries: Mutex<HashMap<(String, String), Vec<u8>>>,
     }
 
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
     impl CacheStore for MapStore {
         async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
             Ok(self

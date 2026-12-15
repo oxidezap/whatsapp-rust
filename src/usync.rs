@@ -104,7 +104,7 @@ struct StagedDeviceLists {
     /// `proofs`: staging resolved it through the proposed mapping it
     /// then filtered out, so planning cannot reload it by the row's
     /// own address alone. Read-only fallback evidence, never a write.
-    stale_priors: Vec<Option<wacore::store::traits::DeviceListRecord>>,
+    stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>>,
 }
 
 #[derive(Default)]
@@ -2918,7 +2918,7 @@ impl Client {
         let mut projection_records = projection_records_vec.into_iter();
         let mut cleanup_records = cleanup_records_vec.into_iter();
         let mut proofs = vec![None; response.device_lists.len()];
-        let mut stale_priors: Vec<Option<wacore::store::traits::DeviceListRecord>> =
+        let mut stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>> =
             vec![None; response.device_lists.len()];
         // Stored type per account address, for resolving type-only
         // maintenance against the batch's final accepted type.
@@ -2936,6 +2936,11 @@ impl Client {
         // is admitted exactly as final planning would retire it.
         // Metadata-only staging is the only consumer.
         let mut running_types: HashMap<Jid, waproto::whatsapp::ADVEncryptionType> = HashMap::new();
+        // Per-account running signed bound, mirroring final
+        // planning: a duplicate row older than an accepted row in
+        // this batch cannot win publication, so it must not cancel
+        // maintenance debt or move the running type.
+        let mut running_bounds: HashMap<Jid, i64> = HashMap::new();
         let mut retained = std::collections::HashSet::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
@@ -3099,8 +3104,22 @@ impl Client {
             // per row below, and a fresh duplicate row for the same
             // account still publishes in either order.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
+            let batch_bound = running_bounds
+                .get(&user)
+                .or_else(|| alias_for(&user).and_then(|alias| running_bounds.get(alias)))
+                .copied();
+            let superseded_in_batch = batch_bound.is_some_and(|bound| signed_ts < bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
-                stale_priors[position] = previous_record.clone();
+                // The fallback renders under the address the prior
+                // roster is actually known by, never the rejected
+                // reply's address for an unlearned mapping.
+                stale_priors[position] = previous_record.clone().map(|prior| {
+                    let address = match alias_for(&user) {
+                        Some(alias) if alias.user.as_str() == prior.user.as_ref() => alias.clone(),
+                        _ => user.clone(),
+                    };
+                    (address, prior)
+                });
                 proofs[position] = Some(VerifiedDeviceListEnvelope {
                     verified,
                     key,
@@ -3138,7 +3157,7 @@ impl Client {
                     previous_record.as_ref()
                 },
             );
-            if metadata_only {
+            if metadata_only && !superseded_in_batch {
                 let index = accounts.track(&user);
                 note_staged_maintenance(
                     &mut accounts.rows[index],
@@ -3172,12 +3191,13 @@ impl Client {
                 }
                 continue;
             }
-            if metadata_only && supports_types {
+            if metadata_only && supports_types && !superseded_in_batch {
                 for address in std::iter::once(&user).chain(alias_for(&user)) {
                     running_types.insert(
                         address.clone(),
                         wacore::adv::effective_adv_account_type(verified.account_type()),
                     );
+                    running_bounds.insert(address.clone(), signed_ts);
                 }
             }
             proofs[position] = Some(VerifiedDeviceListEnvelope {
@@ -3282,6 +3302,7 @@ impl Client {
                     row.type_maintenance = false;
                 }
                 running_types.clear();
+                running_bounds.clear();
                 let mut records = self
                     .load_device_records_batch_projected_checked(
                         &projection_users,
@@ -3320,6 +3341,19 @@ impl Client {
                     }
                     let verified_ref = proof.as_ref().map(|proof| &proof.verified);
                     let decoded = verified_ref.map(|verified| verified.decoded());
+                    let signed_ts =
+                        decoded.and_then(|decoded| i64::try_from(decoded.timestamp).ok());
+                    let alias = staged_mapping(&proposed, &user)
+                        .or_else(|| staged_mapping(&current, &user));
+                    let superseded_in_batch = signed_ts.is_some_and(|signed_ts| {
+                        running_bounds
+                            .get(&user)
+                            .or_else(|| alias.and_then(|alias| running_bounds.get(alias)))
+                            .is_some_and(|bound| signed_ts < *bound)
+                    });
+                    if superseded_in_batch {
+                        continue;
+                    }
                     // Inline rather than `alias_for`: the retain above
                     // mutated `proposed`, which the closure borrows.
                     let base_type = running_types
@@ -3379,6 +3413,9 @@ impl Client {
                                     .or_else(|| staged_mapping(&current, &user)),
                             ) {
                                 running_types.insert(address.clone(), effective);
+                                if let Some(signed_ts) = signed_ts {
+                                    running_bounds.insert(address.clone(), signed_ts);
+                                }
                             }
                         }
                     }
@@ -4021,7 +4058,7 @@ impl Client {
         context: DeviceListIdentityContext<'a>,
         maintenance: Option<&SignalMaintenance<'_>>,
         proofs: Option<&[Option<VerifiedDeviceListEnvelope>]>,
-        stale_priors: Option<&[Option<wacore::store::traits::DeviceListRecord>]>,
+        stale_priors: Option<&[Option<(Jid, wacore::store::traits::DeviceListRecord)>]>,
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
@@ -4037,7 +4074,7 @@ impl Client {
         // authorize. A current row for the account supersedes it.
         let mut stale_fallbacks: Vec<(
             wacore_binary::CompactString,
-            &Jid,
+            Jid,
             wacore::store::traits::DeviceListRecord,
         )> = Vec::new();
         let track_subjects = !mode.is_group() && response.device_lists.len() > 1;
@@ -4098,7 +4135,11 @@ impl Client {
             {
                 let record_refs: Vec<Option<&wacore::store::traits::DeviceListRecord>> =
                     existing_records.iter().map(Option::as_ref).collect();
-                let selection = self.select_durable_rows(&record_refs, false).await?;
+                // Canonical preference: a warm alias projection must
+                // not let its older bound or type decide acceptance
+                // over the canonical durable row. Divergent alias
+                // devices still merge into the cleanup union below.
+                let selection = self.select_durable_rows(&record_refs, true).await?;
                 for (position, slot) in existing_records.iter_mut().enumerate() {
                     let Some(existing) = slot.as_ref() else {
                         continue;
@@ -4319,15 +4360,16 @@ impl Client {
                 let staged_prior = stale_priors
                     .and_then(|priors| priors.get(position))
                     .and_then(Option::as_ref);
+                let (subject, prior) = match (&existing_record, staged_prior) {
+                    (Some(prior), _) => (user_list.user.clone(), Some(prior.clone())),
+                    (None, Some((address, prior))) => (address.clone(), Some(prior.clone())),
+                    (None, None) => (user_list.user.clone(), None),
+                };
                 if !mode.is_group()
-                    && let Some(prior) = existing_record.clone().or_else(|| staged_prior.cloned())
+                    && let Some(prior) = prior
                     && !prior.devices.is_empty()
                 {
-                    stale_fallbacks.push((
-                        batch_canonical_keys[position].clone(),
-                        &user_list.user,
-                        prior,
-                    ));
+                    stale_fallbacks.push((batch_canonical_keys[position].clone(), subject, prior));
                 }
                 continue;
             }
@@ -9100,6 +9142,7 @@ mod tests {
                     &guard,
                     DeviceListIdentityContext::default(),
                     Some(&maintenance),
+                    None,
                     None,
                 )
                 .await

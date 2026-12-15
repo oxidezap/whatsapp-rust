@@ -925,8 +925,17 @@ impl Client {
         &self,
         user: &Jid,
     ) -> Result<wacore::store::traits::DeviceListRecord, crate::usync::DeviceSyncError> {
-        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         let lookup = self.resolve_lookup_keys_for_jid(user).await;
+        self.recover_device_cleanup_record_with_lookup(user, &lookup)
+            .await
+    }
+
+    async fn recover_device_cleanup_record_with_lookup(
+        &self,
+        user: &Jid,
+        lookup: &UserLookupKeys,
+    ) -> Result<wacore::store::traits::DeviceListRecord, crate::usync::DeviceSyncError> {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
         let backend = self.persistence_manager.backend();
         let mut ids = HashSet::new();
         for key in lookup.all_keys() {
@@ -980,6 +989,17 @@ impl Client {
         user: &Jid,
         record: &mut wacore::store::traits::DeviceListRecord,
     ) -> Result<(), crate::usync::DeviceSyncError> {
+        let lookup = self.resolve_lookup_keys_for_jid(user).await;
+        self.merge_cleanup_orphans_with_lookup(user, &lookup, record)
+            .await
+    }
+
+    async fn merge_cleanup_orphans_with_lookup(
+        &self,
+        user: &Jid,
+        lookup: &UserLookupKeys,
+        record: &mut wacore::store::traits::DeviceListRecord,
+    ) -> Result<(), crate::usync::DeviceSyncError> {
         let backend = self.persistence_manager.backend();
         if backend.supports_device_account_types() && !backend.supports_signal_address_enumeration()
         {
@@ -989,7 +1009,9 @@ impl Client {
             ))
             .into());
         }
-        let orphans = self.recover_device_cleanup_record(user).await?;
+        let orphans = self
+            .recover_device_cleanup_record_with_lookup(user, lookup)
+            .await?;
         let mut devices = std::mem::take(&mut record.devices).into_vec();
         merge_cleanup_devices(&mut devices, &orphans.devices);
         record.devices = devices.into_boxed_slice();
@@ -2127,23 +2149,32 @@ impl Client {
         // read, then verify no newer writer bumped during the
         // load-plus-insert window. If one did, invalidate instead of
         // leaving our snapshot in front.
-        let (gen_confirm, confirm_read) = {
+        let (gen_confirm, confirm_watermark, confirm_read) = {
             let confirm_guard = self.device_topology.lock_registry().await;
             let generation = self.device_topology.current();
+            // Suppression evidence from before the snapshot read:
+            // the confirmation below may only clear suppressions
+            // this snapshot already accounts for.
+            let watermark = crate::cache_store::suppression_watermark();
             let row = backend.get_devices(&resolved.canonical_key).await;
             drop(confirm_guard);
-            (generation, row)
+            (generation, watermark, row)
         };
         match confirm_read {
             Ok(Some(row)) => {
                 let key = Arc::clone(&row.user);
                 self.device_registry_cache
-                    .insert_published(key.clone(), Arc::new(row), [key.as_ref()])
+                    .insert_published_with_watermark(
+                        key.clone(),
+                        Arc::new(row),
+                        [key.as_ref()],
+                        confirm_watermark,
+                    )
                     .await;
             }
             Ok(None) => {
                 self.device_registry_cache
-                    .invalidate_published(&resolved.canonical_key)
+                    .invalidate_published_with_watermark(&resolved.canonical_key, confirm_watermark)
                     .await;
             }
             Err(error) => {
@@ -3509,6 +3540,21 @@ impl Client {
         pn: &str,
         lid: &str,
     ) -> bool {
+        // Maintenance before Mapping and Registry, as in the
+        // notification paths: a type-changing migration flushes
+        // companion session retirement, and that flush must not
+        // wait on drain permits held by a task waiting for Mapping.
+        let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
+            warn!("migrate_device_registry: client ownership unavailable");
+            return false;
+        };
+        let maintenance = match client.begin_signal_maintenance().await {
+            Ok(maintenance) => maintenance,
+            Err(error) => {
+                warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");
+                return false;
+            }
+        };
         let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         match self
             .discovery_pair_is_current_guarded(pn, lid, &mapping_guard)
@@ -3535,7 +3581,7 @@ impl Client {
             }
         }
         let outcome = self
-            .migrate_device_registry_guarded(pn, lid, &mapping_guard)
+            .migrate_device_registry_guarded(pn, lid, &mapping_guard, &maintenance)
             .await;
         let (from, to) = if outcome {
             (
@@ -3559,6 +3605,7 @@ impl Client {
         pn: &str,
         lid: &str,
         _mapping_guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        maintenance: &super::SignalMaintenance<'_>,
     ) -> bool {
         let guard = self.device_topology.lock_registry().await;
         let backend = self.persistence_manager.backend();
@@ -3640,7 +3687,25 @@ impl Client {
                                 lid: lid.into(),
                                 pn: pn.into(),
                             };
-                            let companions: Vec<u16> = current
+                            // Orphaned LID companions the roster no
+                            // longer names still hold sessions and
+                            // marks from the old epoch; enumerate
+                            // Signal state so they retire too.
+                            let mut cleanup_record = current.clone();
+                            if let Err(error) = self
+                                .merge_cleanup_orphans_with_lookup(
+                                    &Jid::lid(lid),
+                                    &lookup,
+                                    &mut cleanup_record,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    "Failed to enumerate LID companion orphans during migration: {error}"
+                                );
+                                return false;
+                            }
+                            let companions: Vec<u16> = cleanup_record
                                 .devices
                                 .iter()
                                 .map(|device| device.device_id())
@@ -3660,11 +3725,12 @@ impl Client {
                             }
                             self.delete_sessions_for_lookup_unflushed(&lookup, &companions)
                                 .await;
-                            self.flush_signal_cache_batch_safe_logged(
-                                "migrate_device_registry",
-                                None,
-                            )
-                            .await;
+                            if let Err(error) = maintenance.flush().await {
+                                warn!(
+                                    "Failed to persist LID companion retirement during migration: {error}"
+                                );
+                                return false;
+                            }
                         }
                         Ok(_) => {}
                         Err(error) => {

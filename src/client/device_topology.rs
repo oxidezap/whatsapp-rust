@@ -393,13 +393,37 @@ impl DeviceRegistryCache {
     /// key so reads miss and fall back to the durable row, and
     /// suppresses the key when that eviction also fails. Returns
     /// whether the host store confirmed the write.
+    #[cfg(test)]
     pub(crate) async fn insert_published<'a>(
         &self,
         key: Arc<str>,
         record: Arc<wacore::store::traits::DeviceListRecord>,
         touched: impl IntoIterator<Item = &'a str>,
     ) -> bool {
-        let confirmed = match self.cache.try_insert(Arc::clone(&key), record).await {
+        self.insert_published_with_watermark(
+            key,
+            record,
+            touched,
+            crate::cache_store::suppression_watermark(),
+        )
+        .await
+    }
+
+    /// `watermark` is suppression evidence sampled before the
+    /// record snapshot was read, so this confirmation cannot clear
+    /// a suppression a newer writer recorded after that snapshot.
+    pub(crate) async fn insert_published_with_watermark<'a>(
+        &self,
+        key: Arc<str>,
+        record: Arc<wacore::store::traits::DeviceListRecord>,
+        touched: impl IntoIterator<Item = &'a str>,
+        watermark: u64,
+    ) -> bool {
+        let confirmed = match self
+            .cache
+            .try_insert_with_watermark(Arc::clone(&key), record, watermark)
+            .await
+        {
             Ok(()) => true,
             Err(_) => {
                 // Host error text is arbitrary and can carry the key;
@@ -429,7 +453,20 @@ impl DeviceRegistryCache {
     /// for cache effects deferred until after guarded publication.
     /// Returns whether the host store confirmed deletion.
     pub(crate) async fn invalidate_published(&self, key: &str) -> bool {
-        let confirmed = match self.cache.try_invalidate(key).await {
+        self.invalidate_published_with_watermark(key, crate::cache_store::suppression_watermark())
+            .await
+    }
+
+    pub(crate) async fn invalidate_published_with_watermark(
+        &self,
+        key: &str,
+        watermark: u64,
+    ) -> bool {
+        let confirmed = match self
+            .cache
+            .try_invalidate_with_watermark(key, watermark)
+            .await
+        {
             Ok(()) => true,
             Err(_) => {
                 log::warn!(
