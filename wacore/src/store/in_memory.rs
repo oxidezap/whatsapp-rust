@@ -26,6 +26,7 @@ use async_lock::Mutex;
 use async_trait::async_trait;
 use bytes::Bytes;
 use wacore_appstate::processor::AppStateMutationMAC;
+use waproto::whatsapp::ADVEncryptionType;
 
 /// Key for the sent-message store: `(chat_jid, message_id)`.
 type SentMessageKey = (String, String);
@@ -515,6 +516,13 @@ struct InMemoryKyberState {
     state_row: bool,
 }
 
+/// Stored device row with its verified account type paired in the
+/// same map entry. The public record shape stays unchanged.
+struct StoredDeviceList {
+    record: DeviceListRecord,
+    account_type: Option<ADVEncryptionType>,
+}
+
 #[derive(Default)]
 struct GroupMetadataEntry {
     blob: Option<Vec<u8>>,
@@ -558,7 +566,7 @@ struct InMemoryState {
     /// probes can borrow (`BaseKeyKeyRef`) instead of allocating a key.
     base_keys: HbHashMap<BaseKeyKey, (Vec<u8>, i64), RandomState>,
     /// Keyed by `Arc<str>`, shared with each record's own `user`.
-    device_lists: HashMap<Arc<str>, DeviceListRecord>,
+    device_lists: HashMap<Arc<str>, StoredDeviceList>,
     /// Group metadata blobs plus typed retirement-intent state in one
     /// entry per group. Entries drop when both parts are empty, and blob
     /// and intent clearing stay independent.
@@ -776,6 +784,28 @@ pub struct InMemoryBackend {
 }
 
 impl InMemoryBackend {
+    fn apply_device_list(
+        state: &mut InMemoryState,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) {
+        let account_type = match update {
+            DeviceAccountTypeUpdate::Preserve => state
+                .device_lists
+                .get(record.user.as_ref())
+                .and_then(|stored| stored.account_type),
+            DeviceAccountTypeUpdate::Store(value) => Some(value),
+            DeviceAccountTypeUpdate::Clear => None,
+        };
+        state.device_lists.insert(
+            Arc::clone(&record.user),
+            StoredDeviceList {
+                record,
+                account_type,
+            },
+        );
+    }
+
     async fn insert_sent_message(
         &self,
         chat_jid: &str,
@@ -1989,25 +2019,104 @@ impl ProtocolStore for InMemoryBackend {
 
     // --- Device Registry ---
 
+    fn supports_device_account_types(&self) -> bool {
+        true
+    }
+
+    fn supports_signal_address_enumeration(&self) -> bool {
+        true
+    }
+
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
-        self.state
-            .lock()
-            .await
-            .device_lists
-            .insert(Arc::clone(&record.user), record);
+        let mut state = self.state.lock().await;
+        Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        Ok(())
+    }
+
+    async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
+        let mut state = self.state.lock().await;
+        for record in records {
+            Self::apply_device_list(&mut state, record, DeviceAccountTypeUpdate::Preserve);
+        }
         Ok(())
     }
 
     async fn get_devices(&self, user: &str) -> Result<Option<DeviceListRecord>> {
-        Ok(self.state.lock().await.device_lists.get(user).cloned())
+        Ok(self
+            .state
+            .lock()
+            .await
+            .device_lists
+            .get(user)
+            .map(|stored| stored.record.clone()))
     }
 
     async fn get_devices_batch(&self, users: &[&str]) -> Result<Vec<DeviceListRecord>> {
         let state = self.state.lock().await;
         Ok(users
             .iter()
-            .filter_map(|user| state.device_lists.get(*user).cloned())
+            .filter_map(|user| {
+                state
+                    .device_lists
+                    .get(*user)
+                    .map(|stored| stored.record.clone())
+            })
             .collect())
+    }
+
+    async fn get_device_account_type(&self, user: &str) -> Result<Option<ADVEncryptionType>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .device_lists
+            .get(user)
+            .and_then(|stored| stored.account_type))
+    }
+
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let state = self.state.lock().await;
+        Ok(users
+            .iter()
+            .map(|user| {
+                state
+                    .device_lists
+                    .get(*user)
+                    .and_then(|stored| stored.account_type)
+            })
+            .collect())
+    }
+
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        let mut state = self.state.lock().await;
+        Self::apply_device_list(&mut state, record, update);
+        Ok(())
+    }
+
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(crate::store::error::StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates.len()
+            )));
+        }
+        let mut state = self.state.lock().await;
+        for (record, update) in records.into_iter().zip(updates) {
+            Self::apply_device_list(&mut state, record, update);
+        }
+        Ok(())
     }
 
     async fn delete_devices(&self, user: &str) -> Result<()> {
@@ -2883,10 +2992,12 @@ impl DeviceStore for InMemoryBackend {
             bytes += k.address.capacity() + k.message_id.capacity() + v.0.capacity();
         }
         // The key and the record's `user` are one allocation, counted once.
-        account!(state.device_lists, |_k: &Arc<str>, v: &DeviceListRecord| {
-            v.user.len()
-                + v.devices.len() * size_of::<DeviceInfo>()
-                + v.phash.as_ref().map_or(0, |p| p.len())
+        // Inline pair bytes, including the paired account type, are
+        // already charged through table_bytes above.
+        account!(state.device_lists, |_k: &Arc<str>, v: &StoredDeviceList| {
+            v.record.user.len()
+                + v.record.devices.len() * size_of::<DeviceInfo>()
+                + v.record.phash.as_ref().map_or(0, |p| p.len())
         });
         account!(
             state.group_metadata,
@@ -3130,6 +3241,166 @@ fn hb_table_bytes<K, V, S>(map: &HbHashMap<K, V, S>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn device_account_type_preserves_on_plain_writes_and_clears_on_delete() {
+        let backend = InMemoryBackend::new();
+        let record = |timestamp: i64| DeviceListRecord {
+            user: "15550000001".into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp,
+            phash: None,
+            raw_id: Some(1),
+        };
+
+        backend.update_device_list(record(1)).await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None,
+            "a plain legacy write stores no verified type"
+        );
+
+        backend
+            .update_device_list_with_account_type(
+                record(2),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            Some(ADVEncryptionType::HOSTED)
+        );
+
+        backend.update_device_list(record(3)).await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "a plain rewrite must preserve the stored type"
+        );
+
+        backend
+            .update_device_lists_with_account_types(
+                vec![record(4)],
+                vec![DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_types(&["15550000001", "missing"])
+                .await
+                .unwrap(),
+            vec![Some(ADVEncryptionType::NON_E2EE), None]
+        );
+
+        backend
+            .update_device_list_with_account_type(record(5), DeviceAccountTypeUpdate::Clear)
+            .await
+            .unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None,
+            "Clear stores unknown while keeping the record"
+        );
+        assert_eq!(
+            backend
+                .get_devices("15550000001")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            5
+        );
+
+        // Ordered same-key batches must land in caller order.
+        for (updates, expected) in [
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Clear,
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+                ],
+                Some(ADVEncryptionType::HOSTED),
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+                    DeviceAccountTypeUpdate::Clear,
+                ],
+                None,
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE),
+                    DeviceAccountTypeUpdate::Preserve,
+                ],
+                Some(ADVEncryptionType::NON_E2EE),
+            ),
+        ] {
+            let count = updates.len();
+            backend
+                .update_device_lists_with_account_types(
+                    (0..count).map(|index| record(10 + index as i64)).collect(),
+                    updates,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                backend
+                    .get_device_account_type("15550000001")
+                    .await
+                    .unwrap(),
+                expected,
+                "ordered same-key batch {expected:?}"
+            );
+        }
+
+        let mismatch = backend
+            .update_device_lists_with_account_types(vec![record(20)], vec![])
+            .await
+            .expect_err("a count mismatch must fail before writing");
+        let crate::store::error::StoreError::Validation(message) = mismatch else {
+            panic!("a count mismatch must fail validation");
+        };
+        assert!(message.contains("records: 1"), "{message}");
+        assert!(message.contains("updates: 0"), "{message}");
+        assert!(
+            !message.contains("15550000001"),
+            "the error carries counts only, never user ids: {message}"
+        );
+        assert_eq!(
+            backend
+                .get_devices("15550000001")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            11,
+            "the rejected mismatch batch must not overwrite the ordered writes"
+        );
+
+        backend.delete_devices("15550000001").await.unwrap();
+        assert_eq!(
+            backend
+                .get_device_account_type("15550000001")
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(backend.get_devices("15550000001").await.unwrap().is_none());
+    }
 
     #[tokio::test]
     async fn mobile_initializer_rejects_stale_signal_and_invalid_binding() {

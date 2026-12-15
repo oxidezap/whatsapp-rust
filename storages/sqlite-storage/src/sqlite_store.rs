@@ -24,6 +24,8 @@ use wacore::types::labels::{
     build_chat_labels_view,
 };
 use wacore_binary::Jid;
+use waproto::protobuf::Enumeration;
+use waproto::whatsapp::ADVEncryptionType;
 
 #[derive(diesel::deserialize::FromSqlRow)]
 #[diesel(sql_type = diesel::sql_types::Binary)]
@@ -476,6 +478,17 @@ fn device_row_exists(conn: &mut SqliteConnection, device_id: i32) -> Result<bool
     Ok(count > 0)
 }
 
+/// The Preserve-shape registry UPSERT on an open connection. Shared by
+/// the plain single-row write and the typed writer's Preserve branch
+/// so the statement and binds live in exactly one place. Synchronous by
+/// design: it runs inside write closures and adds no async frame.
+fn execute_preserve_registry_upsert(
+    conn: &mut SqliteConnection,
+    query: crate::upsert_queries::UpsertDeviceRegistryPreserve<'_>,
+) -> QueryResult<()> {
+    query.execute(conn).map(|_| ())
+}
+
 /// `last_insert_rowid()` on the connection that just inserted, which is why the
 /// insert and this read share one `write_blocking`/`with_retry` closure: the
 /// value is per-connection state, not per-database.
@@ -561,7 +574,7 @@ const DEVICE_REGISTRY_COLUMNS: (
     device_registry::raw_id,
 );
 
-type DeviceRegistryRow = (String, String, i32, Option<String>, Option<i32>);
+type DeviceRegistryRow = (String, String, i64, Option<String>, Option<i32>);
 
 fn device_registry_row_to_record(
     (user, devices_json, timestamp, phash, raw_id): DeviceRegistryRow,
@@ -574,7 +587,7 @@ fn device_registry_row_to_record(
     Ok(DeviceListRecord {
         user: Arc::from(user),
         devices: devices.into_boxed_slice(),
-        timestamp: timestamp as i64,
+        timestamp,
         phash: phash.map(Box::<str>::from),
         raw_id: raw_id.map(|r| r as u32),
     })
@@ -1621,6 +1634,205 @@ type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
 impl SqliteStore {
+    /// Typed account-type reads share one query closure. A single user
+    /// takes the one-row path with no batch map, while a batch loads
+    /// chunked rows into a map keyed by user and answers in input
+    /// order, duplicates included.
+    async fn load_device_account_types(
+        &self,
+        users: Vec<String>,
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        let device_id = self.device_id;
+        self.read_query(move |conn| {
+            if users.len() == 1 {
+                let row: Option<Option<i32>> = device_registry::table
+                    .select(device_registry::adv_account_type)
+                    .filter(device_registry::user_id.eq(&users[0]))
+                    .filter(device_registry::device_id.eq(device_id))
+                    .first(conn)
+                    .optional()
+                    .map_err(database_error)?;
+                return Ok(vec![row.flatten().and_then(ADVEncryptionType::from_i32)]);
+            }
+            let mut stored: std::collections::HashMap<String, Option<i32>> =
+                std::collections::HashMap::new();
+            for chunk in users.chunks(ID_PARAM_CHUNK) {
+                let rows: Vec<(String, Option<i32>)> = device_registry::table
+                    .select((device_registry::user_id, device_registry::adv_account_type))
+                    .filter(device_registry::user_id.eq_any(chunk.iter().map(String::as_str)))
+                    .filter(device_registry::device_id.eq(device_id))
+                    .load(conn)
+                    .map_err(database_error)?;
+                stored.extend(rows);
+            }
+            Ok(users
+                .iter()
+                .map(|user| {
+                    stored
+                        .get(user)
+                        .copied()
+                        .flatten()
+                        .and_then(ADVEncryptionType::from_i32)
+                })
+                .collect())
+        })
+        .await
+    }
+
+    /// Shared batch writer for plain and typed device list updates.
+    /// The plain path passes a lazy repeat of Preserve, so it allocates
+    /// no metadata vector and keeps the original single transaction.
+    async fn update_device_list_rows(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: impl ExactSizeIterator<Item = DeviceAccountTypeUpdate>,
+        label: &'static str,
+    ) -> Result<()> {
+        let updates_count = updates.len();
+        if records.len() != updates_count {
+            return Err(StoreError::Validation(format!(
+                "device list and account type counts differ (records: {}, updates: {})",
+                records.len(),
+                updates_count
+            )));
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let device_id = self.device_id;
+        let now = self.wall_time_i32()?;
+
+        struct PreparedRow {
+            user: String,
+            devices_json: String,
+            timestamp: i64,
+            phash: Option<String>,
+            raw_id: Option<i32>,
+            // Outer `None` is the preserve shape. `Some(None)` is
+            // a typed clear, `Some(Some(value))` a typed store.
+            typed_account_type: Option<Option<i32>>,
+        }
+
+        let prepared: Vec<PreparedRow> = records
+            .into_iter()
+            .zip(updates)
+            .map(|(record, update)| {
+                let devices_json = serde_json::to_string(&*record.devices)
+                    .map_err(|e| StoreError::Serialization(Box::new(e)))?;
+                let typed_account_type = match update {
+                    DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
+                    DeviceAccountTypeUpdate::Preserve => None,
+                    DeviceAccountTypeUpdate::Clear => Some(None),
+                };
+                Ok(PreparedRow {
+                    user: record.user.to_string(),
+                    devices_json,
+                    timestamp: record.timestamp,
+                    phash: record.phash.map(String::from),
+                    raw_id: record.raw_id.map(|value| value as i32),
+                    typed_account_type,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let prepared = Arc::new(prepared);
+
+        self.with_retry(label, move || {
+            let prepared = Arc::clone(&prepared);
+            Box::new(move |conn: &mut SqliteConnection| {
+                conn.transaction::<_, DieselError, _>(|conn| {
+                    // One pass in caller order, so a Clear and a Store
+                    // for the same key in one batch land in sequence
+                    // exactly as the in-memory backend applies them.
+                    for row in prepared.iter() {
+                        match row.typed_account_type {
+                            None => {
+                                execute_preserve_registry_upsert(
+                                    conn,
+                                    crate::upsert_queries::UpsertDeviceRegistryPreserve {
+                                        user_id: &row.user,
+                                        devices_json: &row.devices_json,
+                                        timestamp: row.timestamp,
+                                        phash: row.phash.as_deref(),
+                                        device_id,
+                                        updated_at: now,
+                                        raw_id: row.raw_id,
+                                    },
+                                )?;
+                            }
+                            Some(adv_account_type) => {
+                                crate::upsert_queries::UpsertDeviceRegistryTyped {
+                                    user_id: &row.user,
+                                    devices_json: &row.devices_json,
+                                    timestamp: row.timestamp,
+                                    phash: row.phash.as_deref(),
+                                    device_id,
+                                    updated_at: now,
+                                    raw_id: row.raw_id,
+                                    adv_account_type,
+                                }
+                                .execute(conn)?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+        .await
+    }
+
+    async fn update_device_list_inner(
+        &self,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        let device_id = self.device_id;
+        let devices_json = serde_json::to_string(&*record.devices)
+            .map_err(|e| StoreError::Serialization(Box::new(e)))?;
+        let now = self.wall_time_i32()?;
+        let typed_account_type = match update {
+            DeviceAccountTypeUpdate::Store(value) => Some(Some(value.to_i32())),
+            DeviceAccountTypeUpdate::Preserve => None,
+            DeviceAccountTypeUpdate::Clear => Some(None),
+        };
+        self.write_blocking(move |conn| {
+            let raw_id_i32 = record.raw_id.map(|r| r as i32);
+            match typed_account_type {
+                None => {
+                    execute_preserve_registry_upsert(
+                        conn,
+                        crate::upsert_queries::UpsertDeviceRegistryPreserve {
+                            user_id: record.user.as_ref(),
+                            devices_json: &devices_json,
+                            timestamp: record.timestamp,
+                            phash: record.phash.as_deref(),
+                            device_id,
+                            updated_at: now,
+                            raw_id: raw_id_i32,
+                        },
+                    )
+                    .map_err(database_error)?;
+                }
+                Some(adv_account_type) => {
+                    crate::upsert_queries::UpsertDeviceRegistryTyped {
+                        user_id: record.user.as_ref(),
+                        devices_json: &devices_json,
+                        timestamp: record.timestamp,
+                        phash: record.phash.as_deref(),
+                        device_id,
+                        updated_at: now,
+                        raw_id: raw_id_i32,
+                        adv_account_type,
+                    }
+                    .execute(conn)
+                    .map_err(database_error)?;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
     async fn insert_sent_message(
         &self,
         chat_jid: &str,
@@ -5348,83 +5560,66 @@ impl ProtocolStore for SqliteStore {
         .await
     }
 
+    fn supports_device_account_types(&self) -> bool {
+        true
+    }
+
+    fn supports_signal_address_enumeration(&self) -> bool {
+        true
+    }
+
     async fn update_device_list(&self, record: DeviceListRecord) -> Result<()> {
+        // Direct Preserve write, mirroring the pre-typing single-row
+        // path: routing through the typed inner layer would grow the
+        // boxed future by a record-sized frame per call.
         let device_id = self.device_id;
         let devices_json = serde_json::to_string(&*record.devices)
             .map_err(|e| StoreError::Serialization(Box::new(e)))?;
         let now = self.wall_time_i32()?;
         self.write_blocking(move |conn| {
             let raw_id_i32 = record.raw_id.map(|r| r as i32);
-            crate::upsert_queries::UpsertDeviceRegistry {
-                user_id: record.user.as_ref(),
-                devices_json: &devices_json,
-                timestamp: record.timestamp as i32,
-                phash: record.phash.as_deref(),
-                device_id,
-                updated_at: now,
-                raw_id: raw_id_i32,
-            }
-            .execute(conn)
+            execute_preserve_registry_upsert(
+                conn,
+                crate::upsert_queries::UpsertDeviceRegistryPreserve {
+                    user_id: record.user.as_ref(),
+                    devices_json: &devices_json,
+                    timestamp: record.timestamp,
+                    phash: record.phash.as_deref(),
+                    device_id,
+                    updated_at: now,
+                    raw_id: raw_id_i32,
+                },
+            )
             .map_err(database_error)?;
             Ok(())
         })
         .await
     }
 
+    async fn update_device_list_with_account_type(
+        &self,
+        record: DeviceListRecord,
+        update: DeviceAccountTypeUpdate,
+    ) -> Result<()> {
+        self.update_device_list_inner(record, update).await
+    }
+
     async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
-        if records.is_empty() {
-            return Ok(());
-        }
-        let device_id = self.device_id;
-        let now = self.wall_time_i32()?;
+        let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
+        self.update_device_list_rows(records, updates, "update_device_lists")
+            .await
+    }
 
-        // Pre-serialize devices_json once (outside the retry loop and outside
-        // spawn_blocking) so retries are zero-allocation. Each row carries its
-        // own json+raw_id alongside the record.
-        struct PreparedRow {
-            user: String,
-            devices_json: String,
-            timestamp: i32,
-            phash: Option<String>,
-            raw_id: Option<i32>,
-        }
-
-        let prepared: Vec<PreparedRow> = records
-            .into_iter()
-            .map(|r| {
-                let devices_json = serde_json::to_string(&*r.devices)
-                    .map_err(|e| StoreError::Serialization(Box::new(e)))?;
-                Ok(PreparedRow {
-                    user: r.user.to_string(),
-                    devices_json,
-                    timestamp: r.timestamp as i32,
-                    phash: r.phash.map(String::from),
-                    raw_id: r.raw_id.map(|v| v as i32),
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let prepared = Arc::new(prepared);
-
-        self.with_retry("update_device_lists", move || {
-            let prepared = Arc::clone(&prepared);
-            Box::new(move |conn: &mut SqliteConnection| {
-                conn.transaction::<_, DieselError, _>(|conn| {
-                    for row in prepared.iter() {
-                        crate::upsert_queries::UpsertDeviceRegistry {
-                            user_id: &row.user,
-                            devices_json: &row.devices_json,
-                            timestamp: row.timestamp,
-                            phash: row.phash.as_deref(),
-                            device_id,
-                            updated_at: now,
-                            raw_id: row.raw_id,
-                        }
-                        .execute(conn)?;
-                    }
-                    Ok(())
-                })
-            })
-        })
+    async fn update_device_lists_with_account_types(
+        &self,
+        records: Vec<DeviceListRecord>,
+        updates: Vec<DeviceAccountTypeUpdate>,
+    ) -> Result<()> {
+        self.update_device_list_rows(
+            records,
+            updates.into_iter(),
+            "update_device_lists_with_account_types",
+        )
         .await
     }
 
@@ -5477,6 +5672,24 @@ impl ProtocolStore for SqliteStore {
             Ok(records)
         })
         .await
+    }
+
+    async fn get_device_account_type(&self, user: &str) -> Result<Option<ADVEncryptionType>> {
+        let mut types = self
+            .load_device_account_types(vec![user.to_string()])
+            .await?;
+        Ok(types.pop().flatten())
+    }
+
+    async fn get_device_account_types(
+        &self,
+        users: &[&str],
+    ) -> Result<Vec<Option<ADVEncryptionType>>> {
+        if users.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.load_device_account_types(users.iter().map(|user| user.to_string()).collect())
+            .await
     }
 
     async fn delete_devices(&self, user: &str) -> Result<()> {
@@ -9880,6 +10093,391 @@ mod tests {
         let store = create_test_store().await;
         let result = store.get_devices("nonexistent").await.expect("get failed");
         assert!(result.is_none());
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[tokio::test]
+    async fn typed_account_type_reads_observe_awaited_writes_on_reader_pool() {
+        // File-backed WAL: a shared-cache memory database declines
+        // reader pools at construction, which would leave
+        // read_pool_size inert and the routing unexercised.
+        let db = read_routing_tests::TempDb::new("typed_reads_pool");
+        let db_name = db.url();
+        let config = SqliteDatabaseConfig {
+            read_pool_size: 2,
+            ..Default::default()
+        };
+        let database = crate::SqliteDatabase::open(&db_name, config.clone())
+            .await
+            .expect("open writer database");
+        let store = database.store(1);
+        assert!(
+            store.reads.is_some(),
+            "the file-backed store must build its reader pool"
+        );
+        let record = |user: &str, timestamp: i64| DeviceListRecord {
+            user: user.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp,
+            phash: None,
+            raw_id: Some(3),
+        };
+        store
+            .update_device_list_with_account_type(
+                record("user_a", 1),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            Some(ADVEncryptionType::HOSTED)
+        );
+        store.update_device_list(record("user_a", 2)).await.unwrap();
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "a plain preserve rewrite stays visible on readers"
+        );
+        // Same-key batch order lands in sequence on readers too.
+        store
+            .update_device_lists_with_account_types(
+                vec![
+                    record("user_a", 3),
+                    record("user_a", 4),
+                    record("user_a", 5),
+                ],
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+                    DeviceAccountTypeUpdate::Clear,
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_device_account_types(&["user_a", "user_a", "missing"])
+                .await
+                .unwrap(),
+            vec![
+                Some(ADVEncryptionType::HOSTED),
+                Some(ADVEncryptionType::HOSTED),
+                None
+            ],
+            "batch reads preserve order and duplicates"
+        );
+        store
+            .update_device_list_with_account_type(
+                record("user_a", 6),
+                DeviceAccountTypeUpdate::Clear,
+            )
+            .await
+            .unwrap();
+        assert_eq!(store.get_device_account_type("user_a").await.unwrap(), None);
+
+        let reader_database = crate::SqliteDatabase::open(&db_name, config)
+            .await
+            .expect("open reader database");
+        let reader = reader_database.store(1);
+        assert!(
+            reader.reads.is_some(),
+            "the second connection must also route through readers"
+        );
+        assert_eq!(
+            reader.get_device_account_type("user_a").await.unwrap(),
+            None,
+            "a second connection observes the awaited clear"
+        );
+    }
+
+    #[tokio::test]
+    async fn registry_timestamps_beyond_i32_roundtrip() {
+        let store = create_test_store().await;
+        let record = |user: &str, timestamp: i64| DeviceListRecord {
+            user: user.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp,
+            phash: None,
+            raw_id: Some(3),
+        };
+        // Values beyond i32 roundtrip losslessly through the BigInt
+        // registry timestamp on plain, typed, and batch writes.
+        for (user, ts) in [
+            ("ts_4e9_plain", 4_000_000_000i64),
+            ("ts_max_typed", i64::MAX),
+        ] {
+            store.update_device_list(record(user, ts)).await.unwrap();
+            assert_eq!(
+                store.get_devices(user).await.unwrap().unwrap().timestamp,
+                ts,
+                "plain write must roundtrip {ts}"
+            );
+        }
+        store
+            .update_device_list_with_account_type(
+                record("ts_4e9_typed", 4_000_000_000),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_devices("ts_4e9_typed")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            4_000_000_000
+        );
+        store
+            .update_device_lists(vec![
+                record("ts_4e9_batch", 4_000_000_000),
+                record("ts_max_batch", i64::MAX),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_devices("ts_4e9_batch")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            4_000_000_000
+        );
+        assert_eq!(
+            store
+                .get_devices("ts_max_batch")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            i64::MAX
+        );
+        store
+            .update_device_lists_with_account_types(
+                vec![record("ts_4e9_batch_typed", 4_000_000_000)],
+                vec![DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED)],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_devices("ts_4e9_batch_typed")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            4_000_000_000
+        );
+    }
+
+    #[tokio::test]
+    async fn device_list_batch_rejects_short_updates_before_writing_any_row() {
+        let store = create_test_store().await;
+        let records = ["user_a", "user_b"]
+            .map(|user| DeviceListRecord {
+                user: user.into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 1,
+                phash: None,
+                raw_id: None,
+            })
+            .into();
+        let result = store
+            .update_device_list_rows(
+                records,
+                std::iter::once(DeviceAccountTypeUpdate::Preserve),
+                "update_device_lists",
+            )
+            .await;
+        let Err(StoreError::Validation(message)) = result else {
+            panic!("a short updates iterator must fail validation");
+        };
+        assert!(message.contains("records: 2"), "{message}");
+        assert!(message.contains("updates: 1"), "{message}");
+        assert!(
+            !message.contains("user_a") && !message.contains("user_b"),
+            "the error carries counts only, never user ids: {message}"
+        );
+        for user in ["user_a", "user_b"] {
+            assert!(store.get_devices(user).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_device_registry_account_type_typed_lifecycle() {
+        let store = create_test_store().await;
+        let record = |user: &str, timestamp: i64| DeviceListRecord {
+            user: user.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp,
+            phash: None,
+            raw_id: Some(3),
+        };
+
+        store.update_device_list(record("user_a", 1)).await.unwrap();
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            None,
+            "a plain legacy write stores unknown"
+        );
+
+        store
+            .update_device_list_with_account_type(
+                record("user_a", 2),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_device_account_types(&["user_a", "missing"])
+                .await
+                .unwrap(),
+            vec![Some(ADVEncryptionType::HOSTED), None]
+        );
+
+        store.update_device_list(record("user_a", 3)).await.unwrap();
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "a plain rewrite must preserve the stored type"
+        );
+        assert_eq!(
+            store
+                .get_devices("user_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            3
+        );
+
+        store
+            .update_device_lists_with_account_types(
+                vec![record("user_a", 4), record("user_b", 4)],
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .get_device_account_types(&["user_b", "user_a"])
+                .await
+                .unwrap(),
+            vec![
+                Some(ADVEncryptionType::NON_E2EE),
+                Some(ADVEncryptionType::E2EE)
+            ]
+        );
+
+        assert!(
+            store
+                .update_device_lists_with_account_types(vec![record("user_a", 5)], vec![])
+                .await
+                .is_err(),
+            "a count mismatch must fail before writing"
+        );
+        assert_eq!(
+            store
+                .get_devices("user_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            4
+        );
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            Some(ADVEncryptionType::E2EE)
+        );
+
+        store
+            .update_device_list_with_account_type(
+                record("user_a", 6),
+                DeviceAccountTypeUpdate::Clear,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device_account_type("user_a").await.unwrap(),
+            None,
+            "Clear stores unknown while keeping the record"
+        );
+        assert_eq!(
+            store
+                .get_devices("user_a")
+                .await
+                .unwrap()
+                .unwrap()
+                .timestamp,
+            6
+        );
+        assert_eq!(
+            store.get_device_account_type("user_b").await.unwrap(),
+            Some(ADVEncryptionType::NON_E2EE),
+            "Clear on one row must not clear another user's type"
+        );
+
+        // Ordered same-key batches must land in caller order.
+        for (updates, expected) in [
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Clear,
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+                ],
+                Some(ADVEncryptionType::HOSTED),
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+                    DeviceAccountTypeUpdate::Clear,
+                ],
+                None,
+            ),
+            (
+                vec![
+                    DeviceAccountTypeUpdate::Store(ADVEncryptionType::NON_E2EE),
+                    DeviceAccountTypeUpdate::Preserve,
+                ],
+                Some(ADVEncryptionType::NON_E2EE),
+            ),
+        ] {
+            let count = updates.len();
+            store
+                .update_device_lists_with_account_types(
+                    (0..count)
+                        .map(|index| record("user_a", 10 + index as i64))
+                        .collect(),
+                    updates,
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store.get_device_account_type("user_a").await.unwrap(),
+                expected,
+                "ordered same-key batch {expected:?}"
+            );
+            assert_eq!(
+                store.get_device_account_type("user_b").await.unwrap(),
+                Some(ADVEncryptionType::NON_E2EE),
+                "ordered batches on user_a must not disturb user_b"
+            );
+        }
+
+        store.delete_devices("user_a").await.unwrap();
+        assert_eq!(store.get_device_account_type("user_a").await.unwrap(), None);
+        assert!(store.get_devices("user_a").await.unwrap().is_none());
+        assert_eq!(
+            store.get_device_account_type("user_b").await.unwrap(),
+            Some(ADVEncryptionType::NON_E2EE),
+            "deleting one row must not clear another user's type"
+        );
     }
 
     #[tokio::test]

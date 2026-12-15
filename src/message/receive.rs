@@ -3523,8 +3523,10 @@ impl Client {
             self.runtime
                 .spawn(Box::pin(async move {
                     let _release = release;
-                    client.invalidate_device_cache(&user_jid.user).await;
-                    if let Err(e) = client.get_user_devices(&[user_jid]).await {
+                    if let Err(e) = client
+                        .refresh_devices_from_network(std::slice::from_ref(&user_jid))
+                        .await
+                    {
                         log::warn!("Immediate device sync failed: {e:?}");
                     }
                 }))

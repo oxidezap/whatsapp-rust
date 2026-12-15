@@ -129,6 +129,10 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
     sqlite_migration!("20261206000000", "2026-12-06-000000_add_wasa_active_roots"),
     sqlite_migration!("20261212000000", "2026-12-12-000000_business_directory"),
     sqlite_migration!(
+        "20261213000000",
+        "2026-12-13-000000_add_device_registry_adv_account_type"
+    ),
+    sqlite_migration!(
         "20261214000000",
         "2026-12-14-000000_business_directory_column"
     ),
