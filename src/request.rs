@@ -58,6 +58,16 @@ type IqOnSent<'a> = Box<dyn FnOnce() + Send + 'a>;
 #[cfg(target_arch = "wasm32")]
 type IqOnSent<'a> = Box<dyn FnOnce() + 'a>;
 
+/// Submission options for the scoped prepared branches: response
+/// policy and attributes from preparation, sender acceptance tracking
+/// for the caller, and the on-sent hook.
+struct ScopedIqOptions<'a> {
+    attributes: IqAttributes,
+    policy: IqResponsePolicy,
+    accepted: Option<&'a std::sync::atomic::AtomicBool>,
+    on_sent: Option<IqOnSent<'a>>,
+}
+
 /// Removes a pending `response_waiters` entry when dropped.
 ///
 /// `send_and_wait_iq` can be cancelled mid-await — e.g. the losing side of a
@@ -442,8 +452,7 @@ impl Client {
         &self,
         query: InfoQuery<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
-        self.send_iq_inner(query, IqResponsePolicy::Raw, &[], None)
-            .await
+        self.send_iq_inner(query, IqResponsePolicy::Raw, &[]).await
     }
 
     pub(crate) async fn send_iq_in_scope(
@@ -461,8 +470,18 @@ impl Client {
         guard: &crate::client::BoundConnection<'_>,
         attempted: &std::sync::atomic::AtomicBool,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
-        self.send_iq_in_scope_policy(query, guard, attempted, &[], IqResponsePolicy::Raw, None)
-            .await
+        self.send_iq_in_scope_policy(
+            query,
+            guard,
+            attempted,
+            ScopedIqOptions {
+                attributes: &[],
+                policy: IqResponsePolicy::Raw,
+                accepted: None,
+                on_sent: None,
+            },
+        )
+        .await
     }
 
     async fn send_iq_in_scope_policy(
@@ -470,10 +489,14 @@ impl Client {
         query: InfoQuery<'_>,
         guard: &crate::client::BoundConnection<'_>,
         attempted: &std::sync::atomic::AtomicBool,
-        attributes: IqAttributes,
-        policy: IqResponsePolicy,
-        accepted: Option<&std::sync::atomic::AtomicBool>,
+        options: ScopedIqOptions<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        let ScopedIqOptions {
+            attributes,
+            policy,
+            accepted,
+            on_sent,
+        } = options;
         if !std::ptr::eq(self, guard.client) {
             return Err(IqError::NotConnected);
         }
@@ -507,7 +530,7 @@ impl Client {
                 }
                 result
             }),
-            None,
+            on_sent,
             policy,
         );
         let shutdown = wacore::runtime::wait_for_shutdown(&guard.shutdown);
@@ -543,7 +566,6 @@ impl Client {
         query: InfoQuery<'_>,
         policy: IqResponsePolicy,
         attributes: IqAttributes,
-        on_sent: Option<IqOnSent<'_>>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         #[cfg(feature = "tracing")]
         self.record_identity_on_current_span("wa.iq", module_path!());
@@ -554,7 +576,7 @@ impl Client {
             req_id,
             iq_timeout,
             Box::pin(async { self.send_node(node).await }),
-            on_sent,
+            None,
             policy,
         )
         .await
@@ -653,36 +675,12 @@ impl Client {
     where
         S: wacore::iq::spec::IqSpec,
     {
-        self.execute_inner(spec, None).await
-    }
-
-    /// [`Self::execute`] with a hook that runs once the request is on the
-    /// wire and before the response is awaited.
-    pub(crate) async fn execute_then<S>(
-        &self,
-        spec: S,
-        on_sent: IqOnSent<'static>,
-    ) -> Result<S::Response, IqError>
-    where
-        S: wacore::iq::spec::IqSpec,
-    {
-        self.execute_inner(spec, Some(on_sent)).await
-    }
-
-    async fn execute_inner<S>(
-        &self,
-        spec: S,
-        on_sent: Option<IqOnSent<'_>>,
-    ) -> Result<S::Response, IqError>
-    where
-        S: wacore::iq::spec::IqSpec,
-    {
         // Only the three spec calls live in this generic body; the send/wait
         // machinery sits behind the non-generic `execute_prepared` so it isn't
         // re-stamped for every IqSpec instantiation (~55 of them).
         let (req_id, prepared, request, policy, attributes) = self.prepare_execute(&spec)?;
         let result = self
-            .execute_prepared(req_id, prepared, policy, attributes, on_sent)
+            .execute_prepared(req_id, prepared, policy, attributes)
             .await
             .and_then(|response| Self::parse_execute_response(&spec, &response, &request));
         record_iq_outcome(&result);
@@ -725,12 +723,55 @@ impl Client {
     where
         S: wacore::iq::spec::IqSpec,
     {
+        self.execute_in_scope_inner(spec, scope, accepted, None)
+            .await
+    }
+
+    /// [`Self::execute_in_scope`] with a hook that runs once the
+    /// request is on the wire and before the response is awaited, on
+    /// both prepared branches. A caller holding a lock across
+    /// preparation and submission releases it there instead of
+    /// holding it through the round trip; dropping the future before
+    /// submission drops the hook and releases with it.
+    pub(crate) async fn execute_in_scope_then<S>(
+        &self,
+        spec: S,
+        scope: &crate::client::BoundConnection<'_>,
+        on_sent: IqOnSent<'_>,
+    ) -> Result<S::Response, IqError>
+    where
+        S: wacore::iq::spec::IqSpec,
+    {
+        self.execute_in_scope_inner(spec, scope, None, Some(on_sent))
+            .await
+    }
+
+    async fn execute_in_scope_inner<S>(
+        &self,
+        spec: S,
+        scope: &crate::client::BoundConnection<'_>,
+        accepted: Option<&std::sync::atomic::AtomicBool>,
+        on_sent: Option<IqOnSent<'_>>,
+    ) -> Result<S::Response, IqError>
+    where
+        S: wacore::iq::spec::IqSpec,
+    {
         if !std::ptr::eq(self, scope.client) {
             return Err(IqError::NotConnected);
         }
         let (req_id, prepared, request, policy, attributes) = self.prepare_execute(&spec)?;
         let result = self
-            .execute_prepared_in_scope(req_id, prepared, policy, attributes, scope, accepted)
+            .execute_prepared_in_scope(
+                req_id,
+                prepared,
+                scope,
+                ScopedIqOptions {
+                    attributes,
+                    policy,
+                    accepted,
+                    on_sent,
+                },
+            )
             .await
             .and_then(|response| Self::parse_execute_response(&spec, &response, &request));
         record_iq_outcome(&result);
@@ -924,7 +965,6 @@ impl Client {
         prepared: PreparedIq,
         policy: IqResponsePolicy,
         attributes: IqAttributes,
-        on_sent: Option<IqOnSent<'_>>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
         match prepared {
             // Direct-encode fast path: skip the Node tree for hot IQ specs
@@ -935,7 +975,7 @@ impl Client {
                     req_id,
                     DEFAULT_IQ_TIMEOUT,
                     Box::pin(async { self.send_raw_bytes(buf).await }),
-                    on_sent,
+                    None,
                     policy,
                 )
                 .await
@@ -947,7 +987,7 @@ impl Client {
                 if iq.id.is_none() {
                     iq.id = Some(req_id);
                 }
-                self.send_iq_inner(iq, policy, attributes, on_sent).await
+                self.send_iq_inner(iq, policy, attributes).await
             }
         }
     }
@@ -956,11 +996,15 @@ impl Client {
         &self,
         req_id: String,
         prepared: PreparedIq,
-        policy: IqResponsePolicy,
-        attributes: IqAttributes,
         scope: &crate::client::BoundConnection<'_>,
-        accepted: Option<&std::sync::atomic::AtomicBool>,
+        options: ScopedIqOptions<'_>,
     ) -> Result<Arc<wacore_binary::OwnedNodeRef>, IqError> {
+        let ScopedIqOptions {
+            attributes,
+            policy,
+            accepted,
+            on_sent,
+        } = options;
         match prepared {
             PreparedIq::Encoded(buf) => {
                 let send = self.send_and_wait_iq(
@@ -977,7 +1021,7 @@ impl Client {
                         self.send_raw_bytes_in_scope(buf, scope.generation, socket, accepted)
                             .await
                     }),
-                    None,
+                    on_sent,
                     policy,
                 );
                 let shutdown = wacore::runtime::wait_for_shutdown(&scope.shutdown);
@@ -996,9 +1040,12 @@ impl Client {
                     iq,
                     scope,
                     &std::sync::atomic::AtomicBool::new(false),
-                    attributes,
-                    policy,
-                    accepted,
+                    ScopedIqOptions {
+                        attributes,
+                        policy,
+                        accepted,
+                        on_sent,
+                    },
                 )
                 .await
             }

@@ -21,7 +21,7 @@ mod bench_startup;
 mod builder;
 mod connection_scope;
 mod context_impl;
-pub(crate) use connection_scope::BoundConnection;
+pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
 pub(crate) mod device_topology;

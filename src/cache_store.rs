@@ -8,7 +8,7 @@
 use std::borrow::Borrow;
 use std::fmt::Display;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::cache::Cache;
@@ -59,6 +59,20 @@ where
         match &self.inner {
             Inner::Local(cache) => Some(cache),
             Inner::Custom { .. } => None,
+        }
+    }
+
+    /// Identity of the shared custom storage behind this wrapper, when it
+    /// has one: several wrappers over the same store and namespace read and
+    /// write the same entries, so state scoped to the stored bytes must key
+    /// on this rather than on the wrapper instance. `None` for in-process
+    /// caches, which are never shared.
+    pub(crate) fn custom_store_identity(&self) -> Option<(Weak<dyn CacheStore>, &'static str)> {
+        match &self.inner {
+            Inner::Custom {
+                store, namespace, ..
+            } => Some((Arc::downgrade(store), namespace)),
+            Inner::Local(_) => None,
         }
     }
 
@@ -158,8 +172,17 @@ where
 
     /// Insert or update a value (takes ownership of key and value).
     pub async fn insert(&self, key: K, value: V) {
+        let _ = self.try_insert(key, value).await;
+    }
+
+    /// Checked insert: callers that must know a replacement actually landed
+    /// observe a failed host-cache write instead of trusting the attempt.
+    pub(crate) async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
         match &self.inner {
-            Inner::Local(cache) => cache.insert(key, value).await,
+            Inner::Local(cache) => {
+                cache.insert(key, value).await;
+                Ok(())
+            }
             Inner::Custom {
                 store,
                 namespace,
@@ -171,10 +194,13 @@ where
                     Ok(bytes) => {
                         if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
                             log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
+                            return Err(e);
                         }
+                        Ok(())
                     }
                     Err(e) => {
                         log::warn!("TypedCache[{namespace}]: serialise failed for {key_str}: {e}");
+                        Err(CacheError::new(e))
                     }
                 }
             }

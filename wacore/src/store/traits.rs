@@ -1407,6 +1407,43 @@ pub trait ProtocolStore: Send + Sync {
         Ok(())
     }
 
+    /// Record that a forced sender-key retirement is owed for `group_jid`
+    /// under the opaque `token` until both durable key deletion and
+    /// device tracking reset succeed. Recording replaces any prior token
+    /// for the group. The default reports unsupported so callers can
+    /// distinguish stores without durable confirmation from stores that
+    /// confirm no intent.
+    async fn put_group_retirement_intent(&self, _group_jid: &str, _token: &[u8; 16]) -> Result<()> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// The pending retirement intent token for `group_jid`, if any. The
+    /// default reports unsupported, never a durable confirmation.
+    async fn group_retirement_intent(&self, _group_jid: &str) -> Result<Option<[u8; 16]>> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
+    /// Clear the retirement intent for `group_jid` only when it still
+    /// carries `token`, returning whether a row was cleared. A newer
+    /// duty recorded under a different token is left untouched. The
+    /// default reports unsupported, never a success.
+    async fn clear_group_retirement_intent(
+        &self,
+        _group_jid: &str,
+        _token: &[u8; 16],
+    ) -> Result<bool> {
+        Err(crate::store::error::StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "group retirement intent unsupported",
+        )))
+    }
+
     // --- TcToken Storage ---
 
     /// Get a trusted contact token for a JID (stored under LID).
