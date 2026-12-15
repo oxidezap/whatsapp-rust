@@ -227,17 +227,20 @@ impl Directory {
     /// announcement ahead of that later tombstone in either
     /// direction, so the tombstone settles it.
     ///
-    /// When the caller knows the alias (`alternate`), a non-empty
-    /// owner under that other form is superseded by this
-    /// announcement and retires from the comparison. Leaving it
-    /// would let finalization treat the superseded form as a
-    /// separate omitted chat once the alias expires. Empty entries
-    /// stay: a tombstone there is delivery evidence an older
-    /// dispatched clear left behind, and it never queues a clear of
-    /// its own. With no known alias the other form stays untouched,
-    /// which is what keeps the later-clear case above working.
-    /// Callers run this only for an announcement that actually
-    /// dispatched, never for a preparation or publication copy.
+    /// When the caller proved the alias reciprocal (`alternate`), a
+    /// non-empty owner under that other form is superseded by this
+    /// announcement and retires from the comparison. A single
+    /// surviving direction proves nothing: the other form can
+    /// already belong to a newer LID, and retiring it would suppress
+    /// its legitimate clear. Leaving a superseded owner in place
+    /// would let finalization treat it as a separate omitted chat
+    /// once the alias expires. Empty entries stay: a tombstone
+    /// there is delivery evidence an older dispatched clear left
+    /// behind, and it never queues a clear of its own. With no
+    /// verified alias the other form stays untouched, which is what
+    /// keeps the later-clear case above working. Callers run this
+    /// only for an announcement that actually dispatched, never for
+    /// a preparation or publication copy.
     /// Returns whether any comparison order changed.
     fn refresh_announced_owner(&mut self, key: &str, owner: &str, alternate: Option<&str>) -> bool {
         if self.previous.is_none() && self.pending.is_none() {
@@ -471,7 +474,19 @@ pub(crate) struct LiveDirectory {
 struct CommittedAlternates {
     version: u64,
     total: u32,
-    alternates: HashMap<u32, Option<String>>,
+    alternates: HashMap<u32, CommittedAlternate>,
+}
+
+/// One preparation-time alias resolution. `verified` carries the
+/// other form only when the pair was reciprocal while preparation
+/// resolved it, so dispatch can retire that form even when the
+/// cache expires between preparation and dispatch. A resolution
+/// whose reverse direction already named a different counterpart
+/// stays unverified and retires nothing.
+#[derive(Debug, PartialEq)]
+struct CommittedAlternate {
+    alternate: Option<String>,
+    verified: Option<String>,
 }
 
 impl LiveDirectory {
@@ -549,12 +564,15 @@ enum Change {
 
 /// The live chat keys one `Change::Chat` application touched.
 /// `alternate` names the other alias form, forgotten when the chat
-/// key was written. `delivered_clear` is true only when a dispatch
-/// left the chat key as a live empty tombstone. Dispatch uses this
-/// to update clear provenance for exactly these keys.
+/// key was written. `verified_alternate` names that form only when
+/// the pair was reciprocal at resolution time. `delivered_clear`
+/// is true only when a dispatch left the chat key as a live empty
+/// tombstone. Dispatch uses this to update clear provenance for
+/// exactly these keys.
 struct ChatTouch {
     key: String,
     alternate: Option<String>,
+    verified_alternate: Option<String>,
     delivered_clear: bool,
 }
 
@@ -1027,6 +1045,52 @@ impl ChatAssignments<'_> {
             .map(|jid| jid.to_non_ad().to_string())
     }
 
+    /// The other alias form only when both cache directions agree
+    /// on the pair in one snapshot. A stale reverse row survives a
+    /// remap (`oldLID -> PN` kept after `PN -> newLID`), so the
+    /// single-direction swap above can name a form that now belongs
+    /// to a different chat. Retirement decisions use this proof,
+    /// taken at resolution time: preparation carries it into the
+    /// committed stash, so an expiry before dispatch cannot undo a
+    /// pair preparation verified, and a pair already stale at
+    /// preparation stays unverified at dispatch.
+    async fn reciprocal_alternate(&self, chat: &Jid) -> Option<String> {
+        let (user, server) = if chat.server.is_lid_family() {
+            let pn = self
+                .0
+                .lid_pn_cache
+                .reciprocal_phone_number(&chat.user)
+                .await?;
+            let server = if chat.server == wacore_binary::Server::HostedLid {
+                wacore_binary::Server::Hosted
+            } else {
+                wacore_binary::Server::Pn
+            };
+            (pn, server)
+        } else if chat.server.is_pn_family() {
+            let lid = self.0.lid_pn_cache.reciprocal_lid(&chat.user).await?;
+            let server = if chat.server == wacore_binary::Server::Hosted {
+                wacore_binary::Server::HostedLid
+            } else {
+                wacore_binary::Server::Lid
+            };
+            (lid, server)
+        } else {
+            return None;
+        };
+        Some(
+            Jid {
+                user,
+                server,
+                device: chat.device,
+                agent: chat.agent,
+                integrator: chat.integrator,
+            }
+            .to_non_ad()
+            .to_string(),
+        )
+    }
+
     async fn is_current(&self, d: &Directory, key: &str, chat: &Jid) -> bool {
         let alt = self.alternate(chat).await;
         Self::is_current_with_alternate(d, key, alt.as_deref())
@@ -1192,7 +1256,7 @@ impl ChatAssignments<'_> {
         // but dispatch never runs. The full comparison is restored
         // before serialization.
         let pending = next.pending.take();
-        let mut alternates: HashMap<u32, Option<String>> = HashMap::new();
+        let mut alternates: HashMap<u32, CommittedAlternate> = HashMap::new();
         for (index, mutation) in mutations.iter().enumerate() {
             let Some(change) = parse(mutation) else {
                 continue;
@@ -1201,7 +1265,13 @@ impl ChatAssignments<'_> {
             if let Some(touch) = touch {
                 let position =
                     delivery_offset.saturating_add(u32::try_from(index + 1).unwrap_or(u32::MAX));
-                alternates.insert(position, touch.alternate);
+                alternates.insert(
+                    position,
+                    CommittedAlternate {
+                        alternate: touch.alternate,
+                        verified: touch.verified_alternate,
+                    },
+                );
             }
         }
         next.pending = pending;
@@ -2166,7 +2236,7 @@ impl ChatAssignments<'_> {
         // An absent key keeps the outer `None` that tells apply
         // to resolve the cache live. A present key holding `None`
         // keeps the inner `None` preparation resolved.
-        let mut committed_alternate: Option<Option<String>> = None;
+        let mut committed_alternate: Option<CommittedAlternate> = None;
         let mut stash_drained = false;
         if let Some((version, position, total)) = ctx
             && let Some(stash) = current.committed_alternates.as_mut()
@@ -2245,7 +2315,7 @@ impl ChatAssignments<'_> {
         d: &mut Directory,
         change: Change,
         emit: Option<bool>,
-        committed_alternate: Option<Option<String>>,
+        committed_alternate: Option<CommittedAlternate>,
     ) -> (AppStateDispatchOutcome, Option<ChatTouch>, bool) {
         match change {
             Change::Agent(id, agent) => {
@@ -2283,15 +2353,35 @@ impl ChatAssignments<'_> {
                             if let Ok(chat) = key.parse::<Jid>() {
                                 let alternate = self.alternate(&chat).await;
                                 if Self::is_current_with_alternate(d, key, alternate.as_deref()) {
+                                    // Retirement proof is taken at
+                                    // this announcement instant: the
+                                    // pair must be reciprocal now, or
+                                    // the other form stays in both
+                                    // the live view and the comparison
+                                    // as the separate chat it is.
+                                    let verified = match &alternate {
+                                        Some(_) => self.reciprocal_alternate(&chat).await,
+                                        None => None,
+                                    };
                                     let key = has_comparison.then(|| key.clone());
-                                    announce.push((key, alternate, chat));
+                                    announce.push((key, verified, chat));
                                 }
                             }
                         }
-                        for (key, alternate, chat) in announce {
+                        for (key, verified, chat) in announce {
+                            // A verified alias retires in the live
+                            // view too, as a direct assignment does.
+                            // Leaving the superseded owner live lets
+                            // a later merge derive it back into the
+                            // comparison after a dispatched clear of
+                            // the announced form, past that clear's
+                            // delivery evidence.
+                            if let Some(other) = &verified {
+                                d.forget(other);
+                            }
                             if let Some(key) = &key {
                                 rank_changed |=
-                                    d.refresh_announced_owner(key, &id, alternate.as_deref());
+                                    d.refresh_announced_owner(key, &id, verified.as_deref());
                             }
                             self.emit_chat(chat, Some(id.clone()), full);
                         }
@@ -2305,11 +2395,25 @@ impl ChatAssignments<'_> {
             }
             Change::Chat(chat, id) => {
                 let key = chat.to_string();
-                let alt = match committed_alternate {
-                    Some(committed) => committed,
-                    None => self.alternate(&chat).await,
+                // A committed resolution carries the reciprocal
+                // proof preparation verified, so an expiry between
+                // preparation and dispatch still retires the other
+                // form. A live resolution verifies the pair now.
+                // Only a verified alternate retires the other form
+                // from the live view; a stale single direction
+                // names a different chat's form, which stays.
+                let (alt, verified_alt) = match committed_alternate {
+                    Some(committed) => (committed.alternate, committed.verified),
+                    None => {
+                        let alt = self.alternate(&chat).await;
+                        let verified = match &alt {
+                            Some(_) => self.reciprocal_alternate(&chat).await,
+                            None => None,
+                        };
+                        (alt, verified)
+                    }
                 };
-                if let Some(other) = &alt {
+                if let Some(other) = &verified_alt {
                     d.forget(other);
                 }
                 if id.is_none() {
@@ -2375,6 +2479,7 @@ impl ChatAssignments<'_> {
                         Some(ChatTouch {
                             key,
                             alternate: alt,
+                            verified_alternate: verified_alt,
                             delivered_clear,
                         }),
                         false,
@@ -2387,7 +2492,7 @@ impl ChatAssignments<'_> {
                     // Preparation copies (emit None) never advance
                     // the rank. Only this dispatched announcement
                     // does, even when the owner is unchanged.
-                    rank_changed = d.refresh_announced_owner(&key, owner, alt.as_deref());
+                    rank_changed = d.refresh_announced_owner(&key, owner, verified_alt.as_deref());
                 }
                 if let Some(full) = emit {
                     self.emit_chat(chat, id, full);
@@ -2397,6 +2502,7 @@ impl ChatAssignments<'_> {
                     Some(ChatTouch {
                         key,
                         alternate: alt,
+                        verified_alternate: verified_alt,
                         delivered_clear,
                     }),
                     rank_changed,
@@ -3617,6 +3723,199 @@ mod tests {
         );
     }
 
+    /// Regression: announcing the old LID must not retire the PN
+    /// owner from the comparison when PN has moved to a newer LID.
+    /// The old LID still resolves to PN, so a single-direction swap
+    /// names PN as its alternate, but the reverse direction names a
+    /// different LID and the pair is not one chat. When the
+    /// replacement omits PN, finalization must still clear PN. The
+    /// mirror runs the announcement through agent arrival instead
+    /// of a direct dispatched assignment.
+    #[tokio::test]
+    async fn rejected_alias_edge_keeps_omitted_pn_clear() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        for agent_triggered in [false, true] {
+            let client = crate::test_utils::create_test_client().await;
+            let api = client.chat_assignments();
+            sync(
+                &client,
+                vec![agent("a", None, false), chat(pn, Some("a"))],
+                false,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::with_timestamp(
+                    "alias".to_string(),
+                    "peer".to_string(),
+                    1,
+                    LearningSource::Other,
+                ))
+                .await;
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::with_timestamp(
+                    "other".to_string(),
+                    "peer".to_string(),
+                    2,
+                    LearningSource::Other,
+                ))
+                .await;
+            assert!(
+                client
+                    .lid_pn_cache
+                    .reciprocal_phone_number("alias")
+                    .await
+                    .is_none(),
+                "alias is a rejected alias edge for peer"
+            );
+            let owner = if agent_triggered { "c" } else { "a" };
+            if agent_triggered {
+                sync(
+                    &client,
+                    vec![
+                        agent("a", None, false),
+                        chat(lid, Some("c")),
+                        agent("c", None, false),
+                    ],
+                    true,
+                )
+                .await;
+            } else {
+                sync(
+                    &client,
+                    vec![agent("a", None, false), chat(lid, Some("a"))],
+                    true,
+                )
+                .await;
+            }
+            assert!(
+                recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == &format!("chat:{lid}:{owner}")),
+                "old LID assignment announced (agent_triggered={agent_triggered}): {:?}",
+                recorded_events(&recorder)
+            );
+            api.flush_pending_prune().await;
+            let stored = api.load().await.unwrap();
+            let pending = stored.pending.expect("pruned comparison persists");
+            assert!(
+                pending.entry(pn).is_some(),
+                "rejected edge keeps the PN comparison owner (agent_triggered={agent_triggered}): {:?}",
+                pending.chats.keys().collect::<Vec<_>>()
+            );
+            recorder.0.lock().unwrap().clear();
+            finish_current(&api).await;
+            assert_eq!(
+                recorded_events(&recorder),
+                ["chat:peer@s.whatsapp.net:none"],
+                "omitted PN queues its clear and old LID stays assigned (agent_triggered={agent_triggered})"
+            );
+            assert_eq!(
+                api.assigned_agent(&lid.parse::<Jid>().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                owner
+            );
+        }
+    }
+
+    /// Regression: an agent-triggered announcement retires the
+    /// superseded alias form from the comparison. That retirement
+    /// must also hold in the live view, or a later merge derives the
+    /// surviving live owner back into the comparison after a
+    /// dispatched clear of the announced form, and finalization
+    /// emits a duplicate clear once the alias relinks. Both alias
+    /// directions run through the full sequence.
+    #[tokio::test]
+    async fn agent_retired_alias_stays_retired_through_later_alias_clear() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        for (kept, stored) in [(pn, lid), (lid, pn)] {
+            let client = crate::test_utils::create_test_client().await;
+            let api = client.chat_assignments();
+            sync(
+                &client,
+                vec![
+                    agent("a", None, false),
+                    chat(kept, Some("a")),
+                    chat(stored, Some("c")),
+                ],
+                true,
+            )
+            .await;
+            let recorder = Arc::new(Recorder::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(recorder.clone())
+                .detach();
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+                .await;
+            sync(&client, vec![agent("c", None, false)], false).await;
+            assert!(
+                recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == &format!("chat:{stored}:c")),
+                "agent-triggered {stored} assignment announced: {:?}",
+                recorded_events(&recorder)
+            );
+            client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+            client.lid_pn_cache.evict_forward_for_tests("peer").await;
+            assert!(
+                api.assigned_agent(&kept.parse::<Jid>().unwrap())
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "retired {kept} owner leaves the live view once the alias expires"
+            );
+            assert_eq!(
+                api.assigned_agent(&stored.parse::<Jid>().unwrap())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .id,
+                "c"
+            );
+            sync(&client, vec![chat(stored, None)], false).await;
+            assert!(
+                recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == &format!("chat:{stored}:none")),
+                "dispatched {stored} clear announced: {:?}",
+                recorded_events(&recorder)
+            );
+            sync(
+                &client,
+                vec![agent("a", None, false), agent("c", None, false)],
+                true,
+            )
+            .await;
+            recorder.0.lock().unwrap().clear();
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+                .await;
+            finish_current(&api).await;
+            assert_eq!(
+                recorded_events(&recorder),
+                Vec::<String>::new(),
+                "delivered {stored} clear settles the retired {kept} assignment; no duplicate clear"
+            );
+        }
+    }
+
     /// Regression (agent-triggered mirror): a chat stored while its
     /// agent is unknown takes its first announcement when the agent
     /// arrives. That release must record the rank in the open
@@ -4478,7 +4777,10 @@ mod tests {
             );
             assert_eq!(
                 stash.alternates.get(&2),
-                Some(&None),
+                Some(&CommittedAlternate {
+                    alternate: None,
+                    verified: None,
+                }),
                 "the empty resolution is present, not absent"
             );
         }
