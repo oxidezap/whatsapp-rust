@@ -1,14 +1,16 @@
 //! Batches unknown-device users during offline sync for deferred usync.
 //! WA Web: `OfflinePendingDeviceCache` + `doPendingDeviceSync()`.
 //!
-//! Two kinds of entries live here with different lifetimes. Offline entries
-//! are queued work: they survive an ordinary disconnect and leave only
-//! through a successful flush, an account change, or terminal shutdown.
-//! Online entries are claims held while one refresh is in flight, keyed by
-//! connection generation and binding epoch so a guard from a dead
-//! connection or a replaced account can only release its own claim.
-//! Keeping the two apart stops a failed flush from suppressing later
-//! online refreshes for the same user.
+//! `MemoryReport.pending_device_sync` adds up queued offline users, online
+//! refresh claims and retained cleanup records. Each collection deduplicates
+//! by user independently. A user with a queued refresh and unfinished cleanup
+//! contributes two entries. A flush temporarily owns the offline entries it
+//! takes, so they leave the count until requeued.
+//!
+//! Offline work and unfinished cleanup survive an ordinary disconnect.
+//! Online claims belong to one connection generation and binding epoch.
+//! A retired task can only release its own claim, and queued offline work
+//! never suppresses an online refresh.
 //!
 //! The offline queue is bound to one account identity, the own bare Jid
 //! (PN server or LID server, so the same digit string under the other
@@ -23,18 +25,9 @@
 //! Ordinary reconnects keep the identity, revision, and epoch, so
 //! their work carries over.
 //!
-//! The bound on the offline set is the number of distinct users queued
-//! since the last successful flush. Retries insert into a set, so repeated
-//! failed flushes cannot duplicate entries, and each successful flush
-//! drains the set in one batched query. Only new distinct users from
-//! later drains can grow it, and `memory_report()` exposes the count. If
-//! flushes keep failing while drains add distinct users, the set grows by
-//! one entry per distinct sender until a flush succeeds. A future cap
-//! would need a stated drop policy rather than silent loss. No cap today.
-//!
-//! State sits behind a lazy box: an untouched client carries one pointer
-//! here, and the set tables are released by the take on drain and by
-//! shrinking after bursts.
+//! A flush splits the offline set into bounded USync requests and requeues
+//! unresolved users. The set itself has no cap. Repeated failures can grow
+//! it as new users arrive, but retries for the same user share one entry.
 
 use std::collections::{HashMap, HashSet};
 use wacore_binary::Jid;
@@ -617,15 +610,7 @@ impl PendingDeviceSync {
         *guard = None;
     }
 
-    /// Queued offline users, online claims in flight, and retained
-    /// cleanup records, without forcing lazy state into existence. A
-    /// user whose refresh was requeued while its cleanup is retained
-    /// counts in both, so this is an entry count, not a distinct-user
-    /// count. The set has no capacity cap, and a cap
-    /// would be the wrong fix inside one drain: dropping a user silently
-    /// skips a device refresh and leaves the next send to them addressed
-    /// to a stale device list. The bound is the drain, not a number,
-    /// which is why the count belongs in `memory_report()`.
+    /// Total entries across all three collections, without allocating state.
     pub(crate) fn len(&self) -> usize {
         let guard = self.lock();
         match guard.as_deref() {
