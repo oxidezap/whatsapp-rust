@@ -113,10 +113,8 @@ impl ProbeBackend {
             method,
             self.gate_method,
             &self.gate_enabled,
-            self.gate_once,
-            &self.gate_taken,
-            Some(&self.gate_seen),
-            self.gate_skip,
+            self.gate_once.then_some(&self.gate_taken),
+            (self.gate_skip != 0).then_some((&self.gate_seen, self.gate_skip)),
             &self.entered,
             &self.gate,
         )
@@ -125,10 +123,8 @@ impl ProbeBackend {
             method,
             self.gate2_method,
             &self.gate2_enabled,
-            self.gate2_once,
-            &self.gate2_taken,
+            self.gate2_once.then_some(&self.gate2_taken),
             None,
-            0,
             &self.entered2,
             &self.gate2,
         )
@@ -139,10 +135,8 @@ impl ProbeBackend {
         method: &str,
         gate_method: &str,
         gate_enabled: &Option<Arc<AtomicBool>>,
-        gate_once: bool,
-        gate_taken: &AtomicBool,
-        seen: Option<&AtomicUsize>,
-        skip: usize,
+        once: Option<&AtomicBool>,
+        skip: Option<(&AtomicUsize, usize)>,
         entered: &Option<async_channel::Sender<()>>,
         gate: &Option<async_channel::Receiver<()>>,
     ) {
@@ -155,10 +149,10 @@ impl ProbeBackend {
         {
             return;
         }
-        if seen.is_some_and(|seen| seen.fetch_add(1, Ordering::SeqCst) < skip) {
+        if skip.is_some_and(|(seen, count)| seen.fetch_add(1, Ordering::SeqCst) < count) {
             return;
         }
-        if gate_once && gate_taken.swap(true, Ordering::SeqCst) {
+        if once.is_some_and(|taken| taken.swap(true, Ordering::SeqCst)) {
             return;
         }
         if let Some(entered) = entered {
