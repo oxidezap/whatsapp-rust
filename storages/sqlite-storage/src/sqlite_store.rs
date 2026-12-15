@@ -1663,9 +1663,14 @@ impl SqliteStore {
     async fn update_device_list_rows(
         &self,
         records: Vec<DeviceListRecord>,
-        updates: impl Iterator<Item = DeviceAccountTypeUpdate>,
+        updates: impl ExactSizeIterator<Item = DeviceAccountTypeUpdate>,
         label: &'static str,
     ) -> Result<()> {
+        if records.len() != updates.len() {
+            return Err(StoreError::Validation(
+                "device list and account type counts differ".to_string(),
+            ));
+        }
         if records.is_empty() {
             return Ok(());
         }
@@ -5444,12 +5449,9 @@ impl ProtocolStore for SqliteStore {
     }
 
     async fn update_device_lists(&self, records: Vec<DeviceListRecord>) -> Result<()> {
-        self.update_device_list_rows(
-            records,
-            std::iter::repeat(DeviceAccountTypeUpdate::Preserve),
-            "update_device_lists",
-        )
-        .await
+        let updates = std::iter::repeat_n(DeviceAccountTypeUpdate::Preserve, records.len());
+        self.update_device_list_rows(records, updates, "update_device_lists")
+            .await
     }
 
     async fn update_device_lists_with_account_types(
@@ -5457,11 +5459,6 @@ impl ProtocolStore for SqliteStore {
         records: Vec<DeviceListRecord>,
         updates: Vec<DeviceAccountTypeUpdate>,
     ) -> Result<()> {
-        if records.len() != updates.len() {
-            return Err(StoreError::Validation(
-                "device list and account type counts differ".to_string(),
-            ));
-        }
         self.update_device_list_rows(
             records,
             updates.into_iter(),
@@ -9945,6 +9942,31 @@ mod tests {
                 .timestamp,
             4_000_000_000
         );
+    }
+
+    #[tokio::test]
+    async fn device_list_batch_rejects_short_updates_before_writing_any_row() {
+        let store = create_test_store().await;
+        let records = ["user_a", "user_b"]
+            .map(|user| DeviceListRecord {
+                user: user.into(),
+                devices: [DeviceInfo::new(0, None)].into(),
+                timestamp: 1,
+                phash: None,
+                raw_id: None,
+            })
+            .into();
+        let result = store
+            .update_device_list_rows(
+                records,
+                std::iter::once(DeviceAccountTypeUpdate::Preserve),
+                "update_device_lists",
+            )
+            .await;
+        assert!(matches!(result, Err(StoreError::Validation(_))));
+        for user in ["user_a", "user_b"] {
+            assert!(store.get_devices(user).await.unwrap().is_none());
+        }
     }
 
     #[tokio::test]
