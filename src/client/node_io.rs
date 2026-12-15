@@ -2581,11 +2581,15 @@ impl Client {
                 }
             }
             ResponseWaiter::TimedAck(sender) => {
-                subsystem::on_response(self, node.get());
+                // Stamp and deliver before observer work: the
+                // settler compares arrival against its deadline,
+                // and observer time must not push a timely ack
+                // past it or keep it from the channel.
                 let arrived = self.runtime.monotonic_time();
                 if let Err(rejected) = sender.send((Arc::clone(node), arrived)) {
                     Self::warn_ack_waiter_dropped(&rejected.0);
                 }
+                subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
                 let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
@@ -2625,11 +2629,12 @@ impl Client {
                 }
             }
             ResponseWaiter::TimedAck(sender) => {
-                subsystem::on_response(self, node.get());
                 let arrived = self.runtime.monotonic_time();
-                if let Err(rejected) = sender.send((Arc::new(node), arrived)) {
+                let node = Arc::new(node);
+                if let Err(rejected) = sender.send((Arc::clone(&node), arrived)) {
                     Self::warn_ack_waiter_dropped(&rejected.0);
                 }
+                subsystem::on_response(self, node.get());
             }
             ResponseWaiter::Phash(waiter) => {
                 let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
@@ -2741,7 +2746,11 @@ impl Client {
                 .await;
             // The ack that admitted this marking is the delivery
             // confirmation an older owed cleanup was waiting for.
-            client.confirm_sender_key_delivery(&status.to_string(), &waiter.devices);
+            client.confirm_sender_key_delivery(
+                &status.to_string(),
+                &waiter.devices,
+                Some(waiter.chain),
+            );
         }));
     }
 
@@ -2773,6 +2782,48 @@ impl Client {
         }));
     }
 
+    /// Pend rejected cleanup from a marking record that may not be
+    /// filled yet: marking runs under the group lane, so collecting
+    /// behind that lane orders the read after the warm write
+    /// instead of treating an in-flight mark as no devices. The
+    /// old publish is never completed by this debt.
+    #[cold]
+    fn pend_rejected_cleanup_record(
+        self: &Arc<Self>,
+        group: &Jid,
+        record: Option<crate::send::MarkedDevicesRecord>,
+        fallback: Vec<Jid>,
+        generation: u64,
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        let Some(record) = record else {
+            self.pend_rejected_cleanup(group, fallback, generation, chain);
+            return;
+        };
+        let filled = record.lock().unwrap_or_else(|p| p.into_inner()).take();
+        match filled {
+            Some(crate::send::MarkedDevicesState::Marked(devices)) => {
+                self.pend_rejected_cleanup(group, devices, generation, chain);
+            }
+            Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
+                self.pend_rejected_cleanup(group, candidates, generation, chain);
+            }
+            None => {
+                let client = Arc::clone(self);
+                let group = group.clone();
+                self.runtime.spawn_detached(Box::pin(async move {
+                    let _lane = client.group_distribution_lock(&group).await;
+                    let devices = match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => candidates,
+                        None => fallback,
+                    };
+                    client.pend_rejected_cleanup(&group, devices, generation, chain);
+                }));
+            }
+        }
+    }
+
     pub(crate) fn check_scheduled_phash(
         self: &Arc<Self>,
         node: &wacore_binary::NodeRef<'_>,
@@ -2792,17 +2843,10 @@ impl Client {
                 // The rollback will not run, but the warm marks it
                 // owed are still owed: pend them for the next send
                 // instead of losing the cleanup with the generation.
-                let devices = match &repair.marked_devices {
-                    Some(record) => match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
-                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => candidates,
-                        None => Vec::new(),
-                    },
-                    None => repair.waiter.ack_devices.clone(),
-                };
-                self.pend_rejected_cleanup(
+                self.pend_rejected_cleanup_record(
                     &repair.waiter.jid,
-                    devices,
+                    repair.marked_devices.clone(),
+                    repair.waiter.ack_devices.clone(),
                     repair.generation,
                     repair.group.as_ref().and_then(|group| group.chain),
                 );
@@ -2858,17 +2902,10 @@ impl Client {
                 return crate::send::GroupRollbackCompletion::Unconfirmed;
             };
             if self.connection_generation.load(Ordering::Acquire) != sent.connection_generation {
-                let devices = match &marked_devices {
-                    Some(record) => match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
-                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
-                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => candidates,
-                        None => Vec::new(),
-                    },
-                    None => waiter.ack_devices.clone(),
-                };
-                self.pend_rejected_cleanup(
+                self.pend_rejected_cleanup_record(
                     &waiter.jid,
-                    devices,
+                    marked_devices.clone(),
+                    waiter.ack_devices.clone(),
                     sent.connection_generation,
                     sent.chain,
                 );
@@ -2904,7 +2941,11 @@ impl Client {
             && node.get_attr("code").is_none()
             && node.get_attr("error").is_none()
         {
-            self.confirm_sender_key_delivery(&waiter.jid.to_string(), &waiter.ack_devices);
+            self.confirm_sender_key_delivery(
+                &waiter.jid.to_string(),
+                &waiter.ack_devices,
+                group_devices.as_ref().and_then(|group| group.chain),
+            );
         }
         if server.as_str() == waiter.expected {
             return crate::send::GroupRollbackCompletion::NotRequired;
@@ -4938,12 +4979,22 @@ mod tests {
                 Some(true),
                 "no reset starts against successor state"
             );
-            assert!(
-                client
-                    .pending_sender_key_cold(&group.to_string())
-                    .is_empty(),
-                "stale-generation cleanup must not pend against successor state"
-            );
+            // A failed cold write leaves the cleanup owed (without
+            // signaling the stale waiter); a confirmed write pends
+            // nothing against successor state.
+            let pending = client.pending_sender_key_cold(&group.to_string());
+            if fail_write {
+                assert_eq!(
+                    pending,
+                    vec![member.clone()],
+                    "failed cold write must leave cleanup pending"
+                );
+            } else {
+                assert!(
+                    pending.is_empty(),
+                    "stale-generation cleanup must not pend against successor state"
+                );
+            }
         }
     }
 

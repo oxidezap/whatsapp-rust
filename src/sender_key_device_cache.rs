@@ -329,9 +329,11 @@ struct PendingColdGroup {
 pub(crate) enum PendingSettle {
     /// A cold write landed: both debts are gone.
     ColdWrite,
-    /// The server acked a replacement delivery: the owed cleanup
-    /// is moot, an in-flight reconciliation is not.
-    Delivery,
+    /// The server acked a replacement delivery under this chain:
+    /// owed cleanup stamped with the same chain (or unstamped) is
+    /// moot; another chain's debt and in-flight reconciliation
+    /// are not settled by it.
+    Delivery(Option<wacore::send::SenderChainIdentity>),
     /// The marking pass reconciled cleanly: only its own debt.
     Reconciled,
 }
@@ -525,7 +527,11 @@ impl PendingColdState {
                             pending.owed = false;
                             pending.reconciling = false;
                         }
-                        PendingSettle::Delivery => pending.owed = false,
+                        PendingSettle::Delivery(chain) => {
+                            if pending.chain.is_none() || pending.chain == chain {
+                                pending.owed = false;
+                            }
+                        }
                         PendingSettle::Reconciled => pending.reconciling = false,
                     }
                 }
@@ -1083,7 +1089,11 @@ mod tests {
         // Re-pend the reconciliation; delivery settles owed only,
         // so the device still flips cold on map load.
         state.pend_reconciling(group, std::slice::from_ref(&dev), None);
-        state.confirm(group, std::slice::from_ref(&dev), PendingSettle::Delivery);
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None),
+        );
         assert!(!state.has_pending(group));
         assert!(matches!(
             futures::poll!(&mut rx),

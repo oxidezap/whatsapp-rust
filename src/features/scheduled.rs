@@ -688,14 +688,36 @@ fn settle_scheduled_ack(
     if to.is_group()
         && matches!(result, ScheduledAcknowledgement::Accepted)
         && let Some(client) = client
-        && let Some(record) = context
-            .repair
-            .as_ref()
-            .and_then(|repair| repair.marked_devices.as_ref())
-        && let Some(crate::send::MarkedDevicesState::Marked(devices)) =
-            record.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+        && let Some(repair) = context.repair.as_ref()
+        && let Some(record) = repair.marked_devices.as_ref()
     {
-        client.confirm_sender_key_delivery(&to.to_string(), devices);
+        let chain = repair.group.as_ref().and_then(|group| group.chain);
+        let marked = match record.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            Some(crate::send::MarkedDevicesState::Marked(devices)) => Some(devices.clone()),
+            _ => None,
+        };
+        match marked {
+            Some(devices) => {
+                client.confirm_sender_key_delivery(&to.to_string(), &devices, chain);
+            }
+            None => {
+                // Marking is still in flight under the group lane.
+                // Confirm after it fills the record, ordered by the
+                // same lane, so acceptance is not lost to the race.
+                let client = Arc::clone(*client);
+                let runtime = Arc::clone(&client.runtime);
+                let to: Jid = (*to).clone();
+                let record = Arc::clone(record);
+                runtime.spawn_detached(Box::pin(async move {
+                    let _lane = client.group_distribution_lock(&to).await;
+                    if let Some(crate::send::MarkedDevicesState::Marked(devices)) =
+                        record.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+                    {
+                        client.confirm_sender_key_delivery(&to.to_string(), devices, chain);
+                    }
+                }));
+            }
+        }
     }
     if (*publishes || to.is_group() || (!to.is_group() && context.scheduled_cancel_rkid.is_some()))
         && matches!(result, ScheduledAcknowledgement::Accepted)
@@ -872,12 +894,13 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
         // read runs in the same poll that first observes the deadline
         // ready, so an ack arriving after that decision cannot
         // resurrect the attempt.
-        let (deadline_future, deadline_at) = handoff.take_deadline().unwrap_or_else(|| {
-            (
-                runtime.sleep(Duration::from_secs(30)),
-                runtime.monotonic_time() + Duration::from_secs(30),
-            )
-        });
+        // SENDING is only published with the deadline armed, so a
+        // missing slot means the window already decided: no ack
+        // can be timely against a deadline that does not exist.
+        let Some((deadline_future, deadline_at)) = handoff.take_deadline() else {
+            let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+            return;
+        };
         let mut deadline = deadline_future.fuse();
         let timely = |ack: Option<(Arc<wacore_binary::OwnedNodeRef>, wacore::time::Instant)>| {
             ack.and_then(|(node, arrived)| (arrived <= deadline_at).then_some(node))
@@ -1157,8 +1180,10 @@ impl ScheduledAckHandoff {
     }
 
     fn mark_sending(&self, runtime: &dyn wacore::runtime::Runtime) {
-        let previous = self.phase.swap(HANDOFF_SENDING, Ordering::AcqRel);
-        if previous != HANDOFF_SENDING {
+        // Fill the deadline before publishing SENDING: a settler
+        // that observes the phase must always find the armed
+        // window, never synthesize a later one.
+        if self.phase() != HANDOFF_SENDING {
             let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
             if deadline.is_none() {
                 *deadline = Some((
@@ -1166,7 +1191,9 @@ impl ScheduledAckHandoff {
                     runtime.monotonic_time() + Duration::from_secs(30),
                 ));
             }
+            drop(deadline);
         }
+        self.phase.swap(HANDOFF_SENDING, Ordering::AcqRel);
         self.wake();
     }
 

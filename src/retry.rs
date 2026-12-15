@@ -2510,7 +2510,7 @@ impl Client {
         }
 
         let chat_key = chat.to_string();
-        let distribution_guard = self.group_distribution_lock(&chat).await;
+        let distribution_guard = self.group_distribution_lock_bounded(&chat).await?;
         // A targeted retry may create the chain for the requester alone, so
         // only after tracking is cleared: warm rows left by a retired chain
         // would otherwise validate against the new one on the next send.

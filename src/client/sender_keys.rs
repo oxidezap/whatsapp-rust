@@ -131,14 +131,19 @@ impl Client {
     /// it would fire restores a wire whose retry would then skip
     /// the SKDM the nack un-marked.
     #[inline(never)]
-    pub(crate) fn confirm_sender_key_delivery(&self, group_jid: &str, done: &[Jid]) {
+    pub(crate) fn confirm_sender_key_delivery(
+        &self,
+        group_jid: &str,
+        done: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
         if done.is_empty() {
             return;
         }
         self.device_topology.confirm_sender_key_pending(
             group_jid,
             done,
-            crate::sender_key_device_cache::PendingSettle::Delivery,
+            crate::sender_key_device_cache::PendingSettle::Delivery(chain),
         );
     }
 
@@ -527,6 +532,23 @@ impl Client {
         group_id: &str,
         own_jid: &Jid,
     ) -> Option<wacore::send::SenderChainIdentity> {
+        self.own_sender_chain_checked(group_id, own_jid)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Chain lookup keeping a storage failure distinct from a
+    /// confirmed absent chain: callers settling stamped debt must
+    /// not read an error as proof the chain was superseded.
+    pub(crate) async fn own_sender_chain_checked(
+        &self,
+        group_id: &str,
+        own_jid: &Jid,
+    ) -> Result<
+        Option<wacore::send::SenderChainIdentity>,
+        wacore::store::signal_cache::SenderKeyCacheError,
+    > {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         use wacore::types::jid::JidExt;
         let name = SenderKeyName::from_parts(group_id, own_jid.to_protocol_address().as_str());
@@ -534,9 +556,10 @@ impl Client {
         let record = self
             .signal_cache
             .get_sender_key(&name, &*snapshot.backend)
-            .await
-            .ok()??;
-        wacore::send::SenderChainIdentity::from_record(&record)
+            .await?;
+        Ok(record
+            .as_deref()
+            .and_then(wacore::send::SenderChainIdentity::from_record))
     }
 
     #[cfg(test)]

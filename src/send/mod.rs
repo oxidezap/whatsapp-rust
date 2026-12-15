@@ -2408,7 +2408,7 @@ impl Client {
 
         let device_store_arc = self.persistence_manager.clone();
         let to_str = to.to_string();
-        let distribution_guard = self.group_distribution_lock(&to).await;
+        let distribution_guard = self.group_distribution_lock_bounded(&to).await?;
 
         let (force_skdm, expected_chain) = {
             use wacore::libsignal::store::sender_key_name::SenderKeyName;
@@ -3256,16 +3256,10 @@ impl Client {
         // mark for a key it never received. The warm write below
         // invalidates the map on success, so the flip costs no
         // steady-state re-read.
-        if !devices_to_mark.is_empty() {
-            self.pend_sender_key_reconciling(group_jid, &devices_to_mark, chain);
-            self.sender_key_device_cache
-                .mark_forgotten(group_jid, devices_to_mark.iter())
-                .await;
-        }
-        // No invalidation on success: set_sender_key_status_for_devices
-        // already drops the cached map when it actually writes new warm marks,
-        // and an own-devices-only set (never memoized) writes nothing —
-        // invalidating for it would force a DB re-read on every warm send.
+        // The revalidation guard exists before reconciliation is
+        // registered: cancellation in the cache await below then
+        // still has an owner that settles the reconciling debt,
+        // instead of stranding it with no task responsible.
         let mut revalidate = MarkingRevalidateGuard {
             armed: true,
             client: self.self_weak.get().cloned().unwrap_or_default(),
@@ -3278,6 +3272,16 @@ impl Client {
             chain,
             distribution_guard: distribution_guard.take(),
         };
+        if !devices_to_mark.is_empty() {
+            self.pend_sender_key_reconciling(group_jid, &devices_to_mark, chain);
+            self.sender_key_device_cache
+                .mark_forgotten(group_jid, devices_to_mark.iter())
+                .await;
+        }
+        // No invalidation on success: set_sender_key_status_for_devices
+        // already drops the cached map when it actually writes new warm marks,
+        // and an own-devices-only set (never memoized) writes nothing —
+        // invalidating for it would force a DB re-read on every warm send.
         // Phase 2: the warm write itself, holding no registry guard.
         let outcome = match self
             .set_sender_key_status_for_devices(group_jid, &devices_to_mark, true, true)
@@ -3401,7 +3405,7 @@ impl Client {
     /// owned-marking bound. Past it the send fails closed instead of
     /// hanging behind a stalled marking operation. The holder of the
     /// guard is unaffected and still owns its ordering.
-    async fn group_distribution_lock_bounded(
+    pub(crate) async fn group_distribution_lock_bounded(
         &self,
         group: &Jid,
     ) -> Result<async_lock::MutexGuardArc<()>, SendError> {
@@ -3471,7 +3475,23 @@ impl Client {
                 return owed.into_iter().map(|(device, _)| device).collect();
             }
             let current = match sender {
-                Some(sender) => self.own_sender_chain(group_str, sender).await,
+                Some(sender) => match self.own_sender_chain_checked(group_str, sender).await {
+                    Ok(chain) => chain,
+                    Err(error) => {
+                        // A failed lookup proves nothing about the
+                        // chain: stamped debt stays owed, only
+                        // unstamped devices retry.
+                        log::warn!(
+                            "sender-key chain lookup failed for {}: {error:?}",
+                            ObservedJid::from(group_str)
+                        );
+                        return owed
+                            .into_iter()
+                            .filter(|(_, chain)| chain.is_none())
+                            .map(|(device, _)| device)
+                            .collect();
+                    }
+                },
                 None => None,
             };
             let (retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
