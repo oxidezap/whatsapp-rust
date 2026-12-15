@@ -142,8 +142,13 @@ impl PendingDeviceSync {
     /// Returns the binding epoch after the bind.
     fn bind(state: &mut PendingQueueState, current: Option<&Jid>, current_revision: u64) -> u64 {
         if state.account.as_ref() != current || state.account_revision != current_revision {
+            // Release the dropped tables' capacity too: a burst-sized
+            // queue from the old account must not stay pinned after a
+            // switch (the drain-side shrink pattern).
             state.offline.clear();
+            crate::client::release_after_burst(&mut state.offline);
             state.cleanup.clear();
+            state.cleanup.shrink_to_fit();
             state.account = current.cloned();
             state.account_revision = current_revision;
             state.epoch += 1;
@@ -579,8 +584,11 @@ impl PendingDeviceSync {
         }
     }
 
-    /// Queued offline users plus online claims in flight, without forcing
-    /// lazy state into existence. The set has no capacity cap, and a cap
+    /// Queued offline users, online claims in flight, and retained
+    /// cleanup records, without forcing lazy state into existence. A
+    /// user whose refresh was requeued while its cleanup is retained
+    /// counts in both, so this is an entry count, not a distinct-user
+    /// count. The set has no capacity cap, and a cap
     /// would be the wrong fix inside one drain: dropping a user silently
     /// skips a device refresh and leaves the next send to them addressed
     /// to a stale device list. The bound is the drain, not a number,

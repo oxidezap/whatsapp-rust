@@ -828,7 +828,10 @@ pub struct MemoryReport {
     /// during teardown.
     pub msg_secret_buffer: usize,
     /// Users awaiting a device-list refresh, and the dedup that suppresses a
-    /// second refresh for the same user while one is outstanding.
+    /// second refresh for the same user while one is outstanding. Retained
+    /// post-commit cleanup records count too (one per user whose removal or
+    /// reset is still owed), so a user can appear in both the queue and the
+    /// cleanup count.
     ///
     /// Offline entries are drained by `doPendingDeviceSync` at the end of the
     /// backlog and survive an ordinary disconnect until that flush succeeds
