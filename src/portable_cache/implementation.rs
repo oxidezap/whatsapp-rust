@@ -694,8 +694,24 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        self.get_mut_with_hash(key).1
+    }
+
+    /// Like `get_mut`, but also returns the hash computed for the probe so a
+    /// following insert or removal can reuse it instead of hashing the key a
+    /// second time. The borrowed-query hash must already match the owned key
+    /// hash for the probe to work, which is the same assumption `get` makes.
+    /// Always inline: the previous `get_mut` body was inlined into its
+    /// callers, and leaving this variant out of line regressed the hit paths.
+    #[inline(always)]
+    fn get_mut_with_hash<Q>(&mut self, key: &Q) -> (u64, Option<&mut Slot<K, V>>)
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let hash = self.hash_of(key);
-        self.table.find_mut(hash, |slot| slot.key.borrow() == key)
+        let slot = self.table.find_mut(hash, |slot| slot.key.borrow() == key);
+        (hash, slot)
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &Slot<K, V>)> {
@@ -746,7 +762,14 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
+        self.remove_key_with_hash(key, self.hash_of(key))
+    }
+
+    fn remove_key_with_hash<Q>(&mut self, key: &Q, hash: u64) -> Option<Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
         let (slot, _) = self
             .table
             .find_entry(hash, |slot| slot.key.borrow() == key)
@@ -858,13 +881,26 @@ where
         max_capacity: Option<u64>,
         evict_guard: Option<fn(&V) -> bool>,
     ) {
+        let hash = self.hash_of(&key);
+        self.insert_new_with_hash(key, value, now, max_capacity, evict_guard, hash);
+    }
+
+    #[inline(never)]
+    fn insert_new_with_hash(
+        &mut self,
+        key: K,
+        value: V,
+        now: Instant,
+        max_capacity: Option<u64>,
+        evict_guard: Option<fn(&V) -> bool>,
+        hash: u64,
+    ) {
         if let Some(cap) = max_capacity {
             self.evict_to_capacity(cap, evict_guard);
         }
 
         let seq = self.next_seq;
         self.next_seq += 1;
-        let hash = self.hash_of(&key);
         if self.track_order {
             self.order.insert(seq, hash);
         }
@@ -1487,18 +1523,20 @@ where
                 inner.insert(key, value);
             }
             Storage::Managed(inner) => {
-                if let Some(entry) = inner.get_mut(&key) {
+                let (hash, entry) = inner.get_mut_with_hash(&key);
+                if let Some(entry) = entry {
                     entry.value = value;
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
                     return;
                 }
-                inner.insert_new(
+                inner.insert_new_with_hash(
                     key,
                     value,
                     now,
                     self.capacity_limit(),
                     self.eviction_guard(),
+                    hash,
                 );
             }
         }
@@ -1538,13 +1576,13 @@ where
                 result
             }
             Storage::Managed(inner) => {
-                let mut current = inner.get_mut(key);
+                let (hash, mut current) = inner.get_mut_with_hash(key);
                 if current
                     .as_ref()
                     .is_some_and(|entry| self.is_expired(entry, now))
                 {
                     current = None;
-                    inner.remove_key(key);
+                    inner.remove_key_with_hash(key, hash);
                 }
 
                 let (next, result) = update(current.as_ref().map(|entry| &entry.value));
@@ -1557,12 +1595,13 @@ where
                     entry.inserted_at = now;
                     entry.last_accessed_at = now;
                 } else if self.capacity_limit() != Some(0) {
-                    inner.insert_new(
+                    inner.insert_new_with_hash(
                         key.to_owned(),
                         next,
                         now,
                         self.capacity_limit(),
                         self.eviction_guard(),
+                        hash,
                     );
                 }
 
@@ -1585,7 +1624,8 @@ where
                 ret
             }
             Storage::Managed(inner) => {
-                if let Some(entry) = inner.get_mut(&key) {
+                let (hash, entry) = inner.get_mut_with_hash(&key);
+                if let Some(entry) = entry {
                     let ret = value.clone();
                     entry.value = value;
                     entry.inserted_at = now;
@@ -1594,12 +1634,13 @@ where
                 }
 
                 let ret = value.clone();
-                inner.insert_new(
+                inner.insert_new_with_hash(
                     key,
                     value,
                     now,
                     self.capacity_limit(),
                     self.eviction_guard(),
+                    hash,
                 );
                 ret
             }
@@ -4221,6 +4262,129 @@ mod sync_hash_budget {
         };
         assert_eq!(cache.get(&missing), None);
         assert_eq!(hashes.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+}
+
+#[cfg(test)]
+mod managed_hash_budget {
+    use super::*;
+    use std::time::Duration;
+
+    #[derive(Clone)]
+    struct Key {
+        value: u64,
+        hashes: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl PartialEq for Key {
+        fn eq(&self, other: &Self) -> bool {
+            self.value == other.value
+        }
+    }
+    impl Eq for Key {}
+    impl Hash for Key {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.hashes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.value.hash(state);
+        }
+    }
+
+    fn counting_key(value: u64, hashes: &Arc<std::sync::atomic::AtomicUsize>) -> Key {
+        Key {
+            value,
+            hashes: Arc::clone(hashes),
+        }
+    }
+
+    fn hash_count(hashes: &Arc<std::sync::atomic::AtomicUsize>) -> usize {
+        hashes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn reset_hashes(hashes: &Arc<std::sync::atomic::AtomicUsize>) {
+        hashes.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[tokio::test]
+    async fn managed_insert_hashes_a_missed_key_once() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        cache.insert(counting_key(1, &hashes), 7).await;
+        assert_eq!(hash_count(&hashes), 1, "insert miss reuses the probe hash");
+        reset_hashes(&hashes);
+        cache.insert(counting_key(1, &hashes), 8).await;
+        assert_eq!(hash_count(&hashes), 1, "insert hit hashes once");
+        reset_hashes(&hashes);
+        assert_eq!(cache.get(&counting_key(1, &hashes)).await, Some(8));
+    }
+
+    #[tokio::test]
+    async fn managed_insert_and_return_hashes_a_missed_key_once() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        assert_eq!(
+            cache.insert_and_return(counting_key(1, &hashes), 7).await,
+            7
+        );
+        assert_eq!(
+            hash_count(&hashes),
+            1,
+            "insert_and_return miss reuses the probe hash"
+        );
+        reset_hashes(&hashes);
+        assert_eq!(
+            cache.insert_and_return(counting_key(1, &hashes), 8).await,
+            8
+        );
+        assert_eq!(hash_count(&hashes), 1, "insert_and_return hit hashes once");
+    }
+
+    #[tokio::test]
+    async fn managed_upsert_hashes_once_on_miss_hit_and_expired_hit() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        let seen = cache
+            .upsert_with_by_ref(&counting_key(1, &hashes), |current| {
+                (Some(7), current.is_some())
+            })
+            .await;
+        assert!(!seen, "upsert miss observes no current value");
+        assert_eq!(hash_count(&hashes), 1, "upsert miss reuses the probe hash");
+        reset_hashes(&hashes);
+        let seen = cache
+            .upsert_with_by_ref(&counting_key(1, &hashes), |current| {
+                (Some(8), current.is_some())
+            })
+            .await;
+        assert!(seen, "upsert hit observes the current value");
+        assert_eq!(hash_count(&hashes), 1, "upsert hit hashes once");
+
+        // Zero TTL makes the stored entry expired on the next probe with no
+        // clock involved. The replacement is read back raw below because a
+        // public get would expire it again in the same instant.
+        let expired: PortableCache<Key, u32> = PortableCache::builder()
+            .max_capacity(4)
+            .time_to_live(Duration::ZERO)
+            .build();
+        expired.insert(counting_key(2, &hashes), 7).await;
+        reset_hashes(&hashes);
+        let seen = expired
+            .upsert_with_by_ref(&counting_key(2, &hashes), |current| {
+                (Some(9), current.is_some())
+            })
+            .await;
+        assert!(!seen, "expired entry reads as absent");
+        assert_eq!(
+            hash_count(&hashes),
+            1,
+            "expired upsert reuses the probe hash for removal and placement"
+        );
+        let guard = expired.inner.read().await;
+        let stored = match &*guard {
+            Storage::Managed(inner) => inner.get(&counting_key(2, &hashes)).map(|slot| slot.value),
+            Storage::Plain(_) => None,
+        };
+        assert_eq!(stored, Some(9), "replacement entry is stored");
     }
 }
 

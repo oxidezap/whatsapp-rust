@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::traits::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::error::Result;
 
@@ -34,7 +34,12 @@ pub(crate) struct ProbeBackend {
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
+    /// Matching calls to let through before the gate parks one, for a
+    /// method an earlier step of the same flow also calls.
+    pub(crate) gate_skip: usize,
+    pub(crate) noop_group_metadata_put: bool,
     gate_taken: AtomicBool,
+    gate_seen: AtomicUsize,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
 }
@@ -59,7 +64,10 @@ impl ProbeBackend {
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
+                gate_skip: 0,
+                noop_group_metadata_put: false,
                 gate_taken: AtomicBool::new(false),
+                gate_seen: AtomicUsize::new(0),
                 fail_save: false,
                 fail_maintenance: false,
             },
@@ -85,6 +93,9 @@ impl ProbeBackend {
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
+            return;
+        }
+        if self.gate_seen.fetch_add(1, Ordering::SeqCst) < self.gate_skip {
             return;
         }
         if self.gate_once && self.gate_taken.swap(true, Ordering::SeqCst) {

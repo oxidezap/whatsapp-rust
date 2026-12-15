@@ -757,6 +757,9 @@ impl Client {
                 .message_retry_counts
                 .build_with_ttl_on(&runtime),
 
+            #[cfg(feature = "metrics")]
+            diag_recovery: std::sync::OnceLock::new(),
+
             session_recreate_history: cache_config
                 .session_recreate_history
                 .build_with_ttl_on(&runtime),

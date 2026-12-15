@@ -3985,6 +3985,10 @@ fn client_size_pins_runtime_cache_config_saving() {
     {
         expected += size_of::<Option<Arc<dyn wacore::time::Clock>>>();
     }
+    #[cfg(feature = "metrics")]
+    {
+        expected += size_of::<std::sync::OnceLock<crate::diag::RecoveryTracker>>();
+    }
 
     // The static-media allowlist is an empty boxed slice by default. Its two
     // inline words are independent of feature-sensitive cache attachments.
