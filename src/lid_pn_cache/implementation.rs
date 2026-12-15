@@ -376,7 +376,6 @@ impl LidPnCache {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()

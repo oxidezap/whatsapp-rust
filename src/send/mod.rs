@@ -5081,25 +5081,41 @@ impl Client {
                         // scope. Resume it under this send's scope
                         // instead of treating the hit as fully
                         // learned; the worker revalidates admission
-                        // before mutating anything.
-                        match self
-                            .add_lid_pn_mapping_scoped(
-                                &lid,
-                                &to.user,
-                                crate::lid_pn_cache::LearningSource::Usync,
-                                scope.to_owned(),
-                            )
-                            .await
-                        {
-                            Ok(()) => {}
-                            Err(crate::client::ScopedLearnError::Stale) => {
-                                return Err(ClientError::StaleConnectionGeneration.into());
-                            }
-                            Err(crate::client::ScopedLearnError::Learn(e)) => {
-                                log::warn!(
-                                    "Failed to resume LID migration for {}: {e:?}",
-                                    to.observe()
-                                );
+                        // before mutating anything. An unmarked pair
+                        // whose first learn is still running is not
+                        // abandoned work: that worker holds the
+                        // mutation lock through persist and repair, so
+                        // a failed try-lock means the repair is owned
+                        // and this send must not queue behind it. The
+                        // resume wait races retirement like the cold
+                        // query; the detached worker keeps running.
+                        if self.lid_pn_cache.try_lock_mutation().is_some() {
+                            let resume = self
+                                .add_lid_pn_mapping_scoped(
+                                    &lid,
+                                    &to.user,
+                                    crate::lid_pn_cache::LearningSource::Usync,
+                                    scope.to_owned(),
+                                )
+                                .fuse();
+                            futures::pin_mut!(resume);
+                            let outcome = futures::select_biased! {
+                                error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                                    return Err(error);
+                                }
+                                outcome = resume.as_mut() => outcome,
+                            };
+                            match outcome {
+                                Ok(()) => {}
+                                Err(crate::client::ScopedLearnError::Stale) => {
+                                    return Err(ClientError::StaleConnectionGeneration.into());
+                                }
+                                Err(crate::client::ScopedLearnError::Learn(e)) => {
+                                    log::warn!(
+                                        "Failed to resume LID migration for {}: {e:?}",
+                                        to.observe()
+                                    );
+                                }
                             }
                         }
                         self.ensure_cold_lid_scope_ref_current(&scope)?;
