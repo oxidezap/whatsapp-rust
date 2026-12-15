@@ -768,6 +768,7 @@ impl AdvIdentityUpdate<'_> {
 struct PendingIdentityReset<'a> {
     user: &'a Jid,
     previous: wacore::store::traits::DeviceListRecord,
+    replacement: Option<wacore::store::traits::DeviceListRecord>,
     invalidate_registry: bool,
     /// Index of this row's record in the plan, when it writes one.
     /// A later alias row for the same canonical account supersedes
@@ -828,9 +829,9 @@ struct DeviceListPlan<'a> {
     planned_users: Vec<Jid>,
     identity_updates: Vec<AdvIdentityUpdate<'a>>,
     pending_identity_resets: Vec<PendingIdentityReset<'a>>,
-    /// `(record position, user, device)`; see
+    /// `(record position, user, device, planned key index)`; see
     /// [`PendingIdentityReset::record_position`].
-    pending_removals: Vec<(Option<usize>, &'a Jid, u16)>,
+    pending_removals: Vec<(Option<usize>, &'a Jid, u16, Option<u32>)>,
 }
 
 impl From<crate::cache::Freshness> for DeviceListApplyMode {
@@ -4159,6 +4160,7 @@ impl Client {
                         // No replacement record will be written. Keeping the old
                         // snapshot would pair a new identity with stale devices
                         // and suppress the next authoritative network fetch.
+                        replacement: None,
                         invalidate_registry: true,
                         record_position: None,
                     });
@@ -4182,6 +4184,7 @@ impl Client {
                             Some(device_records.len()),
                             &user_list.user,
                             device.device_id(),
+                            device.key_index(),
                         ));
                     }
                 }
@@ -4191,6 +4194,13 @@ impl Client {
                 pending_identity_resets.push(PendingIdentityReset {
                     user: &user_list.user,
                     previous,
+                    replacement: Some(wacore::store::traits::DeviceListRecord {
+                        user: std::sync::Arc::from(user_list.user.user.as_str()),
+                        devices: devices.clone().into_boxed_slice(),
+                        timestamp: 0,
+                        phash: user_list.phash.clone().map(Box::<str>::from),
+                        raw_id,
+                    }),
                     invalidate_registry: false,
                     record_position: Some(device_records.len()),
                 });
@@ -4252,12 +4262,15 @@ impl Client {
                 }
             }
             if duplicate {
-                // Cleanup follows the final canonical roster, not
-                // every alias row: a superseded row's removals and
-                // reset were planned against a roster that never
-                // lands, and running them would delete state for
-                // devices the final roster still lists.
-                pending_removals.retain(|(position, _, _)| {
+                // Cleanup and storage follow the final canonical
+                // roster, not every alias row: a superseded row's
+                // removals and reset were planned against a roster
+                // that never lands, and running them would delete
+                // state for devices the final roster still lists.
+                // Collapse the records with their cleanup, so a
+                // partial backend write cannot commit a superseded
+                // row whose cleanup was already filtered away.
+                pending_removals.retain(|(position, _, _, _)| {
                     position.is_none_or(|position| accepted_subjects[position].is_some())
                 });
                 pending_identity_resets.retain(|reset| {
@@ -4265,13 +4278,28 @@ impl Client {
                         .record_position
                         .is_none_or(|position| accepted_subjects[position].is_some())
                 });
+                let mut position = 0;
+                device_records.retain(|_| {
+                    let accepted = accepted_subjects[position].is_some();
+                    position += 1;
+                    accepted
+                });
+                planned_users.retain(|user| {
+                    accepted_subjects
+                        .iter()
+                        .flatten()
+                        .any(|subject| subject.to_non_ad() == *user)
+                        || pending_identity_resets.iter().any(|reset| {
+                            reset.record_position.is_none() && reset.user.to_non_ad() == *user
+                        })
+                });
                 fetched_devices.clear();
-                for (subject, record) in accepted_subjects.into_iter().zip(&device_records) {
-                    if let Some(subject) = subject {
-                        fetched_devices.extend(record.devices.iter().map(|device| {
-                            subject.with_device_hosting(device.device_id(), device.is_hosted())
-                        }));
-                    }
+                for (subject, record) in
+                    accepted_subjects.into_iter().flatten().zip(&device_records)
+                {
+                    fetched_devices.extend(record.devices.iter().map(|device| {
+                        subject.with_device_hosting(device.device_id(), device.is_hosted())
+                    }));
                 }
             }
         }
@@ -4547,7 +4575,7 @@ impl Client {
     #[inline(never)]
     async fn committed_cleanup_users(
         &self,
-        pending_removals: &[(Option<usize>, &Jid, u16)],
+        pending_removals: &[(Option<usize>, &Jid, u16, Option<u32>)],
         pending_identity_resets: &[PendingIdentityReset<'_>],
         planned_rosters: &std::collections::HashMap<String, PlannedDeviceRecord>,
     ) -> std::collections::HashSet<Jid> {
@@ -4556,7 +4584,7 @@ impl Client {
         // accumulated list per user.
         let mut cleanup_users: Vec<Jid> = Vec::new();
         let mut seen_cleanup_users = std::collections::HashSet::new();
-        for (_, user, _) in pending_removals {
+        for (_, user, _, _) in pending_removals {
             let user = user.to_non_ad();
             if seen_cleanup_users.insert(user.clone()) {
                 cleanup_users.push(user);
@@ -4644,7 +4672,7 @@ impl Client {
     /// hide the old roster from a replan) and the drain rechecks it
     /// against the then-current roster before deleting anything.
     fn retained_cleanup(
-        pending_removals: Vec<(Option<usize>, &Jid, u16)>,
+        pending_removals: Vec<(Option<usize>, &Jid, u16, Option<u32>)>,
         pending_identity_resets: Vec<PendingIdentityReset<'_>>,
         committed_users: Option<&std::collections::HashSet<Jid>>,
     ) -> (
@@ -4673,7 +4701,7 @@ impl Client {
                 }
             }
         }
-        for (_, user, device_id) in pending_removals {
+        for (_, user, device_id, key_index) in pending_removals {
             let entries = if committed_users
                 .is_some_and(|committed| !committed.contains(&user.to_non_ad()))
             {
@@ -4681,7 +4709,9 @@ impl Client {
             } else {
                 &mut run_now
             };
-            entry_for(entries, user).removals.push(device_id);
+            entry_for(entries, user)
+                .removals
+                .push((device_id, key_index));
         }
         for reset in pending_identity_resets {
             let entries = if committed_users
@@ -4693,6 +4723,7 @@ impl Client {
             };
             entry_for(entries, reset.user).reset = Some(RetainedIdentityReset {
                 previous: reset.previous,
+                replacement: reset.replacement,
                 invalidate_registry: reset.invalidate_registry,
             });
         }
@@ -4760,23 +4791,38 @@ impl Client {
         while !entries.is_empty() {
             let entry = &mut entries[0];
             if entry.in_flight {
-                let current = self.load_device_record_for_jid(&entry.user).await;
+                // Checked read under the caller's registry guard: a
+                // cache-miss loader that reacquires the guard would
+                // deadlock the drain against itself.
+                let current = self
+                    .load_device_records_batch_checked(&[&entry.user], guard)
+                    .await
+                    .ok()
+                    .and_then(|mut records| records.pop().flatten());
                 if let Some(current) = &current {
-                    entry.removals.retain(|device_id| {
-                        !current
-                            .devices
-                            .iter()
-                            .any(|device| device.device_id() == *device_id)
+                    entry.removals.retain(|(device_id, key_index)| {
+                        !current.devices.iter().any(|device| {
+                            device.device_id() == *device_id && device.key_index() == *key_index
+                        })
                     });
-                    if let Some(reset) = &entry.reset
-                        && !PlannedDeviceRecord::from_record(&reset.previous).matches(current)
-                    {
-                        entry.reset = None;
-                        entry.pending_registry_invalidation = false;
+                    if let Some(reset) = &entry.reset {
+                        // The reset's own replacement landing does
+                        // not prove its cleanup finished; only a
+                        // roster matching neither side is a later
+                        // update that supersedes the reset.
+                        let own_commit = PlannedDeviceRecord::from_record(&reset.previous)
+                            .matches(current)
+                            || reset.replacement.as_ref().is_some_and(|replacement| {
+                                PlannedDeviceRecord::from_record(replacement).matches(current)
+                            });
+                        if !own_commit {
+                            entry.reset = None;
+                            entry.pending_registry_invalidation = false;
+                        }
                     }
                 }
             }
-            while let Some(&device_id) = entry.removals.first() {
+            while let Some(&(device_id, _)) = entry.removals.first() {
                 let outcome = async {
                     if device_id != 0 {
                         let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
@@ -10055,7 +10101,11 @@ mod tests {
             vec![0, 2, 7],
             "no commit landed and no optimistic cache publish survives"
         );
-        assert_eq!(client.pending_device_sync.len(), 1);
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "user stays queued and the uncommitted cleanup plan is retained"
+        );
         assert!(
             has_session(&client, &session).await,
             "uncommitted removal cleanup waits for the retry"
@@ -10322,8 +10372,8 @@ mod tests {
         );
         assert_eq!(
             client.pending_device_sync.len(),
-            0,
-            "the failed path does not requeue as a cache-only fault"
+            1,
+            "cache repair is queued even though the error propagates"
         );
         assert!(
             !has_session(&client, &session).await,

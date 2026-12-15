@@ -46,7 +46,11 @@ use wacore_binary::Jid;
 #[derive(Clone)]
 pub(crate) struct RetainedDeviceCleanup {
     pub(crate) user: Jid,
-    pub(crate) removals: Vec<u16>,
+    /// `(device id, key index the removal was planned against)`.
+    /// A reused id with a different key index is a different
+    /// device incarnation; its cleanup must not be dropped just
+    /// because the id is listed again.
+    pub(crate) removals: Vec<(u16, Option<u32>)>,
     pub(crate) reset: Option<RetainedIdentityReset>,
     /// Registry invalidation still owed after the reset's Signal
     /// cleanup landed. Tracked apart from `reset` so a failed or
@@ -65,6 +69,11 @@ pub(crate) struct RetainedIdentityReset {
     /// Roster from before the reset; the retry needs its device list
     /// to know which companion state to clear.
     pub(crate) previous: wacore::store::traits::DeviceListRecord,
+    /// Replacement roster the reset was planned with, when one was
+    /// written. Seeing it on retry proves the reset's own commit
+    /// landed, not that its cleanup finished; a roster matching
+    /// neither side is a later update that supersedes the reset.
+    pub(crate) replacement: Option<wacore::store::traits::DeviceListRecord>,
     pub(crate) invalidate_registry: bool,
 }
 
@@ -895,7 +904,7 @@ mod tests {
         let account_a = Jid::pn("12025550821");
         let account_b = Jid::pn("12025550822");
         let user = Jid::pn("12025550831");
-        let entry = |removals: Vec<u16>| RetainedDeviceCleanup {
+        let entry = |removals: Vec<(u16, Option<u32>)>| RetainedDeviceCleanup {
             user: user.clone(),
             removals,
             reset: None,
@@ -903,16 +912,17 @@ mod tests {
             in_flight: false,
         };
         assert!(
-            pending.retain_cleanup(vec![entry(vec![7])], Some(&account_a), 0, || {
+            pending.retain_cleanup(vec![entry(vec![(7, None)])], Some(&account_a), 0, || {
                 (Some(account_a.clone()), 0)
             })
         );
         // Repeated failure merges into one record and queues the user once.
-        assert!(
-            pending.retain_cleanup(vec![entry(vec![7, 8])], Some(&account_a), 0, || {
-                (Some(account_a.clone()), 0)
-            })
-        );
+        assert!(pending.retain_cleanup(
+            vec![entry(vec![(7, None), (8, None)])],
+            Some(&account_a),
+            0,
+            || { (Some(account_a.clone()), 0) }
+        ));
         assert_eq!(pending.len(), 2, "one queued user plus one cleanup record");
         let (_, epoch, revision) = pending.queued_binding().expect("user queued by retain");
 
@@ -934,7 +944,7 @@ mod tests {
             revision,
         );
         assert_eq!(taken.len(), 1);
-        assert_eq!(taken[0].removals, vec![7, 8]);
+        assert_eq!(taken[0].removals, vec![(7, None), (8, None)]);
         // In flight stays visible and is not handed out twice; a
         // concurrent refresh must not read it as completed cleanup.
         assert!(pending.has_cleanup(
@@ -956,7 +966,7 @@ mod tests {
         // Settling with a remainder re-retains exactly the remainder.
         pending.settle_cleanup(
             std::slice::from_ref(&user),
-            vec![entry(vec![8])],
+            vec![entry(vec![(8, None)])],
             Some(&account_a),
             epoch,
             revision,
@@ -969,7 +979,7 @@ mod tests {
             revision,
         );
         assert_eq!(retaken.len(), 1);
-        assert_eq!(retaken[0].removals, vec![8]);
+        assert_eq!(retaken[0].removals, vec![(8, None)]);
         pending.settle_cleanup(
             std::slice::from_ref(&user),
             Vec::new(),
@@ -987,7 +997,7 @@ mod tests {
 
         // Rebinding to another account drops retained cleanup with the queue.
         assert!(
-            pending.retain_cleanup(vec![entry(vec![9])], Some(&account_a), 0, || {
+            pending.retain_cleanup(vec![entry(vec![(9, None)])], Some(&account_a), 0, || {
                 (Some(account_a.clone()), 0)
             })
         );
@@ -1008,10 +1018,11 @@ mod tests {
         );
 
         // A producer whose account already moved is rejected outright.
-        assert!(
-            !pending.retain_cleanup(vec![entry(vec![10])], Some(&account_a), 0, || {
-                (Some(account_b.clone()), 0)
-            })
-        );
+        assert!(!pending.retain_cleanup(
+            vec![entry(vec![(10, None)])],
+            Some(&account_a),
+            0,
+            || { (Some(account_b.clone()), 0) }
+        ));
     }
 }
