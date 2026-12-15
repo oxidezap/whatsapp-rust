@@ -11084,7 +11084,7 @@ mod tests {
                 .await
                 .unwrap(),
             None,
-            "the corrupt blob stays dropped after the stale answer"
+            "recovery dropped the corrupt blob after the owed retirement"
         );
         client.signal_shutdown_sync();
     }
