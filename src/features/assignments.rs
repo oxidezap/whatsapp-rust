@@ -1030,7 +1030,7 @@ impl ChatAssignments<'_> {
     /// Returns None for unassigned chats and while the agent record is pending.
     pub async fn assigned_agent(&self, jid: &Jid) -> StoreResult<Option<BusinessAgent>> {
         let chat = jid.to_non_ad();
-        let alt = self.alternate(&chat).await;
+        let alt = self.reciprocal_alternate(&chat).await;
         self.read(|d| {
             let id = d.current(&chat.to_string(), alt.as_deref())?;
             Some(self.describe(id, d.agent(id)?))
@@ -1092,7 +1092,7 @@ impl ChatAssignments<'_> {
     }
 
     async fn is_current(&self, d: &Directory, key: &str, chat: &Jid) -> bool {
-        let alt = self.alternate(chat).await;
+        let alt = self.reciprocal_alternate(chat).await;
         Self::is_current_with_alternate(d, key, alt.as_deref())
     }
 
@@ -2636,6 +2636,54 @@ mod tests {
         }
         client.chat_assignments().end_operation().await;
         drop(_operation);
+    }
+
+    #[tokio::test]
+    async fn stale_reverse_alias_does_not_change_assignment_reads() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let lid: Jid = "alias@lid".parse().unwrap();
+        let pn: Jid = "peer@s.whatsapp.net".parse().unwrap();
+        sync(
+            &client,
+            vec![
+                agent("a", Some(1), false),
+                agent("b", Some(2), false),
+                chat("alias@lid", Some("a")),
+                chat("peer@s.whatsapp.net", Some("b")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "alias",
+                "peer",
+                1,
+                LearningSource::Other,
+            ))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "other",
+                "peer",
+                2,
+                LearningSource::Other,
+            ))
+            .await;
+
+        assert_eq!(
+            api.assigned_agent(&lid).await.unwrap().unwrap().device_id,
+            Some(1)
+        );
+        assert_eq!(
+            api.assigned_agent(&pn).await.unwrap().unwrap().device_id,
+            Some(2)
+        );
+        assert_eq!(api.assigned_chats("a").await.unwrap(), vec![lid]);
+        assert_eq!(api.assigned_chats("b").await.unwrap(), vec![pn]);
     }
 
     #[tokio::test]
