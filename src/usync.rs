@@ -6161,11 +6161,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use waproto::whatsapp::ADVEncryptionType as Type;
 
-        let failing = std::sync::Arc::new(AtomicBool::new(false));
+        let failing = Arc::new(AtomicBool::new(false));
         let (mut probe, _dropped) = ProbeBackend::new();
         probe.fail_before_method = Some(("delete_sender_key_device_rows", failing.clone()));
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let user = Jid::pn("12025550146");
         let group = "120363000000000146@g.us";
         crate::test_utils::seed_adv_primary(&client, &user).await;
@@ -6342,12 +6342,11 @@ mod tests {
         // Failure path. A sender-row failure during omission cleanup
         // must keep HOSTED as retry evidence, then the retry lands.
         {
-            let failing = std::sync::Arc::new(AtomicBool::new(false));
+            let failing = Arc::new(AtomicBool::new(false));
             let (mut probe, _dropped) = ProbeBackend::new();
             probe.fail_before_method = Some(("delete_sender_key_device_rows", failing.clone()));
             let (client, _transport) =
-                crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe))
-                    .await;
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
             let user = Jid::pn("12025550148");
             let group = "120363000000000148@g.us";
             crate::test_utils::seed_adv_primary(&client, &user).await;
@@ -6455,12 +6454,11 @@ mod tests {
         use waproto::whatsapp::ADVEncryptionType as Type;
 
         for (first, second) in [(Type::E2EE, Type::HOSTED), (Type::HOSTED, Type::E2EE)] {
-            let failing = std::sync::Arc::new(AtomicBool::new(false));
+            let failing = Arc::new(AtomicBool::new(false));
             let (mut probe, _dropped) = ProbeBackend::new();
             probe.fail_before_method = Some(("delete_sender_key_device_rows", failing.clone()));
             let (client, _transport) =
-                crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe))
-                    .await;
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
             let user = Jid::pn("12025550150");
             let group = "120363000000000150@g.us";
             crate::test_utils::seed_adv_primary(&client, &user).await;
