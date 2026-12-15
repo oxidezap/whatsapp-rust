@@ -9947,8 +9947,16 @@ mod tests {
     /// with its cleanup retained for the next flush.
     #[tokio::test]
     async fn pending_device_sync_failed_cleanup_does_not_block_chunk_mate() {
-        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
-        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fail_delete = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("delete_sender_key_device_rows", fail_delete.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         let user_a = Jid::pn("12025551071");
         let user_b = Jid::pn("12025551072");
         let group = "120363000000000171@g.us";
@@ -9979,9 +9987,6 @@ mod tests {
         client
             .schedule_unknown_device_sync(user_b.clone(), true)
             .await;
-        store
-            .fail_delete
-            .store(true, std::sync::atomic::Ordering::SeqCst);
 
         pds_flush_answering(&client, &transport, &user_b, true).await;
 
@@ -10003,6 +10008,18 @@ mod tests {
             client.pending_device_sync.len(),
             2,
             "A stays queued with its cleanup retained"
+        );
+
+        fail_delete.store(false, Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user_a, true).await;
+        assert!(
+            !pds_has_sender_row(&client, group, &user_a.with_device(7)).await,
+            "successful retry finishes the retained deletion"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
+            "A retires only after its cleanup succeeds"
         );
         client.signal_shutdown_sync();
     }
