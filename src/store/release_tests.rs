@@ -37,6 +37,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) fail_after_method: Option<&'static str>,
     pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
     pub(crate) noop_group_delete: Arc<AtomicBool>,
+    pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
@@ -50,6 +51,9 @@ pub(crate) struct ProbeBackend {
     second_gate_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
+    pub(crate) force_no_device_account_types: bool,
+    pub(crate) typed_account_type_calls: Arc<AtomicUsize>,
+    pub(crate) after_gate_exits: Arc<AtomicUsize>,
 }
 
 struct GateCall<'a> {
@@ -86,6 +90,7 @@ impl ProbeBackend {
                 fail_after_method: None,
                 fail_after_enabled: None,
                 noop_group_delete: Arc::new(AtomicBool::new(false)),
+                force_no_signal_enumeration: false,
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
@@ -97,6 +102,9 @@ impl ProbeBackend {
                 second_gate_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
+                force_no_device_account_types: false,
+                typed_account_type_calls: Arc::new(AtomicUsize::new(0)),
+                after_gate_exits: Arc::new(AtomicUsize::new(0)),
             },
             dropped,
         )
@@ -308,6 +316,39 @@ async fn shutdown_does_not_release_a_detached_client_owner() {
     assert!(dropped.load(Ordering::SeqCst));
     assert!(weak.upgrade().is_none());
     release.wait().await;
+}
+
+#[tokio::test]
+async fn probe_rejects_typed_calls_on_unsupported_backend() {
+    use wacore::store::traits::DeviceAccountTypeUpdate;
+
+    let (mut backend, _dropped) = ProbeBackend::new();
+    backend.force_no_device_account_types = true;
+    let record = DeviceListRecord {
+        user: "15551234567".into(),
+        devices: [DeviceInfo::new(0, None)].into(),
+        timestamp: 1,
+        phash: None,
+        raw_id: None,
+    };
+    assert!(
+        backend
+            .get_device_account_type("15551234567")
+            .await
+            .is_err()
+    );
+    assert!(
+        backend
+            .update_device_list_with_account_type(
+                record.clone(),
+                DeviceAccountTypeUpdate::Store(waproto::whatsapp::ADVEncryptionType::E2EE),
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(backend.typed_account_type_calls.load(Ordering::SeqCst), 2);
+    // Plain device writes stay available in the unsupported mode.
+    backend.update_device_list(record).await.unwrap();
 }
 
 #[tokio::test]

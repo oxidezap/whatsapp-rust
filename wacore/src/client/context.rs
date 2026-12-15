@@ -152,6 +152,53 @@ fn serialize_lid_pn<S: serde::Serializer>(
     map.end()
 }
 
+/// A random namespace separates publications across processes and restarts.
+/// The counter repeats after `u64::MAX` publications in one namespace.
+/// It skips zero, which identifies legacy snapshots without a counter.
+/// Cache reads preserve the stored identity without minting a new one.
+struct PublicationTokenMint {
+    namespace: u64,
+    next_counter: portable_atomic::AtomicU64,
+}
+
+impl PublicationTokenMint {
+    fn mint(&self) -> (u64, u64) {
+        loop {
+            let counter = self
+                .next_counter
+                .fetch_add(1, portable_atomic::Ordering::Relaxed)
+                .wrapping_add(1);
+            if counter != 0 {
+                return (self.namespace, counter);
+            }
+        }
+    }
+}
+
+static PUBLICATION_TOKEN_MINT: std::sync::OnceLock<PublicationTokenMint> =
+    std::sync::OnceLock::new();
+
+fn mint_publication_identity() -> (u64, u64) {
+    PUBLICATION_TOKEN_MINT
+        .get_or_init(|| {
+            use rand::RngExt;
+            let mut rng = rand::rng();
+            let mut namespace = rng.random::<u64>();
+            while namespace == 0 {
+                namespace = rng.random::<u64>();
+            }
+            PublicationTokenMint {
+                namespace,
+                next_counter: portable_atomic::AtomicU64::new(0),
+            }
+        })
+        .mint()
+}
+
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(from = "GroupRoutingInfoDe")]
 pub struct GroupRoutingInfo {
@@ -180,6 +227,25 @@ pub struct GroupRoutingInfo {
     /// 48 the reverse `HashMap` spent re-storing both identifier strings.
     #[serde(skip)]
     pn_order: Box<[u32]>,
+    /// Counterpart of the identity of one publication of this snapshot.
+    /// Constructors mint a fresh identity, clones keep the identity of
+    /// the publication they copy, and a decoded value carries the
+    /// identity its bytes were written with, so a reread from a
+    /// serializing cache still names the same publication. Zero means
+    /// the bytes predate the field. Serialized so it survives the
+    /// custom cache round trip, it is an additive optional field that
+    /// older decoders ignore and older blobs omit.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    publication_token: u64,
+    /// Per-process namespace part of the publication identity. A counter
+    /// alone repeats in every process and after every restart, and a
+    /// shared cache can hold publications from several of them. Zero
+    /// means the bytes carry a legacy counter with no namespace, or no
+    /// identity at all when the counter is also zero. Callers that only
+    /// have the decoded bytes must not trust a zero namespace the way
+    /// they trust a minted one.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
+    publication_namespace: u64,
 }
 
 /// Deserialization shadow: rebuilds the derived reverse index. Old blobs
@@ -193,13 +259,29 @@ struct GroupRoutingInfoDe {
     is_community_announce: Option<bool>,
     #[serde(default)]
     lid_to_pn_map: HashMap<CompactString, Jid>,
+    #[serde(default)]
+    publication_token: u64,
+    #[serde(default)]
+    publication_namespace: u64,
 }
 
 impl From<GroupRoutingInfoDe> for GroupRoutingInfo {
     fn from(d: GroupRoutingInfoDe) -> Self {
-        let mut info = Self::with_lid_to_pn_map(d.participants, d.addressing_mode, d.lid_to_pn_map);
-        info.is_community_announce = d.is_community_announce;
-        info
+        // Built directly instead of through a constructor. A constructor
+        // mints a fresh identity, and decoding a cache read is not a new
+        // publication. It must keep the identity in its bytes, and it
+        // must not pay for the per-process draw or advance the counter.
+        let lid_pn = build_lid_pn(d.lid_to_pn_map);
+        let pn_order = build_pn_order(&lid_pn);
+        Self {
+            participants: d.participants,
+            addressing_mode: d.addressing_mode,
+            is_community_announce: d.is_community_announce,
+            lid_pn,
+            pn_order,
+            publication_token: d.publication_token,
+            publication_namespace: d.publication_namespace,
+        }
     }
 }
 
@@ -210,13 +292,52 @@ impl GroupRoutingInfo {
     /// [`GroupRoutingInfo::set_lid_to_pn_map`] or [`GroupRoutingInfo::with_lid_to_pn_map`] to
     /// populate it when a mapping is available.
     pub fn new(participants: Vec<Jid>, addressing_mode: AddressingMode) -> Self {
+        let (publication_namespace, publication_token) = mint_publication_identity();
         Self {
             participants,
             addressing_mode,
             is_community_announce: None,
             lid_pn: Box::default(),
             pn_order: Box::default(),
+            publication_token,
+            publication_namespace,
         }
+    }
+
+    /// The counterpart of the publication identity this value carries.
+    /// Zero means the bytes predate the field. A counter alone does not
+    /// identify a publication across processes. A comparison that crosses
+    /// a cache shared between processes needs
+    /// [`Self::publication_identity`].
+    pub fn publication_token(&self) -> u64 {
+        self.publication_token
+    }
+
+    /// The full publication identity this value carries, as
+    /// `(namespace, counter)`. A zero namespace means a legacy
+    /// counter-only value. `(0, 0)` means the bytes predate publication
+    /// identity entirely.
+    pub fn publication_identity(&self) -> (u64, u64) {
+        (self.publication_namespace, self.publication_token)
+    }
+
+    /// Mint a fresh publication identity, for a value built by editing
+    /// a copy that is about to be published as its own publication.
+    pub fn refresh_publication_token(&mut self) {
+        let (namespace, counter) = mint_publication_identity();
+        self.publication_namespace = namespace;
+        self.publication_token = counter;
+    }
+
+    /// Whether both values carry the same roster content, publication
+    /// identity aside. Retention checks use this where a reread or a
+    /// later promotion may hold the same roster under a different
+    /// publication.
+    pub fn same_roster(&self, other: &Self) -> bool {
+        self.participants == other.participants
+            && self.addressing_mode == other.addressing_mode
+            && self.is_community_announce == other.is_community_announce
+            && self.lid_pn == other.lid_pn
     }
 
     /// Create a [`GroupRoutingInfo`] and populate the LID-to-phone mapping.
@@ -227,6 +348,7 @@ impl GroupRoutingInfo {
     ) -> Self {
         let lid_pn = build_lid_pn(lid_to_pn_map);
         let pn_order = build_pn_order(&lid_pn);
+        let (publication_namespace, publication_token) = mint_publication_identity();
 
         Self {
             participants,
@@ -234,6 +356,8 @@ impl GroupRoutingInfo {
             is_community_announce: None,
             lid_pn,
             pn_order,
+            publication_token,
+            publication_namespace,
         }
     }
 
@@ -758,6 +882,99 @@ mod tests {
                 .map(|j| j.user.as_str()),
             Some("bob_pn")
         );
+    }
+
+    #[test]
+    fn publication_identity_distinguishes_equal_counters_across_namespaces() {
+        let first = PublicationTokenMint {
+            namespace: 111,
+            next_counter: portable_atomic::AtomicU64::new(0),
+        };
+        let second = PublicationTokenMint {
+            namespace: 222,
+            next_counter: portable_atomic::AtomicU64::new(0),
+        };
+
+        for counter in 1..=4 {
+            assert_eq!(first.mint(), (111, counter));
+            assert_eq!(second.mint(), (222, counter));
+        }
+    }
+
+    #[test]
+    fn publication_counter_skips_the_legacy_value_on_wrap() {
+        let mint = PublicationTokenMint {
+            namespace: 111,
+            next_counter: portable_atomic::AtomicU64::new(u64::MAX - 1),
+        };
+        assert_eq!(mint.mint(), (111, u64::MAX));
+        assert_eq!(mint.mint(), (111, 1));
+    }
+
+    #[test]
+    fn publication_identity_round_trips_and_legacy_counters_keep_no_namespace() {
+        let info = GroupRoutingInfo::new(vec![pn("alice")], AddressingMode::Pn);
+        assert_ne!(
+            info.publication_identity().0,
+            0,
+            "a minted identity carries this process namespace"
+        );
+        assert_eq!(
+            info.clone().publication_identity(),
+            info.publication_identity(),
+            "a clone keeps the identity of the publication it copies"
+        );
+
+        let json = serde_json::to_string(&info).expect("serialize");
+        let round: GroupRoutingInfo = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(
+            round.publication_identity(),
+            info.publication_identity(),
+            "decoding keeps the identity in the bytes instead of minting one"
+        );
+
+        let mut refreshed = info.clone();
+        refreshed.refresh_publication_token();
+        assert_ne!(
+            refreshed.publication_identity(),
+            info.publication_identity(),
+            "a refreshed copy is its own publication"
+        );
+        assert_eq!(
+            refreshed.publication_identity().0,
+            info.publication_identity().0,
+            "refreshing inside one process keeps its namespace"
+        );
+
+        // A blob written before namespaces existed carries only the counter.
+        let mut legacy_value: serde_json::Value = serde_json::from_str(&json).expect("value");
+        legacy_value
+            .as_object_mut()
+            .expect("object")
+            .remove("publication_namespace");
+        legacy_value["publication_token"] = serde_json::json!(41);
+        let legacy: GroupRoutingInfo =
+            serde_json::from_str(&legacy_value.to_string()).expect("deserialize legacy");
+        assert_eq!(legacy.publication_identity(), (0, 41));
+        assert_eq!(legacy.publication_token(), 41);
+        let legacy_json = serde_json::to_string(&legacy).expect("serialize legacy");
+        assert!(
+            !legacy_json.contains("publication_namespace"),
+            "a zero namespace stays out of the bytes: {legacy_json}"
+        );
+        assert!(
+            legacy_json.contains("\"publication_token\":41"),
+            "the legacy counter survives the round trip: {legacy_json}"
+        );
+
+        // A blob written before publication identity existed carries neither part.
+        let mut bare_value: serde_json::Value = serde_json::from_str(&json).expect("value");
+        let object = bare_value.as_object_mut().expect("object");
+        object.remove("publication_namespace");
+        object.remove("publication_token");
+        let bare: GroupRoutingInfo =
+            serde_json::from_str(&bare_value.to_string()).expect("deserialize bare");
+        assert_eq!(bare.publication_identity(), (0, 0));
     }
 
     /// A hand-written sort earns a direct test, not only the oracle below:

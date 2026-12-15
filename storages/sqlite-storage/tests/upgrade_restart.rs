@@ -21,8 +21,9 @@ use wacore::libsignal::protocol::{
     SessionRecord, SessionState, group_decrypt, group_encrypt,
 };
 use wacore::store::traits::{
-    AppSyncStore, DeviceStore, KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore,
-    ProtocolStore, SignalStore, WasaRootUpdate,
+    AppSyncStore, DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord, DeviceStore,
+    KyberPreKeyRow, KyberSetPlan, MessageSecret, MsgSecretStore, ProtocolStore, SignalStore,
+    WasaRootUpdate,
 };
 use whatsapp_rust_sqlite_storage::{SqliteDatabase, SqliteDatabaseConfig, SqliteStore};
 
@@ -552,4 +553,177 @@ async fn v080_populated_upgrade_survives_interruption_between_new_migrations() {
     .get_result(&mut conn)
     .unwrap();
     assert_eq!(label_version, 9);
+}
+
+#[tokio::test]
+async fn device_registry_account_type_upgrades_reopens_and_downgrades() {
+    use waproto::whatsapp::ADVEncryptionType;
+
+    const BEFORE_ADV: &str = "20261206000000";
+    const ADV: &str = "20261213000000";
+    const USER: &str = "15550009999";
+    let fixture = Fixture::new();
+
+    // A populated row at the pre-adv schema, written by raw SQL.
+    {
+        let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
+        let mut migrations = conn.pending_migrations(MIGRATIONS).unwrap();
+        migrations.retain(|m| m.name().version().to_string().as_str() <= BEFORE_ADV);
+        conn.run_migrations(&migrations).unwrap();
+        diesel::sql_query(
+            "INSERT INTO device_registry \
+             (user_id, devices_json, timestamp, phash, device_id, updated_at, raw_id) \
+             VALUES (?, ?, 111, '2:old', 3, 111, 7)",
+        )
+        .bind::<Text, _>(USER)
+        .bind::<Text, _>(
+            "[{\"device_id\":0,\"key_index\":null,\"is_hosted\":false},\
+             {\"device_id\":7,\"key_index\":1,\"is_hosted\":false}]",
+        )
+        .execute(&mut conn)
+        .unwrap();
+    }
+
+    let record = |timestamp: i64| DeviceListRecord {
+        user: USER.into(),
+        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+        timestamp,
+        phash: Some("2:old".into()),
+        raw_id: Some(7),
+    };
+
+    // First real open upgrades the populated file. Scopes stay separate.
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        let store = db.store(3);
+        assert!(store.supports_device_account_types());
+        let loaded = store.get_devices(USER).await.unwrap().unwrap();
+        assert_eq!(loaded.raw_id, Some(7));
+        assert_eq!(loaded.phash.as_deref(), Some("2:old"));
+        assert_eq!(loaded.devices.len(), 2);
+        assert_eq!(
+            store.get_device_account_type(USER).await.unwrap(),
+            None,
+            "an old populated row upgrades to unknown"
+        );
+        store
+            .update_device_list_with_account_type(
+                record(222),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED),
+            )
+            .await
+            .unwrap();
+        let sibling = db.store(4);
+        assert_eq!(sibling.get_device_account_type(USER).await.unwrap(), None);
+        sibling
+            .update_device_list_with_account_type(
+                record(333),
+                DeviceAccountTypeUpdate::Store(ADVEncryptionType::E2EE),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_device_account_type(USER).await.unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "the same user on another device scope must not disturb this scope"
+        );
+        store.update_device_list(record(444)).await.unwrap();
+        assert_eq!(
+            store.get_device_account_type(USER).await.unwrap(),
+            Some(ADVEncryptionType::HOSTED),
+            "a plain rewrite preserves the stored type"
+        );
+    }
+
+    // Pools dropped above. Reopen the same file and confirm both scopes,
+    // then delete in one scope only.
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        let store = db.store(3);
+        assert_eq!(
+            store.get_device_account_type(USER).await.unwrap(),
+            Some(ADVEncryptionType::HOSTED)
+        );
+        assert_eq!(
+            store.get_devices(USER).await.unwrap().unwrap().timestamp,
+            444
+        );
+        assert_eq!(
+            db.store(4).get_device_account_type(USER).await.unwrap(),
+            Some(ADVEncryptionType::E2EE)
+        );
+        store.delete_devices(USER).await.unwrap();
+        assert_eq!(store.get_device_account_type(USER).await.unwrap(), None);
+        assert!(store.get_devices(USER).await.unwrap().is_none());
+        assert_eq!(
+            db.store(4).get_device_account_type(USER).await.unwrap(),
+            Some(ADVEncryptionType::E2EE),
+            "deleting one scope must not clear the other"
+        );
+    }
+
+    // One downgrade step drops only the adv column and keeps the rows.
+    {
+        let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
+        conn.revert_last_migration(MIGRATIONS).unwrap();
+        #[derive(QueryableByName)]
+        struct ColumnName {
+            #[diesel(sql_type = Text)]
+            name: String,
+        }
+        let columns: Vec<ColumnName> =
+            diesel::sql_query("SELECT name FROM pragma_table_info('device_registry') ORDER BY cid")
+                .load(&mut conn)
+                .unwrap();
+        let names: Vec<&str> = columns.iter().map(|column| column.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "user_id",
+                "devices_json",
+                "timestamp",
+                "phash",
+                "device_id",
+                "updated_at",
+                "raw_id"
+            ]
+        );
+        #[derive(QueryableByName)]
+        struct DowngradeRow {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            timestamp: i64,
+            #[diesel(sql_type = diesel::sql_types::Nullable<Text>)]
+            phash: Option<String>,
+            #[diesel(sql_type = diesel::sql_types::Nullable<Integer>)]
+            raw_id: Option<i32>,
+        }
+        let row: DowngradeRow = diesel::sql_query(
+            "SELECT timestamp, phash, raw_id FROM device_registry \
+             WHERE user_id = ? AND device_id = 4",
+        )
+        .bind::<Text, _>(USER)
+        .get_result(&mut conn)
+        .unwrap();
+        assert_eq!(row.timestamp, 333);
+        assert_eq!(row.phash.as_deref(), Some("2:old"));
+        assert_eq!(row.raw_id, Some(7));
+        let applied = conn.applied_migrations().unwrap();
+        assert!(!applied.iter().any(|v| v.to_string() == ADV));
+    }
+
+    // Re-upgrading restores the column as unknown and keeps the row.
+    {
+        let db = SqliteDatabase::open(fixture.url(), SqliteDatabaseConfig::default())
+            .await
+            .unwrap();
+        let sibling = db.store(4);
+        assert_eq!(sibling.get_device_account_type(USER).await.unwrap(), None);
+        let loaded = sibling.get_devices(USER).await.unwrap().unwrap();
+        assert_eq!(loaded.timestamp, 333);
+        assert_eq!(loaded.raw_id, Some(7));
+    }
 }

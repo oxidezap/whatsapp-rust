@@ -879,6 +879,7 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
+
                 match snapshot {
                     PatchableSnapshot::Patchable(mut loaded) => {
                         loaded.info_mut().add_participants(
@@ -1098,6 +1099,7 @@ pub(crate) async fn handle_group_notification(
                                     ModifyAction::Preserve => (info, false),
                                     ModifyAction::Replace { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.remove_participants(&[old.user.as_str()]);
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
@@ -1107,6 +1109,7 @@ pub(crate) async fn handle_group_notification(
                                     }
                                     ModifyAction::Backfill { phone } => {
                                         let mut info = Arc::unwrap_or_clone(info);
+                                        info.refresh_publication_token();
                                         info.add_participants(std::iter::once((
                                             &new_participant.jid,
                                             Some(phone),
@@ -1219,6 +1222,21 @@ pub(crate) async fn handle_group_notification(
     true
 }
 
+/// Finishes one notice's registration when the detached drain ends for any
+/// reason, completion or cancellation alike. Finishing is idempotent and
+/// removes only this notice's sequence, so a dropped later notice cannot
+/// erase an earlier notice's outstanding drain or its refresh proofs.
+struct GroupsDirtyDrainGuard {
+    registry: Arc<crate::features::GroupMetadataRegistry>,
+    seq: u64,
+}
+
+impl Drop for GroupsDirtyDrainGuard {
+    fn drop(&mut self) {
+        self.registry.finish_groups_dirty(self.seq);
+    }
+}
+
 /// The server named these groups' cached metadata stale.
 ///
 /// Dropping the group's snapshot is what every other staleness signal in this
@@ -1252,8 +1270,14 @@ pub(crate) async fn handle_group_notification(
 /// lane acquisition and the fan-out below, and it is strictly narrower than the official client's:
 /// `handleGroupsDirtyNotificationJob` queues a persisted job and does not run
 /// it until `waitForOfflineDeliveryEnd()` and `waitForConnection()` have both
-/// resolved. Closing it entirely needs an invalidation generation the cache
-/// does not have — see the PR discussion.
+/// resolved.
+///
+/// The notice sequence recorded in `handle_groups_dirty` closes the other
+/// half of the race: a routing query that began after the notice and
+/// published a full server answer before this group's drain turn keeps its
+/// snapshot, because the answer already accounts for the change the notice
+/// announced. Every other case still invalidates. The stale-read window
+/// above remains open by design: the ACK cannot wait for the drain.
 ///
 /// Deliberately unguarded, unlike the dirty-bit resync in `handlers/ib.rs`.
 /// That one sends an IQ whose result belongs to the connection that asked for
@@ -1274,21 +1298,34 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     // whole round-trip multiples rather than one.
     const GROUPS_DIRTY_INVALIDATE_CONCURRENCY: usize = 16;
 
-    let client = Arc::clone(client);
+    // Recorded here, synchronously, before the drain is spawned. A routing
+    // query that begins after this point captures a sequence at or above
+    // `notice_seq` and its full answer proves the snapshot against the
+    // notice. The detached drain below only spares that one case.
+    let notice_seq = client.note_groups_dirty();
+    let drain_guard = GroupsDirtyDrainGuard {
+        registry: Arc::clone(&client.group_metadata_inflight),
+        seq: notice_seq,
+    };
+    let drain_client = Arc::clone(client);
     client
-        .clone()
         .runtime
         .spawn(Box::pin(async move {
+            let _drain_guard = drain_guard;
             futures::stream::iter(groups)
                 .map(|jid| {
-                    let client = Arc::clone(&client);
+                    let client = Arc::clone(&drain_client);
                     async move {
                         debug!(
                             target: "Client/Group",
                             "groups_dirty: invalidating cached metadata for {}",
                             jid.observe()
                         );
-                        client.lock_group_metadata(&jid).await.invalidate().await;
+                        client
+                            .lock_group_metadata(&jid)
+                            .await
+                            .invalidate_for_groups_dirty(notice_seq)
+                            .await;
                     }
                 })
                 .buffer_unordered(GROUPS_DIRTY_INVALIDATE_CONCURRENCY)
