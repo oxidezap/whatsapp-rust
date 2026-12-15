@@ -3539,7 +3539,26 @@ impl Client {
                     if !settled.is_empty() {
                         self.confirm_sender_key_cold(group_str, &settled);
                     }
-                    retry.extend(warm);
+                    if current.is_some() && !warm.is_empty() {
+                        // Warm rows under a successor chain may be
+                        // its confirmed deliveries, not the rejected
+                        // chain's failed un-mark; erasing them would
+                        // hide a recipient from participant-removal
+                        // rotation. Retire the current chain first:
+                        // its key stops being usable by anyone, the
+                        // tracking reset clears the rows, and the
+                        // next send redistributes a fresh chain.
+                        // A failed retirement keeps the debt owed.
+                        match self.rotate_own_sender_key_state(group_str).await {
+                            Ok(()) => self.confirm_sender_key_cold(group_str, &warm),
+                            Err(error) => log::warn!(
+                                "sender-key retirement for superseded cleanup failed for {}: {error:?}",
+                                ObservedJid::from(group_str)
+                            ),
+                        }
+                    } else {
+                        retry.extend(warm);
+                    }
                 }
             }
             retry

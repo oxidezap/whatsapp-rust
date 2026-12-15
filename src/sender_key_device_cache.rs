@@ -321,7 +321,6 @@ struct PendingDevice {
 
 #[derive(Default)]
 struct PendingColdGroup {
-    next_seq: u64,
     // Deduplicated on pend. Rollback device lists are one group's
     // failed targets, touched only on the error path, so a vec scan
     // beats hashing machinery here too.
@@ -361,12 +360,18 @@ pub(crate) struct PendingColdState {
     // absent on the ordinary path. A linear scan over that short vec
     // keeps hashing machinery for this registry out of the binary.
     groups: std::sync::Mutex<Option<Vec<(String, PendingColdGroup)>>>,
+    /// Pend sequence source, global across groups and never reset
+    /// when a group entry empties: a send's captured sequence must
+    /// stay older than every debt pended after it, even one that
+    /// recreates a removed entry.
+    next_seq: portable_atomic::AtomicU64,
 }
 
 impl PendingColdState {
     pub(crate) fn new() -> Self {
         Self {
             groups: std::sync::Mutex::new(None),
+            next_seq: portable_atomic::AtomicU64::new(0),
         }
     }
 
@@ -389,13 +394,8 @@ impl PendingColdState {
         devices: &[Jid],
         chain: Option<wacore::send::SenderChainIdentity>,
         owed: bool,
+        seq: u64,
     ) {
-        let seq = if owed {
-            entry.next_seq += 1;
-            entry.next_seq
-        } else {
-            0
-        };
         for device in devices {
             match entry
                 .devices
@@ -442,7 +442,8 @@ impl PendingColdState {
     ) {
         let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         let entry = Self::group_entry(groups.get_or_insert_default(), group_jid);
-        Self::pend_devices(entry, devices, chain, true);
+        let seq = self.next_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        Self::pend_devices(entry, devices, chain, true, seq);
         entry
             .waiters
             .retain(|waiter| waiter.counter.load(Ordering::Acquire) == waiter.generation);
@@ -473,7 +474,7 @@ impl PendingColdState {
     ) {
         let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         let entry = Self::group_entry(groups.get_or_insert_default(), group_jid);
-        Self::pend_devices(entry, devices, chain, false);
+        Self::pend_devices(entry, devices, chain, false, 0);
     }
 
     /// Devices of this group still owing a confirmed cold write.
@@ -529,12 +530,8 @@ impl PendingColdState {
     /// Current pend sequence for the group: a delivery sent now
     /// settles owed debt through this sequence and no newer.
     #[inline(never)]
-    pub(crate) fn pending_seq(&self, group_jid: &str) -> u64 {
-        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
-        groups
-            .as_ref()
-            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
-            .map_or(0, |(_, entry)| entry.next_seq)
+    pub(crate) fn pending_seq(&self, _group_jid: &str) -> u64 {
+        self.next_seq.load(Ordering::Acquire)
     }
 
     /// Settle `done` devices per `settle`. Waiters whose devices
@@ -1175,6 +1172,26 @@ mod tests {
             PendingSettle::Delivery(None, sent_after_forget),
         );
         assert!(!state.has_pending(group));
+
+        // The entry emptied and was removed; a recreated entry must
+        // not reuse the sequence the older delivery captured.
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            None,
+            None,
+        );
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_after_forget),
+        );
+        assert!(
+            state.has_pending(group),
+            "recreated entry reused a settled sequence"
+        );
     }
 
     /// Retiring a generation drops its waiters (closing their
