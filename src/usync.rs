@@ -794,6 +794,11 @@ struct PendingIdentityReset<'a> {
     record_position: Option<usize>,
 }
 
+struct DeviceListCommitFailure {
+    cleanup: DeviceSyncError,
+    backend: Option<wacore::store::error::StoreError>,
+}
+
 /// The content of one planned device record, extracted before the
 /// publish call moves the records. A backend-error partial commit is
 /// proven per user by comparing this against the durable row: device
@@ -4774,8 +4779,10 @@ impl Client {
             unfinished.extend(retain_later);
             return self.fail_commit_cleanup(
                 unfinished,
-                cleanup_error,
-                backend_error,
+                DeviceListCommitFailure {
+                    cleanup: cleanup_error,
+                    backend: backend_error,
+                },
                 &deferred_cache_error,
                 &planned_users,
                 &context,
@@ -4813,13 +4820,16 @@ impl Client {
     fn fail_commit_cleanup(
         &self,
         unfinished: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
-        cleanup_error: DeviceSyncError,
-        backend_error: Option<wacore::store::error::StoreError>,
+        failure: DeviceListCommitFailure,
         deferred_cache_error: &Option<(wacore::store::error::StoreError, bool)>,
         planned_users: &[Jid],
         context: &DeviceListIdentityContext<'_>,
         origin: &Option<(Option<Jid>, u64)>,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
+        let DeviceListCommitFailure {
+            cleanup: cleanup_error,
+            backend: backend_error,
+        } = failure;
         // The replacement roster is durable, so the unfinished
         // cleanup cannot be replanned from it. Retain it under
         // the originating binding (the scoped refresh's, or the
