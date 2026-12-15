@@ -523,6 +523,7 @@ impl Client {
                         guard.generation,
                         socket,
                         accepted,
+                        Some(guard),
                     )
                     .await;
                 if matches!(result, Err(ClientError::StaleConnectionGeneration)) {
@@ -963,8 +964,14 @@ impl Client {
                                 .socket
                                 .upgrade()
                                 .ok_or(ClientError::StaleConnectionGeneration)?;
-                            self.send_raw_bytes_in_scope(buf, scope.generation, socket, None)
-                                .await
+                            self.send_raw_bytes_in_scope(
+                                buf,
+                                scope.generation,
+                                socket,
+                                None,
+                                Some(scope),
+                            )
+                            .await
                         }
                         None => self.send_raw_bytes(buf).await,
                     }
@@ -989,11 +996,13 @@ impl Client {
                                     .socket
                                     .upgrade()
                                     .ok_or(ClientError::StaleConnectionGeneration)?;
-                                self.send_node_observed_in_scope(
+                                self.send_node_observed_in_scope_accepted(
                                     node,
                                     None,
                                     scope.generation,
                                     socket,
+                                    None,
+                                    Some(scope),
                                 )
                                 .await
                             }
@@ -1089,8 +1098,14 @@ impl Client {
                             .socket
                             .upgrade()
                             .ok_or(ClientError::StaleConnectionGeneration)?;
-                        self.send_raw_bytes_in_scope(buf, scope.generation, socket, accepted)
-                            .await
+                        self.send_raw_bytes_in_scope(
+                            buf,
+                            scope.generation,
+                            socket,
+                            accepted,
+                            Some(scope),
+                        )
+                        .await
                     }),
                     on_sent,
                     policy,

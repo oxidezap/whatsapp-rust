@@ -929,6 +929,11 @@ impl DeviceRefreshScope {
             generation: self.generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
+            account_binding: Some(crate::client::AccountBinding {
+                account: self.account.clone(),
+                epoch: self.epoch,
+                account_revision: self.account_revision,
+            }),
         }
     }
 }
@@ -969,12 +974,50 @@ impl Client {
     /// accepted, so a refresh that waited cannot issue or commit on a
     /// replacement connection.
     pub(crate) async fn get_user_devices_scoped(
-        &self,
+        self: &std::sync::Arc<Self>,
         jids: &[Jid],
         scope: &DeviceRefreshScope,
     ) -> Result<Vec<Jid>, DeviceSyncError> {
         let mut users: Vec<Jid> = jids.iter().map(|jid| jid.to_non_ad()).collect();
         wacore::types::jid::sort_dedup_by_user(&mut users);
+        // Cleanup retained from an earlier commit whose roster already
+        // landed cannot be replanned from that roster. Drain it under
+        // this scope's binding before querying, so this refresh cannot
+        // succeed (and the flush cannot retire the user) while a
+        // sender-key deletion or identity reset is still owed.
+        let retained = self.pending_device_sync.take_cleanup(
+            &users,
+            scope.account.as_ref(),
+            scope.epoch,
+            scope.account_revision,
+        );
+        if !retained.is_empty() {
+            if !scope.is_live(self) {
+                self.pending_device_sync.retain_cleanup(
+                    retained,
+                    scope.account.as_ref(),
+                    scope.account_revision,
+                    || self.device_sync_account_and_revision(),
+                );
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+            }
+            let maintenance = self.begin_signal_maintenance().await?;
+            let guard = self.device_topology.lock_registry().await;
+            if let Err((error, unfinished)) = self
+                .run_device_list_cleanup(retained, Some(&maintenance), &guard)
+                .await
+            {
+                drop(guard);
+                drop(maintenance);
+                self.pending_device_sync.retain_cleanup(
+                    unfinished,
+                    scope.account.as_ref(),
+                    scope.account_revision,
+                    || self.device_sync_account_and_revision(),
+                );
+                return Err(error);
+            }
+        }
         self.fetch_user_devices(users, Some(scope)).await
     }
 
@@ -2500,6 +2543,15 @@ impl Client {
                 // pass, with a fixed bound so a persistently refilling store
                 // cannot keep publication alive indefinitely.
                 for eviction_attempt in 0..3 {
+                    // Planning and the eviction-key lookups above awaited;
+                    // a scope that retired meanwhile must not start an
+                    // eviction. Completion recording below still runs for
+                    // an eviction an earlier attempt already admitted.
+                    if let Some(scope) = identities.refresh_scope
+                        && !scope.is_live(self)
+                    {
+                        return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                    }
                     // Invalidate memos even when the selected L1 row was ahead of
                     // durable storage. Keep that row in the plan for later cleanup.
                     self.device_topology
@@ -4219,12 +4271,22 @@ impl Client {
         // of what each user's new record was supposed to be.
         let mut planned_rosters: std::collections::HashMap<String, PlannedDeviceRecord> =
             std::collections::HashMap::new();
-        for record in &device_records {
-            planned_rosters.insert(
-                record.user.to_string(),
-                PlannedDeviceRecord::from_record(record),
-            );
+        if !pending_removals.is_empty() || !pending_identity_resets.is_empty() {
+            for record in &device_records {
+                planned_rosters.insert(
+                    record.user.to_string(),
+                    PlannedDeviceRecord::from_record(record),
+                );
+            }
         }
+        // Origin binding for the cache-repair enqueue below, captured
+        // before the publish await: sampling the account after it
+        // would assign this refresh's users to a replacement account
+        // that landed while publication was pending.
+        let origin = context
+            .refresh_scope
+            .is_none()
+            .then(|| self.device_sync_account_and_revision());
         // A cache insert failure after the durable ACK is deferred,
         // not fatal yet: the cleanup below is owed by the durable
         // commit and must run before the failure is reported for
@@ -4251,76 +4313,59 @@ impl Client {
             ) => deferred_cache_error = Some((error, aliases_evicted)),
             Err(error) => {
                 backend_error = Some(error);
-                let mut cleanup_users: Vec<Jid> = Vec::new();
-                for (user, _) in &pending_removals {
-                    let user = user.to_non_ad();
-                    if !cleanup_users.contains(&user) {
-                        cleanup_users.push(user);
-                    }
-                }
-                for reset in &pending_identity_resets {
-                    let user = reset.user.to_non_ad();
-                    if !cleanup_users.contains(&user) {
-                        cleanup_users.push(user);
-                    }
-                }
-                let mut committed = std::collections::HashSet::new();
-                let backend = self.persistence_manager.backend();
-                for user in &cleanup_users {
-                    let lookup_keys = self.device_registry_lookup_keys(&user.user).await;
-                    // The cleanup user must be judged against its own
-                    // planned record, never another alias's: a mapped
-                    // PN/LID pair can carry two different signed rows
-                    // in one batch, and the canonical row landing must
-                    // not authorize the other alias's cleanup (its
-                    // removals are derived from a roster that never
-                    // landed).
-                    let Some(planned) = planned_rosters.get(user.user.as_str()) else {
-                        continue;
-                    };
-                    for key in &lookup_keys {
-                        match backend.get_devices(key).await {
-                            Ok(Some(row)) => {
-                                if planned.matches(&row) {
-                                    committed.insert(user.clone());
-                                }
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(read_error) => {
-                                warn!(
-                                    "Failed to read the durable device roster for {} after a \
-                                     backend publish failure: {read_error}; treating it as \
-                                     uncommitted",
-                                    user.observe()
-                                );
-                                break;
-                            }
-                        }
-                    }
-                }
-                committed_users = Some(committed);
+                committed_users = Some(
+                    self.committed_cleanup_users(
+                        &pending_removals,
+                        &pending_identity_resets,
+                        &planned_rosters,
+                    )
+                    .await,
+                );
             }
         }
+        let cleanup = Self::retained_cleanup(
+            pending_removals,
+            pending_identity_resets,
+            committed_users.as_ref(),
+        );
         let cleanup_result = self
-            .run_device_list_cleanup(
-                pending_removals,
-                pending_identity_resets,
-                maintenance,
-                guard,
-                committed_users.as_ref(),
-            )
+            .run_device_list_cleanup(cleanup, maintenance, guard)
             .await;
-        if let Some(error) = backend_error {
-            if let Err(cleanup_error) = cleanup_result {
+        if let Err((cleanup_error, unfinished)) = cleanup_result {
+            // The replacement roster is durable, so the unfinished
+            // cleanup cannot be replanned from it. Retain it under
+            // the originating binding (the scoped refresh's, or the
+            // origin captured before publication) and queue the
+            // users: the next scoped refresh drains it before it may
+            // succeed, instead of retiring the user over a stale
+            // sender-key row or an uncleared reset.
+            let (account, revision) = match context.refresh_scope {
+                Some(scope) => (scope.account.clone(), scope.account_revision),
+                None => origin.clone().expect("unscoped commit captured its origin"),
+            };
+            if !self.pending_device_sync.retain_cleanup(
+                unfinished,
+                account.as_ref(),
+                revision,
+                || self.device_sync_account_and_revision(),
+            ) {
+                warn!(
+                    "Device-list cleanup failed after the account moved; \
+                     dropping the retained cleanup with its binding: {cleanup_error:?}"
+                );
+            }
+            if let Some(error) = backend_error {
                 warn!(
                     "Device-list cleanup for committed users failed after a backend publish \
                      failure; keeping the original backend error: {cleanup_error:?}"
                 );
+                return Err(error.into());
             }
+            return Err(cleanup_error);
+        }
+        if let Some(error) = backend_error {
             return Err(error.into());
         }
-        cleanup_result?;
 
         if let Some((error, aliases_evicted)) = deferred_cache_error {
             if context.refresh_scope.is_none() && aliases_evicted {
@@ -4339,24 +4384,8 @@ impl Client {
                 // does for scoped callers, whose ACK stays withheld
                 // for a scoped retry. Backend or cleanup failures
                 // above still propagate for everyone.
-                warn!(
-                    "Device registry cache write failed after the durable commit for {} \
-                     planned user(s); requeueing them for the offline device sync instead \
-                     of failing the send: {error}",
-                    planned_users.len()
-                );
-                let (account, revision) = self.device_sync_account_and_revision();
-                let mut queued = std::collections::HashSet::new();
-                for user in &planned_users {
-                    if queued.insert(user.clone()) {
-                        self.pending_device_sync.add_offline(
-                            user,
-                            account.as_ref(),
-                            revision,
-                            || self.device_sync_account_and_revision(),
-                        );
-                    }
-                }
+                let (account, revision) = origin.expect("unscoped branch captured its origin");
+                self.requeue_planned_for_cache_repair(&planned_users, &account, revision, &error);
                 return Ok(fetched_devices);
             }
             return Err(error.into());
@@ -4365,66 +4394,227 @@ impl Client {
         Ok(fetched_devices)
     }
 
-    /// Run the removal and identity-reset cleanup owed by a durable
-    /// publish. On a backend-error partial commit, `committed_users`
-    /// limits the work to users whose planned roster actually landed;
-    /// for every other user the previous sessions and sender-key rows
-    /// stay in place for the retry to clean up.
-    async fn run_device_list_cleanup<'a>(
+    /// Cold backend-failure reconciliation, outlined from the commit
+    /// state machine: determine per cleanup user whether their
+    /// planned roster is the durable row. The batch may have
+    /// committed a prefix (the default trait impl loops per row;
+    /// SQLite is transactional), and only committed users may run
+    /// their cleanup.
+    #[inline(never)]
+    async fn committed_cleanup_users(
         &self,
-        pending_removals: Vec<(&'a Jid, u16)>,
-        pending_identity_resets: Vec<PendingIdentityReset<'a>>,
-        maintenance: Option<&SignalMaintenance<'_>>,
-        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+        pending_removals: &[(&Jid, u16)],
+        pending_identity_resets: &[PendingIdentityReset<'_>],
+        planned_rosters: &std::collections::HashMap<String, PlannedDeviceRecord>,
+    ) -> std::collections::HashSet<Jid> {
+        // Membership in a set, first-seen order in the vec: a backend
+        // batch failing for many distinct users must not rescan the
+        // accumulated list per user.
+        let mut cleanup_users: Vec<Jid> = Vec::new();
+        let mut seen_cleanup_users = std::collections::HashSet::new();
+        for (user, _) in pending_removals {
+            let user = user.to_non_ad();
+            if seen_cleanup_users.insert(user.clone()) {
+                cleanup_users.push(user);
+            }
+        }
+        for reset in pending_identity_resets {
+            let user = reset.user.to_non_ad();
+            if seen_cleanup_users.insert(user.clone()) {
+                cleanup_users.push(user);
+            }
+        }
+        let mut committed = std::collections::HashSet::new();
+        let backend = self.persistence_manager.backend();
+        for user in &cleanup_users {
+            let lookup_keys = self.device_registry_lookup_keys(&user.user).await;
+            // The cleanup user must be judged against its own planned
+            // record, never another alias's: a mapped PN/LID pair can
+            // carry two different signed rows in one batch, and the
+            // canonical row landing must not authorize the other
+            // alias's cleanup (its removals are derived from a roster
+            // that never landed).
+            let Some(planned) = planned_rosters.get(user.user.as_str()) else {
+                continue;
+            };
+            for key in &lookup_keys {
+                match backend.get_devices(key).await {
+                    Ok(Some(row)) => {
+                        if planned.matches(&row) {
+                            committed.insert(user.clone());
+                        }
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(read_error) => {
+                        warn!(
+                            "Failed to read the durable device roster for {} after a \
+                             backend publish failure: {read_error}; treating it as \
+                             uncommitted",
+                            user.observe()
+                        );
+                        break;
+                    }
+                }
+            }
+        }
+        committed
+    }
+
+    /// Cold cache-repair requeue, outlined from the commit state
+    /// machine. The durable write and cleanup succeeded and every
+    /// stale alias was confirmed evicted, so only cache repopulation
+    /// is owed; queue the planned users under the origin binding for
+    /// the next offline flush instead of failing the caller.
+    #[inline(never)]
+    fn requeue_planned_for_cache_repair(
+        &self,
+        planned_users: &[Jid],
+        account: &Option<Jid>,
+        revision: u64,
+        error: &wacore::store::error::StoreError,
+    ) {
+        warn!(
+            "Device registry cache write failed after the durable commit for {} \
+             planned user(s); requeueing them for the offline device sync instead \
+             of failing the send: {error}",
+            planned_users.len()
+        );
+        let mut queued = std::collections::HashSet::new();
+        for user in planned_users {
+            if queued.insert(user.clone()) {
+                self.pending_device_sync
+                    .add_offline(user, account.as_ref(), revision, || {
+                        self.device_sync_account_and_revision()
+                    });
+            }
+        }
+    }
+
+    /// Group planned removals and identity resets into retained
+    /// cleanup entries, one per user. On a backend-error partial
+    /// commit, `committed_users` limits the work to users whose
+    /// planned roster actually landed; for every other user the
+    /// previous sessions and sender-key rows stay in place for the
+    /// retry to replan from the old roster.
+    fn retained_cleanup(
+        pending_removals: Vec<(&Jid, u16)>,
+        pending_identity_resets: Vec<PendingIdentityReset<'_>>,
         committed_users: Option<&std::collections::HashSet<Jid>>,
-    ) -> Result<(), DeviceSyncError> {
+    ) -> Vec<crate::pending_device_sync::RetainedDeviceCleanup> {
+        use crate::pending_device_sync::{RetainedDeviceCleanup, RetainedIdentityReset};
+        let mut entries: Vec<RetainedDeviceCleanup> = Vec::new();
+        let mut entry_for = |entries: &mut Vec<RetainedDeviceCleanup>, user: &Jid| {
+            let user = user.to_non_ad();
+            match entries.iter().position(|entry| entry.user == user) {
+                Some(index) => index,
+                None => {
+                    entries.push(RetainedDeviceCleanup {
+                        user,
+                        removals: Vec::new(),
+                        reset: None,
+                    });
+                    entries.len() - 1
+                }
+            }
+        };
         for (user, device_id) in pending_removals {
             if committed_users.is_some_and(|committed| !committed.contains(&user.to_non_ad())) {
                 continue;
             }
-            if device_id != 0 {
-                let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
-                self.delete_sessions_for_devices_unflushed(&user.user, &[device_id])
-                    .await;
-                maintenance.flush().await?;
-            }
-            if let Err(e) = self
-                .delete_sender_key_rows_for_device(&user.user, device_id)
-                .await
-            {
-                // The replacement records are already durable; bias the live
-                // cache toward redistribution so a removed-then-readded device
-                // cannot ride a stale warm mark past the SKDM it needs.
-                self.sender_key_device_cache
-                    .invalidate_entries_for_device(&user.user, device_id)
-                    .await;
-                return Err(e.into());
-            }
+            let index = entry_for(&mut entries, user);
+            entries[index].removals.push(device_id);
         }
         for reset in pending_identity_resets {
             if committed_users.is_some_and(|committed| !committed.contains(&reset.user.to_non_ad()))
             {
                 continue;
             }
-            for device in &reset.previous.devices {
-                if device.device_id() != 0
-                    && let Err(e) = self
-                        .delete_sender_key_rows_for_device(&reset.user.user, device.device_id())
+            let index = entry_for(&mut entries, reset.user);
+            entries[index].reset = Some(RetainedIdentityReset {
+                previous: reset.previous,
+                invalidate_registry: reset.invalidate_registry,
+            });
+        }
+        entries
+    }
+
+    /// Run cleanup owed by a durable publish. The replacement roster
+    /// is already committed, so replanning cannot rediscover this
+    /// work: on failure the unfinished remainder (the failed item
+    /// included; every step is idempotent) returns with the error
+    /// for the caller to retain under the originating binding.
+    #[inline(never)]
+    async fn run_device_list_cleanup(
+        &self,
+        entries: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+        maintenance: Option<&SignalMaintenance<'_>>,
+        guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+    ) -> Result<
+        (),
+        (
+            DeviceSyncError,
+            Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+        ),
+    > {
+        let mut entries = entries.into_iter();
+        while let Some(mut entry) = entries.next() {
+            let mut removals = std::mem::take(&mut entry.removals).into_iter();
+            while let Some(device_id) = removals.next() {
+                let outcome = async {
+                    if device_id != 0 {
+                        let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
+                        self.delete_sessions_for_devices_unflushed(&entry.user.user, &[device_id])
+                            .await;
+                        maintenance.flush().await?;
+                    }
+                    self.delete_sender_key_rows_for_device(&entry.user.user, device_id)
                         .await
-                {
+                        .map_err(DeviceSyncError::from)
+                }
+                .await;
+                if let Err(error) = outcome {
+                    // Bias the live cache toward redistribution so a
+                    // removed-then-readded device cannot ride a stale
+                    // warm mark past the SKDM it needs.
                     self.sender_key_device_cache
-                        .invalidate_entries_for_device(&reset.user.user, device.device_id())
+                        .invalidate_entries_for_device(&entry.user.user, device_id)
                         .await;
-                    return Err(e.into());
+                    entry.removals = std::iter::once(device_id).chain(removals).collect();
+                    return Err((error, std::iter::once(entry).chain(entries).collect()));
                 }
             }
-            maintenance
-                .ok_or(DeviceListMaintenanceRequired)?
-                .clear_device_record(&reset.user.user, &reset.previous)
-                .await?;
-            if reset.invalidate_registry {
-                self.invalidate_device_cache_guarded(&reset.user.user, guard)
-                    .await;
+            if let Some(reset) = &entry.reset {
+                let outcome = async {
+                    for device in &reset.previous.devices {
+                        if device.device_id() != 0
+                            && let Err(e) = self
+                                .delete_sender_key_rows_for_device(
+                                    &entry.user.user,
+                                    device.device_id(),
+                                )
+                                .await
+                        {
+                            self.sender_key_device_cache
+                                .invalidate_entries_for_device(&entry.user.user, device.device_id())
+                                .await;
+                            return Err(DeviceSyncError::from(e));
+                        }
+                    }
+                    maintenance
+                        .ok_or(DeviceListMaintenanceRequired)?
+                        .clear_device_record(&entry.user.user, &reset.previous)
+                        .await
+                        .map_err(DeviceSyncError::from)
+                }
+                .await;
+                if let Err(error) = outcome {
+                    return Err((error, std::iter::once(entry).chain(entries).collect()));
+                }
+                if reset.invalidate_registry {
+                    self.invalidate_device_cache_guarded(&entry.user.user, guard)
+                        .await;
+                }
             }
         }
         Ok(())
@@ -4561,6 +4751,7 @@ impl Client {
             skip_all
         )
     )]
+    #[inline(never)]
     pub(crate) async fn flush_pending_device_sync(self: &std::sync::Arc<Self>) {
         // One peek reads the binding the entries were queued under.
         // The scope binds to that queued account and epoch before the
@@ -4606,13 +4797,29 @@ impl Client {
         // rechecked before invalidating and before querying, so this task
         // never acts on a replacement account.
         let client = std::sync::Arc::clone(self);
+        let scope_generation = scope.generation();
         let mut guard = scopeguard::guard(
             (pending, epoch, queued_revision, false),
             move |(pending, epoch, revision, committed)| {
-                if !committed {
-                    client
+                if !committed
+                    && client
                         .pending_device_sync
-                        .requeue_offline(&pending, epoch, revision);
+                        .requeue_offline(&pending, epoch, revision)
+                    && client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::SeqCst)
+                        != scope_generation
+                {
+                    // This flush retired onto a replacement connection
+                    // whose own offline flush may already have drained
+                    // past the empty queue while this work was held.
+                    // One follow-up drain on the live connection picks
+                    // the requeued users up; a failure there requeues
+                    // under the live generation and wakes nothing.
+                    let client = std::sync::Arc::clone(&client);
+                    client.runtime.spawn_detached(Box::pin(async move {
+                        client.flush_pending_device_sync().await;
+                    }));
                 }
             },
         );
@@ -8971,6 +9178,189 @@ mod tests {
         pds_flush_answering(&client, &transport, &user, true).await;
         assert_eq!(client.pending_device_sync.len(), 0);
         assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// A sender-key deletion that fails after the replacement roster
+    /// commits is retained as itself: the next flush replans from
+    /// the committed roster ([0, 2], device 7 already gone), so only
+    /// the retained cleanup can finish the deletion, and the user
+    /// retires only after it succeeds.
+    #[tokio::test]
+    async fn pending_device_sync_retained_cleanup_finishes_on_next_flush() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let fail_delete = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("delete_sender_key_device_rows", fail_delete.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let user = Jid::pn("12025551043");
+        let group = "120363000000000143@g.us";
+        pds_seed_record_full(
+            &client,
+            &user,
+            &[(0, None), (2, Some(1)), (7, Some(7))],
+            Some(1),
+        )
+        .await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        pds_seed_sender_row(&client, group, &user.with_device(7)).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(
+            pds_record_devices(&client, &user).await,
+            vec![0, 2],
+            "replacement roster committed before the cleanup failed"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "failed deletion leaves the sender-key row in place"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "user stays queued and the unfinished cleanup is retained"
+        );
+
+        // Second flush with the deletion still failing: the retained
+        // cleanup runs first and fails, so no query is issued and
+        // nothing retires.
+        let frames = transport.sent_count();
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert_eq!(
+            transport.sent_count(),
+            frames,
+            "retained cleanup failure stops the refresh before its query"
+        );
+        assert_eq!(client.pending_device_sync.len(), 2);
+
+        fail_delete.store(false, Ordering::SeqCst);
+        pds_flush_answering(&client, &transport, &user, true).await;
+        assert!(
+            !pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "successful retry finishes the retained deletion"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            0,
+            "user retires only after the cleanup succeeds"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A flush held behind the registry lock while its connection is
+    /// replaced: the replacement flush drains past the empty queue,
+    /// then the old flush requeues. The requeue wakes one follow-up
+    /// drain on the live connection instead of waiting for another
+    /// offline trigger.
+    #[tokio::test]
+    async fn pending_device_sync_requeued_work_wakes_replacement_flush() {
+        let (client, transport) = pds_iq_client().await;
+        let user = Jid::pn("12025551044");
+        pds_seed_record(&client, &user, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user).await;
+        client
+            .schedule_unknown_device_sync(user.clone(), true)
+            .await;
+        assert_eq!(client.pending_device_sync.len(), 1);
+
+        let registry_guard = client.device_topology.lock_registry().await;
+        let flush = {
+            let c = client.clone();
+            tokio::spawn(async move { c.flush_pending_device_sync().await })
+        };
+        let answer = adv_wire_response(&user, signed_key_index_bytes(vec![1], 1));
+        assert!(
+            pds_wait_frame_or_done(&transport, 0, &|| flush.is_finished()).await,
+            "old flush issued its query"
+        );
+        pds_answer_frame(&client, &transport, 0, &answer).await;
+        // Let the old flush reach the held registry lock.
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!flush.is_finished(), "old flush parks behind the registry");
+
+        // Replacement connection: new generation and socket. Its
+        // offline flush sees the queue the old flush already took
+        // and returns without querying.
+        client
+            .connection_generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let transport2 = pds_reconnect(&client).await;
+        client.flush_pending_device_sync().await;
+        assert_eq!(
+            transport2.sent_count(),
+            0,
+            "replacement flush found no queued work"
+        );
+
+        drop(registry_guard);
+        tokio::time::timeout(std::time::Duration::from_secs(5), flush)
+            .await
+            .expect("old flush finishes after the registry frees")
+            .unwrap();
+
+        // The requeue woke a follow-up drain on the live connection.
+        assert!(
+            pds_wait_frame_or_done(&transport2, 0, &|| false).await,
+            "follow-up flush issued its query on the replacement connection"
+        );
+        pds_answer_frame(&client, &transport2, 0, &answer).await;
+        poll_until("follow-up flush drains the queue", || {
+            client.pending_device_sync.len() == 0
+        })
+        .await;
+        assert_eq!(pds_record_devices(&client, &user).await, vec![0, 2]);
+        client.signal_shutdown_sync();
+    }
+
+    /// The refresh scope's account binding rides into send admission:
+    /// after the managed account changes under the same socket, the
+    /// bound connection no longer validates and its retirement
+    /// future completes, so a query waiting for queue capacity is
+    /// kept out of the queue.
+    #[tokio::test]
+    async fn device_refresh_binding_retires_bound_connection_on_account_change() {
+        let (client, _transport) = pds_iq_client().await;
+        let own = Jid::pn("12025551045");
+        pds_set_account(&client, &own).await;
+        let user = Jid::pn("12025551046");
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let (account, revision) = client.device_sync_account_and_revision();
+        let (epoch, bound_account, bound_revision) = client
+            .pending_device_sync
+            .add_online(&user, generation, account.as_ref(), revision, || {
+                (account.clone(), revision, generation)
+            })
+            .expect("online claim taken");
+        let scope = client
+            .capture_device_refresh_scope(&bound_account, epoch, bound_revision, generation)
+            .expect("scope captured on the live connection");
+        let bound = scope.connection_for(&client);
+        assert!(bound.ensure_current().is_ok());
+        assert!(bound.account_binding_current());
+
+        pds_set_account(&client, &Jid::pn("12025551047")).await;
+        assert!(
+            bound.ensure_current().is_err(),
+            "account change under the same socket retires the bound connection"
+        );
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            bound.wait_account_binding_retired(),
+        )
+        .await
+        .expect("binding retirement completes after the account change");
         client.signal_shutdown_sync();
     }
 

@@ -37,6 +37,25 @@
 use std::collections::{HashMap, HashSet};
 use wacore_binary::Jid;
 
+/// Cleanup owed by a device-list commit whose replacement roster is
+/// already durable: companion sender-key/session removals and a raw-ID
+/// identity reset that replanning from the committed roster can no
+/// longer derive. Retained under the originating account binding and
+/// drained before the next scoped refresh for the user may succeed,
+/// so a failed deletion is retried as itself, not rediscovered.
+pub(crate) struct RetainedDeviceCleanup {
+    pub(crate) user: Jid,
+    pub(crate) removals: Vec<u16>,
+    pub(crate) reset: Option<RetainedIdentityReset>,
+}
+
+pub(crate) struct RetainedIdentityReset {
+    /// Roster from before the reset; the retry needs its device list
+    /// to know which companion state to clear.
+    pub(crate) previous: wacore::store::traits::DeviceListRecord,
+    pub(crate) invalidate_registry: bool,
+}
+
 #[derive(Default)]
 struct PendingQueueState {
     offline: HashSet<Jid>,
@@ -60,6 +79,11 @@ struct PendingQueueState {
     /// without any queue call, so the epoch alone cannot tell the
     /// second A binding from the first.
     account_revision: u64,
+    /// Unfinished post-commit cleanup, one entry per user, bound to
+    /// the same account and epoch as the offline queue. Cleared with
+    /// the queue on rebind and terminal clearing: the state it would
+    /// delete belongs to the old account's store.
+    cleanup: Vec<RetainedDeviceCleanup>,
 }
 
 pub(crate) struct PendingDeviceSync {
@@ -95,6 +119,7 @@ impl PendingDeviceSync {
     fn bind(state: &mut PendingQueueState, current: Option<&Jid>, current_revision: u64) -> u64 {
         if state.account.as_ref() != current || state.account_revision != current_revision {
             state.offline.clear();
+            state.cleanup.clear();
             state.account = current.cloned();
             state.account_revision = current_revision;
             state.epoch += 1;
@@ -287,17 +312,105 @@ impl PendingDeviceSync {
     /// the client shut down while the flush ran, so putting them back
     /// would queue one account's users under another, or resurrect work
     /// after terminal clearing.
-    pub(crate) fn requeue_offline(&self, jids: &[Jid], epoch: u64, revision: u64) {
+    /// Returns whether the entries were accepted back under the live
+    /// binding, so a retiring flush can tell requeued work (which a
+    /// replacement connection still owes a drain) from dropped work.
+    pub(crate) fn requeue_offline(&self, jids: &[Jid], epoch: u64, revision: u64) -> bool {
         let mut guard = self.lock();
         if self.is_sealed() {
-            return;
+            return false;
         }
         if let Some(state) = guard.as_mut()
             && state.epoch == epoch
             && state.account_revision == revision
         {
             state.offline.extend(jids.iter().cloned());
+            true
+        } else {
+            false
         }
+    }
+
+    /// Retain unfinished post-commit cleanup under its originating
+    /// binding and queue each user for the next flush, which drains
+    /// the cleanup before it may retire the user. A producer whose
+    /// account moved is rejected like [`Self::add_offline`]: its
+    /// cleanup belongs to the old account's store. Entries for a user
+    /// merge, so repeated failures keep one record per user.
+    pub(crate) fn retain_cleanup(
+        &self,
+        entries: Vec<RetainedDeviceCleanup>,
+        expected_account: Option<&Jid>,
+        expected_revision: u64,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        let mut guard = self.lock();
+        if self.is_sealed() {
+            return false;
+        }
+        let (current, current_revision) = current_identity();
+        if current.as_ref() != expected_account || current_revision != expected_revision {
+            return false;
+        }
+        let state = guard.get_or_insert_with(Box::default);
+        Self::bind(state, current.as_ref(), current_revision);
+        for entry in entries {
+            state.offline.insert(entry.user.clone());
+            match state
+                .cleanup
+                .iter_mut()
+                .find(|kept| kept.user == entry.user)
+            {
+                Some(kept) => {
+                    for device_id in entry.removals {
+                        if !kept.removals.contains(&device_id) {
+                            kept.removals.push(device_id);
+                        }
+                    }
+                    if entry.reset.is_some() {
+                        kept.reset = entry.reset;
+                    }
+                }
+                None => state.cleanup.push(entry),
+            }
+        }
+        true
+    }
+
+    /// Take retained cleanup for `users` only while the queue is still
+    /// bound to the caller's account, epoch, and revision. A mismatch
+    /// leaves the entries for their own binding's flush; the rebind
+    /// that supersedes them clears them with the queue.
+    pub(crate) fn take_cleanup(
+        &self,
+        users: &[Jid],
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+    ) -> Vec<RetainedDeviceCleanup> {
+        let mut guard = self.lock();
+        let Some(state) = guard.as_mut() else {
+            return Vec::new();
+        };
+        if state.account.as_ref() != expected_account
+            || state.epoch != expected_epoch
+            || state.account_revision != expected_revision
+        {
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut index = 0;
+        while index < state.cleanup.len() {
+            if users.contains(&state.cleanup[index].user) {
+                taken.push(state.cleanup.remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        taken
     }
 
     /// Release every online claim. Ordinary disconnect does this and
@@ -321,6 +434,7 @@ impl PendingDeviceSync {
         if let Some(state) = guard.as_mut() {
             state.offline.clear();
             state.online.clear();
+            state.cleanup.clear();
             crate::client::release_after_burst(&mut state.offline);
             crate::client::release_after_burst_map(&mut state.online);
             state.account = None;
@@ -337,7 +451,7 @@ impl PendingDeviceSync {
     pub(crate) fn len(&self) -> usize {
         let guard = self.lock();
         match guard.as_deref() {
-            Some(state) => state.offline.len() + state.online.len(),
+            Some(state) => state.offline.len() + state.online.len() + state.cleanup.len(),
             None => 0,
         }
     }
@@ -652,5 +766,80 @@ mod tests {
             })
             .expect("current binding takes its entries");
         assert_eq!(taken, vec![user]);
+    }
+
+    #[test]
+    fn retained_cleanup_merges_takes_and_clears_on_rebind() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550821");
+        let account_b = Jid::pn("12025550822");
+        let user = Jid::pn("12025550831");
+        let entry = |removals: Vec<u16>| RetainedDeviceCleanup {
+            user: user.clone(),
+            removals,
+            reset: None,
+        };
+        assert!(
+            pending.retain_cleanup(vec![entry(vec![7])], Some(&account_a), 0, || {
+                (Some(account_a.clone()), 0)
+            })
+        );
+        // Repeated failure merges into one record and queues the user once.
+        assert!(
+            pending.retain_cleanup(vec![entry(vec![7, 8])], Some(&account_a), 0, || {
+                (Some(account_a.clone()), 0)
+            })
+        );
+        assert_eq!(pending.len(), 2, "one queued user plus one cleanup record");
+        let (_, epoch, revision) = pending.queued_binding().expect("user queued by retain");
+
+        // A take under a foreign binding leaves the entry in place.
+        assert!(
+            pending
+                .take_cleanup(
+                    std::slice::from_ref(&user),
+                    Some(&account_b),
+                    epoch,
+                    revision
+                )
+                .is_empty()
+        );
+        let taken = pending.take_cleanup(
+            std::slice::from_ref(&user),
+            Some(&account_a),
+            epoch,
+            revision,
+        );
+        assert_eq!(taken.len(), 1);
+        assert_eq!(taken[0].removals, vec![7, 8]);
+
+        // Rebinding to another account drops retained cleanup with the queue.
+        assert!(
+            pending.retain_cleanup(vec![entry(vec![9])], Some(&account_a), 0, || {
+                (Some(account_a.clone()), 0)
+            })
+        );
+        assert!(pending.add_offline(&user, Some(&account_b), 0, || {
+            (Some(account_b.clone()), 0)
+        }));
+        let (_, epoch_b, revision_b) = pending.queued_binding().expect("queued under B");
+        assert!(
+            pending
+                .take_cleanup(
+                    std::slice::from_ref(&user),
+                    Some(&account_b),
+                    epoch_b,
+                    revision_b
+                )
+                .is_empty(),
+            "cleanup from the previous account does not survive the rebind"
+        );
+
+        // A producer whose account already moved is rejected outright.
+        assert!(
+            !pending.retain_cleanup(vec![entry(vec![10])], Some(&account_a), 0, || {
+                (Some(account_b.clone()), 0)
+            })
+        );
     }
 }

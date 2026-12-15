@@ -3142,6 +3142,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         for cycle in 0..2 {
@@ -3279,6 +3280,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
@@ -3347,6 +3349,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
