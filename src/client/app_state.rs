@@ -14081,6 +14081,7 @@ mod global_iq_tests {
         server.abort();
     }
 
+    #[cfg(feature = "instance-clock")]
     async fn asked_names(
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
         index: usize,
