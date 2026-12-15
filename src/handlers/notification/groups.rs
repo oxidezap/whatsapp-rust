@@ -306,7 +306,8 @@ enum RecheckDecision {
 }
 
 /// Buckets decide: skipped stays owed here, retryable transfers to the
-/// scheduler, anything else settles at its snapshot.
+/// scheduler, anything else settles at its snapshot. At most five
+/// collections exist, so the linear membership scans stay trivial.
 fn recheck_decisions(
     owed: &[WAPatchName],
     outcome: &crate::client::BatchedSyncOutcome,
