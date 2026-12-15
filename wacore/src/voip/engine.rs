@@ -3159,12 +3159,11 @@ impl CallEngine {
                         self.media_stats.video_reports_sent.saturating_add(1);
                     self.outbox.push_back(Output::Transmit(Bytes::from(report)));
                 } else {
-                    for reception in &video_reports {
+                    if let Some(reception) = video_reports.last() {
                         self.media_stats.last_video_report_fraction_lost = reception.fraction_lost;
                         self.media_stats.last_video_report_bytes_received =
                             reception.bytes_received;
-                        self.media_stats.last_video_report_receive_rate_bps =
-                            reception.receive_rate_bps;
+                        self.media_stats.last_video_report_receive_rate_bps = 0;
                     }
                     for chunk in video_reports.chunks(WHATSAPP_MULTI_REPORTS_PER_PACKET) {
                         let report =
@@ -10495,8 +10494,10 @@ mod tests {
             100,
             Input::RelayPacket(&peer_audio.protect_audio(&[0xf8, 0xff, 0xfe])),
         );
-        for packet in peer_video.protect_video(&video_au(100)) {
-            eng.handle_input(101, Input::RelayPacket(&packet));
+        for arrival in [101, 201] {
+            for packet in peer_video.protect_video(&video_au(100)) {
+                eng.handle_input(arrival, Input::RelayPacket(&packet));
+            }
         }
         let _ = drain(&mut eng);
 
@@ -10534,8 +10535,9 @@ mod tests {
         assert_eq!(video.report_blocks[0].profile_extension.len(), 8);
         assert_eq!(
             &video.report_blocks[0].profile_extension[0..4],
-            &101u32.to_be_bytes()
+            &202u32.to_be_bytes()
         );
+        assert_eq!(eng.media_stats().last_video_report_receive_rate_bps, 0);
 
         let mut without_other = group_update("video");
         without_other.transaction_id = 9;
@@ -10562,6 +10564,12 @@ mod tests {
         let video = summarize_rtcp(&video_plain).unwrap();
         assert_eq!(video.report_blocks.len(), 1);
         assert_eq!(video.report_blocks[0].profile_extension.len(), 24);
+        let rate = eng.media_stats().last_video_report_receive_rate_bps;
+        assert!(rate > 0);
+        assert_eq!(
+            &video.report_blocks[0].profile_extension[20..24],
+            &rate.to_be_bytes()
+        );
 
         eng.disable_video();
         eng.handle_input(1 + 3 * RTCP_MS, Input::Timeout);
