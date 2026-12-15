@@ -150,8 +150,8 @@ impl Client {
 
     /// Pend sequence a delivery sent now may settle through.
     #[inline(never)]
-    pub(crate) fn sender_key_pending_seq(&self, group_jid: &str) -> u64 {
-        self.device_topology.sender_key_pending_seq(group_jid)
+    pub(crate) fn sender_key_pending_seq(&self) -> u64 {
+        self.device_topology.sender_key_pending_seq()
     }
 
     /// Settle only the reconciling debt of a marking pass that

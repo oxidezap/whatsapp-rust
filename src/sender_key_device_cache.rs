@@ -527,10 +527,10 @@ impl PendingColdState {
             .is_some_and(|(_, entry)| entry.devices.iter().any(|pending| pending.owed))
     }
 
-    /// Current pend sequence for the group: a delivery sent now
+    /// Current global pend sequence: a delivery sent now
     /// settles owed debt through this sequence and no newer.
     #[inline(never)]
-    pub(crate) fn pending_seq(&self, _group_jid: &str) -> u64 {
+    pub(crate) fn global_pending_seq(&self) -> u64 {
         self.next_seq.load(Ordering::Acquire)
     }
 
@@ -548,6 +548,7 @@ impl PendingColdState {
                 return;
             };
             let entry = &mut entries[pos].1;
+            let done: std::collections::HashSet<&Jid> = done.iter().collect();
             for pending in &mut entry.devices {
                 if done.contains(&pending.jid) {
                     match settle {
@@ -1150,7 +1151,7 @@ mod tests {
         let group = "120363000000000001@g.us";
         let dev: Jid = "111:5@lid".parse().unwrap();
         let counter = Arc::new(portable_atomic::AtomicU64::new(3));
-        let sent_before_forget = state.pending_seq(group);
+        let sent_before_forget = state.global_pending_seq();
         state.pend(
             group,
             std::slice::from_ref(&dev),
@@ -1165,7 +1166,7 @@ mod tests {
             PendingSettle::Delivery(None, sent_before_forget),
         );
         assert!(state.has_pending(group), "older ack cleared newer forget");
-        let sent_after_forget = state.pending_seq(group);
+        let sent_after_forget = state.global_pending_seq();
         state.confirm(
             group,
             std::slice::from_ref(&dev),

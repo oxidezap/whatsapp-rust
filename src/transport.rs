@@ -214,9 +214,9 @@ pub mod mock {
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl Transport for CapturingMockTransport {
         async fn send(&self, data: bytes::Bytes) -> Result<(), TransportError> {
+            let _send_gate = self.send_gate.lock_arc().await;
             self.sends_started
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-            let _send_gate = self.send_gate.lock_arc().await;
             if self
                 .remaining_failures
                 .try_update(

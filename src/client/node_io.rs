@@ -2737,7 +2737,7 @@ impl Client {
             // Debt pended after this ack was admitted (a forget
             // that timed out behind the warm write) is newer than
             // the delivery and must survive its settlement.
-            let through_seq = client.sender_key_pending_seq(&status.to_string());
+            let through_seq = client.sender_key_pending_seq();
             client
                 .update_sender_key_devices_guarded(
                     &status.to_string(),

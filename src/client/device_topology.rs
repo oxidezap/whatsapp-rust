@@ -192,9 +192,9 @@ impl DeviceTopology {
     }
 
     #[inline(never)]
-    pub(crate) fn sender_key_pending_seq(&self, group_jid: &str) -> u64 {
+    pub(crate) fn sender_key_pending_seq(&self) -> u64 {
         self.sender_key_pending_arc()
-            .map_or(0, |state| state.pending_seq(group_jid))
+            .map_or(0, |state| state.global_pending_seq())
     }
 
     pub(crate) fn has_pending_sender_key(&self, group_jid: &str) -> bool {

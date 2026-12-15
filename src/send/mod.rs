@@ -4687,7 +4687,7 @@ impl Client {
                             AddressingMode::Pn
                         },
                         chain: distributed_chain,
-                        pending_seq: self.sender_key_pending_seq(&to.to_string()),
+                        pending_seq: self.sender_key_pending_seq(),
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
@@ -4763,7 +4763,7 @@ impl Client {
                                 AddressingMode::Pn
                             },
                             chain: distributed_chain,
-                            pending_seq: self.sender_key_pending_seq(&to.to_string()),
+                            pending_seq: self.sender_key_pending_seq(),
                         }),
                     ),
                 );
