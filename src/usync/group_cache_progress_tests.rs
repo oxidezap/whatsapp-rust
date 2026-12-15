@@ -1287,6 +1287,10 @@ async fn group_generation_change_rereads_cached_sibling_before_fetch() {
     let (first_devices, _) = first.unwrap();
     assert!(first_devices.contains(&accepted.with_device(2)));
 
+    let hosted = Jid::pn("12025550143");
+    let mut record = registry_record_with_device(&hosted, 7);
+    record.devices[1] = record.devices[1].with_hosting(true);
+    client.update_device_list(record).await.unwrap();
     let lock = client
         .session_lock_for(refused.to_protocol_address().as_str())
         .await;
@@ -1294,7 +1298,8 @@ async fn group_generation_change_rereads_cached_sibling_before_fetch() {
     let baseline = Arc::strong_count(&lock);
     let running = client.clone();
     let driving_transport = transport.clone();
-    let drive_users = users.clone();
+    let mut drive_users = users;
+    drive_users.push(hosted.with_device_hosting(0, true));
     let driving = tokio::spawn(async move {
         let mut requests = 3usize;
         drive_refused_group_resolve(
@@ -1323,6 +1328,15 @@ async fn group_generation_change_rereads_cached_sibling_before_fetch() {
     );
     let (devices, complete) = second.unwrap();
     assert!(!complete);
+    let hosted_devices: Vec<_> = devices
+        .iter()
+        .filter(|d| d.user == hosted.user)
+        .cloned()
+        .collect();
+    assert_eq!(
+        hosted_devices,
+        [hosted.clone(), hosted.with_device_hosting(7, true)]
+    );
     assert!(
         devices.contains(&accepted.with_device(9)),
         "sibling serves its replacement row: {devices:?}"

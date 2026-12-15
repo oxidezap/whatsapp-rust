@@ -2346,6 +2346,48 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn supersession_keeps_the_current_phone_when_a_lid_mapping_is_stale() {
+        let client = create_test_client().await;
+        let phone = Jid::pn("12025550131");
+        let old = Jid::lid("100000000000131");
+        let current = Jid::lid("100000000000132");
+        for (time, lid) in [(1, &old), (2, &current)] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid.user.to_string(),
+                    phone.user.to_string(),
+                    time,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_phone_number_compact(&old.user)
+                .await
+                .as_ref(),
+            Some(&phone.user)
+        );
+        let live = [
+            phone.with_device(1),
+            phone.with_device_hosting(2, true),
+            current.with_device(3),
+        ];
+        let mut cached = live.to_vec();
+        cached.push(old.with_device(4));
+        client
+            .remove_superseded_cached_devices(&mut cached, &[old.with_device_hosting(5, true)])
+            .await;
+        assert_eq!(cached, live);
+        client
+            .remove_superseded_cached_devices(&mut cached, &[current.with_device(6)])
+            .await;
+        assert!(cached.is_empty());
+    }
+
     /// An unmapped PN fetch refreshes only the PN family for its digits. An
     /// unrelated LID account with the same digits keeps its cached devices.
     /// The mirror case holds for an unmapped LID fetch.

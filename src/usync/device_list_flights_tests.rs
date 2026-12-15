@@ -1351,6 +1351,44 @@ async fn late_claim_asks_only_for_users_still_missing_after_gap() {
 }
 
 #[tokio::test]
+async fn only_group_merges_track_unresolved_users_by_namespace() {
+    let (client, _) = create_iq_test_client().await;
+    let scope = ColdFetchScope::capture(&client);
+    let mut users: Vec<_> = (0..1024)
+        .map(|i| Jid::lid(format!("10000000001{i:04}")))
+        .collect();
+    let devices: Vec<_> = users
+        .iter()
+        .rev()
+        .flat_map(|jid| [jid.clone(), jid.with_device(2)])
+        .collect();
+    let missing = Jid::pn(users[0].user.as_str());
+    users.push(missing.clone());
+    for group in [false, true] {
+        let mut merged = Vec::new();
+        let mut unresolved = Vec::new();
+        client
+            .merge_fetched_devices(
+                &scope,
+                &mut merged,
+                &mut unresolved,
+                &users,
+                devices.clone(),
+                group,
+            )
+            .await
+            .unwrap();
+        assert_eq!(merged, devices);
+        if group {
+            assert_eq!(unresolved, std::slice::from_ref(&missing));
+        } else {
+            assert!(unresolved.is_empty());
+        }
+    }
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
 async fn cold_fetch_shares_the_dm_claim_and_scopes_refusals_to_the_remaining_users() {
     for (group, stale_gap) in [(false, false), (false, true), (true, true)] {
         let (client, transport) = create_iq_test_client().await;
