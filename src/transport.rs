@@ -157,8 +157,9 @@ pub mod mock {
         }
 
         /// Hold every subsequent `send()` inside the transport until the
-        /// returned guard drops. `sends_started` tells the test the worker
-        /// has reached the gated write.
+        /// returned guard drops. `sends_started` counts send attempts as
+        /// they enter the transport, before they queue on the gate, so a
+        /// test holding the gate can tell the worker reached the write.
         pub async fn hold_sends(&self) -> async_lock::MutexGuardArc<()> {
             self.send_gate.clone().lock_arc().await
         }
@@ -214,9 +215,9 @@ pub mod mock {
     #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
     impl Transport for CapturingMockTransport {
         async fn send(&self, data: bytes::Bytes) -> Result<(), TransportError> {
-            let _send_gate = self.send_gate.lock_arc().await;
             self.sends_started
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            let _send_gate = self.send_gate.lock_arc().await;
             if self
                 .remaining_failures
                 .try_update(
