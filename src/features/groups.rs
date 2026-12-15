@@ -1429,7 +1429,7 @@ impl Drop for BulkRefreshGuard {
 #[derive(Default)]
 struct GroupsDirtyTracker {
     outstanding: std::collections::BTreeSet<u64>,
-    refreshed: HashMap<Jid, (u64, std::sync::Weak<GroupRoutingInfo>)>,
+    refreshed: HashMap<Jid, (u64, std::sync::Weak<GroupRoutingInfo>, Option<u64>)>,
 }
 
 /// Notice sequence, process-wide so it never resets when a client's
@@ -1507,6 +1507,16 @@ impl GroupMetadataRegistry {
         if capture_seq == 0 {
             return;
         }
+        // Content hash computed once here so confirmation serializes
+        // only the current snapshot, never both.
+        let content_hash = snapshot.upgrade().and_then(|live| {
+            GroupMetadataGuard::serialize(&live, jid).ok().map(|bytes| {
+                use std::hash::{Hash as _, Hasher as _};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                bytes.hash(&mut hasher);
+                hasher.finish()
+            })
+        });
         let mut inner = self.lock_inner();
         let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
             return;
@@ -1519,12 +1529,12 @@ impl GroupMetadataRegistry {
             let tracked = tracker.refreshed.len();
             match tracker.refreshed.entry(jid.clone()) {
                 std::collections::hash_map::Entry::Occupied(mut entry) => {
-                    entry.insert((capture_seq, snapshot));
+                    entry.insert((capture_seq, snapshot, content_hash));
                 }
                 std::collections::hash_map::Entry::Vacant(entry)
                     if tracked < MAX_GROUP_SERVER_REFRESH_PROOFS =>
                 {
-                    entry.insert((capture_seq, snapshot));
+                    entry.insert((capture_seq, snapshot, content_hash));
                 }
                 std::collections::hash_map::Entry::Vacant(_) => {}
             }
@@ -1544,7 +1554,7 @@ impl GroupMetadataRegistry {
         let tracker = inner
             .as_mut()
             .and_then(|inner| inner.groups_dirty.as_mut())?;
-        let (capture_seq, snapshot) = tracker.refreshed.get(jid)?;
+        let (capture_seq, snapshot, _) = tracker.refreshed.get(jid)?;
         if capture_seq < &notice_seq {
             tracker.refreshed.remove(jid);
             return None;
@@ -1568,13 +1578,21 @@ impl GroupMetadataRegistry {
                 .is_some_and(|tracker| {
                     matches!(
                         tracker.refreshed.get(jid),
-                        Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
+                        Some((_, recorded, _)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
                     )
                 });
             if !matched {
                 return false;
             }
         }
+        let content_hash = {
+            let inner = self.lock_inner();
+            inner
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .and_then(|tracker| tracker.refreshed.get(jid))
+                .and_then(|(_, _, hash)| *hash)
+        };
         // Serialization runs outside the registry lock. A custom cache
         // deserializes a fresh value per read, so the published Arc
         // never comes back by pointer there. Identical serialized
@@ -1584,13 +1602,16 @@ impl GroupMetadataRegistry {
         // before answering.
         let same = snapshot.upgrade().is_some_and(|live| {
             Arc::ptr_eq(&live, current)
-                || matches!(
-                    (
-                        GroupMetadataGuard::serialize(&live, jid),
-                        GroupMetadataGuard::serialize(current, jid),
-                    ),
-                    (Ok(recorded), Ok(current)) if recorded == current
-                )
+                || content_hash.is_some_and(|recorded| {
+                    GroupMetadataGuard::serialize(current, jid)
+                        .ok()
+                        .is_some_and(|bytes| {
+                            use std::hash::{Hash as _, Hasher as _};
+                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                            bytes.hash(&mut hasher);
+                            hasher.finish() == recorded
+                        })
+                })
         });
         let mut inner = self.lock_inner();
         let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
@@ -1598,7 +1619,7 @@ impl GroupMetadataRegistry {
         };
         let still_recorded = matches!(
             tracker.refreshed.get(jid),
-            Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
+            Some((_, recorded, _)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
         );
         if !same || !still_recorded {
             if still_recorded {
