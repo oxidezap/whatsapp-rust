@@ -284,6 +284,7 @@ async fn inbound_hook_lookup_joining_a_hosted_flight_fails_fast_and_frees_the_le
             .contains("cannot run inside an inbound durability hook"),
         "{error}"
     );
+    assert!(client.load_device_record_for_jid(&user).await.is_none());
     let id = first
         .get()
         .attrs()
@@ -353,6 +354,7 @@ async fn inbound_hook_lookup_fetches_a_mixed_claim_without_joining() {
         .unwrap();
     assert_devices_for(&hook_devices, &[&covered_user, &uncovered_user]);
     assert_eq!(transport.sent_count(), 2);
+    wait_for_flight_entries(&client, 1).await;
     let id = first
         .get()
         .attrs()
@@ -373,7 +375,7 @@ async fn inbound_hook_lookup_fetches_a_mixed_claim_without_joining() {
                 && device.device == 2
                 && device.is_hosted())
     );
-
+    wait_for_flight_entries(&client, 0).await;
     client.signal_shutdown_sync();
 }
 

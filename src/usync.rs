@@ -1688,9 +1688,7 @@ impl Client {
             // publication path still refuses maintenance-required
             // replies inside the hook.
             if !wait.is_empty() && self.ensure_signal_maintenance_context().is_err() {
-                let mut led: Vec<Jid> = uncovered.iter().cloned().collect();
-                led.append(&mut covered);
-                uncovered = std::sync::Arc::from(led);
+                uncovered = uncovered.iter().cloned().chain(covered.drain(..)).collect();
                 wait.clear();
             }
             if uncovered.is_empty() {
