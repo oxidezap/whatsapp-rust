@@ -653,7 +653,7 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
     // The resolved contact is the one whose verdicts this update
     // invalidates. Stamp it before enqueueing the refresh so a late
     // identity answer sampled before the update cannot record over it.
-    client.forget_group_identity_misses_for(&jid, None).await;
+    client.record_hashed_device_update(&jid).await;
     client.schedule_unknown_device_sync(jid, is_offline).await;
 }
 

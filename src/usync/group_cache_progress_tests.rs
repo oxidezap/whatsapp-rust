@@ -1659,6 +1659,65 @@ async fn drive_parked_identity_task<T>(
 /// empty identity answers without the update do record a reusable
 /// verdict, proven on a control contact first.
 #[tokio::test]
+async fn hashed_update_retries_an_inflight_contact_refresh() {
+    use crate::handlers::notification::handle_devices_notification;
+    use crate::lid_pn_cache::{LearningSource, LidPnEntry};
+    let (client, transport) = create_iq_test_client().await;
+    let phone = Jid::pn("12025550531");
+    let lid = Jid::lid("100000000000001");
+    client
+        .lid_pn_cache
+        .add(&LidPnEntry::new(
+            lid.user.as_str(),
+            phone.user.as_str(),
+            LearningSource::DeviceNotification,
+        ))
+        .await;
+    seed_adv_primary(&client, &lid).await;
+    client
+        .schedule_unknown_device_sync(lid.clone(), false)
+        .await;
+    let first = decode_sent_iq(&transport, 0).await;
+    let notification = NodeBuilder::new("notification")
+        .attr("type", "devices")
+        .attr("from", "19990000046@s.whatsapp.net")
+        .children([NodeBuilder::new("update").attr("hash", "s7oK").build()])
+        .build();
+    handle_devices_notification(&client, &notification.as_node_ref()).await;
+    let first_id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &first_id,
+        &adv_wire_response(&lid, signed_key_index_bytes(vec![1], 1)),
+    )
+    .await;
+    let retry = decode_sent_iq(&transport, 1).await;
+    let retry_id = retry
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(
+        &client,
+        &retry_id,
+        &adv_wire_response(&lid, signed_key_index_bytes(vec![1], 1)),
+    )
+    .await;
+    crate::test_utils::poll_until("refresh to release its claim", || {
+        client.pending_device_sync.len() == 0
+    })
+    .await;
+    assert!(client.get_devices_from_registry(&lid).await.is_some());
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
 async fn hashed_update_forgets_resolved_contact_and_blocks_stale_verdict() {
     use crate::handlers::notification::handle_devices_notification;
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};

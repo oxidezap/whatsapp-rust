@@ -1143,6 +1143,21 @@ impl Client {
         primary: &Jid,
         known_alias: Option<&Jid>,
     ) {
+        self.forget_group_identity_misses_inner(primary, known_alias, false)
+            .await;
+    }
+
+    pub(crate) async fn record_hashed_device_update(&self, primary: &Jid) {
+        self.forget_group_identity_misses_inner(primary, None, true)
+            .await;
+    }
+
+    async fn forget_group_identity_misses_inner(
+        &self,
+        primary: &Jid,
+        known_alias: Option<&Jid>,
+        device_update: bool,
+    ) {
         let primary = primary.to_non_ad();
         let known_alias = known_alias.map(|known| known.to_non_ad());
         let mut subjects: [Option<Jid>; 4] = [Some(primary), None, known_alias, None];
@@ -1166,13 +1181,15 @@ impl Client {
         for subject in subjects.iter().flatten() {
             self.forget_group_identity_miss(subject);
         }
-        self.device_topology.record_forget_registry(
-            &guard,
-            subjects
-                .iter()
-                .flatten()
-                .map(|subject| subject.user.as_str()),
-        );
+        let users = subjects
+            .iter()
+            .flatten()
+            .map(|subject| subject.user.as_str());
+        if device_update {
+            self.device_topology.record_registry(&guard, users);
+        } else {
+            self.device_topology.record_forget_registry(&guard, users);
+        }
     }
 
     /// Read a fresh, signed primary key without publishing a trust change.
