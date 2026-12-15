@@ -1811,6 +1811,12 @@ impl Client {
         group: bool,
         wait: &[std::sync::Arc<DeviceListFlight>],
     ) -> Result<(Vec<Jid>, u64), DeviceSyncError> {
+        // A durability hook holds the message-processing permit the
+        // joined leader's publication may need; waiting here would
+        // deadlock both. Refuse the join instead.
+        if !wait.is_empty() {
+            self.ensure_signal_maintenance_context()?;
+        }
         if !wait_device_list_flights(wait, &scope.shutdown).await || !scope.is_current(self) {
             return Err(not_connected_error());
         }
