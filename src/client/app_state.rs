@@ -3063,6 +3063,9 @@ impl Client {
         Attempt: FnMut(SyncScope) -> bool,
     {
         let mut scope = scope;
+        // Retained work rides the scheduler, so the attempt deadline
+        // must not follow it into admission, first pass included.
+        scope.deadline = None;
         let mut backoff: Option<Duration> = None;
         loop {
             if attempt(scope) {

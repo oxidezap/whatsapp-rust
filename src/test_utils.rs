@@ -1305,7 +1305,7 @@ pub(crate) async fn answer_iq(
 fn deliver_waiter(
     _client: &Arc<Client>,
     sender: crate::client::ResponseWaiter,
-    request_id: &str,
+    _request_id: &str,
     response: &Node,
 ) -> Arc<OwnedNodeRef> {
     use crate::client::{ResponseWaiter, StreamedResponse};
