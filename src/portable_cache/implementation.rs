@@ -1446,18 +1446,17 @@ where
         })
     }
 
-    pub async fn get<Q>(&self, key: &Q) -> Option<V>
+    pub fn get<Q>(&self, key: &Q) -> impl Future<Output = Option<V>>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.get_inner(key, None).await.1
+        self.get_inner(key, None)
     }
 
-    /// Managed storage keeps the same hasher across awaits, so the initial
-    /// hash also serves the double-check and insertion under the init lock.
-    /// Plain storage hashes internally and returns no hash.
-    async fn get_inner<Q>(&self, key: &Q, hash: Option<u64>) -> (Option<u64>, Option<V>)
+    // Only single-flight callers carry a hash across awaits. Ordinary reads
+    // return this future directly so they never copy an extra future or result.
+    async fn get_inner<Q>(&self, key: &Q, probe: Option<&mut Option<u64>>) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -1473,13 +1472,14 @@ where
                 None => self.inner.read().await,
             };
             let inner = match &*guard {
-                Storage::Plain(inner) => return (None, inner.get(key).cloned()),
+                Storage::Plain(inner) => return inner.get(key).cloned(),
                 Storage::Managed(inner) => inner,
             };
-            let hash = hash.unwrap_or_else(|| inner.hash_of(key));
-            let Some(entry) = inner.get_by_hash(hash, key) else {
-                return (Some(hash), None);
+            let hash = match probe {
+                Some(saved) => *saved.get_or_insert_with(|| inner.hash_of(key)),
+                None => inner.hash_of(key),
             };
+            let entry = inner.get_by_hash(hash, key)?;
             let now = self.entry_time();
             if self.is_expired(entry, now) {
                 (
@@ -1511,12 +1511,12 @@ where
         if let Some((now, update)) = update {
             let mut guard = self.inner.write().await;
             let Storage::Managed(managed) = &mut *guard else {
-                return (Some(hash), value);
+                return value;
             };
             // The hash survives the lock handoff, but another writer can
             // replace or remove the slot before we acquire the write lock.
             let Some(mut occupied) = managed.entry_by_hash(hash, key) else {
-                return (Some(hash), value);
+                return value;
             };
             let entry = occupied.get_mut();
             match update {
@@ -1539,7 +1539,7 @@ where
             }
         }
 
-        (Some(hash), value)
+        value
     }
 
     pub async fn insert(&self, key: K, value: V) {
@@ -1926,8 +1926,8 @@ where
     where
         F: Future<Output = V> + MaybeSend,
     {
-        let (hash, hit) = self.get_inner(&key, None).await;
-        if let Some(v) = hit {
+        let mut hash = None;
+        if let Some(v) = self.get_inner(&key, Some(&mut hash)).await {
             return v;
         }
         self.get_with_slow(key, Box::pin(init), hash).await
@@ -1942,8 +1942,8 @@ where
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
         F: Future<Output = V> + MaybeSend,
     {
-        let (hash, hit) = self.get_inner(key, None).await;
-        if let Some(v) = hit {
+        let mut hash = None;
+        if let Some(v) = self.get_inner(key, Some(&mut hash)).await {
             return v;
         }
         self.get_with_slow(key.to_owned(), Box::pin(init), hash)
@@ -1954,7 +1954,12 @@ where
     /// [`get_with_by_ref`](Self::get_with_by_ref): single-flight init under the
     /// per-key lock, with a double-checked `get` so a collided or racing key
     /// still resolves to the first inserted value.
-    async fn get_with_slow(&self, key: K, init: BoxFuture<'_, V>, probe_hash: Option<u64>) -> V {
+    async fn get_with_slow(
+        &self,
+        key: K,
+        init: BoxFuture<'_, V>,
+        mut probe_hash: Option<u64>,
+    ) -> V {
         let registry = self.init_locks();
         let hash = registry.hash_of(&key);
         // The cleanup guard holds the sole long-lived Arc so its Drop sees an
@@ -1974,7 +1979,7 @@ where
                 .await;
             // Double-check after acquiring the per-key lock, by the probe
             // hash the fast path already computed for this key.
-            if let Some(v) = self.get_inner(&key, probe_hash).await.1 {
+            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash)).await {
                 v
             } else {
                 let value = init.await;
@@ -4448,6 +4453,15 @@ mod managed_hash_budget {
             Storage::Plain(_) => None,
         };
         assert_eq!(stored, Some(9), "replacement entry is stored");
+    }
+
+    #[test]
+    fn ordinary_reads_do_not_wrap_the_lookup_future() {
+        let cache: PortableCache<String, u32> = PortableCache::builder().build();
+        assert_eq!(
+            size_of_val(&cache.get("key")),
+            size_of_val(&cache.get_inner("key", None))
+        );
     }
 
     #[tokio::test]
