@@ -2535,6 +2535,49 @@ async fn late_claim_asks_only_for_users_still_missing_after_gap() {
     client.signal_shutdown_sync();
 }
 
+#[tokio::test]
+async fn cold_fetch_shares_the_dm_claim_and_scopes_refusals_to_the_remaining_users() {
+    for (group, stale_gap) in [(false, false), (false, true), (true, true)] {
+        let (client, transport) = create_iq_test_client().await;
+        let users: Arc<[Jid]> = Arc::from([Jid::pn("12025550181"), Jid::pn("12025550182")]);
+        let scope = ColdFetchScope::capture(&client);
+        let expected = if stale_gap {
+            client
+                .update_device_list(registry_record_with_device(&users[0], 2))
+                .await
+                .unwrap();
+            &users[1..]
+        } else {
+            users.as_ref()
+        };
+        let mut devices = Vec::new();
+        let mut fetch = Box::pin(client.cold_fetch_led(
+            &scope,
+            group,
+            stale_gap,
+            &users,
+            None,
+            None,
+            &mut devices,
+        ));
+        let iq = tokio::select! {
+            _ = &mut fetch => panic!("fetch completed before the reply"),
+            iq = decode_sent_iq(&transport, 0) => iq,
+        };
+        if !group && !stale_gap {
+            assert!(
+                Arc::strong_count(&users) > 1,
+                "fetch copied the claimed users"
+            );
+        }
+        answer_iq_refusal(&client, &iq, "503", "45").await;
+        let refusal = server_refusal(&fetch.await.unwrap_err()).expect("scoped refusal");
+        assert_eq!(refusal.users.as_slice(), expected);
+        assert_eq!(Arc::strong_count(&users), 1);
+        client.signal_shutdown_sync();
+    }
+}
+
 /// Probe cost on the uncontended path. Every durable device-batch read
 /// parks on a gate that this test releases and counts. An uncontended
 /// cold resolve must not pay a recheck probe: the topology generation is
@@ -3602,6 +3645,9 @@ async fn narrower_retry_refusal_is_scoped_to_its_own_subject() {
         a_error.to_string().contains("code=500"),
         "A joiner inherits the retry refusal: {a_error}"
     );
+    let refusal = server_refusal(&a_error).expect("joiner keeps the scoped retry refusal");
+    assert_eq!(refusal.users, retry_requested);
+    assert!(refusal.targeted_recovery);
     let iq_b = decode_sent_iq(&transport, 2).await;
     let requested_b = answer_usync_request(&client, &iq_b).await;
     assert_eq!(

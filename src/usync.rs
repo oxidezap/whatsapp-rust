@@ -206,11 +206,11 @@ impl crate::prekeys::AdvBootstrapRegistry {
         // Distinct flights already in `wait`, by identity. One leader flight
         // can cover many of these users, and rescanning `wait` for each user
         // would make a large group claim quadratic under the lock.
-        let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+        let mut seen = std::collections::HashSet::new();
         for user in users {
             match by_generation.get(&user) {
                 Some(existing) => {
-                    if seen.insert(std::sync::Arc::as_ptr(existing) as usize) {
+                    if seen.insert(std::sync::Arc::as_ptr(existing)) {
                         #[cfg(test)]
                         existing
                             .joins
@@ -1765,11 +1765,13 @@ impl Client {
                     ))
                     .await
                 } else {
-                    self.fetch_user_devices(
-                        std::sync::Arc::from(led.clone().into_owned()),
-                        lease_share,
-                    )
-                    .await
+                    let subjects = match &led {
+                        std::borrow::Cow::Borrowed(_) => uncovered.clone(),
+                        std::borrow::Cow::Owned(missing) => {
+                            std::sync::Arc::from(missing.as_slice())
+                        }
+                    };
+                    self.fetch_user_devices(subjects, lease_share).await
                 }
             };
             futures::pin_mut!(fetch_fut);
@@ -2034,12 +2036,11 @@ impl Client {
             remaining: GROUP_ADV_RECOVERY_LIMIT,
             attempted: std::collections::HashSet::new(),
         };
-        let mut pending = None;
+        let mut pending: Option<Vec<Jid>> = None;
         for _ in 0..DEVICE_REFRESH_MAX_ATTEMPTS {
             let generation = self.device_topology.current();
             let authentication_epoch = self.signal_cache.identity_continuity.primary_snapshot();
-            let attempt: std::sync::Arc<[Jid]> =
-                pending.take().unwrap_or_else(|| jids.to_vec()).into();
+            let attempt = pending.as_deref().unwrap_or(jids);
             let response = match self
                 .execute_streaming(DeviceListSpec::new(
                     attempt.to_vec(),
@@ -2049,7 +2050,7 @@ impl Client {
             {
                 Ok(response) => response,
                 Err(error) => {
-                    return Err(wrap_server_refusal(error.into(), &attempt, false));
+                    return Err(wrap_server_refusal(error.into(), attempt, false));
                 }
             };
             self.recover_group_adv_identities(&response, &mut recovery_budget, lease.clone())
@@ -2070,7 +2071,7 @@ impl Client {
             if freshness == crate::cache::Freshness::CachePreferred {
                 // A concurrent publication can satisfy the original cache miss.
                 // Keep its current records and query only the unresolved accounts.
-                let (devices, missing) = self.get_devices_from_registry_batch(jids.to_vec()).await;
+                let (devices, missing) = self.get_devices_from_registry_batch_ref(jids).await;
                 if missing.is_empty() {
                     return Ok(devices);
                 }
