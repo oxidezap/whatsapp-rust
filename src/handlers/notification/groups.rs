@@ -1309,7 +1309,6 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
     };
     let client = Arc::clone(client);
     client
-        .clone()
         .runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;

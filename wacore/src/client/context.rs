@@ -187,9 +187,10 @@ fn mint_publication_identity() -> (u64, u64) {
     PUBLICATION_TOKEN_MINT
         .get_or_init(|| {
             use rand::RngExt;
-            let mut namespace = rand::rng().random::<u64>();
+            let mut rng = rand::rng();
+            let mut namespace = rng.random::<u64>();
             while namespace == 0 {
-                namespace = rand::rng().random::<u64>();
+                namespace = rng.random::<u64>();
             }
             PublicationTokenMint {
                 namespace,
@@ -308,7 +309,7 @@ impl GroupRoutingInfo {
         }
     }
 
-    /// The counter part of the publication identity this value carries.
+    /// The counterpart of the publication identity this value carries.
     /// Zero means the bytes predate the field. A counter alone does not
     /// identify a publication across processes. A comparison that crosses
     /// a cache shared between processes needs

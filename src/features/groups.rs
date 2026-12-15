@@ -1520,10 +1520,10 @@ impl GroupMetadataRegistry {
         // The identity read needs no lock and no I/O. It is taken before
         // the lock so the critical section stays a map update. A dead
         // weak pointer records no identity and can never confirm.
-        let publication_identity = snapshot
-            .upgrade()
-            .map(|live| live.publication_identity())
-            .unwrap_or((0, 0));
+        let Some(publication_identity) = snapshot.upgrade().map(|live| live.publication_identity())
+        else {
+            return;
+        };
         let mut inner = self.lock_inner();
         let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
             return;
@@ -3436,6 +3436,10 @@ impl<'a> Groups<'a> {
                 // during the persisted read is included, one landing
                 // while the IQ is in flight is not.
                 let query_notice_seq = self.client.groups_dirty_notice_seq();
+                // Captured with the notice sequence, before the IQ:
+                // the proof readback races this connection's
+                // retirement, not a replacement's.
+                let query_shutdown = self.client.connection_shutdown_signal();
 
                 let group = match self
                     .client
