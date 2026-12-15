@@ -306,12 +306,11 @@ impl DeviceListFlights {
             + flight_users
                 .values()
                 .map(|&users| {
-                    // The flight itself, once, plus its lease backing array:
-                    // refcount header and one inline Jid slot per user.
-                    size_of::<DeviceListFlight>()
-                        + 2 * size_of::<usize>()
-                        + 2 * size_of::<usize>()
-                        + users * size_of::<Jid>()
+                    // Arc<DeviceListFlight> and Arc<[Jid]> are separate allocations.
+                    let header = 2 * size_of::<usize>();
+                    let flight = header + size_of::<DeviceListFlight>();
+                    let user_list = header + users * size_of::<Jid>();
+                    flight + user_list
                 })
                 .sum::<usize>()
     }
@@ -1734,7 +1733,7 @@ impl Client {
         if stale_gap {
             let (devices, still_missing) = race_scope_shutdown(
                 scope,
-                Box::pin(self.get_devices_from_registry_batch(uncovered.to_vec())),
+                Box::pin(self.get_devices_from_registry_batch_ref(uncovered.as_ref())),
             )
             .await?;
             scope.ensure_current(self)?;
