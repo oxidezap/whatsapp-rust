@@ -4471,18 +4471,29 @@ mod managed_hash_budget {
         assert_eq!(stored, Some(9), "replacement entry is stored");
     }
 
-    #[test]
-    fn ordinary_reads_do_not_wrap_the_lookup_future() {
-        use std::any::TypeId;
+    #[tokio::test]
+    async fn warm_get_hashes_once_without_allocating_on_hit_or_miss() {
+        use futures::FutureExt as _;
 
-        fn future_type<F: 'static>(_: fn(&'static PortableCache<String, u32>) -> F) -> TypeId {
-            TypeId::of::<F>()
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        cache.insert(counting_key(1, &hashes), 7).await;
+        // The first read guard to drop initializes async-lock's no_readers event.
+        drop(cache.inner.read().await);
+
+        let get = PortableCache::get;
+        for (value, expected) in [(1, Some(7)), (2, None)] {
+            let key = counting_key(value, &hashes);
+            reset_hashes(&hashes);
+            let (heap, result) = crate::test_alloc::heap_sample(|| {
+                let lookup = get(&cache, &key);
+                assert_eq!(hash_count(&hashes), 0, "unpolled read hashed the key");
+                lookup.now_or_never()
+            });
+            assert_eq!(result, Some(expected));
+            assert_eq!(hash_count(&hashes), 1);
+            assert_eq!(heap.allocations, 0);
         }
-
-        assert_eq!(
-            future_type(|cache| cache.get("key")),
-            future_type(|cache| cache.get_inner("key", None))
-        );
     }
 
     #[tokio::test]
