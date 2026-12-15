@@ -4669,7 +4669,7 @@ impl Client {
                                 .unwrap_or_default(),
                             registered_epoch,
                         },
-                        group_repair::GroupSendSnapshot {
+                        Box::new(group_repair::GroupSendSnapshot {
                             connection_generation: send_generation,
                             identity: group_identity,
                             devices,
@@ -4683,7 +4683,7 @@ impl Client {
                                 AddressingMode::Pn
                             },
                             chain: distributed_chain,
-                        },
+                        }),
                     ),
                 );
             } else {
@@ -11395,7 +11395,7 @@ mod tests {
             let group = group.clone();
             async move {
                 client
-                    .repair_group_message(&group, "LIDREPAIR1", snapshot, None, generation, None)
+                    .repair_group_message(&group, "LIDREPAIR1", *snapshot, None, generation, None)
                     .await
             }
         });
@@ -19450,7 +19450,7 @@ mod tests {
             fixture.client.repair_group_message(
                 &fixture.group,
                 ids[0],
-                snapshots[0].clone(),
+                (*snapshots[0]).clone(),
                 None,
                 generation,
                 None,
@@ -19458,7 +19458,7 @@ mod tests {
             fixture.client.repair_group_message(
                 &fixture.group,
                 ids[1],
-                snapshots[1].clone(),
+                (*snapshots[1]).clone(),
                 None,
                 generation,
                 None,

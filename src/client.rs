@@ -1731,7 +1731,14 @@ pub(crate) enum ResponseWaiter {
     ),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
-    GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
+    /// Boxed: the snapshot sits in every bucket of the retained
+    /// waiter map, so its inline size is paid per bucket even when
+    /// no group send is in flight; one allocation per group send
+    /// keeps idle retention flat as the snapshot grows.
+    GroupPhash(
+        PhashWaiter,
+        Box<crate::send::group_repair::GroupSendSnapshot>,
+    ),
     /// A status stanza carrying an SKDM: the recipients are marked warm only
     /// once the server acks, never on the write. See [`StatusSkdmWaiter`].
     StatusSkdm(StatusSkdmWaiter),

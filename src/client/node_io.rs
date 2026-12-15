@@ -2598,7 +2598,7 @@ impl Client {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(devices),
+                    Some(*devices),
                     None,
                     None,
                     false,
@@ -2643,7 +2643,7 @@ impl Client {
                 let _ = self.check_phash_against_ack(
                     node.get(),
                     waiter,
-                    Some(devices),
+                    Some(*devices),
                     None,
                     None,
                     false,
