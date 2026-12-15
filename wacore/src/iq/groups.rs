@@ -1915,6 +1915,35 @@ fn parse_participating_refresh_response(
     Ok(groups)
 }
 
+fn batch_group_result(
+    node: &NodeRef<'_>,
+    is_community: bool,
+) -> Result<BatchGroupMetadataResult, GroupNodeError> {
+    Ok(match batch_group_shape(node)? {
+        BatchGroupShape::Full => {
+            let mut full = GroupMetadataResponse::try_from_node_ref(node)?;
+            if is_community {
+                full.is_parent_group = true;
+            }
+            BatchGroupMetadataResult::Full(Box::new(full))
+        }
+        BatchGroupShape::Truncated { id, size } => BatchGroupMetadataResult::Truncated { id, size },
+        BatchGroupShape::Forbidden(id) => BatchGroupMetadataResult::Forbidden(id),
+        BatchGroupShape::NotFound(id) => BatchGroupMetadataResult::NotFound(id),
+    })
+}
+
+fn collect_batch_group_rows(
+    parent: &NodeRef<'_>,
+    child_tag: &'static str,
+    is_community: bool,
+) -> Result<Vec<BatchGroupMetadataResult>, GroupNodeError> {
+    parent
+        .get_children_by_tag(child_tag)
+        .map(|node| batch_group_result(node, is_community))
+        .collect()
+}
+
 fn parse_refresh_entries(
     parent: &NodeRef<'_>,
     child_tag: &'static str,
@@ -1936,25 +1965,7 @@ fn parse_refresh_entries(
             child: child_tag,
         });
     }
-    let rows: Vec<BatchGroupMetadataResult> = parent
-        .get_children_by_tag(child_tag)
-        .map(|node| {
-            Ok(match batch_group_shape(node)? {
-                BatchGroupShape::Full => {
-                    let mut full = GroupMetadataResponse::try_from_node_ref(node)?;
-                    if is_community {
-                        full.is_parent_group = true;
-                    }
-                    BatchGroupMetadataResult::Full(Box::new(full))
-                }
-                BatchGroupShape::Truncated { id, size } => {
-                    BatchGroupMetadataResult::Truncated { id, size }
-                }
-                BatchGroupShape::Forbidden(id) => BatchGroupMetadataResult::Forbidden(id),
-                BatchGroupShape::NotFound(id) => BatchGroupMetadataResult::NotFound(id),
-            })
-        })
-        .collect::<Result<Vec<BatchGroupMetadataResult>, GroupNodeError>>()?;
+    let rows = collect_batch_group_rows(parent, child_tag, is_community)?;
     // A populated container with no recognized rows is malformed, not an
     // empty roster. A genuinely empty container (no children) stays empty.
     let populated = matches!(
@@ -4220,21 +4231,15 @@ impl IqSpec for BatchGetGroupInfoIq {
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        use BatchGroupMetadataResult as Item;
-
-        required_child(response, "groups")?
-            .get_children_by_tag("group")
-            .map(|group| {
-                Ok(match batch_group_shape(group)? {
-                    BatchGroupShape::Full => {
-                        Item::Full(Box::new(GroupMetadataResponse::try_from_node_ref(group)?))
-                    }
-                    BatchGroupShape::Truncated { id, size } => Item::Truncated { id, size },
-                    BatchGroupShape::Forbidden(id) => Item::Forbidden(id),
-                    BatchGroupShape::NotFound(id) => Item::NotFound(id),
-                })
-            })
-            .collect()
+        // Collect every container, not just the first: a contradictory row
+        // in a later container must reach the caller's duplicate check
+        // instead of hiding behind a full row in the first one.
+        required_child(response, "groups")?;
+        let mut rows = Vec::new();
+        for container in response.get_children_by_tag("groups") {
+            rows.extend(collect_batch_group_rows(container, "group", false)?);
+        }
+        Ok(rows)
     }
 }
 
@@ -6281,6 +6286,43 @@ mod tests {
             error.to_string().contains("missing <groups>"),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    fn batch_get_group_info_collects_rows_from_every_groups_container() {
+        let group = "120363000000000060@g.us";
+        let forbidden = NodeBuilder::new("group")
+            .attr("id", group)
+            .attr("error", "403")
+            .build();
+        let response = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group)
+                        .attr("subject", "Full group")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("groups").children([forbidden]).build(),
+            ])
+            .build();
+
+        let spec = BatchGetGroupInfoIq::new(&[]);
+        let entries = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert_eq!(entries.len(), 2, "both container rows are returned");
+        assert!(matches!(entries[0], BatchGroupMetadataResult::Full(_)));
+        assert!(matches!(
+            &entries[1],
+            BatchGroupMetadataResult::Forbidden(id) if id.to_string() == group
+        ));
+
+        let single = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("groups")
+                .children([NodeBuilder::new("group").attr("id", group).build()])
+                .build()])
+            .build();
+        let entries = spec.parse_response(&single.as_node_ref()).unwrap();
+        assert_eq!(entries.len(), 1, "a single container stays valid");
     }
 
     #[test]
