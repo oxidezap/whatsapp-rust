@@ -1308,8 +1308,8 @@ fn handle_groups_dirty(client: &Arc<Client>, groups: Vec<wacore_binary::Jid>) {
         seq: notice_seq,
     };
     let client = Arc::clone(client);
-    client
-        .runtime
+    let runtime = client.runtime.clone();
+    runtime
         .spawn(Box::pin(async move {
             let _drain_guard = drain_guard;
             futures::stream::iter(groups)
