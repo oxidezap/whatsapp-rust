@@ -16567,12 +16567,8 @@ mod retry_scheduler_coalescing_tests {
             "each refusal resamples the live generation"
         );
         assert!(
-            seen[0].deadline.is_some(),
-            "the attempt scope carries its deadline"
-        );
-        assert!(
-            seen[1..].iter().all(|scope| scope.deadline.is_none()),
-            "the resample clears the attempt deadline for the handoff: {seen:?}"
+            seen.iter().all(|scope| scope.deadline.is_none()),
+            "the attempt deadline never follows retained work into admission: {seen:?}"
         );
         assert_eq!(
             runtime.yields.load(Ordering::SeqCst),
