@@ -13,17 +13,29 @@ use wacore_binary::{Jid, JidExt as _};
 /// the requeue guard, which would make it `!Send`.
 fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
     let runtime = std::sync::Arc::clone(&client.runtime);
+    let generation = client
+        .connection_generation
+        .load(std::sync::atomic::Ordering::SeqCst);
     runtime.spawn_detached(Box::pin(async move {
         // The replacement connection's own offline flush is the
         // deferred trigger (ib offline + delay). A follow-up that
         // runs before that connection's offline drain completes
         // would issue the device-list IQ ahead of the drain, so
-        // wait for completion first; if the scheduled flush already
-        // passed the empty queue, this drain picks the requeued
-        // work up, and if it has not run yet the take below simply
-        // wins the same queue once.
+        // wait for completion first. The wait also ends on timeout
+        // or shutdown; only completion on the generation captured
+        // here may flush — anything else leaves the users for the
+        // normal offline trigger of whichever connection is live.
         client.wait_for_offline_delivery_end().await;
-        client.flush_pending_device_sync().await;
+        if client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == generation
+            && client
+                .offline_sync_completed
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            client.flush_pending_device_sync().await;
+        }
     }));
 }
 
@@ -1086,8 +1098,13 @@ impl Client {
             // stay in flight here; the publication recheck in the
             // commit below keeps this refresh from succeeding over
             // them.
-            self.run_device_list_cleanup(&mut restore.items, Some(&maintenance), &guard)
-                .await?;
+            self.run_device_list_cleanup(
+                &mut restore.items,
+                Some(&maintenance),
+                &guard,
+                Some(scope),
+            )
+            .await?;
         }
         self.fetch_user_devices(users, Some(scope)).await
     }
@@ -4304,6 +4321,32 @@ impl Client {
             }
         }
 
+        // A reset-only invalidation must not delete a roster a
+        // sibling alias row in this same response publishes under
+        // the same canonical key. When a sibling replacement
+        // exists, the reset rides on it instead of invalidating.
+        if pending_identity_resets
+            .iter()
+            .any(|reset| reset.record_position.is_none() && reset.invalidate_registry)
+            && !device_records.is_empty()
+        {
+            let mut record_keys = Vec::with_capacity(device_records.len());
+            for record in &device_records {
+                record_keys.push(self.canonical_device_record_key(&record.user).await);
+            }
+            for reset in &mut pending_identity_resets {
+                if reset.record_position.is_some() || !reset.invalidate_registry {
+                    continue;
+                }
+                let key = self.canonical_device_record_key(&reset.user.user).await;
+                if let Some(position) = record_keys.iter().position(|record_key| *record_key == key)
+                {
+                    reset.replacement = Some(device_records[position].clone());
+                    reset.invalidate_registry = false;
+                }
+            }
+        }
+
         if maintenance.is_none()
             && (!identity_updates.is_empty()
                 || !pending_identity_resets.is_empty()
@@ -4456,7 +4499,7 @@ impl Client {
             committed_users.as_ref(),
         );
         let cleanup_result = self
-            .run_device_list_cleanup(&mut cleanup, maintenance, guard)
+            .run_device_list_cleanup(&mut cleanup, maintenance, guard, context.refresh_scope)
             .await;
         if let Err(cleanup_error) = cleanup_result {
             let mut unfinished = cleanup;
@@ -4682,14 +4725,22 @@ impl Client {
         use crate::pending_device_sync::{RetainedDeviceCleanup, RetainedIdentityReset};
         let mut run_now: Vec<RetainedDeviceCleanup> = Vec::new();
         let mut retain_later: Vec<RetainedDeviceCleanup> = Vec::new();
+        // Indexed grouping: a full chunk can carry one removal per
+        // distinct user, where a linear scan per removal is
+        // quadratic under the registry guard.
+        let mut run_index: std::collections::HashMap<Jid, usize> = std::collections::HashMap::new();
+        let mut retain_index: std::collections::HashMap<Jid, usize> =
+            std::collections::HashMap::new();
         fn entry_for<'a>(
             entries: &'a mut Vec<RetainedDeviceCleanup>,
+            index: &mut std::collections::HashMap<Jid, usize>,
             user: &Jid,
         ) -> &'a mut RetainedDeviceCleanup {
             let user = user.to_non_ad();
-            match entries.iter().position(|entry| entry.user == user) {
-                Some(index) => &mut entries[index],
+            match index.get(&user) {
+                Some(&position) => &mut entries[position],
                 None => {
+                    index.insert(user.clone(), entries.len());
                     entries.push(RetainedDeviceCleanup {
                         user,
                         removals: Vec::new(),
@@ -4702,26 +4753,26 @@ impl Client {
             }
         }
         for (_, user, device_id, key_index) in pending_removals {
-            let entries = if committed_users
+            let (entries, index) = if committed_users
                 .is_some_and(|committed| !committed.contains(&user.to_non_ad()))
             {
-                &mut retain_later
+                (&mut retain_later, &mut retain_index)
             } else {
-                &mut run_now
+                (&mut run_now, &mut run_index)
             };
-            entry_for(entries, user)
+            entry_for(entries, index, user)
                 .removals
                 .push((device_id, key_index));
         }
         for reset in pending_identity_resets {
-            let entries = if committed_users
+            let (entries, index) = if committed_users
                 .is_some_and(|committed| !committed.contains(&reset.user.to_non_ad()))
             {
-                &mut retain_later
+                (&mut retain_later, &mut retain_index)
             } else {
-                &mut run_now
+                (&mut run_now, &mut run_index)
             };
-            entry_for(entries, reset.user).reset = Some(RetainedIdentityReset {
+            entry_for(entries, index, reset.user).reset = Some(RetainedIdentityReset {
                 previous: reset.previous,
                 replacement: reset.replacement,
                 invalidate_registry: reset.invalidate_registry,
@@ -4738,9 +4789,10 @@ impl Client {
     #[inline(never)]
     async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> Vec<Jid> {
         let mut expanded = Vec::with_capacity(users.len());
+        let mut seen = std::collections::HashSet::with_capacity(users.len());
         for user in users {
             let user = user.to_non_ad();
-            if !expanded.contains(&user) {
+            if seen.insert(user.clone()) {
                 expanded.push(user.clone());
             }
             let alias = if user.is_pn() {
@@ -4757,7 +4809,7 @@ impl Client {
                 None
             };
             if let Some(alias) = alias
-                && !expanded.contains(&alias)
+                && seen.insert(alias.clone())
             {
                 expanded.push(alias);
             }
@@ -4787,6 +4839,7 @@ impl Client {
         entries: &mut Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
         maintenance: Option<&SignalMaintenance<'_>>,
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
+        scope: Option<&DeviceRefreshScope>,
     ) -> Result<(), DeviceSyncError> {
         while !entries.is_empty() {
             let entry = &mut entries[0];
@@ -4794,11 +4847,22 @@ impl Client {
                 // Checked read under the caller's registry guard: a
                 // cache-miss loader that reacquires the guard would
                 // deadlock the drain against itself.
+                // A failed read is not a missing roster: deleting
+                // unchecked could remove state the surviving
+                // roster still owns, so the entry stays queued.
                 let current = self
                     .load_device_records_batch_checked(&[&entry.user], guard)
                     .await
-                    .ok()
-                    .and_then(|mut records| records.pop().flatten());
+                    .map_err(DeviceSyncError::from)?
+                    .pop()
+                    .flatten();
+                // The read awaited; an account change during it
+                // must not let this drain delete current state.
+                if let Some(scope) = scope
+                    && !scope.is_live(self)
+                {
+                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
                 if let Some(current) = &current {
                     entry.removals.retain(|(device_id, key_index)| {
                         !current.devices.iter().any(|device| {

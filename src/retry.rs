@@ -1045,6 +1045,12 @@ pub(crate) struct QueuedRetry {
     has_keys: bool,
     receipt: Receipt,
     node: Arc<OwnedNodeRef>,
+    /// Producer account binding captured when the receipt was
+    /// accepted. The drain reparses under whatever account is live
+    /// then; without this, a coalesced successor's contact would be
+    /// queued under a replacement account.
+    account: Option<Jid>,
+    account_revision: u64,
 }
 
 struct PendingRetry {
@@ -1595,6 +1601,8 @@ impl Client {
                     has_keys: head.has_keys,
                     receipt: receipt.clone(),
                     node: Arc::clone(node),
+                    account: head.account.clone(),
+                    account_revision: head.account_revision,
                 },
             );
         let owner = match claim {
@@ -1642,7 +1650,11 @@ impl Client {
                     None => break None,
                     Some(queued) => {
                         match self.parse_retry_receipt_head(&queued.receipt, &queued.node) {
-                            Ok(Some(head)) => break Some((head, Some(queued))),
+                            Ok(Some(mut head)) => {
+                                head.account = queued.account.clone();
+                                head.account_revision = queued.account_revision;
+                                break Some((head, Some(queued)));
+                            }
                             Ok(None) => continue,
                             Err(error) => {
                                 if first_error.is_none() {
@@ -8805,6 +8817,8 @@ mod tests {
                 has_keys,
                 receipt: make_test_receipt("120363000000000001@g.us"),
                 node: crate::test_utils::node_to_owned_ref(&NodeBuilder::new("receipt").build()),
+                account: None,
+                account_revision: 0,
             }
         }
         let mut pending = PendingRetries::default();
