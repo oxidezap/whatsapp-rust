@@ -2632,7 +2632,9 @@ impl GroupMetadataGuard<'_> {
     /// quarantine qualifies as confirmed cleanup.
     #[inline(never)]
     pub(crate) async fn invalidate_verified(&self) -> bool {
-        self.note_membership_mutation(None);
+        if !self.note_membership_mutation(None) {
+            return false;
+        }
         self.try_invalidate_scoped(None, InvalidateMode::AbsenceOrQuarantine)
             .await
             .is_ok()

@@ -3828,7 +3828,7 @@ impl Client {
                     // known: the same rule `retransmit_message` applies for
                     // this route, and the one the fan-out encrypted under.
                     encryption_jid: self.resolve_encryption_jid(&device).await,
-                    message: owned,
+                    message: std::sync::Arc::new(owned),
                     message_id: message_id.to_string(),
                     retry_count: 1,
                     recipient: is_own.then(|| chat.clone()),

@@ -1191,21 +1191,45 @@ impl ScheduledAckHandoff {
     }
 
     fn mark_sending(&self, runtime: &dyn wacore::runtime::Runtime) {
-        // Fill the deadline before publishing SENDING: a settler
-        // that observes the phase must always find the armed
-        // window, never synthesize a later one.
-        if self.phase() != HANDOFF_SENDING {
-            let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
-            if deadline.is_none() {
-                *deadline = Some((
-                    runtime.sleep(SCHEDULED_ACK_WINDOW),
-                    runtime.monotonic_time() + SCHEDULED_ACK_WINDOW,
-                ));
+        loop {
+            match self.phase() {
+                HANDOFF_SENDING => {
+                    self.wake();
+                    return;
+                }
+                // A proven discard is terminal: a late sending hook
+                // must not resurrect the attempt into SENDING.
+                HANDOFF_DISCARDED => return,
+                current => {
+                    // Fill the deadline before publishing SENDING: a
+                    // settler that observes the phase must always
+                    // find the armed window, never synthesize a
+                    // later one.
+                    {
+                        let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
+                        if deadline.is_none() {
+                            *deadline = Some((
+                                runtime.sleep(SCHEDULED_ACK_WINDOW),
+                                runtime.monotonic_time() + SCHEDULED_ACK_WINDOW,
+                            ));
+                        }
+                    }
+                    if self
+                        .phase
+                        .compare_exchange(
+                            current,
+                            HANDOFF_SENDING,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        self.wake();
+                        return;
+                    }
+                }
             }
-            drop(deadline);
         }
-        self.phase.swap(HANDOFF_SENDING, Ordering::AcqRel);
-        self.wake();
     }
 
     /// Take the hook-armed deadline, if the sending hook ran. The
