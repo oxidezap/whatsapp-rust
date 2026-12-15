@@ -397,6 +397,13 @@ impl GatedSleepRuntime {
         self.recorded.lock().expect("recorded sleeps mutex").len()
     }
 
+    pub(crate) fn has_recorded(&self, duration: std::time::Duration) -> bool {
+        self.recorded
+            .lock()
+            .expect("recorded sleeps mutex")
+            .contains(&duration)
+    }
+
     pub(crate) fn release(&self, count: usize) {
         self.permits.add_permits(count);
     }

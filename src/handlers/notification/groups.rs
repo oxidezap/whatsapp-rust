@@ -494,7 +494,7 @@ async fn run_server_sync_collections(
                 crate::client::SyncSettles::JustTheCollections,
                 &report_requested,
                 &outcome,
-                &error,
+                error.as_ref(),
             ) {
                 for (name, _) in std::mem::take(&mut guard.owned) {
                     client
@@ -652,7 +652,7 @@ async fn run_server_sync_collections(
                     crate::client::SyncSettles::JustTheCollections,
                     owed_saved,
                     &outcome,
-                    &error,
+                    error.as_ref(),
                 ),
                 true,
             ),

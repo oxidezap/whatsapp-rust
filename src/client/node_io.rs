@@ -4684,6 +4684,12 @@ mod tests {
             runtime.recorded()
         }
 
+        #[cfg(not(feature = "instance-clock"))]
+        fn recorded_len(&self) -> usize {
+            let Self::Gated(runtime) = self;
+            runtime.recorded_len()
+        }
+
         /// The floored owner's budget sleep has registered (gated
         /// runtime) or the frame count alone proves it is parked on
         /// virtual sleeps that cannot elapse unfrozen (clocked).
@@ -4691,8 +4697,9 @@ mod tests {
             #[cfg(feature = "instance-clock")]
             return true;
             #[cfg(not(feature = "instance-clock"))]
-            self.recorded_len()
-                > 0
+            {
+                self.recorded_len() > 0
+            }
         }
 
         /// Let the budget sleep elapse, confirm the retry is parked
@@ -4734,10 +4741,11 @@ mod tests {
                 )
                 .await;
                 if transport.sent().len() == frames {
+                    let recorded = self.recorded();
                     assert!(
-                        self.recorded()[1] > Duration::ZERO,
+                        recorded[1] > Duration::ZERO,
                         "a floor sleep registered: {:?}",
-                        self.recorded()
+                        recorded
                     );
                     assert_eq!(
                         transport.sent().len(),
@@ -4958,7 +4966,7 @@ mod tests {
         // sleep registers only once the background round has handed
         // its owed work over instead of reporting the fatal.
         crate::test_utils::poll_until("the retained scheduler budget sleep", || {
-            runtime.recorded().contains(&Duration::from_secs(1))
+            runtime.has_recorded(Duration::from_secs(1))
         })
         .await;
         assert!(

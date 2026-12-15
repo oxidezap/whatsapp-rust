@@ -284,17 +284,16 @@ async fn retain_dirty_work_quietly(
     client: &Arc<Client>,
     scope: crate::client::SyncScope,
     requested: &[WAPatchName],
-    outcome: &crate::client::BatchedSyncOutcome,
-    error: &Option<crate::client::AppStateSyncFailure>,
 ) {
+    let owed = crate::client::BatchedSyncOutcome::all_retryable(requested);
     if !client
         .retain_until_admitted(scope, |scope| {
             client.retain_background_retry_quiet(
                 scope,
                 crate::client::SyncSettles::JustTheCollections,
                 requested,
-                outcome,
-                error,
+                &owed,
+                None,
             )
         })
         .await
@@ -500,8 +499,7 @@ async fn run_dirty_batch(
         // A terminal client stops here, as everywhere below.
         if attempt_signal.is_fired() || client_clone.is_shutting_down() {
             if !client_clone.is_terminal() {
-                let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
-                retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
+                retain_dirty_work_quietly(&client_clone, scope, &requested).await;
             }
             return;
         }
@@ -522,8 +520,7 @@ async fn run_dirty_batch(
         );
         if moved || attempt_signal.is_fired() {
             if !client_clone.is_terminal() {
-                let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
-                retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
+                retain_dirty_work_quietly(&client_clone, scope, &requested).await;
             }
         } else if !client_clone.is_terminal() {
             // Reported unless the client is going away for good. A planned
@@ -1483,7 +1480,7 @@ mod tests {
         // budget sleep is the witness the batch task processed the
         // racing 400 and handed the work over instead of publishing it.
         crate::test_utils::poll_until("the retained scheduler budget sleep", || {
-            !runtime.recorded().is_empty()
+            runtime.recorded_len() > 0
         })
         .await;
         assert_eq!(runtime.recorded(), vec![std::time::Duration::from_secs(1)]);

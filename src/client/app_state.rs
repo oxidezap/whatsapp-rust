@@ -2950,7 +2950,7 @@ impl Client {
         settles: SyncSettles,
         requested: &[WAPatchName],
         outcome: &BatchedSyncOutcome,
-        error: &Option<AppStateSyncFailure>,
+        error: Option<&AppStateSyncFailure>,
     ) -> bool {
         if self.admits(scope).is_err() {
             return false;
@@ -2964,9 +2964,7 @@ impl Client {
         // proves nothing on this generation: its names carry beside the
         // retryable ones, with no floor. An unclassified failure keeps
         // the whole-batch fallback.
-        let classified = error
-            .as_ref()
-            .is_some_and(|error| global_iq_outcome(error).is_some());
+        let classified = error.is_some_and(|error| global_iq_outcome(error).is_some());
         if error.is_none() || classified {
             let mut owed = outcome.retryable.clone();
             if classified {
@@ -14565,7 +14563,7 @@ mod global_iq_tests {
         )
         .await;
         assert_eq!(
-            runtime.recorded().len(),
+            runtime.recorded_len(),
             8,
             "no fresh schedule sleeps after the handler shutdown: {:?}",
             runtime.recorded()
@@ -16408,7 +16406,7 @@ mod retry_scheduler_coalescing_tests {
                     SyncSettles::JustTheCollections,
                     &[],
                     &outcome,
-                    &None,
+                    None,
                 ),
                 "the quiet retain registers under the live scope"
             );
