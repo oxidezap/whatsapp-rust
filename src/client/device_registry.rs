@@ -1489,9 +1489,15 @@ impl Client {
     fn note_cache_invalidation_error(
         failure: &mut Option<wacore::store::error::StoreError>,
         observed: wacore_binary::jid::ObservedJid<'_>,
+        attempt: &'static str,
         error: crate::cache_store::CacheError,
     ) {
-        warn!("Failed to invalidate device registry cache for {observed}: {error}");
+        // The backend error stays out of the log. Host cache
+        // implementations can echo the key they failed on, and that
+        // key carries a phone number or LID. The attempt label is
+        // the safe diagnostic, and the error still propagates to the
+        // caller through `failure` below.
+        warn!("Failed to invalidate device registry cache for {observed} on the {attempt} attempt");
         failure.get_or_insert_with(|| {
             wacore::store::error::StoreError::Io(std::io::Error::other(error))
         });
@@ -1519,6 +1525,7 @@ impl Client {
                 Self::note_cache_invalidation_error(
                     &mut failure,
                     wacore_binary::jid::ObservedJid::from(key),
+                    "first",
                     e,
                 );
             } else {
@@ -1545,6 +1552,7 @@ impl Client {
                 Self::note_cache_invalidation_error(
                     &mut failure,
                     wacore_binary::jid::ObservedJid::from(key),
+                    "second",
                     e,
                 );
             } else {

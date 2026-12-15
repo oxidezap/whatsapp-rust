@@ -310,11 +310,21 @@ macro_rules! forward_domains {
                         .as_ref()
                         .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
                         .or(self.fail_device_lists_after);
-                    if let Some(after) = after {
-                        // Same call markers as the direct branch so
-                        // probe synchronization sees one call shape,
-                        // including on the injected-failure exit.
-                        self.before_call("update_device_lists").await;
+                    // One marker and fail-before shape for both branches,
+                    // once per call rather than per record, so gated
+                    // probes park once here exactly as in the direct
+                    // branch and the partial prefix still lands. The
+                    // after marker below fires on the injected-failure
+                    // exit too, since the loop captures its result
+                    // instead of returning early.
+
+                    self.before_call("update_device_lists").await;
+                    if self.should_fail_before("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if let Some(after) = after {
                         let mut result = Ok(());
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
@@ -328,19 +338,10 @@ macro_rules! forward_domains {
                                 break;
                             }
                         }
-                        self.before_call("after:update_device_lists").await;
-                        return result;
-                    }
-                    self.before_call("update_device_lists").await;
-                    if let Some((method, failing)) = &self.fail_before_method
-                        && *method == "update_device_lists"
-                        && failing.load(std::sync::atomic::Ordering::Relaxed)
-                    {
-                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
-                            "synthetic failure before commit",
-                        )));
-                    }
-                    let result = self.backend.update_device_lists(records).await;
+                        result
+                    } else {
+                        self.backend.update_device_lists(records).await
+                    };
                     self.before_call("after:update_device_lists").await;
                     if self.fail_after_method == Some("update_device_lists") {
                         return Err(wacore::store::error::StoreError::Io(std::io::Error::other(

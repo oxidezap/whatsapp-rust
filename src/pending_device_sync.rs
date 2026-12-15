@@ -14,12 +14,14 @@
 //! (PN server or LID server, so the same digit string under the other
 //! server is a different account). Binding a different identity, including
 //! losing the identity entirely, drops the queue and advances the binding
-//! epoch. A flush carries the epoch it took its entries under. Only a
-//! requeue still carrying the current epoch may put entries back, so work
-//! taken for one account can never land in another account's queue or
-//! resurrect after terminal shutdown, even if the identity later returns
-//! to the first account. Ordinary reconnects keep the identity and the
-//! epoch, so their work carries over.
+//! epoch. A flush carries the epoch and revision it took its entries
+//! under. Only a requeue whose stored epoch and revision still match
+//! and whose live identity still matches the stored account and
+//! revision may put entries back, so work taken for one account can
+//! never land in another account's queue or resurrect after terminal
+//! shutdown, even if the identity later returns to the first account.
+//! Ordinary reconnects keep the identity, revision, and epoch, so
+//! their work carries over.
 //!
 //! The bound on the offline set is the number of distinct users queued
 //! since the last successful flush. Retries insert into a set, so repeated
@@ -337,10 +339,27 @@ impl PendingDeviceSync {
     }
 
     /// Return entries a failed or cancelled flush already took. Entries
-    /// carrying a stale epoch are dropped: their account was rebound or
+    /// carrying a stale binding are dropped: their account was rebound or
     /// the client shut down while the flush ran, so putting them back
     /// would queue one account's users under another, or resurrect work
     /// after terminal clearing.
+    ///
+    /// The stored binding alone cannot prove the flush is still live.
+    /// The paired identity can move (including an A to B to A round
+    /// trip) while a flush holds its entries and before any queue
+    /// call rebinds the stored state, so the epoch and revision the
+    /// flush carries can still match the stored copies after the
+    /// account moved. Like [`Self::take_offline_scoped`], this reads
+    /// the live identity under the lock and accepts the entries only
+    /// when the stored epoch and revision still match the flush and
+    /// the live account and revision still match the stored binding
+    /// (the epoch match pins the stored account to the flush binding,
+    /// since every rebind advances it). A mismatch drops the held
+    /// entries without rebinding: the queue, whatever binding it now
+    /// holds, is left for the next admission or take to bind on its
+    /// own path, so a retiring flush cannot clear a replacement
+    /// binding's work or wake a replacement connection over dropped
+    /// work.
     /// Returns whether the entries were accepted back under the live
     /// binding, so a retiring flush can tell requeued work (which a
     /// replacement connection still owes a drain) from dropped work.
@@ -435,11 +454,16 @@ impl PendingDeviceSync {
     /// Whether cleanup is retained for any of `users` under exactly
     /// this binding, without removing it. Lets a drain skip the
     /// maintenance/registry waits when nothing is owed, and take the
-    /// work only once those waits are done.
+    /// work only once those waits are done. `users` is the alias
+    /// index the caller already built for this drain, passed to all
+    /// three cleanup operations so membership stays a set lookup
+    /// instead of a scan of the user list per retained entry. The
+    /// retained entries keep their stored order in every operation;
+    /// only membership consults the set.
     #[inline(never)]
     pub(crate) fn has_cleanup(
         &self,
-        users: &[Jid],
+        users: &HashSet<Jid>,
         expected_account: Option<&Jid>,
         expected_epoch: u64,
         expected_revision: u64,
@@ -466,7 +490,7 @@ impl PendingDeviceSync {
     #[inline(never)]
     pub(crate) fn begin_cleanup(
         &self,
-        users: &[Jid],
+        users: &HashSet<Jid>,
         expected_account: Option<&Jid>,
         expected_epoch: u64,
         expected_revision: u64,
@@ -481,10 +505,9 @@ impl PendingDeviceSync {
         {
             return Vec::new();
         }
-        let wanted: HashSet<Jid> = users.iter().cloned().collect();
         let mut taken = Vec::new();
         for entry in &mut state.cleanup {
-            if !entry.in_flight && wanted.contains(&entry.user) {
+            if !entry.in_flight && users.contains(&entry.user) {
                 entry.in_flight = true;
                 taken.push(entry.clone());
             }
@@ -501,7 +524,7 @@ impl PendingDeviceSync {
     #[inline(never)]
     pub(crate) fn settle_cleanup(
         &self,
-        users: &[Jid],
+        users: &HashSet<Jid>,
         remaining: Vec<RetainedDeviceCleanup>,
         expected_account: Option<&Jid>,
         expected_epoch: u64,
@@ -518,10 +541,9 @@ impl PendingDeviceSync {
         {
             return;
         }
-        let wanted: HashSet<Jid> = users.iter().cloned().collect();
         state
             .cleanup
-            .retain(|entry| !(entry.in_flight && wanted.contains(&entry.user)));
+            .retain(|entry| !(entry.in_flight && users.contains(&entry.user)));
         if self.is_sealed() {
             return;
         }
@@ -719,9 +741,11 @@ mod tests {
                 ))
                 .is_none()
         );
-        pending.requeue_offline(std::slice::from_ref(&user), 0, 0, || {
-            (Some(account.clone()), 0)
-        });
+        assert!(
+            !pending.requeue_offline(std::slice::from_ref(&user), 0, 0, || {
+                (Some(account.clone()), 0)
+            })
+        );
         assert_eq!(pending.len(), 0);
         assert!(
             !pending.has_allocated_state(),
@@ -900,9 +924,12 @@ mod tests {
         );
 
         // A requeue carrying the old epoch and revision is rejected.
-        pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || {
-            (Some(account_a.clone()), 2)
-        });
+        assert!(
+            !pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || (
+                Some(account_a.clone()),
+                2
+            ))
+        );
         assert_eq!(pending.len(), 0);
 
         // A producer that originated under the first binding is
@@ -955,75 +982,46 @@ mod tests {
         ));
         assert_eq!(pending.len(), 2, "one queued user plus one cleanup record");
         let (_, epoch, revision) = pending.queued_binding().expect("user queued by retain");
+        let user_set = HashSet::from([user.clone()]);
 
         // A take under a foreign binding leaves the entry in place.
         assert!(
             pending
-                .begin_cleanup(
-                    std::slice::from_ref(&user),
-                    Some(&account_b),
-                    epoch,
-                    revision
-                )
+                .begin_cleanup(&user_set, Some(&account_b), epoch, revision)
                 .is_empty()
         );
-        let taken = pending.begin_cleanup(
-            std::slice::from_ref(&user),
-            Some(&account_a),
-            epoch,
-            revision,
-        );
+        let taken = pending.begin_cleanup(&user_set, Some(&account_a), epoch, revision);
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].removals, vec![(7, None), (8, None)]);
         // In flight stays visible and is not handed out twice; a
         // concurrent refresh must not read it as completed cleanup.
-        assert!(pending.has_cleanup(
-            std::slice::from_ref(&user),
-            Some(&account_a),
-            epoch,
-            revision
-        ));
+        assert!(pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
         assert!(
             pending
-                .begin_cleanup(
-                    std::slice::from_ref(&user),
-                    Some(&account_a),
-                    epoch,
-                    revision
-                )
+                .begin_cleanup(&user_set, Some(&account_a), epoch, revision)
                 .is_empty()
         );
         // Settling with a remainder re-retains exactly the remainder.
         pending.settle_cleanup(
-            std::slice::from_ref(&user),
+            &user_set,
             vec![entry(vec![(8, None)])],
             Some(&account_a),
             epoch,
             revision,
             || (Some(account_a.clone()), 0),
         );
-        let retaken = pending.begin_cleanup(
-            std::slice::from_ref(&user),
-            Some(&account_a),
-            epoch,
-            revision,
-        );
+        let retaken = pending.begin_cleanup(&user_set, Some(&account_a), epoch, revision);
         assert_eq!(retaken.len(), 1);
         assert_eq!(retaken[0].removals, vec![(8, None)]);
         pending.settle_cleanup(
-            std::slice::from_ref(&user),
+            &user_set,
             Vec::new(),
             Some(&account_a),
             epoch,
             revision,
             || (Some(account_a.clone()), 0),
         );
-        assert!(!pending.has_cleanup(
-            std::slice::from_ref(&user),
-            Some(&account_a),
-            epoch,
-            revision
-        ));
+        assert!(!pending.has_cleanup(&user_set, Some(&account_a), epoch, revision));
 
         // Rebinding to another account drops retained cleanup with the queue.
         assert!(
@@ -1037,12 +1035,7 @@ mod tests {
         let (_, epoch_b, revision_b) = pending.queued_binding().expect("queued under B");
         assert!(
             pending
-                .begin_cleanup(
-                    std::slice::from_ref(&user),
-                    Some(&account_b),
-                    epoch_b,
-                    revision_b
-                )
+                .begin_cleanup(&user_set, Some(&account_b), epoch_b, revision_b)
                 .is_empty(),
             "cleanup from the previous account does not survive the rebind"
         );
@@ -1054,5 +1047,189 @@ mod tests {
             0,
             || { (Some(account_b.clone()), 0) }
         ));
+    }
+
+    #[test]
+    fn cleanup_index_preserves_entry_order_and_empty_set_allocates_nothing() {
+        // Empty index on a fresh queue: no state is allocated by any
+        // of the three operations.
+        let fresh = PendingDeviceSync::new();
+        let account = Jid::pn("12025550861");
+        let empty: HashSet<Jid> = HashSet::new();
+        assert!(!fresh.has_cleanup(&empty, Some(&account), 0, 0));
+        assert!(fresh.begin_cleanup(&empty, Some(&account), 0, 0).is_empty());
+        fresh.settle_cleanup(&empty, Vec::new(), Some(&account), 0, 0, || {
+            (Some(account.clone()), 0)
+        });
+        assert!(!fresh.has_allocated_state());
+
+        // Entries begin in retained order regardless of set order.
+        let pending = PendingDeviceSync::new();
+        let users: Vec<Jid> = (0..3).map(|n| Jid::pn(format!("1202555087{n}"))).collect();
+        let entries: Vec<RetainedDeviceCleanup> = users
+            .iter()
+            .enumerate()
+            .map(|(n, user)| RetainedDeviceCleanup {
+                user: user.clone(),
+                removals: vec![(n as u16, None)],
+                reset: None,
+                pending_registry_invalidation: None,
+                in_flight: false,
+            })
+            .collect();
+        assert!(pending.retain_cleanup(entries, Some(&account), 0, || {
+            (Some(account.clone()), 0)
+        }));
+        let (_, epoch, revision) = pending.queued_binding().expect("queued by retain");
+        let mut reversed: HashSet<Jid> = HashSet::new();
+        for user in users.iter().rev() {
+            reversed.insert(user.clone());
+        }
+        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        let taken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
+        let taken_users: Vec<Jid> = taken.iter().map(|entry| entry.user.clone()).collect();
+        assert_eq!(
+            taken_users, users,
+            "begin follows retained order, not set order"
+        );
+
+        // Settling with only the middle remainder keeps exactly it,
+        // still ahead of nothing else, and a second begin sees it.
+        let middle = taken[1].clone();
+        pending.settle_cleanup(
+            &reversed,
+            vec![middle],
+            Some(&account),
+            epoch,
+            revision,
+            || (Some(account.clone()), 0),
+        );
+        assert!(pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+        let retaken = pending.begin_cleanup(&reversed, Some(&account), epoch, revision);
+        assert_eq!(retaken.len(), 1);
+        assert_eq!(retaken[0].user, users[1]);
+        pending.settle_cleanup(
+            &reversed,
+            Vec::new(),
+            Some(&account),
+            epoch,
+            revision,
+            || (Some(account.clone()), 0),
+        );
+        assert!(!pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+    }
+
+    #[test]
+    fn requeue_rejected_when_account_changed_without_rebind() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550841");
+        let account_b = Jid::pn("12025550842");
+        let user = Jid::pn("12025550851");
+        let queued_during_flush = Jid::pn("12025550852");
+        assert!(pending.add_offline(&user, Some(&account_a), 0, || (Some(account_a.clone()), 0)));
+        let (queued_account, epoch, revision) = pending.queued_binding().expect("queued under A");
+        let taken = pending
+            .take_offline_scoped(queued_account.as_ref(), epoch, revision, || {
+                (Some(account_a.clone()), 0)
+            })
+            .expect("flush takes under A");
+        assert_eq!(taken, vec![user.clone()]);
+        // Work queued during the flush, still under the A binding.
+        assert!(
+            pending.add_offline(&queued_during_flush, Some(&account_a), 0, || {
+                (Some(account_a.clone()), 0)
+            })
+        );
+        // The paired identity moves to B with no queue call, so no
+        // rebind has happened: the stored binding still reads A.
+        // The identity closure is the authoritative live read under
+        // the lock, exactly what a production flush passes.
+        // The cancelled flush must not put its A work back, and must
+        // not rebind (queued_during_flush stays put under the stored
+        // binding until the next admission binds).
+        assert!(
+            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                Some(account_b.clone()),
+                0
+            )),
+            "requeue under a moved account is rejected even without a rebind"
+        );
+        assert!(pending.contains_for_test(&queued_during_flush));
+        assert!(!pending.contains_for_test(&user));
+        let (stored_account, stored_epoch, stored_revision) =
+            pending.queued_binding().expect("stored binding untouched");
+        assert_eq!(stored_account.as_ref(), Some(&account_a));
+        assert_eq!(stored_epoch, epoch);
+        assert_eq!(stored_revision, revision);
+
+        // Once B admission rebinds the queue, the same stale requeue
+        // is rejected on the stored side too and B work stays put.
+        let user_b = Jid::pn("12025550853");
+        assert!(pending.add_offline(&user_b, Some(&account_b), 0, || {
+            (Some(account_b.clone()), 0)
+        }));
+        assert!(
+            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                Some(account_b.clone()),
+                0
+            ))
+        );
+        assert!(pending.contains_for_test(&user_b));
+        assert!(!pending.contains_for_test(&user));
+        assert!(!pending.contains_for_test(&queued_during_flush));
+    }
+
+    #[test]
+    fn requeue_rejected_when_revision_changed_without_rebind() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550841");
+        let user = Jid::pn("12025550851");
+        assert!(pending.add_offline(&user, Some(&account_a), 0, || (Some(account_a.clone()), 0)));
+        let (queued_account, epoch, revision) =
+            pending.queued_binding().expect("queued under Arev0");
+        let taken = pending
+            .take_offline_scoped(queued_account.as_ref(), epoch, revision, || {
+                (Some(account_a.clone()), 0)
+            })
+            .expect("flush takes under Arev0");
+        assert_eq!(taken, vec![user.clone()]);
+        // A to B to A round trip advances the manager revision to 2
+        // with no queue call. Stored epoch and revision still read
+        // the first binding, so only the live read can reject this.
+        assert!(
+            !pending.requeue_offline(std::slice::from_ref(&user), epoch, revision, || (
+                Some(account_a.clone()),
+                2
+            )),
+            "requeue under a moved revision is rejected even without a rebind"
+        );
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn requeue_accepted_on_same_account_reconnect() {
+        let pending = PendingDeviceSync::new();
+        let account_a = Jid::pn("12025550841");
+        let user = Jid::pn("12025550851");
+        assert!(pending.add_offline(&user, Some(&account_a), 3, || (Some(account_a.clone()), 3)));
+        let (queued_account, epoch, revision) = pending.queued_binding().expect("queued under A");
+        let taken = pending
+            .take_offline_scoped(queued_account.as_ref(), epoch, revision, || {
+                (Some(account_a.clone()), 3)
+            })
+            .expect("flush takes under A");
+        assert_eq!(taken, vec![user.clone()]);
+        // Ordinary reconnect on the same account and revision: the
+        // cancelled flush resumes as queued work for the next flush.
+        assert!(
+            pending.requeue_offline(&taken, epoch, revision, || { (Some(account_a.clone()), 3) })
+        );
+        assert!(pending.contains_for_test(&user));
+        let taken_again = pending
+            .take_offline_scoped(queued_account.as_ref(), epoch, revision, || {
+                (Some(account_a.clone()), 3)
+            })
+            .expect("requeued work takes again under the same binding");
+        assert_eq!(taken_again, vec![user]);
     }
 }

@@ -44,12 +44,17 @@ fn spawn_pending_device_sync_flush(client: std::sync::Arc<Client>) {
 /// mid-drain) is re-retained, so cleanup whose roster already
 /// committed cannot be lost or read as completed by a concurrent
 /// refresh.
+#[allow(clippy::box_collection)]
 struct RetainedCleanupRestore {
     client: std::sync::Arc<Client>,
     account: Option<Jid>,
     epoch: u64,
     account_revision: u64,
-    users: Vec<Jid>,
+    // Boxed so this guard, held across the cleanup drain inside the
+    // scoped refresh future, stays smaller than the inline set it
+    // carries. The box is taken once when a drain begins, never on
+    // the no-debt path that never builds this guard.
+    users: Box<std::collections::HashSet<Jid>>,
     items: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
 }
 
@@ -1084,7 +1089,7 @@ impl Client {
                 account: scope.account.clone(),
                 epoch: scope.epoch,
                 account_revision: scope.account_revision,
-                users: cleanup_users,
+                users: Box::new(cleanup_users),
                 items: Vec::new(),
             };
             restore.items = self.pending_device_sync.begin_cleanup(
@@ -5085,16 +5090,16 @@ impl Client {
     /// alias, so retained cleanup keyed by the committing
     /// response's namespace is found from either side. Only a
     /// verified mapping expands the set; equal digits in unrelated
-    /// namespaces stay distinct.
+    /// namespaces stay distinct. Returns the dedup index itself, so
+    /// the drain reuses this one set for its cleanup membership
+    /// checks (has, begin, settle) instead of rebuilding it or
+    /// scanning a user list per retained entry. An empty input
+    /// returns an empty set without allocating.
     #[inline(never)]
-    async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> Vec<Jid> {
-        let mut expanded = Vec::with_capacity(users.len());
+    async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> std::collections::HashSet<Jid> {
         let mut seen = std::collections::HashSet::with_capacity(users.len());
         for user in users {
             let user = user.to_non_ad();
-            if seen.insert(user.clone()) {
-                expanded.push(user.clone());
-            }
             let alias = if user.is_pn() {
                 self.lid_pn_cache
                     .get_current_lid(&user.user)
@@ -5108,13 +5113,12 @@ impl Client {
             } else {
                 None
             };
-            if let Some(alias) = alias
-                && seen.insert(alias.clone())
-            {
-                expanded.push(alias);
+            seen.insert(user);
+            if let Some(alias) = alias {
+                seen.insert(alias);
             }
         }
-        expanded
+        seen
     }
 
     /// Run cleanup owed by a durable publish, removing each entry
@@ -5508,11 +5512,15 @@ impl Client {
         // guard. Entries queued during the flush stay queued either way,
         // and no retry is scheduled here: the next offline flush or the
         // next online arrival for a user is the retry trigger. The guard
-        // carries the binding epoch it took the entries under, so a flush
+        // carries the binding it took the entries under, so a flush
         // that finishes after an account change or terminal shutdown
-        // cannot put the old account's users back. The binding is also
-        // rechecked before invalidating and before querying, so this task
-        // never acts on a replacement account.
+        // cannot put the old account's users back. The guard closure
+        // re-reads the live account and revision under the queue lock
+        // at requeue time, so an identity change that made no queue
+        // call (and so no rebind) still drops the held work instead
+        // of accepting it and waking the replacement connection. The
+        // binding is also rechecked before invalidating and before
+        // querying, so this task never acts on a replacement account.
         let client = std::sync::Arc::clone(self);
         let scope_generation = scope.generation();
         let mut guard = scopeguard::guard(
@@ -11120,7 +11128,10 @@ mod tests {
     /// batch landed: when the reply only rotates the raw identity
     /// (same devices, new raw_id) and the backend rejects the write,
     /// the old durable row still matches on ids, yet no cleanup may
-    /// run. The retry lands the replacement and only then cleans up.
+    /// run. The next flush replays the retained reset before its
+    /// query, and a failed second query must still leave the
+    /// previous sessions and sender-key rows valid. Only the retry
+    /// that lands the replacement cleans up.
     #[tokio::test]
     async fn pending_device_sync_rejected_raw_id_change_keeps_sessions_until_retry() {
         use std::sync::Arc;
@@ -11211,6 +11222,39 @@ mod tests {
             pds_has_sender_row(&client, group, &user.with_device(2)).await
                 && pds_has_sender_row(&client, group, &user.with_device(7)).await,
             "matching device ids alone must not retire sender-key rows"
+        );
+
+        // Second query after the rejected write: this flush replays
+        // the retained reset before querying, and the query itself
+        // fails. The replay must not run the reset while the saved
+        // row still matches the previous roster, because nothing has
+        // landed to replace the sessions and sender-key rows it
+        // would delete. The dropped reset is replanned by the retry
+        // query below, so only the requeued user remains.
+        let error = pds_error_iq();
+        pds_flush_answering_node(&client, &transport, &error).await;
+        let stored = client
+            .load_device_record_for_jid(&user)
+            .await
+            .expect("old record survives the failed second query");
+        assert_eq!(
+            stored.raw_id,
+            Some(9),
+            "a failed second query lands nothing"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "the failed query requeues the user for the retry"
+        );
+        assert!(
+            has_session(&client, &session2).await && has_session(&client, &session7).await,
+            "the replay must not retire working sessions before a landed replacement"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user.with_device(2)).await
+                && pds_has_sender_row(&client, group, &user.with_device(7)).await,
+            "the replay must not retire sender-key rows before a landed replacement"
         );
 
         failing.store(false, Ordering::SeqCst);
