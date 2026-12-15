@@ -941,6 +941,12 @@ impl Client {
             }
             if matches!(account.server, Server::Pn | Server::Lid)
                 && let Some(alias) = self.device_list_identity_alias(&account).await
+                // Only a reciprocal pair prunes across namespaces: a
+                // stale reverse mapping can name another account.
+                && self
+                    .device_list_identity_alias(&alias)
+                    .await
+                    .is_some_and(|back| back == account)
             {
                 refreshed.insert(alias);
             }
