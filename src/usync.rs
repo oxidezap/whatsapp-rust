@@ -131,12 +131,16 @@ impl Drop for FlightLeaseInner {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let drained = if let Some(by_generation) = flights.get_mut(&self.generation) {
             for user in self.users.iter() {
+                let key = user.to_user_jid();
                 if by_generation
-                    .get(user)
+                    .get(&key)
                     .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
                 {
-                    by_generation.remove(user);
+                    by_generation.remove(&key);
                 }
+            }
+            if !by_generation.is_empty() {
+                crate::client::release_after_burst_map(by_generation);
             }
             by_generation.is_empty()
         } else {
@@ -210,7 +214,10 @@ impl crate::prekeys::AdvBootstrapRegistry {
         // would make a large group claim quadratic under the lock.
         let mut seen = std::collections::HashSet::new();
         for user in users {
-            match by_generation.get(&user) {
+            // Standard and hosted forms are one wire account and
+            // share one flight; the caller's original form rides in
+            // covered/uncovered for reconstruction.
+            match by_generation.get(&user.to_user_jid()) {
                 Some(existing) => {
                     if seen.insert(std::sync::Arc::as_ptr(existing)) {
                         #[cfg(test)]
@@ -235,7 +242,7 @@ impl crate::prekeys::AdvBootstrapRegistry {
                 joins: std::sync::atomic::AtomicUsize::new(0),
             });
             for user in &uncovered {
-                by_generation.insert(user.clone(), flight.clone());
+                by_generation.insert(user.to_user_jid(), flight.clone());
             }
             let shared: std::sync::Arc<[Jid]> = std::sync::Arc::from(uncovered);
             let lease = Some(std::sync::Arc::new(FlightLeaseInner {
@@ -1519,7 +1526,20 @@ impl Client {
         // Probed by reference so the normalized subjects stay available
         // verbatim for a pre-claim restart re-read. Inferring them back
         // from returned devices would lose hosted forms.
-        let (all_devices, mut outstanding) = self.get_devices_from_registry_batch_ref(&jids).await;
+        // Race the probe against shutdown: a cold storage phase can
+        // park behind a writer holding the registry, and retirement
+        // must settle the lookup instead of waiting it out.
+        let shutdown = self.connection_shutdown_signal();
+        let probe = self.get_devices_from_registry_batch_ref(&jids);
+        futures::pin_mut!(probe);
+        let retired = wacore::runtime::wait_for_shutdown(&shutdown);
+        futures::pin_mut!(retired);
+        let (all_devices, mut outstanding) = match futures::future::select(probe, retired).await {
+            futures::future::Either::Left((result, _)) => result,
+            futures::future::Either::Right(((), _)) => {
+                return Err(not_connected_error());
+            }
+        };
         if outstanding.is_empty() {
             return Ok((all_devices, true));
         }
@@ -1592,6 +1612,23 @@ impl Client {
                         .await?;
                         scope.ensure_current(self)?;
                         all_devices.extend(fallbacks);
+                    }
+                    // The fallback reads above are awaits a verdict
+                    // invalidation can cross. Revalidate before
+                    // settling confirmed absences on the old verdict.
+                    if !confirmed_absent.is_empty()
+                        && !self
+                            .group_absent_confirmed(
+                                &confirmed_absent,
+                                scope.generation,
+                                &scope.shutdown,
+                            )
+                            .await
+                    {
+                        scope.ensure_current(self)?;
+                        unresolved.extend(confirmed_absent.iter().cloned());
+                        pending = std::mem::take(&mut confirmed_absent);
+                        continue;
                     }
                     // Partition invariant: confirmed users were registry
                     // misses that this caller never led, so no device row
@@ -1956,10 +1993,10 @@ impl Client {
         if group {
             let fetched_keys: std::collections::HashSet<(&str, wacore_binary::Server)> = fetched
                 .iter()
-                .map(|device| (device.user.as_str(), device.server))
+                .map(|device| (device.user.as_str(), device.server.user_server()))
                 .collect();
             for user in led_users {
-                if !fetched_keys.contains(&(user.user.as_str(), user.server)) {
+                if !fetched_keys.contains(&(user.user.as_str(), user.server.user_server())) {
                     unresolved.push(user.clone());
                 }
             }
