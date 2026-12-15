@@ -83,11 +83,12 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
             .arg(&unpacked),
         "tar",
     )?;
-    let forge_bin = unpacked.join("bin").join("forge");
+    let exe_name = forge_exe_name(env::consts::OS);
+    let forge_bin = unpacked.join("bin").join(exe_name);
     if !forge_bin.is_file() {
-        bail!("Forge archive has no bin/forge");
+        bail!("Forge archive has no bin/{exe_name}");
     }
-    if !find_plugin(&unpacked.join("backend")) {
+    if !find_plugin(&unpacked.join("backend"), plugin_file_name(env::consts::OS)) {
         bail!("Forge archive has no backend plugin");
     }
     let install_bin = forge_home.join("bin");
@@ -95,8 +96,8 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
     fs::create_dir_all(&install_bin)?;
     fs::create_dir_all(&install_backend)?;
     copy_tree(&unpacked.join("backend"), &install_backend)?;
-    let forge_bin = install_bin.join("forge");
-    fs::copy(unpacked.join("bin").join("forge"), &forge_bin)
+    let forge_bin = install_bin.join(exe_name);
+    fs::copy(unpacked.join("bin").join(exe_name), &forge_bin)
         .context("installing the forge binary")?;
     #[cfg(unix)]
     {
@@ -123,6 +124,22 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
         "forge setup",
     )?;
     Ok(())
+}
+
+fn forge_exe_name(os: &str) -> &'static str {
+    if os == "windows" {
+        "forge.exe"
+    } else {
+        "forge"
+    }
+}
+
+fn plugin_file_name(os: &str) -> &'static str {
+    match os {
+        "windows" => "librustc_codegen_forge.dll",
+        "macos" => "librustc_codegen_forge.dylib",
+        _ => "librustc_codegen_forge.so",
+    }
 }
 
 fn asset_target(os: &str, arch: &str) -> Result<&'static str> {
@@ -258,7 +275,7 @@ fn first_field(bytes: &[u8]) -> Result<String> {
         .ok_or_else(|| anyhow!("checksum tool printed no hash"))
 }
 
-fn find_plugin(dir: &Path) -> bool {
+fn find_plugin(dir: &Path, file_name: &str) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
         return false;
     };
@@ -267,15 +284,10 @@ fn find_plugin(dir: &Path) -> bool {
             continue;
         };
         if kind.is_dir() {
-            if find_plugin(&entry.path()) {
+            if find_plugin(&entry.path(), file_name) {
                 return true;
             }
-        } else if kind.is_file()
-            && entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with("librustc_codegen_forge.")
-        {
+        } else if kind.is_file() && entry.file_name() == file_name {
             return true;
         }
     }
@@ -363,6 +375,16 @@ mod tests {
         assert!(asset_target("linux", "riscv64").is_err());
         assert!(asset_target("windows", "aarch64").is_err());
         assert!(asset_target("macos", "x86_64").is_err());
+    }
+
+    #[test]
+    fn platform_names_match_the_pinned_archives() {
+        assert_eq!(forge_exe_name("windows"), "forge.exe");
+        assert_eq!(forge_exe_name("linux"), "forge");
+        assert_eq!(forge_exe_name("macos"), "forge");
+        assert_eq!(plugin_file_name("windows"), "librustc_codegen_forge.dll");
+        assert_eq!(plugin_file_name("linux"), "librustc_codegen_forge.so");
+        assert_eq!(plugin_file_name("macos"), "librustc_codegen_forge.dylib");
     }
 
     #[test]
