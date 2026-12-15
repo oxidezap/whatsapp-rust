@@ -135,6 +135,31 @@ impl Client {
         })
     }
 
+    /// Maintenance scope for LID-discovery migration. A public
+    /// mapping learned inside an inbound durability hook already
+    /// runs under the drain permit the hook's caller owns, so
+    /// acquiring every permit would deadlock against that caller;
+    /// the hook scope carries no permits and its flush is the raw
+    /// cache flush that permit-holding paths already use. Outside
+    /// the hook this is exactly [`Self::begin_signal_maintenance`].
+    #[inline(never)]
+    pub(crate) fn begin_signal_maintenance_for_migration(
+        self: &Arc<Self>,
+    ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
+        Box::pin(async move {
+            match self.ensure_signal_maintenance_context() {
+                Ok(()) => self.begin_signal_maintenance().await,
+                Err(SignalMaintenanceError::InInboundDurabilityHook) => Ok(SignalMaintenance {
+                    client: self.as_ref(),
+                    _permits: Vec::new(),
+                    connection_generation: self.connection_generation.load(Ordering::Acquire),
+                    semaphore_generation: self.message_semaphore_generation.load(Ordering::SeqCst),
+                }),
+                Err(error) => Err(error),
+            }
+        })
+    }
+
     /// Build a [`SignalProtocolStoreAdapter`] from the current device state and signal cache.
     pub(crate) fn signal_adapter(
         &self,

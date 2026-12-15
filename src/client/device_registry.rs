@@ -2480,29 +2480,39 @@ impl Client {
                             .collect()
                     })
                     .unwrap_or_default();
-                for previous in &cleanup_source.devices {
-                    // A shared ID keeps backend metadata for projection,
-                    // but a revoked cached index still retires the mark.
-                    let cached_requires = !identity_changed
-                        && cached_by_id
-                            .get(&previous.device_id())
-                            .is_some_and(|device| {
-                                !wacore::adv::is_key_index_valid(device.key_index(), decoded)
-                            });
-                    if previous.device_id() != 0
-                        && (identity_changed
-                            || cached_requires
-                            || !wacore::adv::is_key_index_valid(previous.key_index(), decoded))
-                        && let Err(error) = self
-                            .delete_sender_key_rows_for_device(user, previous.device_id())
-                            .await
-                    {
-                        warn!(
-                            "patch_device_add: sender-key cleanup failed for {}: {error}",
-                            wacore_binary::jid::ObservedJid::from(user)
-                        );
-                        return false;
-                    }
+                // One batched row deletion for the whole retirement:
+                // per-device calls multiply backend round trips under
+                // the mapping and registry guards for no ordering gain.
+                let retire_ids: Vec<u16> = cleanup_source
+                    .devices
+                    .iter()
+                    .filter(|previous| {
+                        // A shared ID keeps backend metadata for
+                        // projection, but a revoked cached index still
+                        // retires the mark.
+                        let cached_requires = !identity_changed
+                            && cached_by_id
+                                .get(&previous.device_id())
+                                .is_some_and(|device| {
+                                    !wacore::adv::is_key_index_valid(device.key_index(), decoded)
+                                });
+                        previous.device_id() != 0
+                            && (identity_changed
+                                || cached_requires
+                                || !wacore::adv::is_key_index_valid(previous.key_index(), decoded))
+                    })
+                    .map(|previous| previous.device_id())
+                    .collect();
+                if !retire_ids.is_empty()
+                    && let Err(error) = self
+                        .delete_sender_key_rows_for_devices(user, &retire_ids)
+                        .await
+                {
+                    warn!(
+                        "patch_device_add: sender-key cleanup failed for {}: {error}",
+                        wacore_binary::jid::ObservedJid::from(user)
+                    );
+                    return false;
                 }
                 // Check raw_id mismatch (identity change). A verified
                 // account-type change against a coherent stored type
@@ -2878,8 +2888,17 @@ impl Client {
         user: &str,
         device_id: u16,
     ) -> Result<(), wacore::store::error::StoreError> {
+        self.delete_sender_key_rows_for_devices(user, &[device_id])
+            .await
+    }
+
+    pub(crate) async fn delete_sender_key_rows_for_devices(
+        &self,
+        user: &str,
+        device_ids: &[u16],
+    ) -> Result<(), wacore::store::error::StoreError> {
         let lookup = self.resolve_lookup_keys(user).await;
-        self.delete_sender_key_rows_for_device_inner(&lookup, device_id)
+        self.delete_sender_key_rows_for_device_inner(&lookup, device_ids)
             .await
     }
 
@@ -2888,7 +2907,7 @@ impl Client {
         lookup: &UserLookupKeys,
         device_id: u16,
     ) -> Result<(), wacore::store::error::StoreError> {
-        self.delete_sender_key_rows_for_device_inner(lookup, device_id)
+        self.delete_sender_key_rows_for_device_inner(lookup, &[device_id])
             .await
     }
 
@@ -2898,36 +2917,33 @@ impl Client {
     fn delete_sender_key_rows_for_device_inner<'a>(
         &'a self,
         lookup: &'a UserLookupKeys,
-        device_id: u16,
+        device_ids: &'a [u16],
     ) -> wacore::runtime::BoxFuture<'a, Result<(), wacore::store::error::StoreError>> {
         Box::pin(async move {
             let namespaces = lookup.signal_namespaces();
-            let mut device_id_buffer = itoa::Buffer::new();
-            let device_id_text = device_id_buffer.format(device_id);
-            let separator_len = ':'.len_utf8() + '@'.len_utf8();
-            let capacity = namespaces
-                .iter()
-                .map(|(key, server)| {
-                    key.len() + device_id_text.len() + server.as_str().len() + separator_len
-                })
-                .sum();
-            let mut candidates = String::with_capacity(capacity);
-            let mut ranges = [(0, 0); SIGNAL_NAMESPACE_COUNT];
-            for ((key, server), range) in namespaces.into_iter().zip(&mut ranges) {
-                let start = candidates.len();
-                wacore_binary::push_jid_to_string(key, server, 0, device_id, &mut candidates);
-                *range = (start, candidates.len());
+            let mut candidates = String::new();
+            let mut ranges = Vec::with_capacity(namespaces.len() * device_ids.len());
+            for &device_id in device_ids {
+                for (key, server) in &namespaces {
+                    let start = candidates.len();
+                    wacore_binary::push_jid_to_string(key, *server, 0, device_id, &mut candidates);
+                    ranges.push((start, candidates.len()));
+                }
             }
-            let refs: [&str; SIGNAL_NAMESPACE_COUNT] =
-                ranges.map(|(start, end)| &candidates[start..end]);
+            let refs: Vec<&str> = ranges
+                .iter()
+                .map(|&(start, end)| &candidates[start..end])
+                .collect();
             self.persistence_manager
                 .delete_sender_key_device_rows(&refs)
                 .await?;
 
             for key in lookup.all_keys() {
-                self.sender_key_device_cache
-                    .invalidate_entries_for_device(key, device_id)
-                    .await;
+                for &device_id in device_ids {
+                    self.sender_key_device_cache
+                        .invalidate_entries_for_device(key, device_id)
+                        .await;
+                }
             }
             Ok(())
         })
@@ -3547,7 +3563,7 @@ impl Client {
             warn!("migrate_device_registry: client ownership unavailable");
             return false;
         };
-        let maintenance = match client.begin_signal_maintenance().await {
+        let maintenance = match client.begin_signal_maintenance_for_migration().await {
             Ok(maintenance) => maintenance,
             Err(error) => {
                 warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");

@@ -135,7 +135,7 @@ pub(crate) async fn signed_device_add(
     user: &str,
     device: &wacore::stanza::devices::DeviceElement,
 ) {
-    let (device, signed) = signed_device_add_parts(client, user, device).await;
+    let (mut device, signed) = signed_device_add_parts(client, user, device).await;
     let signed = match signed {
         Some(signed) => Some(signed),
         None => {
@@ -143,6 +143,8 @@ pub(crate) async fn signed_device_add(
             // helper to sign against. Persist the cached roster
             // first so the patch applies to the fixture the caller
             // set up instead of acking against an absent record.
+            // The second pass also fills the device key index the
+            // patch admission check reads.
             if let Some(record) = client.load_device_record(user).await {
                 client
                     .persistence_manager
@@ -150,7 +152,9 @@ pub(crate) async fn signed_device_add(
                     .update_device_list(record)
                     .await
                     .unwrap();
-                signed_device_add_parts(client, user, &device).await.1
+                let (filled, signed) = signed_device_add_parts(client, user, &device).await;
+                device = filled;
+                signed
             } else {
                 None
             }
