@@ -748,7 +748,11 @@ async fn wait_for_any_sync_release(
 
 /// Take the group-metadata lane and load the patchable snapshot for a
 /// participant action. `None` means the scope retired or the load failed;
-/// the caller withholds the ACK either way.
+/// the caller withholds the ACK either way. Add, Promote and Remove
+/// journal the mutation inside the lane acquisition, before the load, so
+/// a running bulk refresh cannot publish over it. Promote records because
+/// `add_participants` can rewrite routing aliases and a mode-conflicting
+/// snapshot can be dropped, even though membership itself is unchanged.
 async fn lock_and_load_patchable<'a>(
     client: &'a Arc<Client>,
     scope: crate::client::NotificationScope<'a>,
@@ -756,9 +760,13 @@ async fn lock_and_load_patchable<'a>(
     explicit_mode: Option<AddressingMode>,
     participants: &[GroupParticipantInfo],
     owe_rotation: bool,
+    record_membership: bool,
 ) -> Option<(GroupMetadataGuard<'a>, PatchableSnapshot)> {
     let metadata = scope
-        .run(client, client.lock_group_metadata(group_jid))
+        .run(
+            client,
+            client.lock_group_membership_change(group_jid, Some(scope), record_membership),
+        )
         .await?;
     let snapshot = match metadata
         .patchable_snapshot_scoped(scope, explicit_mode, participants, owe_rotation)
@@ -857,6 +865,7 @@ pub(crate) async fn handle_group_notification(
         match &action {
             GroupNotificationAction::Add { participants, .. }
             | GroupNotificationAction::Promote { participants, .. } => {
+                let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 let Some((metadata, snapshot)) = lock_and_load_patchable(
                     client,
                     scope,
@@ -864,12 +873,12 @@ pub(crate) async fn handle_group_notification(
                     explicit_addressing_mode,
                     participants,
                     false,
+                    true,
                 )
                 .await
                 else {
                     return false;
                 };
-                let is_add = matches!(action, GroupNotificationAction::Add { .. });
                 match snapshot {
                     PatchableSnapshot::Patchable(mut loaded) => {
                         loaded.info_mut().add_participants(
@@ -914,6 +923,7 @@ pub(crate) async fn handle_group_notification(
                     &notification.group_jid,
                     explicit_addressing_mode,
                     participants,
+                    true,
                     true,
                 )
                 .await

@@ -24,6 +24,17 @@ pub struct ResolvedGroupDevices {
     /// hands back the growth capacity the fan-out build over-reserved instead
     /// of parking it for the life of the group.
     devices: Box<[Jid]>,
+    /// Sparse `(wire device, frozen Signal address)` overrides for the
+    /// devices whose verified encryption address differs from the wire
+    /// device, sorted by the canonical device key of the wire device.
+    /// Only a device normalized from the roster namespace carries one (a
+    /// LID roster member verified against its phone number in a PN-mode
+    /// group keeps that LID here), so session planning encrypts under the
+    /// account the roster named even if the mapping is remapped before
+    /// planning runs. Empty is the common case and costs one empty slice.
+    /// Pairs are atomic: a wire device and its frozen address travel
+    /// together and can never be misaligned by index.
+    frozen_signal_addresses: Box<[(Jid, Jid)]>,
     /// `(sending jid, phash)`. The jid pins the only other input, so a
     /// change of sending identity (PN/LID mode flip, re-pair) can never be
     /// served a stale hash; it recomputes without overwriting.
@@ -34,6 +45,12 @@ impl crate::stats::HeapSize for ResolvedGroupDevices {
     fn heap_bytes(&self) -> usize {
         self.devices.len() * size_of::<Jid>()
             + self.devices.iter().map(|j| j.heap_bytes()).sum::<usize>()
+            + self.frozen_signal_addresses.len() * size_of::<(Jid, Jid)>()
+            + self
+                .frozen_signal_addresses
+                .iter()
+                .map(|(wire, signal)| wire.heap_bytes() + signal.heap_bytes())
+                .sum::<usize>()
             + self
                 .phash
                 .get()
@@ -45,12 +62,60 @@ impl ResolvedGroupDevices {
     pub fn new(devices: Vec<Jid>) -> Self {
         Self {
             devices: devices.into_boxed_slice(),
+            frozen_signal_addresses: Box::new([]),
+            phash: OnceLock::new(),
+        }
+    }
+
+    /// As [`Self::new`], carrying frozen Signal addresses for the wire
+    /// devices that have one. `devices` is sorted and deduplicated under
+    /// the canonical device key, and `frozen` is normalized to match: the
+    /// pairs are sorted by the same key, deduplicated by wire device, and
+    /// pruned to pairs whose wire device survived in `devices` and whose
+    /// frozen address differs from it. A pair names its wire device, so
+    /// there is no parallel slice to misalign; a pair for an absent wire
+    /// device is simply never consulted.
+    pub fn with_frozen_signal_addresses(devices: Vec<Jid>, mut frozen: Vec<(Jid, Jid)>) -> Self {
+        let mut devices = devices;
+        crate::types::jid::sort_dedup_by_device(&mut devices);
+        frozen.sort_unstable_by(|a, b| {
+            crate::types::jid::device_order_key(&a.0)
+                .cmp(&crate::types::jid::device_order_key(&b.0))
+        });
+        frozen.dedup_by(|a, b| {
+            crate::types::jid::device_order_key(&a.0) == crate::types::jid::device_order_key(&b.0)
+        });
+        frozen.retain(|(wire, signal)| {
+            signal != wire && {
+                let key = crate::types::jid::device_order_key(wire);
+                devices
+                    .binary_search_by(|probe| crate::types::jid::device_order_key(probe).cmp(&key))
+                    .is_ok()
+            }
+        });
+        Self {
+            devices: devices.into_boxed_slice(),
+            frozen_signal_addresses: frozen.into_boxed_slice(),
             phash: OnceLock::new(),
         }
     }
 
     pub fn devices(&self) -> &[Jid] {
         &self.devices
+    }
+
+    /// The sparse `(wire device, frozen Signal address)` overrides, sorted
+    /// by the canonical device key of the wire device. Empty when no device
+    /// carries a verified address different from its wire form.
+    pub fn frozen_signal_addresses(&self) -> &[(Jid, Jid)] {
+        &self.frozen_signal_addresses
+    }
+
+    /// The frozen Signal address for `device`, when the resolved set froze
+    /// one for it. Devices without an entry keep the caller's per-device
+    /// mapping lookup; an absent entry never discards another device's.
+    pub fn frozen_signal_for(&self, device: &Jid) -> Option<&Jid> {
+        frozen_signal_for_pairs(&self.frozen_signal_addresses, device)
     }
 
     /// The group phash for a send from `own_sending_jid`: memo hit is an
@@ -81,6 +146,20 @@ impl ResolvedGroupDevices {
             }
         }
     }
+}
+
+/// Look up `device` in a sparse frozen-address slice sorted by the
+/// canonical device key of each pair's wire device, as
+/// [`ResolvedGroupDevices::with_frozen_signal_addresses`] stores them.
+pub(crate) fn frozen_signal_for_pairs<'a>(
+    pairs: &'a [(Jid, Jid)],
+    device: &Jid,
+) -> Option<&'a Jid> {
+    let key = crate::types::jid::device_order_key(device);
+    pairs
+        .binary_search_by(|(wire, _)| crate::types::jid::device_order_key(wire).cmp(&key))
+        .ok()
+        .map(|index| &pairs[index].1)
 }
 
 /// The resolved DM fan-out: the recipient's devices plus our own companion
@@ -243,6 +322,10 @@ impl std::fmt::Debug for ResolvedGroupDevices {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ResolvedGroupDevices")
             .field("devices", &self.devices.len())
+            .field(
+                "frozen_signal_addresses",
+                &self.frozen_signal_addresses.len(),
+            )
             .field("phash_warm", &self.phash.get().is_some())
             .finish()
     }
@@ -296,6 +379,56 @@ mod tests {
             first.as_str(),
             other_direct,
             "senders must differ for this test"
+        );
+    }
+
+    fn pn(user: &str, device: u16) -> Jid {
+        let mut j = Jid::pn(user);
+        j.device = device;
+        j
+    }
+
+    /// Frozen pairs are atomic and sparse: the constructor sorts devices
+    /// canonically, deduplicates and prunes pairs to surviving wire devices
+    /// with a different frozen address, and the phash stays a function of
+    /// the wire devices alone.
+    #[test]
+    fn frozen_pairs_are_pruned_sorted_and_keep_phash_on_wire_devices() {
+        let wire = pn("15550000001", 0);
+        let plain = jid("100000000000007", 2);
+        let frozen_lid = jid("100000000000001", 0);
+        let absent = pn("15550000099", 0);
+        let own = pn("15550000009", 0);
+
+        let resolved = ResolvedGroupDevices::with_frozen_signal_addresses(
+            vec![wire.clone(), plain.clone(), wire.clone()],
+            vec![
+                (wire.clone(), frozen_lid.clone()),
+                (wire.clone(), frozen_lid.clone()),
+                (absent.clone(), jid("100000000000099", 0)),
+                (plain.clone(), plain.clone()),
+            ],
+        );
+
+        assert_eq!(
+            resolved.devices(),
+            [plain.clone(), wire.clone()].as_slice(),
+            "devices sort and deduplicate by the canonical device key"
+        );
+        assert_eq!(
+            resolved.frozen_signal_addresses(),
+            [(wire.clone(), frozen_lid.clone())].as_slice(),
+            "only the surviving differing pair is retained"
+        );
+        assert_eq!(resolved.frozen_signal_for(&wire), Some(&frozen_lid));
+        assert_eq!(resolved.frozen_signal_for(&plain), None);
+        assert_eq!(resolved.frozen_signal_for(&absent), None);
+
+        let without_frozen = ResolvedGroupDevices::new(vec![plain.clone(), wire.clone()]);
+        assert_eq!(
+            resolved.phash(&own).expect("phash").as_str(),
+            without_frozen.phash(&own).expect("phash").as_str(),
+            "a frozen Signal address must not change the wire phash"
         );
     }
 }

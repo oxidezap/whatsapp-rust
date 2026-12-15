@@ -512,15 +512,58 @@ async fn prepare_group_stanza_inner(
 
     let sender_key_name = make_sender_key_name_for_jid(to_jid, &own_sending_jid);
 
+    // Frozen Signal addresses carried on the resolved device set: a wire
+    // device whose roster identity was verified against a counterpart
+    // namespace keeps that counterpart as its encryption address, so a
+    // mapping remap between resolution and planning cannot rebind the
+    // member to a newer account. Sparse and per device: a device with no
+    // frozen entry keeps the per-device planning lookup, and a frozen
+    // entry for a device outside this distribution list is simply not
+    // consulted, so one uncovered device never discards another's entry.
+    // A caller-supplied `signal_addresses` map keeps its strict contract
+    // and wins over the resolved set's entries.
+    let frozen: &[(Jid, Jid)] = if signal_addresses.is_none() {
+        all_devices_for_phash.map_or(&[], |resolved| resolved.frozen_signal_addresses())
+    } else {
+        &[]
+    };
+
     // Hold the per-device session locks the DM path uses across BOTH the X3DH setup
     // and the SKDM fan-out below, so a concurrent DM or group send sharing a device
     // can't race that device's pairwise session (create or ratchet-advance). The DM
     // path holds the same locks across all of prepare_dm_stanza; sender_key_lock only
     // serializes the sender-key chain. Acquired before sender_key_lock so the whole
     // send path takes session -> sender-key order (no other path takes the reverse).
-    let session_guard = resolver
-        .lock_device_sessions(distribution_list.as_deref().unwrap_or(&[]))
-        .await;
+    // Lock a frozen encryption address where the resolved set froze one, so
+    // the session planning will actually use is the session serialized
+    // here; uncovered devices lock by their wire device as before (the
+    // resolver expands those to its current encryption JID). The common
+    // case, no frozen target in this list, locks the distribution slice
+    // directly and allocates nothing.
+    let session_guard = match (distribution_list.as_deref(), all_devices_for_phash) {
+        (Some(list), Some(resolved))
+            if !frozen.is_empty()
+                && list
+                    .iter()
+                    .any(|device| resolved.frozen_signal_for(device).is_some()) =>
+        {
+            let lock_devices: Vec<Jid> = list
+                .iter()
+                .map(|device| {
+                    resolved
+                        .frozen_signal_for(device)
+                        .cloned()
+                        .unwrap_or_else(|| device.clone())
+                })
+                .collect();
+            resolver.lock_device_sessions(&lock_devices).await
+        }
+        _ => {
+            resolver
+                .lock_device_sessions(distribution_list.as_deref().unwrap_or(&[]))
+                .await
+        }
+    };
 
     // Establish missing pairwise sessions (prekey fetch + X3DH) for the SKDM
     // targets before taking the chain lock, so the chain critical section
@@ -533,18 +576,27 @@ async fn prepare_group_stanza_inner(
     // group message from being sent.
     let session_plan = match distribution_list.as_deref() {
         Some(list) => {
-            let addresses = signal_addresses
-                .map(|addresses| {
-                    list.iter()
-                        .map(|device| {
-                            addresses
-                                .get(device)
-                                .cloned()
-                                .ok_or(GroupStanzaError::MissingResolvedAddress)
-                        })
-                        .collect::<Result<Vec<_>, GroupStanzaError>>()
-                })
-                .transpose()?;
+            // Caller map: strict coverage, built parallel to `list`.
+            // Resolved set: sparse frozen overrides, uncovered devices keep
+            // the per-device lookup inside planning. Neither: plain lookup.
+            let caller_addresses: Vec<Jid>;
+            let signal_addressing;
+            if let Some(addresses) = signal_addresses {
+                caller_addresses = list
+                    .iter()
+                    .map(|device| {
+                        addresses
+                            .get(device)
+                            .cloned()
+                            .ok_or(GroupStanzaError::MissingResolvedAddress)
+                    })
+                    .collect::<Result<Vec<_>, GroupStanzaError>>()?;
+                signal_addressing = SessionSignalAddressing::Parallel(&caller_addresses);
+            } else if frozen.is_empty() {
+                signal_addressing = SessionSignalAddressing::Lookup;
+            } else {
+                signal_addressing = SessionSignalAddressing::Frozen(frozen);
+            }
             let setup_lock = stores
                 .sender_key_store
                 .session_setup_lock(&sender_key_name)
@@ -555,7 +607,7 @@ async fn prepare_group_stanza_inner(
                 stores,
                 resolver,
                 list,
-                addresses.as_deref(),
+                signal_addressing,
                 session_guard.clone(),
             )
             .await
