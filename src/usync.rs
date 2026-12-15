@@ -653,6 +653,14 @@ struct DeviceListIdentityContext<'a> {
     reactions: Option<&'a AdvIdentityReactions>,
 }
 
+/// Per-row evidence aligned with the response rows: verified signed
+/// envelopes and the prior rosters stale rows fell back to.
+#[derive(Default)]
+struct DeviceListPlanEvidence<'a> {
+    proofs: Option<&'a [Option<VerifiedDeviceListEnvelope>]>,
+    stale_priors: Option<&'a [Option<(Jid, wacore::store::traits::DeviceListRecord)>]>,
+}
+
 #[derive(Default)]
 struct AdvIdentityReactions(std::sync::Mutex<Vec<DeferredAdvIdentityChange>>);
 
@@ -2545,8 +2553,10 @@ impl Client {
                 &registry_guard,
                 identities,
                 maintenance,
-                proofs.as_deref(),
-                stale_priors.as_deref(),
+                DeviceListPlanEvidence {
+                    proofs: proofs.as_deref(),
+                    stale_priors: stale_priors.as_deref(),
+                },
             ))
             .await?;
             let mut eviction_keys = Vec::new();
@@ -4057,9 +4067,12 @@ impl Client {
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
         context: DeviceListIdentityContext<'a>,
         maintenance: Option<&SignalMaintenance<'_>>,
-        proofs: Option<&[Option<VerifiedDeviceListEnvelope>]>,
-        stale_priors: Option<&[Option<(Jid, wacore::store::traits::DeviceListRecord)>]>,
+        evidence: DeviceListPlanEvidence<'_>,
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
+        let DeviceListPlanEvidence {
+            proofs,
+            stale_priors,
+        } = evidence;
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
         if !mode.is_group() {
@@ -6057,7 +6070,7 @@ mod tests {
         probe.force_no_device_account_types = true;
         let typed_calls = probe.typed_account_type_calls.clone();
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let user = Jid::pn("12025550143");
         crate::test_utils::seed_adv_primary(&client, &user).await;
         let signed_for = |wire: Option<Type>| {
@@ -6181,7 +6194,7 @@ mod tests {
         probe.entered = Some(entered_tx);
         probe.gate = Some(gate_rx);
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
 
         let user = Jid::pn("12025550145");
         let group = "120363000000000145@g.us";
@@ -7200,8 +7213,7 @@ mod tests {
             probe.fail_before_method =
                 Some(("update_device_lists_with_account_types", failing.clone()));
             let (client, _transport) =
-                crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe))
-                    .await;
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
             let user = Jid::pn("12025550164");
             crate::test_utils::seed_adv_primary(&client, &user).await;
             client
@@ -8072,7 +8084,7 @@ mod tests {
         std::sync::Arc<Client>,
         std::sync::Arc<crate::transport::mock::CapturingMockTransport>,
     ) {
-        crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await
+        crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await
     }
 
     /// Establish E2EE `[0, 7]`, then publish `[0, 7, 9]` to the cache
@@ -8261,8 +8273,7 @@ mod tests {
                         &guard,
                         DeviceListIdentityContext::default(),
                         Some(&maintenance),
-                        None,
-                        None,
+                        DeviceListPlanEvidence::default(),
                     )
                     .await
                     .unwrap();
@@ -9142,8 +9153,7 @@ mod tests {
                     &guard,
                     DeviceListIdentityContext::default(),
                     Some(&maintenance),
-                    None,
-                    None,
+                    DeviceListPlanEvidence::default(),
                 )
                 .await
                 .unwrap();
@@ -9428,7 +9438,7 @@ mod tests {
         let (mut probe, _dropped) = ProbeBackend::new();
         probe.fail_before_method = Some(("delete_devices", failing.clone()));
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let user = Jid::pn("12025550175");
         crate::test_utils::seed_adv_primary(&client, &user).await;
         client
@@ -9917,7 +9927,7 @@ mod tests {
         probe.entered = Some(entered_tx);
         probe.gate = Some(gate_rx);
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let pn = Jid::pn("12025550191");
         let lid = Jid::lid("100000000000191");
         crate::test_utils::seed_adv_primary(&client, &pn).await;
@@ -10028,7 +10038,7 @@ mod tests {
         probe.fail_after_method = Some("update_device_list_with_account_type");
         probe.fail_after_enabled = Some(failing_after.clone());
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let pn = Jid::pn("12025550192");
         let lid = Jid::lid("100000000000192");
         client
@@ -10406,7 +10416,7 @@ mod tests {
         let (mut probe, _dropped) = ProbeBackend::new();
         probe.force_no_signal_enumeration = true;
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let user = Jid::pn("12025550199");
         crate::test_utils::seed_adv_primary(&client, &user).await;
         client
@@ -10459,7 +10469,7 @@ mod tests {
         let (mut probe, _dropped) = ProbeBackend::new();
         probe.fail_before_method = Some(("delete_devices", failing_delete.clone()));
         let (client, _transport) =
-            crate::test_utils::create_iq_test_client_with_backend(std::sync::Arc::new(probe)).await;
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
         let pn = Jid::pn("12025550200");
         let lid = Jid::lid("100000000000200");
         client

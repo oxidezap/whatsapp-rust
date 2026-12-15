@@ -1902,7 +1902,6 @@ impl Client {
     /// deletion then run under reacquired guards with the exact
     /// resolved pair. Returns false on any failure.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     async fn publish_record_phased(
         &self,
         record: wacore::store::traits::DeviceListRecord,
