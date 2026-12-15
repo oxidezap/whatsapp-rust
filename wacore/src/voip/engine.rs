@@ -3099,23 +3099,27 @@ impl CallEngine {
                 .filter_map(|stats| stats.report(monotonic_ms))
                 .collect::<Vec<_>>();
             video.sort_by_key(|report| report.ssrc);
-            // The local sender plus the remote receivers is the call's participant total. Web
-            // forces the video multi form past two participants even for one observed session.
-            // Audio has no such flag in the reference sender, so only its session count decides.
-            let video_force_multi = group.registry.active_participant_count() > 1;
-            (audio, video, video_force_multi)
+            // Each sender forces the multi form past two roster participants even for one
+            // observed session. The thresholds read different roster states in Web. Audio
+            // follows its latched group flag, which an invitation also sets. Video follows
+            // the connected participant count. Neither count is per device.
+            let audio_force_multi = group.registry.audio_multi_forced();
+            let video_force_multi = group.registry.video_multi_forced();
+            (audio, video, audio_force_multi, video_force_multi)
         });
         let Some(m) = self.media.as_mut() else {
             return;
         };
         let audio_clock_rate = m.audio.format.rtp_clock_rate;
-        if let Some((audio_reports, video_reports, video_force_multi)) = group_reports {
+        if let Some((audio_reports, video_reports, audio_force_multi, video_force_multi)) =
+            group_reports
+        {
             if audio_reports.is_empty() {
                 let report =
                     m.pipe
                         .audio_sender_report(wallclock_ms, monotonic_ms, audio_clock_rate, None);
                 self.outbox.push_back(Output::Transmit(Bytes::from(report)));
-            } else if audio_reports.len() == 1 {
+            } else if audio_reports.len() == 1 && !audio_force_multi {
                 let report = m.pipe.audio_sender_report(
                     wallclock_ms,
                     monotonic_ms,
@@ -7575,6 +7579,19 @@ mod tests {
         .expect("peer audio pipeline")
     }
 
+    fn direct_peer_audio(call_key: &[u8]) -> MediaPipeline {
+        let peer_id = ssrc::format_e2e_srtp_participant_id(PEER_LID);
+        MediaPipeline::new(&MediaPipelineParams {
+            call_key,
+            self_lid: PEER_LID,
+            peer_lid: SELF_LID,
+            ssrc: ssrc::derive_wasm_participant_ssrc("CID", &peer_id, 0),
+            samples_per_packet: SAMPLES,
+            warp_mi_tag_len: WARP_MI_TAG_LEN,
+        })
+        .expect("direct peer audio pipeline")
+    }
+
     fn group_peer_video_for(epoch: &[u8], lid: &str) -> VideoPipeline {
         use crate::voip::session::{VideoPipeline, VideoPipelineParams};
         let peer_id = ssrc::format_e2e_srtp_participant_id(lid);
@@ -10329,15 +10346,13 @@ mod tests {
         )
     }
 
-    fn group_allocated_engine_with_other() -> (CallEngine, [u8; 32], u32, u32) {
+    fn group_allocated_engine() -> (CallEngine, [u8; 32], u32, u32) {
         let (mut eng, epoch) = group_engine(true);
         eng.start(0, 0);
         let _ = drain(&mut eng);
         let allocate = allocate_success(&eng);
         eng.handle_input(1, Input::RelayPacket(&allocate));
         let _ = drain(&mut eng);
-        eng.apply_group_update(2, &group_update_with_other(8))
-            .unwrap();
         let local_audio_ssrc = eng.media.as_ref().unwrap().pipe.send_ssrc();
         let local_video_ssrc = eng
             .media
@@ -10348,6 +10363,13 @@ mod tests {
             .unwrap()
             .pipe
             .send_ssrc();
+        (eng, epoch, local_audio_ssrc, local_video_ssrc)
+    }
+
+    fn group_allocated_engine_with_other() -> (CallEngine, [u8; 32], u32, u32) {
+        let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) = group_allocated_engine();
+        eng.apply_group_update(2, &group_update_with_other(8))
+            .unwrap();
         (eng, epoch, local_audio_ssrc, local_video_ssrc)
     }
 
@@ -10460,7 +10482,7 @@ mod tests {
     }
 
     #[test]
-    fn group_video_multi_form_follows_participant_count_and_camera_state() {
+    fn group_multi_form_follows_participant_count_and_camera_state() {
         use crate::voip::rtcp::summarize_rtcp;
 
         let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) =
@@ -10481,13 +10503,22 @@ mod tests {
         let audio_plain =
             group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
         assert_eq!(
+            audio_plain[0], 0x81,
+            "audio profile off beside a count of one in the multi form"
+        );
+        assert_eq!(
             audio_plain.len(),
-            8 + 48 + 32,
-            "one observed audio session keeps the single form"
+            8 + 32 + 32,
+            "three participants force the multi form even for the one observed audio session"
         );
         let audio = summarize_rtcp(&audio_plain).unwrap();
         assert_eq!(audio.report_blocks.len(), 1);
-        assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
+        assert_eq!(audio.report_blocks[0].profile_extension.len(), 8);
+        assert_eq!(
+            &audio.report_blocks[0].profile_extension[4..8],
+            &0u32.to_be_bytes(),
+            "no session BWE estimator supplies a value"
+        );
         let video_plain =
             group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
         assert_eq!(video_plain[0], 0x91);
@@ -10509,6 +10540,16 @@ mod tests {
         eng.apply_group_update(1_600, &without_other).unwrap();
         eng.handle_input(1 + 2 * RTCP_MS, Input::Timeout);
         let (outputs, _) = drain(&mut eng);
+        let audio_plain =
+            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        assert_eq!(
+            audio_plain.len(),
+            8 + 48 + 32,
+            "a two-user call keeps the single audio form after the roster shrinks"
+        );
+        let audio = summarize_rtcp(&audio_plain).unwrap();
+        assert_eq!(audio.report_blocks.len(), 1);
+        assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
         let video_plain =
             group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
         assert_eq!(
@@ -10531,6 +10572,164 @@ mod tests {
             group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).is_some(),
             "audio reports continue with the camera off"
         );
+    }
+
+    #[test]
+    fn direct_reports_keep_the_single_form_for_one_peer() {
+        use crate::voip::rtcp::summarize_rtcp;
+
+        let mut cfg = config(true);
+        cfg.enable_video = true;
+        let call_key = cfg.call_key.clone();
+        let mut eng = CallEngine::new(cfg, Box::new(SequentialTxIds::new())).unwrap();
+        eng.start(0, 0);
+        let _ = drain(&mut eng);
+        let allocate = allocate_success(&eng);
+        eng.handle_input(1, Input::RelayPacket(&allocate));
+        let _ = drain(&mut eng);
+        let local_audio_ssrc = eng.media.as_ref().unwrap().pipe.send_ssrc();
+        let local_video_ssrc = eng
+            .media
+            .as_ref()
+            .unwrap()
+            .video
+            .as_ref()
+            .unwrap()
+            .pipe
+            .send_ssrc();
+
+        let mut peer_audio = direct_peer_audio(&call_key);
+        eng.handle_input(
+            100,
+            Input::RelayPacket(&peer_audio.protect_audio(&[0xf8, 0xff, 0xfe])),
+        );
+        let mut peer_video = peer_video_pipe();
+        for packet in peer_video.protect_video(&video_au(100)) {
+            eng.handle_input(101, Input::RelayPacket(&packet));
+        }
+        let _ = drain(&mut eng);
+
+        eng.handle_input(1 + RTCP_MS, Input::Timeout);
+        let (outputs, _) = drain(&mut eng);
+        let audio_plain =
+            group_rtcp_plain(&eng, &call_key, &outputs, local_audio_ssrc).expect("audio report");
+        assert_eq!(
+            audio_plain.len(),
+            8 + 48 + 32,
+            "a direct call keeps the single audio form"
+        );
+        let audio = summarize_rtcp(&audio_plain).unwrap();
+        assert_eq!(audio.report_blocks.len(), 1);
+        assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
+        let video_plain =
+            group_rtcp_plain(&eng, &call_key, &outputs, local_video_ssrc).expect("video report");
+        assert_eq!(
+            video_plain.len(),
+            8 + 48 + 32,
+            "a direct call keeps the single video form"
+        );
+        let video = summarize_rtcp(&video_plain).unwrap();
+        assert_eq!(video.report_blocks.len(), 1);
+        assert_eq!(video.report_blocks[0].profile_extension.len(), 24);
+    }
+
+    #[test]
+    fn group_multi_form_counts_users_not_devices() {
+        use crate::voip::rtcp::summarize_rtcp;
+
+        let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) = group_allocated_engine();
+        let mut update = group_update("video");
+        update.transaction_id = 8;
+        let mut second_device = update.participants[1].devices[0].clone();
+        second_device.jid = "222222222222222:1@lid".parse().expect("second device JID");
+        second_device.pid = Some(3);
+        update.participants[1].devices.push(second_device);
+        eng.apply_group_update(2, &update).unwrap();
+
+        let mut peer_audio = group_peer_audio(&epoch);
+        eng.handle_input(
+            100,
+            Input::RelayPacket(&peer_audio.protect_audio(&[0xf8, 0xff, 0xfe])),
+        );
+        let mut peer_video = group_peer_video(&epoch);
+        for packet in peer_video.protect_video(&video_au(100)) {
+            eng.handle_input(101, Input::RelayPacket(&packet));
+        }
+        let _ = drain(&mut eng);
+
+        eng.handle_input(1 + RTCP_MS, Input::Timeout);
+        let (outputs, _) = drain(&mut eng);
+        let audio_plain =
+            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        assert_eq!(
+            audio_plain.len(),
+            8 + 48 + 32,
+            "two devices of one remote user are still a two-user call for audio"
+        );
+        let audio = summarize_rtcp(&audio_plain).unwrap();
+        assert_eq!(audio.report_blocks.len(), 1);
+        assert_eq!(audio.report_blocks[0].profile_extension.len(), 24);
+        let video_plain =
+            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        assert_eq!(
+            video_plain.len(),
+            8 + 48 + 32,
+            "two devices of one remote user are still a two-user call for video"
+        );
+        let video = summarize_rtcp(&video_plain).unwrap();
+        assert_eq!(video.report_blocks.len(), 1);
+        assert_eq!(video.report_blocks[0].profile_extension.len(), 24);
+    }
+
+    #[test]
+    fn group_audio_multi_form_follows_an_invited_participant_while_video_stays_single() {
+        use crate::voip::rtcp::summarize_rtcp;
+
+        let (mut eng, epoch, local_audio_ssrc, local_video_ssrc) = group_allocated_engine();
+        let mut update = group_update("video");
+        update.transaction_id = 8;
+        let mut invited = update.participants[1].clone();
+        invited.jid = "333333333333333@lid".parse().expect("invited user JID");
+        invited.state = Some("invited".to_string());
+        invited.devices[0].jid = OTHER_PEER_LID.parse().expect("invited device JID");
+        invited.devices[0].pid = None;
+        update.participants.push(invited);
+        eng.apply_group_update(2, &update).unwrap();
+
+        let mut peer_audio = group_peer_audio(&epoch);
+        eng.handle_input(
+            100,
+            Input::RelayPacket(&peer_audio.protect_audio(&[0xf8, 0xff, 0xfe])),
+        );
+        let mut peer_video = group_peer_video(&epoch);
+        for packet in peer_video.protect_video(&video_au(100)) {
+            eng.handle_input(101, Input::RelayPacket(&packet));
+        }
+        let _ = drain(&mut eng);
+
+        eng.handle_input(1 + RTCP_MS, Input::Timeout);
+        let (outputs, _) = drain(&mut eng);
+        let audio_plain =
+            group_rtcp_plain(&eng, &epoch, &outputs, local_audio_ssrc).expect("audio report");
+        assert_eq!(audio_plain[0], 0x81);
+        assert_eq!(
+            audio_plain.len(),
+            8 + 32 + 32,
+            "an invited participant puts the audio sender in the multi form"
+        );
+        let audio = summarize_rtcp(&audio_plain).unwrap();
+        assert_eq!(audio.report_blocks.len(), 1);
+        assert_eq!(audio.report_blocks[0].profile_extension.len(), 8);
+        let video_plain =
+            group_rtcp_plain(&eng, &epoch, &outputs, local_video_ssrc).expect("video report");
+        assert_eq!(
+            video_plain.len(),
+            8 + 48 + 32,
+            "an invited participant is not a connected participant for video"
+        );
+        let video = summarize_rtcp(&video_plain).unwrap();
+        assert_eq!(video.report_blocks.len(), 1);
+        assert_eq!(video.report_blocks[0].profile_extension.len(), 24);
     }
 
     #[test]
