@@ -1097,7 +1097,11 @@ pub(crate) enum RetryClaim {
 
 impl PendingRetries {
     pub(crate) fn len(&self) -> usize {
+        // Deferred continuations retain their request behind the
+        // lane after the receipt handler returns, so they count
+        // as pending work in the memory report too.
         self.entries.as_ref().map_or(0, |entries| entries.len())
+            + self.deferred.as_ref().map_or(0, |deferred| deferred.len())
     }
 
     pub(crate) fn clear(&mut self) {

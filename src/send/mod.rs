@@ -595,6 +595,20 @@ struct MarkingPassRequest<'a> {
     group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
     record: bool,
     sender: Option<&'a Jid>,
+    ownership: MarkingOwnership,
+}
+
+/// Who keeps a marking pass alive if its caller future drops.
+/// `Owned` passes run detached from admission: the stanza is
+/// already on the wire, so cancelling the caller must not strand
+/// the warm write's result (a failed write nobody observes
+/// leaves recipients holding a key no warm row records, and a
+/// later removal would skip rotation). `Inline` is for passes
+/// an owned task already drives, and for tests.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MarkingOwnership {
+    Inline,
+    Owned,
 }
 
 /// One send branch's result: the wire stanza plus the state the shared
@@ -3148,6 +3162,7 @@ impl Client {
                 group_info,
                 record: false,
                 sender: None,
+                ownership: MarkingOwnership::Inline,
             },
             &mut guard,
         )
@@ -3175,6 +3190,7 @@ impl Client {
                 group_info,
                 record: false,
                 sender,
+                ownership: MarkingOwnership::Owned,
             },
             distribution_guard,
         )
@@ -3304,11 +3320,63 @@ impl Client {
         marking: MarkingPassRequest<'_>,
         distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
     ) -> MarkedDevicesState {
+        if marking.ownership == MarkingOwnership::Owned
+            && !devices.is_empty()
+            && let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade())
+        {
+            // The pass owns the distribution guard until it
+            // settles and hands it back with the outcome; a
+            // caller dropped mid-pass leaves both with the
+            // detached task, which still observes the warm
+            // write's result and retires the key on failure.
+            let group_jid = group_jid.to_owned();
+            let devices = devices.to_vec();
+            let sender = marking.sender.cloned();
+            let mut guard = distribution_guard.take();
+            let (done_tx, done_rx) = futures::channel::oneshot::channel();
+            self.runtime.spawn_detached(Box::pin(async move {
+                let state = client
+                    .update_sender_key_devices_pass(
+                        &group_jid,
+                        &devices,
+                        MarkingPassRequest {
+                            topology_generation: marking.topology_generation,
+                            group_info: marking.group_info,
+                            record: marking.record,
+                            sender: sender.as_ref(),
+                            ownership: MarkingOwnership::Inline,
+                        },
+                        &mut guard,
+                    )
+                    .await;
+                let _ = done_tx.send((state, guard));
+            }));
+            return match done_rx.await {
+                Ok((state, guard)) => {
+                    *distribution_guard = guard;
+                    state
+                }
+                Err(_) => MarkedDevicesState::Uncertain(Vec::new()),
+            };
+        }
+        self.update_sender_key_devices_pass(group_jid, devices, marking, distribution_guard)
+            .await
+    }
+
+    #[inline(never)]
+    async fn update_sender_key_devices_pass(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        marking: MarkingPassRequest<'_>,
+        distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
+    ) -> MarkedDevicesState {
         let MarkingPassRequest {
             topology_generation,
             group_info,
             record,
             sender,
+            ownership: _,
         } = marking;
         if devices.is_empty() {
             return MarkedDevicesState::Marked(Vec::new());
@@ -3537,6 +3605,7 @@ impl Client {
         &self,
         update: SkdmUpdate,
         record: Option<&MarkedDevicesRecord>,
+        ownership: MarkingOwnership,
         distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
     ) {
         let outcome = self
@@ -3548,6 +3617,7 @@ impl Client {
                     group_info: Some(std::sync::Arc::clone(&update.group_info)),
                     record: record.is_some(),
                     sender: Some(&update.sender),
+                    ownership,
                 },
                 distribution_guard,
             )
@@ -3768,7 +3838,7 @@ impl Client {
         self.runtime.spawn_detached(Box::pin(async move {
             let mut guard = guard;
             client
-                .apply_skdm_update(update, Some(&record), &mut guard)
+                .apply_skdm_update(update, Some(&record), MarkingOwnership::Inline, &mut guard)
                 .await;
             drop(guard);
             let _ = done_tx.send(());
@@ -4993,6 +5063,7 @@ impl Client {
                 Box::pin(self.apply_skdm_update(
                     *update,
                     ack_marking_record.as_ref(),
+                    MarkingOwnership::Owned,
                     &mut distribution_guard,
                 ))
                 .await;
