@@ -119,32 +119,80 @@ fn parse_sdes_cname_lengths(packet: &[u8], source_count: usize) -> Option<Vec<us
     (cursor == packet.len()).then_some(cname_lengths)
 }
 
+/// Block strides the formats on this transport produce. Twenty-four is the RFC block, thirty-two
+/// is the multi-session block, and forty-eight is the single-session block with its extension.
+const KNOWN_REPORT_STRIDES: [usize; 3] = [24, 32, 48];
+
+/// Choose the block count, stride, and profile reading for one SR or RR packet.
+///
+/// The first byte packs the profile bit beside only the low nibble of the count in the WhatsApp
+/// multi-session form, so counts from sixteen upward wrap the nibble and the bit reads as part of
+/// a plain count. The packet length separates the readings. A thirty-two-byte stride can only be
+/// the multi form, whose encoder sets that bit only for the profile, so its wrapped count wins
+/// over a plain count at the same length. A plain count at a twenty-four-byte stride stays plain,
+/// because the multi form never emits that stride.
+fn report_block_layout(raw_count: usize, available: usize) -> Option<(usize, usize, bool)> {
+    if available == 0 {
+        return match raw_count {
+            0 => Some((0, 24, false)),
+            0x10 => Some((0, 24, true)),
+            _ => None,
+        };
+    }
+    let low_nibble = raw_count & 0x0f;
+    let profile_bit = raw_count & 0x10 != 0;
+    let wrapped = 16 + low_nibble;
+    if available == wrapped.checked_mul(32)? {
+        return Some((wrapped, 32, profile_bit));
+    }
+    if profile_bit && low_nibble > 0 {
+        for stride in [32, 48] {
+            if available == low_nibble.checked_mul(stride)? {
+                return Some((low_nibble, stride, true));
+            }
+        }
+    }
+    if raw_count > 0 {
+        for stride in KNOWN_REPORT_STRIDES {
+            if available == raw_count.checked_mul(stride)? {
+                return Some((raw_count, stride, false));
+            }
+        }
+    }
+    // No known stride fits. Keep the loose reading for a stride this crate has not seen, with
+    // the profile bit stripped only when the plain count cannot fit the bytes present.
+    if profile_bit && low_nibble > 0 && available < raw_count.checked_mul(24)? {
+        if available < low_nibble.checked_mul(24)? {
+            return None;
+        }
+        let stride = if available.is_multiple_of(low_nibble) {
+            available / low_nibble
+        } else {
+            24
+        };
+        return (stride >= 24).then_some((low_nibble, stride, true));
+    }
+    if raw_count == 0 || available < raw_count.checked_mul(24)? {
+        return None;
+    }
+    let stride = if available.is_multiple_of(raw_count) {
+        available / raw_count
+    } else {
+        24
+    };
+    (stride >= 24).then_some((raw_count, stride, false))
+}
+
 fn parse_report_blocks(
     packet: &[u8],
     start: usize,
     raw_count: usize,
 ) -> Option<(Vec<RtcpReportBlock>, bool)> {
     let available = packet.len().checked_sub(start)?;
-    let mut report_count = raw_count;
-    let mut uses_whatsapp_profile_extension = false;
-    if available < report_count.checked_mul(24)? && raw_count & 0x10 != 0 {
-        report_count = raw_count & 0x0f;
-        uses_whatsapp_profile_extension = true;
-    }
+    let (report_count, stride, uses_whatsapp_profile_extension) =
+        report_block_layout(raw_count, available)?;
     if report_count == 0 {
-        return (available == 0).then_some((Vec::new(), uses_whatsapp_profile_extension));
-    }
-    if available < report_count.checked_mul(24)? {
-        return None;
-    }
-
-    let stride = if available % report_count == 0 {
-        available / report_count
-    } else {
-        24
-    };
-    if stride < 24 {
-        return None;
+        return Some((Vec::new(), uses_whatsapp_profile_extension));
     }
 
     let mut reports = Vec::with_capacity(report_count);
@@ -305,6 +353,10 @@ pub(crate) struct RtcpReceptionReport {
     /// The stream's current receive rate in bit/s, from the estimator selecting between the
     /// sample and window calculations: the extension's sixth word.
     pub receive_rate_bps: u32,
+    /// The session bandwidth-estimate word a multi-session report writes at block offset 28.
+    /// No estimator in this crate supplies one yet, so production reports carry zero here
+    /// rather than borrowing the receive rate above, which is a different measurement.
+    pub session_bwe: u32,
 }
 
 #[derive(Debug)]
@@ -824,6 +876,7 @@ impl RtpReceptionStats {
             delay_since_last_sender_report,
             bytes_received: self.payload_bytes as u32,
             receive_rate_bps,
+            session_bwe: 0,
         })
     }
 }
@@ -1126,6 +1179,75 @@ pub(crate) fn build_whatsapp_receiver_report_with_sdes(
     receiver_report
 }
 
+/// Most multi-session report blocks one packet can carry. The header packs the count's low
+/// nibble beside a separate profile bit, and the reference builder stops at thirty-one blocks.
+pub(crate) const WHATSAPP_MULTI_REPORTS_PER_PACKET: usize = 31;
+
+fn encode_multi_reception_report(report: &RtcpReceptionReport, out: &mut Vec<u8>) {
+    encode_reception_report(report, out);
+    out.extend_from_slice(&report.bytes_received.to_be_bytes());
+    out.extend_from_slice(&report.session_bwe.to_be_bytes());
+}
+
+fn whatsapp_multi_header_byte(count: usize, profile_extension: bool) -> u8 {
+    0x80 | u8::from(profile_extension) << 4 | (count & 0x0f) as u8
+}
+
+fn finish_multi_packet(
+    mut packet: Vec<u8>,
+    local_ssrc: u32,
+    cname: &[u8; WHATSAPP_RTCP_CNAME_LEN],
+    reports: &[RtcpReceptionReport],
+    profile_extension: bool,
+) -> Vec<u8> {
+    assert!(
+        reports.len() <= WHATSAPP_MULTI_REPORTS_PER_PACKET,
+        "partition {} reports into packets of at most {} before building this packet",
+        reports.len(),
+        WHATSAPP_MULTI_REPORTS_PER_PACKET
+    );
+    for report in reports {
+        encode_multi_reception_report(report, &mut packet);
+    }
+    let words = packet.len() / 4 - 1;
+    packet[2..4].copy_from_slice(&(words as u16).to_be_bytes());
+    let sdes = build_whatsapp_source_description(local_ssrc, cname, profile_extension);
+    packet.extend_from_slice(&sdes);
+    packet
+}
+
+/// The multi-session Sender Report form, with one thirty-two-byte block per reception session.
+pub(crate) fn build_whatsapp_multi_sender_report_with_sdes(
+    local_ssrc: u32,
+    stats: &RtcpSenderStats,
+    now_ms: u64,
+    cname: &[u8; WHATSAPP_RTCP_CNAME_LEN],
+    reports: &[RtcpReceptionReport],
+    profile_extension: bool,
+) -> Vec<u8> {
+    let mut packet = build_sender_report(local_ssrc, stats, now_ms).to_vec();
+    packet[0] = whatsapp_multi_header_byte(reports.len(), profile_extension);
+    finish_multi_packet(packet, local_ssrc, cname, reports, profile_extension)
+}
+
+/// The multi-session Receiver Report form, for an interval in which this sender transmitted no
+/// RTP. Its blocks have the same layout as the Sender Report form.
+pub(crate) fn build_whatsapp_multi_receiver_report_with_sdes(
+    local_ssrc: u32,
+    cname: &[u8; WHATSAPP_RTCP_CNAME_LEN],
+    reports: &[RtcpReceptionReport],
+    profile_extension: bool,
+) -> Vec<u8> {
+    let mut packet = vec![
+        whatsapp_multi_header_byte(reports.len(), profile_extension),
+        RTCP_PT_RR,
+        0,
+        1,
+    ];
+    packet.extend_from_slice(&local_ssrc.to_be_bytes());
+    finish_multi_packet(packet, local_ssrc, cname, reports, profile_extension)
+}
+
 #[cfg(test)]
 mod frame_span_tests {
     use super::*;
@@ -1386,6 +1508,7 @@ mod tests {
                 delay_since_last_sender_report: 0x7788_99aa,
                 bytes_received: 0,
                 receive_rate_bps: 0,
+                session_bwe: 0,
             },
             RtcpReceptionReport {
                 ssrc: 0x3333_4444,
@@ -1397,6 +1520,7 @@ mod tests {
                 delay_since_last_sender_report: 0,
                 bytes_received: 0,
                 receive_rate_bps: 0,
+                session_bwe: 0,
             },
         ];
         let compound = build_sender_report_with_sdes_and_reports(
@@ -1485,6 +1609,7 @@ mod tests {
             delay_since_last_sender_report: 9,
             bytes_received: 2_337,
             receive_rate_bps: 10_589,
+            session_bwe: 0,
         };
         let compound = build_whatsapp_receiver_report_with_sdes(
             0x1111_2222,
@@ -1529,6 +1654,7 @@ mod tests {
             delay_since_last_sender_report: 9,
             bytes_received: 0x0008_1549,
             receive_rate_bps: 758_055,
+            session_bwe: 0,
         };
         let compound = build_whatsapp_sender_report_with_sdes(
             0x1111_2222,
@@ -1557,6 +1683,150 @@ mod tests {
         assert_eq!(summary.referenced_ssrcs, [report.ssrc]);
         assert_eq!(summary.report_blocks[0].profile_extension, extension);
         assert!(summary.uses_whatsapp_profile_extension);
+    }
+
+    #[test]
+    fn multi_session_reports_use_thirty_two_byte_blocks_at_the_wrapped_counts() {
+        let cname = *b"00000@pj000000.org";
+        let stats = RtcpSenderStats {
+            packets_sent: 9,
+            octets_sent: 90,
+            rtp_timestamp: 90_000,
+        };
+        let reports_for = |count: usize| {
+            (0..count)
+                .map(|index| RtcpReceptionReport {
+                    ssrc: 0x1000 + index as u32,
+                    fraction_lost: index as u8,
+                    cumulative_lost: index as i32,
+                    extended_highest_sequence: 100 + index as u32,
+                    jitter: index as u32,
+                    last_sender_report: 0,
+                    delay_since_last_sender_report: 0,
+                    bytes_received: 101 + index as u32,
+                    receive_rate_bps: 9_000 + index as u32,
+                    session_bwe: 6_789 + index as u32,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for profile_extension in [true, false] {
+            for sender_report in [true, false] {
+                for count in [1usize, 2, 3, 15, 16, 17, 31] {
+                    let reports = reports_for(count);
+                    let packet = if sender_report {
+                        build_whatsapp_multi_sender_report_with_sdes(
+                            0x5555_6666,
+                            &stats,
+                            1_700_000_000_000,
+                            &cname,
+                            &reports,
+                            profile_extension,
+                        )
+                    } else {
+                        build_whatsapp_multi_receiver_report_with_sdes(
+                            0x5555_6666,
+                            &cname,
+                            &reports,
+                            profile_extension,
+                        )
+                    };
+                    let packet_type = if sender_report {
+                        RTCP_PT_SR
+                    } else {
+                        RTCP_PT_RR
+                    };
+                    let blocks_start = if sender_report { 28 } else { 8 };
+                    assert_eq!(
+                        packet[0],
+                        0x80 | u8::from(profile_extension) << 4 | (count & 0x0f) as u8,
+                        "profile {profile_extension} sender {sender_report} count {count}"
+                    );
+                    assert_eq!(packet[1], packet_type);
+                    assert_eq!(packet.len(), blocks_start + count * 32 + 32);
+                    assert_eq!(
+                        u16::from_be_bytes([packet[2], packet[3]]) as usize,
+                        (blocks_start + count * 32) / 4 - 1
+                    );
+                    assert_eq!(
+                        &packet[blocks_start + 24..blocks_start + 28],
+                        &101u32.to_be_bytes(),
+                        "bytes received at block offset 24"
+                    );
+                    assert_eq!(
+                        &packet[blocks_start + 28..blocks_start + 32],
+                        &6_789u32.to_be_bytes(),
+                        "the session BWE word at block offset 28, not the receive rate"
+                    );
+
+                    let summary = summarize_rtcp(&packet).expect("multi packet parses");
+                    assert_eq!(summary.packet_types, [packet_type, RTCP_PT_SDES]);
+                    assert_eq!(
+                        summary.report_blocks.len(),
+                        count,
+                        "profile {profile_extension} sender {sender_report} count {count}"
+                    );
+                    assert_eq!(summary.uses_whatsapp_profile_extension, profile_extension);
+                    for (index, block) in summary.report_blocks.iter().enumerate() {
+                        assert_eq!(block.ssrc, 0x1000 + index as u32);
+                        assert_eq!(block.profile_extension.len(), 8);
+                        assert_eq!(
+                            &block.profile_extension[0..4],
+                            &(101 + index as u32).to_be_bytes()
+                        );
+                        assert_eq!(
+                            &block.profile_extension[4..8],
+                            &(6_789 + index as u32).to_be_bytes()
+                        );
+                    }
+                }
+            }
+        }
+
+        // Seventeen plain twenty-four-byte blocks keep the plain reading. The profile bit
+        // there is the count's own high bit, and the wrapped multi reading needs the longer packet.
+        let plain_reports = reports_for(17);
+        let plain = build_sender_report_with_sdes_and_reports(
+            0x5555_6666,
+            &stats,
+            1_700_000_000_000,
+            &cname,
+            &plain_reports,
+        );
+        let summary = summarize_rtcp(&plain).expect("plain seventeen-block SR parses");
+        assert_eq!(summary.report_blocks.len(), 17);
+        assert!(!summary.uses_whatsapp_profile_extension);
+        assert!(
+            summary
+                .report_blocks
+                .iter()
+                .all(|block| block.profile_extension.is_empty())
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "partition")]
+    fn multi_session_builder_refuses_to_truncate_past_one_packet() {
+        let reports = (0..32)
+            .map(|index| RtcpReceptionReport {
+                ssrc: 0x2000 + index,
+                fraction_lost: 0,
+                cumulative_lost: 0,
+                extended_highest_sequence: index,
+                jitter: 0,
+                last_sender_report: 0,
+                delay_since_last_sender_report: 0,
+                bytes_received: 0,
+                receive_rate_bps: 0,
+                session_bwe: 0,
+            })
+            .collect::<Vec<_>>();
+        let _ = build_whatsapp_multi_receiver_report_with_sdes(
+            0x5555_6666,
+            b"00000@pj000000.org",
+            &reports,
+            true,
+        );
     }
 
     #[test]

@@ -266,6 +266,15 @@ impl GroupMediaRegistry {
         ids
     }
 
+    /// Remote receivers with a live audio pipeline. The local sender is not a receiver, so a
+    /// call's participant total is this count plus one.
+    pub(crate) fn active_participant_count(&self) -> usize {
+        self.receivers
+            .values()
+            .filter(|receiver| receiver.audio.is_some())
+            .count()
+    }
+
     pub(crate) fn active_pids(&self) -> Vec<u32> {
         let mut pids = self
             .receivers

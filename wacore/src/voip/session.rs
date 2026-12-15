@@ -15,6 +15,7 @@ use super::h264::{
 };
 use super::rtcp::{
     RtcpReceptionReport, RtcpSenderStats, WHATSAPP_RTCP_CNAME_LEN,
+    build_whatsapp_multi_receiver_report_with_sdes, build_whatsapp_multi_sender_report_with_sdes,
     build_whatsapp_picture_loss_indication, build_whatsapp_receiver_report_with_sdes,
     build_whatsapp_rtcp_cname, build_whatsapp_sender_report_with_sdes,
     build_whatsapp_source_description, parse_rtcp_sender_ssrc,
@@ -351,10 +352,20 @@ impl SrtcpSender {
         )
     }
 
-    /// Build and SRTCP-protect this interval's report for `ssrc` at wall-clock `now_ms`: a
-    /// Sender Report when this stream transmitted since the last committed interval (or forcing
-    /// is on), a Receiver Report otherwise. Both carry the reception extension when a report is
-    /// attached. Call [`Self::finish_report_interval`] once the interval's reports are out.
+    /// Whether this interval takes the Sender Report form. Committing a pending form happens
+    /// once per interval in [`Self::finish_report_interval`], so every packet of a partitioned
+    /// multi-session report in the same interval takes the same form.
+    fn sender_report_form(&mut self) -> bool {
+        let sender_report =
+            self.force_sender_report || self.packets_sent != self.last_report_tx_total;
+        if sender_report {
+            self.sender_report_pending = true;
+        }
+        sender_report
+    }
+
+    /// Build and SRTCP-protect this interval's single-session report for `ssrc` at wall-clock
+    /// `now_ms`. Call [`Self::finish_report_interval`] once the interval's reports are out.
     fn sender_report(
         &mut self,
         ssrc: u32,
@@ -362,8 +373,7 @@ impl SrtcpSender {
         now_ms: u64,
         report: Option<&RtcpReceptionReport>,
     ) -> Vec<u8> {
-        let plain = if self.force_sender_report || self.packets_sent != self.last_report_tx_total {
-            self.sender_report_pending = true;
+        let plain = if self.sender_report_form() {
             let stats = RtcpSenderStats {
                 packets_sent: self.packets_sent,
                 octets_sent: self.octets_sent,
@@ -382,6 +392,41 @@ impl SrtcpSender {
                 ssrc,
                 &self.cname,
                 report,
+                self.profile_extension,
+            )
+        };
+        self.protect(ssrc, &plain)
+    }
+
+    /// Build and SRTCP-protect one packet of this interval's multi-session report for `ssrc`.
+    /// The caller partitions sessions to the per-packet limit and calls
+    /// [`Self::finish_report_interval`] once every packet of the interval is out.
+    fn multi_sender_report(
+        &mut self,
+        ssrc: u32,
+        rtp_timestamp: u32,
+        now_ms: u64,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let plain = if self.sender_report_form() {
+            let stats = RtcpSenderStats {
+                packets_sent: self.packets_sent,
+                octets_sent: self.octets_sent,
+                rtp_timestamp,
+            };
+            build_whatsapp_multi_sender_report_with_sdes(
+                ssrc,
+                &stats,
+                now_ms,
+                &self.cname,
+                reports,
+                self.profile_extension,
+            )
+        } else {
+            build_whatsapp_multi_receiver_report_with_sdes(
+                ssrc,
+                &self.cname,
+                reports,
                 self.profile_extension,
             )
         };
@@ -533,6 +578,20 @@ impl MediaPipeline {
         let timestamp = self.audio_report_timestamp(monotonic_ms, clock_rate);
         self.srtcp
             .sender_report(self.rtp.ssrc, timestamp, wallclock_ms, report)
+    }
+
+    /// One SRTCP-protected packet of the audio stream's multi-session report. The caller
+    /// partitions `reports` to the per-packet limit and closes the interval once all are out.
+    pub(crate) fn audio_sender_report_multi(
+        &mut self,
+        wallclock_ms: u64,
+        monotonic_ms: u64,
+        clock_rate: u32,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let timestamp = self.audio_report_timestamp(monotonic_ms, clock_rate);
+        self.srtcp
+            .multi_sender_report(self.rtp.ssrc, timestamp, wallclock_ms, reports)
     }
 
     /// Close the audio report interval after its reports for this tick went out.
@@ -1142,6 +1201,19 @@ impl VideoPipeline {
         let timestamp = self.report_timestamp(monotonic_ms);
         self.srtcp
             .sender_report(self.rtp.ssrc, timestamp, wallclock_ms, report)
+    }
+
+    /// One SRTCP-protected packet of the video stream's multi-session report. The caller
+    /// partitions `reports` to the per-packet limit and closes the interval once all are out.
+    pub(crate) fn video_sender_report_multi(
+        &mut self,
+        wallclock_ms: u64,
+        monotonic_ms: u64,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let timestamp = self.report_timestamp(monotonic_ms);
+        self.srtcp
+            .multi_sender_report(self.rtp.ssrc, timestamp, wallclock_ms, reports)
     }
 
     /// Close the video report interval after its reports for this tick went out.
@@ -2917,6 +2989,7 @@ mod tests {
             delay_since_last_sender_report: 0,
             bytes_received: 100,
             receive_rate_bps: 9_940,
+            session_bwe: 6_789,
         };
         let plain = |tx: &mut VideoPipeline, at: u64| {
             let protected = tx.video_sender_report(at, at, Some(&report));
@@ -2957,6 +3030,94 @@ mod tests {
             forced[1], RTCP_PT_SR,
             "forcing overrides the silent interval"
         );
+    }
+
+    #[test]
+    fn multi_report_form_follows_transmission_in_the_interval() {
+        use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
+        use crate::voip::rtcp::{RTCP_PT_RR, RTCP_PT_SR, summarize_rtcp};
+
+        let key: Vec<u8> = (0..32).collect();
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let own_ssrc = tx.send_ssrc();
+        let transport = derive_srtcp_keys(&key, a).unwrap();
+        let reports = [
+            RtcpReceptionReport {
+                ssrc: 0x1234_5678,
+                fraction_lost: 85,
+                cumulative_lost: 1,
+                extended_highest_sequence: 23,
+                jitter: 0,
+                last_sender_report: 0,
+                delay_since_last_sender_report: 0,
+                bytes_received: 100,
+                receive_rate_bps: 9_940,
+                session_bwe: 6_789,
+            },
+            RtcpReceptionReport {
+                ssrc: 0x2345_6789,
+                fraction_lost: 0,
+                cumulative_lost: 0,
+                extended_highest_sequence: 7,
+                jitter: 0,
+                last_sender_report: 0,
+                delay_since_last_sender_report: 0,
+                bytes_received: 200,
+                receive_rate_bps: 19_880,
+                session_bwe: 7_789,
+            },
+        ];
+        let plain = |tx: &mut VideoPipeline, at: u64| {
+            let protected = tx.video_sender_report_multi(at, at, &reports);
+            unprotect_srtcp(&transport, own_ssrc, &protected).unwrap().0
+        };
+
+        let silent = plain(&mut tx, 1_000);
+        assert_eq!(silent[1], RTCP_PT_RR, "nothing sent yet");
+        assert_eq!(silent[0], 0x92, "video profile bit beside a count of two");
+        assert_eq!(silent.len(), 8 + 2 * 32 + 32, "RR blocks plus SDES");
+        assert_eq!(
+            &silent[32..36],
+            &100u32.to_be_bytes(),
+            "first block bytes received"
+        );
+        assert_eq!(
+            &silent[36..40],
+            &6_789u32.to_be_bytes(),
+            "first block session BWE"
+        );
+        assert_eq!(
+            &silent[40..44],
+            &0x2345_6789u32.to_be_bytes(),
+            "second block SSRC"
+        );
+        assert_eq!(&silent[64..68], &200u32.to_be_bytes());
+        assert_eq!(&silent[68..72], &7_789u32.to_be_bytes());
+        let summary = summarize_rtcp(&silent).unwrap();
+        assert_eq!(summary.report_blocks.len(), 2);
+        assert!(
+            summary
+                .report_blocks
+                .iter()
+                .all(|block| block.profile_extension.len() == 8)
+        );
+        tx.finish_video_report_interval();
+
+        let _ = tx.protect_video(&video_au(100));
+        let active = plain(&mut tx, 2_500);
+        assert_eq!(active[1], RTCP_PT_SR, "video went out in this interval");
+        assert_eq!(active[0], 0x92);
+        assert_eq!(active.len(), 28 + 2 * 32 + 32, "SR blocks plus SDES");
+        assert_eq!(&active[52..56], &100u32.to_be_bytes());
+        assert_eq!(&active[56..60], &6_789u32.to_be_bytes());
+        let summary = summarize_rtcp(&active).unwrap();
+        assert_eq!(summary.report_blocks.len(), 2);
+        tx.finish_video_report_interval();
+
+        let silent_again = plain(&mut tx, 4_000);
+        assert_eq!(silent_again[1], RTCP_PT_RR, "the SR committed its TX total");
     }
 
     fn short_offsets(packets: &[Vec<u8>]) -> Vec<i16> {
