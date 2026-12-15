@@ -16,6 +16,41 @@ use serde::{Serialize, de::DeserializeOwned};
 
 pub use wacore::store::cache::{CacheError, CacheResult, CacheStore};
 
+/// Lazily allocated suppression set for a custom cache (see
+/// [`Inner::Custom`]). Allocates only on the first suppressed key;
+/// clearing the last key drops the inner set again.
+type SuppressedCell =
+    std::sync::OnceLock<Arc<std::sync::Mutex<Option<std::collections::HashSet<String>>>>>;
+
+fn suppressed_is_suppressed(cell: &SuppressedCell, key: &str) -> bool {
+    cell.get().is_some_and(|set| {
+        set.lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .is_some_and(|keys| keys.contains(key))
+    })
+}
+
+fn suppressed_insert(cell: &SuppressedCell, key: &str) {
+    let set = cell.get_or_init(|| Arc::new(std::sync::Mutex::new(None)));
+    set.lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get_or_insert_with(std::collections::HashSet::new)
+        .insert(key.to_string());
+}
+
+fn suppressed_clear(cell: &SuppressedCell, key: &str) {
+    if let Some(set) = cell.get() {
+        let mut guard = set.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(keys) = guard.as_mut() {
+            keys.remove(key);
+            if keys.is_empty() {
+                *guard = None;
+            }
+        }
+    }
+}
+
 // Share JSON decoding independently of the cache's key and borrowed-key types.
 #[inline(never)]
 fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &[u8]) -> Option<V> {
@@ -34,6 +69,13 @@ enum Inner<K, V> {
         store: Arc<dyn CacheStore>,
         namespace: &'static str,
         ttl: Option<Duration>,
+        /// Keys whose stored bytes are known unconfirmed (a checked
+        /// set and its fallback eviction both failed). Reads treat
+        /// them as misses until a confirmed set or delete clears the
+        /// entry. Lazily allocated on first suppression, so an idle
+        /// cache retains nothing for it; the field itself rides in
+        /// this variant's existing padding beside `Local`.
+        suppressed: SuppressedCell,
         _marker: PhantomData<fn(K, V)>,
     },
 }
@@ -129,6 +171,7 @@ where
                 store,
                 namespace,
                 ttl,
+                suppressed: std::sync::OnceLock::new(),
                 _marker: PhantomData,
             },
         }
@@ -149,9 +192,15 @@ where
         match &self.inner {
             Inner::Local(cache) => cache.get(key).await,
             Inner::Custom {
-                store, namespace, ..
+                store,
+                namespace,
+                suppressed,
+                ..
             } => {
                 let key_str = key.to_string();
+                if suppressed_is_suppressed(suppressed, &key_str) {
+                    return None;
+                }
                 match store.get(namespace, &key_str).await {
                     Ok(Some(bytes)) => decode_cached_value(namespace, &key_str, &bytes),
                     Ok(None) => None,
@@ -185,7 +234,9 @@ where
     }
 
     /// Checked insert: callers that must know a replacement actually landed
-    /// observe a failed host-cache write instead of trusting the attempt.
+    /// observe a failed host-cache write instead of trusting the attempt,
+    /// so they can evict or suppress the key and fall back to durable
+    /// reads until a confirmed replacement lands.
     pub(crate) async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
         match &self.inner {
             Inner::Local(cache) => {
@@ -196,6 +247,7 @@ where
                 store,
                 namespace,
                 ttl,
+                suppressed,
                 ..
             } => {
                 let key_str = key.to_string();
@@ -205,6 +257,7 @@ where
                             log::warn!("TypedCache[{namespace}]: set({key_str}) error: {e}");
                             return Err(e);
                         }
+                        suppressed_clear(suppressed, &key_str);
                         Ok(())
                     }
                     Err(e) => {
@@ -212,30 +265,6 @@ where
                         Err(CacheError::new(e))
                     }
                 }
-            }
-        }
-    }
-
-    /// Checked insert: host set failures surface instead of being
-    /// logged and forgotten, so callers can quarantine the key and
-    /// fall back to durable reads until a confirmed replacement
-    /// lands.
-    pub async fn try_insert(&self, key: K, value: V) -> CacheResult<()> {
-        match &self.inner {
-            Inner::Local(cache) => {
-                cache.insert(key, value).await;
-                Ok(())
-            }
-            Inner::Custom {
-                store,
-                namespace,
-                ttl,
-                ..
-            } => {
-                let key_str = key.to_string();
-                let bytes =
-                    serde_json::to_vec(&value).map_err(|e| CacheError::from_boxed(Box::new(e)))?;
-                store.set(namespace, &key_str, &bytes, *ttl).await
             }
         }
     }
@@ -260,13 +289,17 @@ where
         match &self.inner {
             Inner::Local(cache) => cache.invalidate(key).await,
             Inner::Custom {
-                store, namespace, ..
+                store,
+                namespace,
+                suppressed,
+                ..
             } => {
                 let key_str = key.to_string();
                 if let Err(error) = store.delete(namespace, &key_str).await {
                     log::warn!("TypedCache[{namespace}]: delete({key_str}) error: {error}");
                     return Err(error);
                 }
+                suppressed_clear(suppressed, &key_str);
             }
         }
         Ok(())
@@ -332,6 +365,17 @@ where
 }
 
 impl<K, V> TypedCache<K, V> {
+    /// Mark a custom-store key suppressed: reads miss until a
+    /// confirmed set or delete for the key lands. No-op for the
+    /// in-process backend, whose operations cannot fail this way.
+    /// The caller passes the key's string form (the `Display` form
+    /// custom keys are stored under).
+    pub(crate) fn suppress_key(&self, key: &str) {
+        if let Inner::Custom { suppressed, .. } = &self.inner {
+            suppressed_insert(suppressed, key);
+        }
+    }
+
     /// Test-only clone of the backing custom store (`None` for the in-process backend).
     #[cfg(test)]
     pub(crate) fn custom_store_for_tests(&self) -> Option<Arc<dyn CacheStore>> {

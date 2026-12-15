@@ -358,7 +358,8 @@ impl DeviceRegistryCache {
     /// those guards must publish through here after releasing them
     /// and revalidate before any durable write.
     /// Checked unguarded publication. A failed host set evicts the
-    /// key so reads miss and fall back to the durable row. Returns
+    /// key so reads miss and fall back to the durable row, and
+    /// suppresses the key when that eviction also fails. Returns
     /// whether the host store confirmed the write.
     pub(crate) async fn insert_published<'a>(
         &self,
@@ -378,6 +379,10 @@ impl DeviceRegistryCache {
                         "device registry cache eviction after failed set failed for {}: {evict_error}",
                         wacore_binary::jid::ObservedJid::from(key.as_ref())
                     );
+                    // The old entry is still in the host store and
+                    // must not be served until a confirmed replacement
+                    // or deletion lands.
+                    self.cache.suppress_key(key.as_ref());
                 }
                 false
             }
@@ -397,6 +402,9 @@ impl DeviceRegistryCache {
                     "device registry cache delete failed for {}: {error}",
                     wacore_binary::jid::ObservedJid::from(key)
                 );
+                // The undeleted entry must not be served as current
+                // until a confirmed replacement or deletion lands.
+                self.cache.suppress_key(key);
                 false
             }
         };

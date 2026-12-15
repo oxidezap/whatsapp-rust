@@ -3461,6 +3461,8 @@ mod tests {
     struct ParkableRegistryStore {
         rows: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
         armed: std::sync::atomic::AtomicBool,
+        fail_set: std::sync::atomic::AtomicBool,
+        fail_delete: std::sync::atomic::AtomicBool,
         entered: async_channel::Sender<usize>,
         release: async_channel::Receiver<()>,
     }
@@ -3488,6 +3490,9 @@ mod tests {
             value: &[u8],
             _: Option<std::time::Duration>,
         ) -> crate::cache_store::CacheResult<()> {
+            if self.fail_set.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("synthetic cache set failure").into());
+            }
             if self.armed.load(std::sync::atomic::Ordering::Acquire) {
                 self.entered.send(1).await.unwrap();
                 self.release.recv().await.unwrap();
@@ -3500,6 +3505,9 @@ mod tests {
         }
 
         async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+            if self.fail_delete.load(std::sync::atomic::Ordering::Acquire) {
+                return Err(std::io::Error::other("synthetic cache delete failure").into());
+            }
             self.rows
                 .lock()
                 .unwrap()
@@ -3527,6 +3535,8 @@ mod tests {
             Arc::new(ParkableRegistryStore {
                 rows: std::sync::Mutex::new(HashMap::new()),
                 armed: std::sync::atomic::AtomicBool::new(false),
+                fail_set: std::sync::atomic::AtomicBool::new(false),
+                fail_delete: std::sync::atomic::AtomicBool::new(false),
                 entered,
                 release: release_rx,
             }),
@@ -4765,6 +4775,90 @@ mod tests {
                 .unwrap()
                 .key_index(),
             Some(5)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// When a notification's cache set and the fallback eviction both
+    /// fail, the old custom entry must stop being served until a
+    /// confirmed replacement lands; reads fall back to durable.
+    #[tokio::test]
+    async fn failed_custom_set_and_evict_suppress_old_roster_until_confirmed() {
+        use std::sync::atomic::Ordering;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        let (store, _entered, _release) = parkable_store();
+        let client = custom_cache_client(Arc::new(probe), store.clone()).await;
+        let pn = Jid::pn("15551234567");
+        crate::test_utils::seed_adv_primary(&client, &pn).await;
+        let backend = client.persistence_manager.backend();
+        let old = DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        };
+        backend.update_device_list(old.clone()).await.unwrap();
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(pn.user.clone().into(), Arc::new(old))
+            .await;
+        assert!(
+            client
+                .device_registry_cache
+                .get(&pn.user)
+                .await
+                .is_some_and(|record| record.devices.iter().any(|d| d.device_id() == 9)),
+            "setup: the old roster is cached"
+        );
+
+        store.fail_set.store(true, Ordering::Release);
+        store.fail_delete.store(true, Ordering::Release);
+        let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+        details.raw_id = Some(1);
+        details.timestamp = Some(200);
+        details.current_index = Some(9);
+        details.valid_indexes = vec![7, 9];
+        let info = wacore::stanza::devices::KeyIndexInfo {
+            timestamp: 200,
+            signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                waproto::codec::adv_key_index_list_to_vec(&details),
+            )),
+        };
+        let elem = make_device_element(7, Some(7));
+        assert!(
+            client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+            "the durable commit landed"
+        );
+        assert!(
+            client.device_registry_cache.get(&pn.user).await.is_none(),
+            "the old roster must not be served while its entry is unconfirmed"
+        );
+        let loaded = client.load_device_record_for_jid(&pn).await.unwrap();
+        assert!(
+            loaded.devices.iter().any(|d| d.device_id() == 7),
+            "durable fallback serves the committed roster"
+        );
+
+        store.fail_set.store(false, Ordering::Release);
+        store.fail_delete.store(false, Ordering::Release);
+        let elem9 = make_device_element(9, Some(3));
+        assert!(client.patch_device_update(&pn.user, &elem9).await);
+        let cached = client
+            .device_registry_cache
+            .get(&pn.user)
+            .await
+            .expect("a confirmed replacement must be served again");
+        assert_eq!(
+            cached
+                .devices
+                .iter()
+                .find(|device| device.device_id() == 9)
+                .unwrap()
+                .key_index(),
+            Some(3)
         );
         client.signal_shutdown_sync();
     }

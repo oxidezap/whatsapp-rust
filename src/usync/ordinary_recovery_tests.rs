@@ -2844,6 +2844,108 @@ async fn stale_signed_reply_does_not_learn_mapping_on_non_group_path() {
     client.signal_shutdown_sync();
 }
 
+/// Mapping acceptance follows the fresh row, not the stale
+/// duplicate: signed 300 plus signed 100 against a bound of 200 in
+/// one response learns the mapping the 300 row authorized, while a
+/// response whose only row is stale learns nothing.
+#[tokio::test]
+async fn fresh_signed_row_authorizes_mapping_despite_stale_duplicate() {
+    let (client, _transport) = create_iq_test_client().await;
+    let backend = client.persistence_manager.backend();
+    let seed_bound = |user: &Jid| {
+        let user = user.clone();
+        let backend = backend.clone();
+        async move {
+            backend
+                .update_device_list(DeviceListRecord {
+                    user: user.user.clone().into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+                    timestamp: 200,
+                    phash: Some(mark_signed_phash(Some("2:abcdef"))),
+                    raw_id: Some(1),
+                })
+                .await
+                .unwrap();
+        }
+    };
+
+    let pn = Jid::pn("12025550202");
+    let lid = Jid::lid("100000000000302");
+    crate::test_utils::seed_adv_primary(&client, &pn).await;
+    seed_bound(&pn).await;
+    let response = DeviceListResponse {
+        device_lists: vec![
+            wacore::usync::UserDeviceList {
+                user: pn.clone(),
+                devices: vec![
+                    wacore::usync::UsyncDevice::new(0, None),
+                    wacore::usync::UsyncDevice::new(5, Some(5)),
+                ],
+                phash: None,
+                key_index_bytes: Some(signed_details(300, vec![5], 5)),
+            },
+            wacore::usync::UserDeviceList {
+                user: pn.clone(),
+                devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+                phash: None,
+                key_index_bytes: Some(signed_details(100, vec![1], 1)),
+            },
+        ],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn.user.clone(),
+            lid: lid.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn.user)
+            .await
+            .map(|learned| learned.to_string()),
+        Some(lid.user.to_string()),
+        "the fresh 300 row must authorize the mapping"
+    );
+    let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+    assert_eq!(record.timestamp, 300);
+
+    let pn2 = Jid::pn("12025550203");
+    let lid2 = Jid::lid("100000000000303");
+    crate::test_utils::seed_adv_primary(&client, &pn2).await;
+    seed_bound(&pn2).await;
+    let response = DeviceListResponse {
+        device_lists: vec![wacore::usync::UserDeviceList {
+            user: pn2.clone(),
+            devices: vec![
+                wacore::usync::UsyncDevice::new(0, None),
+                wacore::usync::UsyncDevice::new(9, Some(9)),
+            ],
+            phash: None,
+            key_index_bytes: Some(signed_details(100, vec![9], 9)),
+        }],
+        lid_mappings: vec![wacore::usync::UsyncLidMapping {
+            phone_number: pn2.user.clone(),
+            lid: lid2.user.clone(),
+        }],
+    };
+    client
+        .process_device_list_response(&response, Freshness::Refresh)
+        .await
+        .unwrap();
+    assert!(
+        client
+            .lid_pn_cache
+            .get_current_lid(&pn2.user)
+            .await
+            .is_none(),
+        "a response whose only row is stale learns nothing"
+    );
+    client.signal_shutdown_sync();
+}
+
 /// A group contact whose signed timestamp exceeds the i64 storage
 /// range is rejected alone, with its proposed mapping; valid peers in
 /// the same batch still publish.

@@ -115,10 +115,6 @@ struct StagedAccount {
     prepared: Option<[u8; 32]>,
     desired: Option<[u8; 32]>,
     rejected: bool,
-    /// A verified signed row predating the stored signed bound. Its
-    /// mapping is filtered below, but the row itself stays for the
-    /// planner's prior-roster fallback on non-group calls.
-    stale: bool,
     empty: bool,
     requires_maintenance: bool,
 }
@@ -137,7 +133,6 @@ impl StagedAccounts {
             prepared: None,
             desired: None,
             rejected: false,
-            stale: false,
             empty: false,
             requires_maintenance: false,
         });
@@ -178,11 +173,6 @@ fn staged_identity(keys: &StagedAccounts, user: &Jid) -> Option<[u8; 32]> {
 #[inline(never)]
 fn staged_rejected(rejected: &StagedAccounts, user: &Jid) -> bool {
     rejected.row(user).is_some_and(|row| row.rejected)
-}
-
-#[inline(never)]
-fn staged_stale(accounts: &StagedAccounts, user: &Jid) -> bool {
-    accounts.row(user).is_some_and(|row| row.stale)
 }
 
 /// Suffix appended to a stored `phash` when the record's `timestamp`
@@ -2954,17 +2944,15 @@ impl Client {
             // evidence (see `signed_timestamp_bound`); legacy
             // wall-clock rows carry no marker and never block. Staging
             // rejects group contacts here. For non-group calls the row
-            // stays for the planner's prior-roster fallback, marked
-            // stale so its proposed mapping is filtered out below and
-            // the bound reaches the planner on the proof envelope.
+            // stays for the planner's prior-roster fallback; the bound
+            // reaches the planner on the proof envelope, and mapping
+            // acceptance is decided per row below.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
                 if mode.is_group() {
                     accounts.reject(&user);
                     continue;
                 }
-                let index = accounts.track(&user);
-                accounts.rows[index].stale = true;
                 proofs[position] = Some(VerifiedDeviceListEnvelope {
                     verified,
                     key,
@@ -3064,6 +3052,34 @@ impl Client {
         if accounts.rejected != 0 && !mode.is_group() {
             return Err(DeviceSyncErrorKind::ConflictingAccountIdentitiesInResponse.into());
         }
+        // Mapping acceptance is decided per row, not per account: a
+        // stale duplicate must not suppress a mapping a fresh row for
+        // the same account authorized. An account is stale-only when
+        // every accepted row for it was classified stale (its proof
+        // carries a signed bound); a fresh row under either alias
+        // clears the account.
+        let mut stale_only: std::collections::HashSet<Jid> = Default::default();
+        let mut fresh_users: std::collections::HashSet<Jid> = Default::default();
+        for (position, list) in response.device_lists.iter().enumerate() {
+            let user = list.user.with_device(0);
+            if staged_rejected(&accounts, &user) {
+                continue;
+            }
+            if proofs[position]
+                .as_ref()
+                .is_some_and(|proof| proof.signed_bound.is_some())
+            {
+                stale_only.insert(user);
+            } else if accounts.row(&user).is_none_or(|row| !row.empty) {
+                fresh_users.insert(user);
+            }
+        }
+        for user in &fresh_users {
+            stale_only.remove(user);
+            if let Some(alias) = alias_for(user) {
+                stale_only.remove(alias);
+            }
+        }
         let mut accepted = response.clone();
         accepted
             .device_lists
@@ -3076,7 +3092,7 @@ impl Client {
             .iter()
             .all(|user| {
                 !staged_rejected(&accounts, user)
-                    && !staged_stale(&accounts, user)
+                    && !stale_only.contains(user)
                     && accounts.row(user).is_none_or(|row| !row.empty)
             })
         });
@@ -3099,7 +3115,7 @@ impl Client {
                 proposed.retain(|user, alias| {
                     [user, alias].into_iter().all(|user| {
                         !staged_rejected(&accounts, user)
-                            && !staged_stale(&accounts, user)
+                            && !stale_only.contains(user)
                             && accounts.row(user).is_none_or(|row| !row.empty)
                     })
                 });
@@ -3123,7 +3139,11 @@ impl Client {
                     .enumerate()
                 {
                     let user = list.user.with_device(0);
-                    if staged_rejected(&accounts, &user) || staged_stale(&accounts, &user) {
+                    if staged_rejected(&accounts, &user)
+                        || proof
+                            .as_ref()
+                            .is_some_and(|proof| proof.signed_bound.is_some())
+                    {
                         continue;
                     }
                     let verified_ref = proof.as_ref().map(|proof| &proof.verified);
