@@ -1122,12 +1122,14 @@ fn counting_runtime() -> (
 
 /// Worker-completion barrier: `finish_send` only proves the send
 /// stopped, not that the detached learn worker resumed past its gate
-/// and reached the mutation point under test. Capture `baseline`
-/// after the worker is parked, then wait for its completion before
-/// asserting what it did or did not write.
-async fn wait_learn_worker_completed(completed: &Arc<portable_atomic::AtomicU64>, baseline: u64) {
+/// and reached the mutation point under test. Capture the detached
+/// spawn count after the worker is parked, then wait until every
+/// detached task spawned up to that point has completed — a single
+/// completion past a completed-count baseline could be an unrelated
+/// detached task finishing while the worker is still parked.
+async fn wait_learn_worker_completed(completed: &Arc<portable_atomic::AtomicU64>, spawned: u64) {
     crate::test_utils::poll_until("lid learn worker completed", || {
-        completed.load(std::sync::atomic::Ordering::SeqCst) > baseline
+        completed.load(std::sync::atomic::Ordering::SeqCst) >= spawned
     })
     .await;
 }
@@ -1433,7 +1435,7 @@ async fn queued_lid_worker_drops_write_on_account_round_trip_before_admission() 
         detached.load(std::sync::atomic::Ordering::SeqCst) > detached_baseline
     })
     .await;
-    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
+    let spawned_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
 
     let own_pn: Jid = format!("{OWN_PN}@s.whatsapp.net").parse().unwrap();
     let own_lid: Jid = format!("{OWN_LID}@lid").parse().unwrap();
@@ -1469,7 +1471,7 @@ async fn queued_lid_worker_drops_write_on_account_round_trip_before_admission() 
     // Completion barrier: admission is impossible until the lock drops,
     // and the counting runtime records the detached worker finishing.
     crate::test_utils::poll_until("queued lid worker completed", || {
-        completed.load(std::sync::atomic::Ordering::SeqCst) > completed_baseline
+        completed.load(std::sync::atomic::Ordering::SeqCst) >= spawned_baseline
     })
     .await;
     assert_eq!(
@@ -1593,7 +1595,7 @@ async fn admitted_lid_put_serializes_identity_change_until_persist_lands() {
 #[tokio::test]
 async fn delayed_migration_stops_at_mutation_point_after_account_move() {
     for hold_session_lock in [false, true] {
-        let (runtime, _detached, completed) = counting_runtime();
+        let (runtime, detached, completed) = counting_runtime();
         let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
             Arc::new(wacore::store::InMemoryBackend::new()),
             runtime,
@@ -1649,7 +1651,7 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
         })
         .await
         .expect("migration must park behind the held lock after the put");
-        let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
+        let spawned_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
 
         let other_pn: Jid = "13025550109@s.whatsapp.net".parse().unwrap();
         let other_lid: Jid = "100000000000109@lid".parse().unwrap();
@@ -1665,7 +1667,7 @@ async fn delayed_migration_stops_at_mutation_point_after_account_move() {
         drop(session_guard);
 
         let first = finish_send(send1).await;
-        wait_learn_worker_completed(&completed, completed_baseline).await;
+        wait_learn_worker_completed(&completed, spawned_baseline).await;
         assert!(
             matches!(
                 first,
@@ -1950,7 +1952,7 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
     probe.entered = Some(entered);
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
-    let (runtime, _detached, completed) = counting_runtime();
+    let (runtime, detached, completed) = counting_runtime();
     let (client, transport, peer_pn) =
         pn_recipient_client_with_runtime_backend(Arc::new(probe), runtime).await;
     let peer_lid: Jid = format!("{PEER_LID}@lid").parse().unwrap();
@@ -1979,7 +1981,7 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
         .await
         .expect("identity migration must reach the parked destination read")
         .unwrap();
-    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
+    let spawned_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
 
     client.notify_connection_shutdown();
     release.send(()).await.unwrap();
@@ -1992,7 +1994,7 @@ async fn session_identity_migration_stops_when_retired_during_lid_read() {
         ),
         "send must stop stale after retirement, got {first:?}"
     );
-    wait_learn_worker_completed(&completed, completed_baseline).await;
+    wait_learn_worker_completed(&completed, spawned_baseline).await;
     assert!(
         client
             .signal_cache
@@ -2065,7 +2067,7 @@ async fn session_checkout_restored_when_retired_before_put() {
     probe.fail_before_method = Some(("get_session", fail_reads.clone()));
     let arm_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
     probe.gate_enabled = Some(arm_gate.clone());
-    let (runtime, _detached, completed) = counting_runtime();
+    let (runtime, detached, completed) = counting_runtime();
     let (client, transport) =
         crate::test_utils::create_iq_test_client_with_runtime(Arc::new(probe), runtime).await;
     crate::test_utils::authenticate_iq_test_client(&client);
@@ -2120,7 +2122,7 @@ async fn session_checkout_restored_when_retired_before_put() {
         .unwrap();
     fail_reads.store(false, std::sync::atomic::Ordering::Release);
     arm_gate.store(false, std::sync::atomic::Ordering::Release);
-    let completed_baseline = completed.load(std::sync::atomic::Ordering::SeqCst);
+    let spawned_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
     client.notify_connection_shutdown();
     release.send(()).await.unwrap();
 
@@ -2132,7 +2134,7 @@ async fn session_checkout_restored_when_retired_before_put() {
         ),
         "send must stop stale after retirement, got {first:?}"
     );
-    wait_learn_worker_completed(&completed, completed_baseline).await;
+    wait_learn_worker_completed(&completed, spawned_baseline).await;
     let backend = client.persistence_manager.backend();
     let (record, checkout) = client
         .signal_cache
@@ -2144,6 +2146,14 @@ async fn session_checkout_restored_when_retired_before_put() {
     assert!(
         raw.get_session(lid_addr.as_str()).await.unwrap().is_none(),
         "no LID session may be written after retirement"
+    );
+    assert!(
+        !client
+            .signal_cache
+            .has_session(&lid_addr, backend.as_ref())
+            .await
+            .unwrap(),
+        "no LID session may reach the cache after retirement"
     );
     let _ = client
         .signal_cache
@@ -2568,19 +2578,34 @@ async fn dm_send_binds_lookup_to_branch_snapshot_not_live_account() {
 /// signal the joiner races, instead of parking until admission.
 #[tokio::test]
 async fn lid_leader_and_joiner_stop_on_retirement_before_lock_release() {
-    let (client, transport, peer_pn) = pn_recipient_client(true).await;
+    let (runtime, detached, completed) = counting_runtime();
+    let (client, transport, peer_pn) = pn_recipient_client_with_runtime_backend(
+        Arc::new(wacore::store::InMemoryBackend::new()),
+        runtime,
+    )
+    .await;
 
     let mutation = client.lid_pn_cache.lock_mutation().await;
     let send1 = spawn_public_send(&client, peer_pn.clone(), "LID_LDR_1");
     let leader_query = request_id_of(&transport, 0).await;
     let send2 = spawn_public_send(&client, peer_pn.clone(), "LID_LDR_2");
     wait_for_lid_joiner(&client).await;
+    let detached_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
     crate::test_utils::answer_iq(
         &client,
         &leader_query,
         &lid_answer(&leader_query, &peer_pn, Some(PEER_LID)),
     )
     .await;
+    // Prove the learn worker was submitted and is queued behind the
+    // held mutation lock before retiring, so admission rejection —
+    // not a leader that never submitted — is what the cache assert
+    // below exercises.
+    crate::test_utils::poll_until("lid learn worker submitted", || {
+        detached.load(std::sync::atomic::Ordering::SeqCst) > detached_baseline
+    })
+    .await;
+    let spawned_baseline = detached.load(std::sync::atomic::Ordering::SeqCst);
 
     client.notify_connection_shutdown();
     let first = finish_send(send1).await;
@@ -2602,6 +2627,7 @@ async fn lid_leader_and_joiner_stop_on_retirement_before_lock_release() {
     assert_eq!(transport.sent_count(), 1, "only the original query");
 
     drop(mutation);
+    wait_learn_worker_completed(&completed, spawned_baseline).await;
     assert_eq!(
         client.lid_pn_cache.get_current_lid(&peer_pn.user).await,
         None,
@@ -2938,7 +2964,7 @@ async fn scoped_first_learn_token_survives_same_account_reconnect() {
         !wacore::iq::tctoken::should_send_new_tc_token_with_at(
             lid_token.sender_timestamp,
             &tc_config,
-            wacore::time::now_secs(),
+            sender_ts,
         ),
         "copied sender bucket must suppress same-bucket reissuance"
     );
@@ -3023,7 +3049,7 @@ async fn scoped_first_learn_sender_only_token_survives_same_account_reconnect() 
         !wacore::iq::tctoken::should_send_new_tc_token_with_at(
             lid_token.sender_timestamp,
             &tc_config,
-            wacore::time::now_secs(),
+            sender_ts,
         ),
         "copied sender bucket must suppress same-bucket reissuance"
     );

@@ -5052,12 +5052,59 @@ impl Client {
             // cache hit must not proceed with this sender after a move.
             let mut cold_lid_outcome = None;
             if to.is_pn() {
+                use futures::FutureExt as _;
                 let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-                let cached = self.lid_pn_cache.get_current_lid(&to.user).await;
+                // Race the cache read against retirement like the cold
+                // query: a host-supplied remote cache can stall, and a
+                // retired scope must not wait on it. The post-read
+                // check still runs on both hits and misses.
+                let read = self
+                    .lid_pn_cache
+                    .get_current_lid_and_persisted(&to.user)
+                    .fuse();
+                futures::pin_mut!(read);
+                let cached = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    cached = read.as_mut() => cached,
+                };
                 self.ensure_cold_lid_scope_ref_current(&scope)?;
-                if cached.is_none() {
-                    cold_lid_outcome =
-                        Some(Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?);
+                match cached {
+                    None => {
+                        cold_lid_outcome =
+                            Some(Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?);
+                    }
+                    Some((lid, false)) => {
+                        // Mapping landed but its discovery migration
+                        // was skipped or interrupted under a retired
+                        // scope. Resume it under this send's scope
+                        // instead of treating the hit as fully
+                        // learned; the worker revalidates admission
+                        // before mutating anything.
+                        match self
+                            .add_lid_pn_mapping_scoped(
+                                &lid,
+                                &to.user,
+                                crate::lid_pn_cache::LearningSource::Usync,
+                                scope.to_owned(),
+                            )
+                            .await
+                        {
+                            Ok(()) => {}
+                            Err(crate::client::ScopedLearnError::Stale) => {
+                                return Err(ClientError::StaleConnectionGeneration.into());
+                            }
+                            Err(crate::client::ScopedLearnError::Learn(e)) => {
+                                log::warn!(
+                                    "Failed to resume LID migration for {}: {e:?}",
+                                    to.observe()
+                                );
+                            }
+                        }
+                        self.ensure_cold_lid_scope_ref_current(&scope)?;
+                    }
+                    Some((_, true)) => {}
                 }
             }
 

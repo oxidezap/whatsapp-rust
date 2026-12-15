@@ -2257,64 +2257,69 @@ impl SignalStoreCache {
     /// while waiting for the lock changes nothing and the donor
     /// checkout is restored in place. Dropping the future before the
     /// move lands restores the checkout the same way.
+    /// Synchronous constructor: the restore guard is built before
+    /// the future exists, so dropping the future before its first
+    /// poll restores the checkout exactly like dropping it mid-wait.
     #[doc(hidden)]
-    pub async fn move_checked_out_session_guarded<G>(
-        &self,
-        from: &ProtocolAddress,
-        to: &ProtocolAddress,
+    pub fn move_checked_out_session_guarded<'a, G>(
+        &'a self,
+        from: &'a ProtocolAddress,
+        to: &'a ProtocolAddress,
         record: SessionRecord,
         checkout: SessionCheckoutKey,
-        admit: impl FnOnce() -> Option<G>,
-    ) -> bool {
+        admit: impl FnOnce() -> Option<G> + 'a,
+    ) -> impl Future<Output = bool> + 'a {
         let mut held = CheckedOutSessionRestore {
             cache: self,
             address: from,
             record: Some(record),
             checkout,
         };
-        let mut state = self.lock_sessions().await;
-        let ownership_current = checkout.generation()
-            == self.session_recovery_generation.load(Ordering::Acquire)
-            && checkout.generation() == state.checkout_generation
-            && matches!(
-                state.cache.get(from.as_str()),
-                Some(SessionEntry::CheckedOut {
-                    had_session: true,
-                    token,
-                    ..
-                }) if *token == checkout.token()
-            );
-        if !ownership_current {
-            drop(held.record.take());
-            return false;
-        }
-        let admission = admit();
-        let valid = admission.is_some();
-        if !valid || from == to {
+        async move {
+            let mut state = self.lock_sessions().await;
+            let ownership_current = checkout.generation()
+                == self.session_recovery_generation.load(Ordering::Acquire)
+                && checkout.generation() == state.checkout_generation
+                && matches!(
+                    state.cache.get(from.as_str()),
+                    Some(SessionEntry::CheckedOut {
+                        had_session: true,
+                        token,
+                        ..
+                    }) if *token == checkout.token()
+                );
+            if !ownership_current {
+                drop(held.record.take());
+                return false;
+            }
+            let admission = admit();
+            let valid = admission.is_some();
+            if !valid || from == to {
+                let record = held
+                    .record
+                    .take()
+                    .expect("guarded move holds the record until it lands or restores");
+                let donor_key = state
+                    .cache
+                    .get_key_value(from.as_str())
+                    .map(|(key, _)| key.clone());
+                match donor_key {
+                    Some(key) => state.put_with_key(key, record),
+                    None => drop(record),
+                }
+                state.evict_if_needed(self.max_entries);
+                return valid && from == to;
+            }
             let record = held
                 .record
                 .take()
-                .expect("guarded move holds the record until it lands or restores");
-            let donor_key = state
-                .cache
-                .get_key_value(from.as_str())
-                .map(|(key, _)| key.clone());
-            match donor_key {
-                Some(key) => state.put_with_key(key, record),
-                None => drop(record),
-            }
+                .expect("guarded move holds the record until it lands");
+            state.put(to.as_str(), record);
+            state.delete(from.as_str());
             state.evict_if_needed(self.max_entries);
-            return valid && from == to;
+            drop(admission);
+            true
         }
-        let record = held
-            .record
-            .take()
-            .expect("guarded move holds the record until it lands");
-        state.put(to.as_str(), record);
-        state.delete(from.as_str());
-        state.evict_if_needed(self.max_entries);
-        drop(admission);
-        true
     }
 
     /// Non-destructive existence check; an empty checkout remains absent.
@@ -12738,6 +12743,31 @@ mod identity_continuity_tests {
         assert!(
             donor.is_some(),
             "dropped helper must restore the donor checkout, not strand it"
+        );
+        let (destination, destination_checkout) =
+            cache.checkout_session(&to, &backend).await.unwrap();
+        assert!(destination.is_none());
+        cache.cancel_session_checkout(&to, destination_checkout);
+        if let Some(donor) = donor {
+            cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_restores_checkout_when_future_dropped_unpolled() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let from = ProtocolAddress::new("12025550177@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000277@lid", 0.into());
+        cache.put_session(&from, SessionRecord::new_fresh()).await;
+        let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        let record = record.expect("seeded donor session");
+        // Never polled: the restore guard must already own the record.
+        drop(cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())));
+        let (donor, donor_checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        assert!(
+            donor.is_some(),
+            "unpolled drop must restore the donor checkout, not strand it"
         );
         let (destination, destination_checkout) =
             cache.checkout_session(&to, &backend).await.unwrap();

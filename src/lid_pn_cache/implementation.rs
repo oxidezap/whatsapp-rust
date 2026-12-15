@@ -492,6 +492,38 @@ impl LidPnCache {
             .map(|e| CompactString::from(&*e.lid))
     }
 
+    /// Current LID plus whether the pair is durably persisted with its
+    /// discovery migration complete. A pair whose migration was
+    /// skipped or interrupted by scope retirement is unmarked (see
+    /// [`Self::mark_migration_pending`]), so the send path can resume
+    /// it instead of treating the mapping hit as fully learned.
+    pub(crate) async fn get_current_lid_and_persisted(
+        &self,
+        phone: &str,
+    ) -> Option<(CompactString, bool)> {
+        let entry = self.pn_to_entry.get(phone).await?;
+        let persisted = match &self.persisted {
+            Some(cache) => cache
+                .get(phone)
+                .await
+                .is_some_and(|stored| stored.as_ref() == &*entry.lid),
+            None => entry.persisted.load(Ordering::Acquire),
+        };
+        Some((CompactString::from(&*entry.lid), persisted))
+    }
+
+    /// Unmark a persisted pair whose discovery migration did not run
+    /// to completion under its originating scope. The mapping row
+    /// stays durable; only the skip marker goes, so an exact re-learn
+    /// (or the send path's resume) re-runs the migration instead of
+    /// skipping it forever. No-op when the cached pair has moved on.
+    pub(crate) async fn mark_migration_pending(&self, phone: &str, lid: &str) {
+        let current = self.pn_to_entry.get(phone).await;
+        if current.as_ref().is_some_and(|entry| &*entry.lid == lid) {
+            self.invalidate_persisted(phone, current.as_deref()).await;
+        }
+    }
+
     /// Whether the learn fast path can skip re-recording `phone <-> lid`: the
     /// pair is durably persisted AND resolvable in BOTH cache directions.
     /// Requiring both directions means skipping never leaves the reverse

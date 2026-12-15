@@ -807,8 +807,23 @@ impl Client {
             // but must not migrate sessions or registry records under
             // the successor scope.
             if self.cold_lid_scope_valid(scope.as_ref()) {
-                self.migrate_lid_pn_batch(storage, migration_flags, scope.as_ref())
+                self.migrate_lid_pn_batch(storage.clone(), migration_flags.clone(), scope.as_ref())
                     .await;
+            }
+            if scope.is_some() && !self.cold_lid_scope_valid(scope.as_ref()) {
+                // Retirement skipped or interrupted the migrations
+                // above. The mapping rows are durable, but the
+                // registry/Signal work is not done: unmark those
+                // pairs so a later send or re-learn under a fresh
+                // scope resumes it instead of skipping it forever.
+                // Re-running a completed migration is idempotent.
+                for (entry, needs_migration) in storage.iter().zip(migration_flags.iter()) {
+                    if *needs_migration {
+                        self.lid_pn_cache
+                            .mark_migration_pending(&entry.phone_number, &entry.lid)
+                            .await;
+                    }
+                }
             }
             // Scoped pairs were already repaired inline, exactly once.
             // Only unscoped late repairs remain for this loop.

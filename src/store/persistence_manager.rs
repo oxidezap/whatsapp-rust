@@ -2449,6 +2449,13 @@ mod tests {
         let guard = pm.lock_published_snapshot();
         assert!(guard.device().pn.is_none());
         let revision = guard.account_revision();
+        // The guard retains the snapshot read lock: a writer cannot
+        // acquire it until the guard drops. This is the boundary the
+        // publisher below must cross.
+        assert!(
+            pm.device_snapshot.try_write().is_err(),
+            "snapshot guard must retain the read lock"
+        );
         let publishing = {
             let pm = Arc::clone(&pm);
             tokio::spawn(async move {
@@ -2458,10 +2465,18 @@ mod tests {
                 .await
             })
         };
-        tokio::task::yield_now().await;
+        // Give the publisher every chance to reach the write lock;
+        // it cannot finish while the guard holds the read lock.
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
         assert!(
             !publishing.is_finished(),
             "paired publication must wait for the snapshot guard"
+        );
+        assert!(
+            pm.device_snapshot.try_write().is_err(),
+            "snapshot guard must still retain the read lock"
         );
         drop(guard);
         publishing.await.unwrap();
