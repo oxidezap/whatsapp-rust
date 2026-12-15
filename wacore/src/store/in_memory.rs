@@ -1224,12 +1224,20 @@ impl SignalStore for InMemoryBackend {
         {
             // Taken, not borrowed, so the guard never crosses the await and
             // only the first read after arming is gated.
-            let gate = self
-                .read_gates
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_mut()
-                .and_then(|gates| gates.signed_prekey.take());
+            let gate = {
+                let mut gates = self
+                    .read_gates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let gate = gates.as_mut().and_then(|gates| gates.signed_prekey.take());
+                if gates
+                    .as_ref()
+                    .is_some_and(|gates| gates.signed_prekey.is_none() && gates.version.is_none())
+                {
+                    *gates = None;
+                }
+                gate
+            };
             if let Some(gate) = gate {
                 gate.wait().await;
                 gate.wait().await;
@@ -1577,7 +1585,7 @@ impl AppSyncStore for InMemoryBackend {
                     .as_mut()
                     .and_then(|gates| gates.version.as_mut())
                     .filter(|slot| slot.name.as_deref().is_none_or(|n| n == name));
-                match slot {
+                let gate = match slot {
                     Some(slot) if slot.skips > 0 => {
                         slot.skips -= 1;
                         None
@@ -1587,7 +1595,14 @@ impl AppSyncStore for InMemoryBackend {
                         .and_then(|gates| gates.version.take())
                         .map(|slot| slot.barrier),
                     None => None,
+                };
+                if gates
+                    .as_ref()
+                    .is_some_and(|gates| gates.signed_prekey.is_none() && gates.version.is_none())
+                {
+                    *gates = None;
                 }
+                gate
             };
             if let Some(gate) = gate {
                 gate.wait().await;

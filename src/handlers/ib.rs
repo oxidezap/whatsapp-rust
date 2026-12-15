@@ -288,6 +288,7 @@ async fn retain_dirty_work_quietly(
     error: &Option<crate::client::AppStateSyncFailure>,
 ) {
     let mut scope = scope;
+    let mut backoff = std::time::Duration::from_millis(10);
     loop {
         if client.retain_background_retry_quiet(
             scope,
@@ -301,9 +302,10 @@ async fn retain_dirty_work_quietly(
         if client.is_terminal() {
             return;
         }
-        if let Some(turn) = client.runtime.yield_now() {
-            turn.await;
-        }
+        // Bounded sleep, not a yield: repeated generation churn must
+        // not spin this loop at full speed.
+        client.runtime.sleep(backoff).await;
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
         scope.rebind(
             client
                 .connection_generation
