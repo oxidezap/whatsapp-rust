@@ -21299,6 +21299,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_ordinary_group_mark_preserves_failed_write_outcome() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered, waiting) = async_channel::bounded(1);
+        let (release, gate) = async_channel::bounded(1);
+        let failure = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(gate);
+        probe.fail_before_method = Some(("set_sender_key_status", Arc::clone(&failure)));
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
+        let client = Arc::clone(&fixture.client);
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("test"),
+                        SendOptions::default(),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        failure.store(true, Ordering::SeqCst);
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let _ = release.send(()).await;
+        let guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.group_distribution_lock(&fixture.group),
+        )
+        .await
+        .expect("marking must release the lane");
+        assert!(
+            client
+                .own_sender_chain(&fixture.group.to_string(), &fixture.own_sending)
+                .await
+                .is_none(),
+            "failed marking must retire the transmitted sender chain"
+        );
+        drop(guard);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
     async fn sender_key_mark_write_failure_rotates_own_sender_keys() {
         use crate::sender_key_device_cache::SenderKeyDeviceMap;
         use wacore::libsignal::protocol::SenderKeyRecord;

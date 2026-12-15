@@ -9040,6 +9040,16 @@ mod tests {
     }
 
     #[test]
+    fn pending_retries_include_deferred_continuations_in_count() {
+        let mut retries = PendingRetries::default();
+        assert_eq!(retries.len(), 0);
+        let owner = retries.claim_deferred("synthetic-retry").unwrap();
+        assert_eq!(retries.len(), 1);
+        retries.release_deferred("synthetic-retry", owner);
+        assert_eq!(retries.len(), 0);
+    }
+
+    #[test]
     fn pending_retries_coalesce_to_the_highest_count_across_iterations() {
         fn queued(retry_count: u8, has_keys: bool) -> QueuedRetry {
             QueuedRetry {
