@@ -2212,8 +2212,8 @@ impl Client {
                 if !self.cold_lid_scope_valid(scope) {
                     return false;
                 }
-                let update_failed = backend.update_device_list(record.clone()).await.is_err();
-                if update_failed || !self.cold_lid_scope_valid(scope) {
+                let update_error = backend.update_device_list(record.clone()).await.err();
+                if update_error.is_some() || !self.cold_lid_scope_valid(scope) {
                     // The backend row may have changed, so evict both
                     // cached aliases before returning. Batch
                     // invalidation records the topology change itself,
@@ -2222,8 +2222,8 @@ impl Client {
                     self.device_registry_cache
                         .invalidate_batch(&guard, &[pn, lid])
                         .await;
-                    if update_failed {
-                        warn!("Failed to migrate device registry to LID");
+                    if let Some(error) = &update_error {
+                        warn!("Failed to migrate device registry to LID: {error}");
                     }
                     return false;
                 }

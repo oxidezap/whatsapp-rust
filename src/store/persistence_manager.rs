@@ -899,7 +899,7 @@ impl PersistenceManager {
         }
     }
 
-    fn save_state(&self) -> DeviceSaveState {
+    fn device_save_state(&self) -> DeviceSaveState {
         DeviceSaveState::from_u8(self.save_state.load(Ordering::Acquire))
     }
 
@@ -909,7 +909,7 @@ impl PersistenceManager {
 
     /// Unsaved device work exists: dirty, or a save still in flight.
     fn is_dirty(&self) -> bool {
-        self.save_state() != DeviceSaveState::Clean
+        self.device_save_state() != DeviceSaveState::Clean
     }
 
     /// Fires on every device snapshot publication beside the saver's own
@@ -1037,7 +1037,7 @@ impl PersistenceManager {
                 // the state toward dirty, which the locked path below
                 // re-reads before saving.
                 let device_guard = self.device.read().await;
-                if self.save_state() == DeviceSaveState::Clean {
+                if self.device_save_state() == DeviceSaveState::Clean {
                     return Ok(());
                 }
                 drop(device_guard);
@@ -1046,7 +1046,7 @@ impl PersistenceManager {
         };
         self.finish_device_save(&mut pending).await?;
         let device_guard = self.device.read().await;
-        if self.save_state() == DeviceSaveState::Clean {
+        if self.device_save_state() == DeviceSaveState::Clean {
             return Ok(());
         }
         // Mark in flight only after publication, under the device

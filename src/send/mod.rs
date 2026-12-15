@@ -4941,7 +4941,7 @@ impl Client {
                             return Err(error);
                         }
                         _ = flight.released.recv().fuse() =>
-                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
+                            (*flight.result.lock().unwrap_or_else(|p| p.into_inner())).clone(),
                     };
                     self.ensure_cold_lid_scope_ref_current(scope)?;
                     if let Some(outcome) = published {
