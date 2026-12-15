@@ -272,14 +272,14 @@ impl DeviceListFlights {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         // Users per distinct flight, by flight identity.
-        let mut flight_users: std::collections::HashMap<usize, usize> =
+        let mut flight_users: std::collections::HashMap<*const DeviceListFlight, usize> =
             std::collections::HashMap::new();
         for flight in flights
             .values()
             .flat_map(|by_generation| by_generation.values())
         {
             *flight_users
-                .entry(std::sync::Arc::as_ptr(flight) as usize)
+                .entry(std::sync::Arc::as_ptr(flight))
                 .or_default() += 1;
         }
         wacore::stats::hash_table_bytes(
@@ -612,13 +612,17 @@ fn shared_refusal_for(
 
 /// Rebuild the leader's typed server refusal for a joiner.
 fn refusal_error(refusal: &ServerRefusal) -> DeviceSyncError {
-    DeviceSyncErrorKind::Iq(IqError::ServerError {
-        code: refusal.code,
-        text: refusal.text.clone(),
-        error_type: refusal.error_type.clone(),
-        backoff: refusal.backoff,
-        response: refusal.response.clone(),
-    })
+    DeviceSyncErrorKind::IqServerRefusal {
+        error: IqError::ServerError {
+            code: refusal.code,
+            text: refusal.text.clone(),
+            error_type: refusal.error_type.clone(),
+            backoff: refusal.backoff,
+            response: refusal.response.clone(),
+        },
+        users: refusal.users.clone(),
+        targeted_recovery: refusal.targeted_recovery,
+    }
     .into()
 }
 
