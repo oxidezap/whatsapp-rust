@@ -1109,6 +1109,12 @@ impl Client {
                 .await;
             drop(restore);
             if cleanup_result.is_err() {
+                // The fallback fetch publishes under the same registry
+                // lock this drain holds; drop both guards first or the
+                // flush waits on itself (and holds every message permit
+                // while parked).
+                drop(guard);
+                drop(maintenance);
                 // One user's failed cleanup must not block the chunk:
                 // query only users with no cleanup still owed. The
                 // failed users stay queued — their cleanup was
@@ -9933,6 +9939,71 @@ mod tests {
         let answer = pds_wire_response(&[user_a.clone(), user_b.clone()]);
         pds_flush_answering_node(&client, &transport, &answer).await;
         assert_eq!(client.pending_device_sync.len(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    /// One user's retained-cleanup failure must not block the chunk:
+    /// the other user refreshes while the failed user stays queued
+    /// with its cleanup retained for the next flush.
+    #[tokio::test]
+    async fn pending_device_sync_failed_cleanup_does_not_block_chunk_mate() {
+        let store = std::sync::Arc::new(crate::test_utils::FailingCacheStore::default());
+        let (client, transport) = pds_failing_store_client(store.clone()).await;
+        let user_a = Jid::pn("12025551071");
+        let user_b = Jid::pn("12025551072");
+        let group = "120363000000000171@g.us";
+        // A's durable roster no longer lists device 7 (its removal
+        // landed earlier), but the sender-key cleanup is still owed
+        // and retained under the current binding.
+        pds_seed_record_full(&client, &user_a, &[(0, None), (2, Some(1))], Some(1)).await;
+        crate::test_utils::seed_adv_primary(&client, &user_a).await;
+        pds_seed_sender_row(&client, group, &user_a.with_device(7)).await;
+        pds_seed_record(&client, &user_b, &[0]).await;
+        crate::test_utils::seed_adv_primary(&client, &user_b).await;
+        let (account, revision) = client.device_sync_account_and_revision();
+        assert!(client.pending_device_sync.retain_cleanup(
+            vec![crate::pending_device_sync::RetainedDeviceCleanup {
+                user: user_a.clone(),
+                removals: vec![(7, Some(7))],
+                reset: None,
+                pending_registry_invalidation: false,
+                in_flight: false,
+            }],
+            account.as_ref(),
+            revision,
+            || client.device_sync_account_and_revision(),
+        ));
+        client
+            .schedule_unknown_device_sync(user_a.clone(), true)
+            .await;
+        client
+            .schedule_unknown_device_sync(user_b.clone(), true)
+            .await;
+        store
+            .fail_delete
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+
+        pds_flush_answering(&client, &transport, &user_b, true).await;
+
+        assert_eq!(
+            pds_record_devices(&client, &user_b).await,
+            vec![0, 2],
+            "chunk mate refreshes despite A's failed cleanup"
+        );
+        assert_eq!(
+            pds_record_devices(&client, &user_a).await,
+            vec![0, 2],
+            "A's roster is untouched"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &user_a.with_device(7)).await,
+            "A's sender-key row survives the failed cleanup"
+        );
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "A stays queued with its cleanup retained"
+        );
         client.signal_shutdown_sync();
     }
 
