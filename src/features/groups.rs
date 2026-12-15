@@ -2605,6 +2605,7 @@ impl GroupMetadataGuard<'_> {
     /// readable a concurrent send can encrypt to a participant set the group no
     /// longer has — and the persisted delete is an `await` on storage, which is
     /// exactly the pause that would let one through.
+    #[inline(never)]
     pub(crate) async fn invalidate(&self) -> bool {
         self.invalidate_scoped(None).await
     }
@@ -2629,6 +2630,7 @@ impl GroupMetadataGuard<'_> {
     /// blob survives, which the trait default permits, quarantines the
     /// blob for unconditional reload instead of forgetting it, and that
     /// quarantine qualifies as confirmed cleanup.
+    #[inline(never)]
     pub(crate) async fn invalidate_verified(&self) -> bool {
         self.note_membership_mutation(None);
         self.try_invalidate_scoped(None, InvalidateMode::AbsenceOrQuarantine)
@@ -2636,6 +2638,7 @@ impl GroupMetadataGuard<'_> {
             .is_ok()
     }
 
+    #[inline(never)]
     async fn try_invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,

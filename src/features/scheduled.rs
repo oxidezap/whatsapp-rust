@@ -22,6 +22,11 @@ pub use wacore::scheduled::{
     ScheduledCryptoError, ScheduledMessage, ScheduledMessageMetadata, ScheduledRevealKey,
 };
 
+/// How long a scheduled publish waits for the server ack before the
+/// attempt settles as indeterminate. The sleep and the monotonic
+/// deadline are armed from this one value so they cannot drift.
+const SCHEDULED_ACK_WINDOW: Duration = Duration::from_secs(30);
+
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ScheduledError {
@@ -705,7 +710,7 @@ fn settle_scheduled_ack(
                 // Marking is still in flight under the group lane.
                 // Confirm after it fills the record, ordered by the
                 // same lane, so acceptance is not lost to the race.
-                let client = Arc::clone(*client);
+                let client = Arc::clone(client);
                 let runtime = Arc::clone(&client.runtime);
                 let to: Jid = (*to).clone();
                 let record = Arc::clone(record);
@@ -1193,8 +1198,8 @@ impl ScheduledAckHandoff {
             let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
             if deadline.is_none() {
                 *deadline = Some((
-                    runtime.sleep(Duration::from_secs(30)),
-                    runtime.monotonic_time() + Duration::from_secs(30),
+                    runtime.sleep(SCHEDULED_ACK_WINDOW),
+                    runtime.monotonic_time() + SCHEDULED_ACK_WINDOW,
                 ));
             }
             drop(deadline);

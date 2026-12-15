@@ -297,6 +297,7 @@ impl Client {
                             // queued: only devices still owed get the
                             // cold write, never erasing a replacement
                             // delivery's confirmed marks.
+                            let owed: std::collections::HashSet<Jid> = owed.into_iter().collect();
                             let still_owed: Vec<Jid> = client
                                 .owed_sender_key_cold(&group_jid)
                                 .into_iter()

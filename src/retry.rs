@@ -2360,6 +2360,7 @@ impl Client {
         }
     }
 
+    #[inline(never)]
     async fn retransmit_message_prepared_inner(
         &self,
         request: PreparedRetransmission,
@@ -2714,6 +2715,7 @@ impl Client {
         }
     }
 
+    #[inline(never)]
     async fn retransmit_status_message_locked(
         &self,
         chat: Jid,

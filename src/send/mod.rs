@@ -3061,6 +3061,7 @@ impl Client {
     /// Marking pass under the caller's distribution guard. The guard
     /// slot is lent to the pass so cancellation transfers the lane
     /// to the detached reconciliation instead of releasing it.
+    #[inline(never)]
     pub(crate) async fn update_sender_key_devices_guarded(
         &self,
         group_jid: &str,
@@ -3199,6 +3200,7 @@ impl Client {
         })
     }
 
+    #[inline(never)]
     async fn update_sender_key_devices_inner(
         &self,
         group_jid: &str,
@@ -3434,6 +3436,7 @@ impl Client {
     /// Apply one send's SKDM marking and stale-user invalidations.
     /// When a record is supplied it receives the devices actually
     /// marked, while the caller still holds the distribution guard.
+    #[inline(never)]
     async fn apply_skdm_update(
         &self,
         update: SkdmUpdate,
@@ -3465,6 +3468,7 @@ impl Client {
     /// owned-marking bound. Past it the send fails closed instead of
     /// hanging behind a stalled marking operation. The holder of the
     /// guard is unaffected and still owns its ordering.
+    #[inline(never)]
     pub(crate) async fn group_distribution_lock_bounded(
         &self,
         group: &Jid,
@@ -3607,6 +3611,7 @@ impl Client {
         })
     }
 
+    #[inline(never)]
     pub(crate) async fn retry_pending_sender_key_cold(
         &self,
         group: &Jid,
@@ -3655,6 +3660,7 @@ impl Client {
     /// or the runtime task is torn down, and a committed write may
     /// still land after teardown, so completion here is bounded by
     /// the store rather than by a timeout.
+    #[inline(never)]
     fn spawn_owned_skdm_marking(
         &self,
         client: std::sync::Arc<Client>,
@@ -3677,6 +3683,7 @@ impl Client {
     /// Cold path of the phash check: the server's phash disagreed with ours, so
     /// re-resolve whatever produced it. Spawned only on a mismatch, which is why
     /// the common path costs a string comparison on the read loop.
+    #[inline(never)]
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.send.phash_mismatch", level = "debug", skip_all, fields(jid = %jid.observe())))]
     pub(crate) async fn handle_phash_mismatch(
         self: &std::sync::Arc<Self>,
