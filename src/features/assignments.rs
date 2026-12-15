@@ -2428,7 +2428,7 @@ impl ChatAssignments<'_> {
                             .flatten()
                         {
                             comparison.forget(&key);
-                            if let Some(other) = &alt {
+                            if let Some(other) = &verified_alt {
                                 comparison.forget(other);
                             }
                             comparison.sequence = comparison.sequence.saturating_add(1);
@@ -2444,13 +2444,13 @@ impl ChatAssignments<'_> {
                     } else {
                         if let Some(old) = d.previous.as_mut() {
                             old.forget(&key);
-                            if let Some(other) = &alt {
+                            if let Some(other) = &verified_alt {
                                 old.forget(other);
                             }
                         }
                         if let Some(pending) = d.pending.as_mut() {
                             pending.forget(&key);
-                            if let Some(other) = &alt {
+                            if let Some(other) = &verified_alt {
                                 pending.forget(other);
                             }
                         }
@@ -3875,6 +3875,61 @@ mod tests {
                 owner
             );
         }
+    }
+
+    #[tokio::test]
+    async fn clearing_stale_lid_preserves_omitted_pn_removal() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(pn, Some("a")),
+                chat(lid, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "alias",
+                "peer",
+                1,
+                LearningSource::Other,
+            ))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "other",
+                "peer",
+                2,
+                LearningSource::Other,
+            ))
+            .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(lid, None)],
+            true,
+        )
+        .await;
+        api.flush_pending_prune().await;
+        recorder.0.lock().unwrap().clear();
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"]
+        );
     }
 
     /// Regression: an agent-triggered announcement retires the
