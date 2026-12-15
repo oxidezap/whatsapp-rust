@@ -463,8 +463,16 @@ impl<'a> Scheduled<'a> {
                 ScheduleAction::Publish { .. } => ScheduledError::AccountChanged,
                 ScheduleAction::Cancel { .. } => SendError::from(error).into(),
             })?;
+        // Bind the attempt to the connection that will write it
+        // before anything is taken or registered: a reconnect
+        // during preparation then fails before the write with the
+        // wire still retryable, instead of writing on the successor
+        // socket under this attempt's predecessor context.
+        let send_scope = client.capture_send_scope().ok_or_else(|| {
+            ScheduledError::Send(SendError::from(crate::ClientError::NotConnected))
+        })?;
         let (ack, generation) = client
-            .try_register_ack_waiter(message_id.as_str())
+            .try_register_timed_ack_waiter(message_id.as_str())
             .ok_or(ScheduledError::AckAlreadyPending)?;
         let guard = crate::request::ResponseWaiterGuard::new(
             client.response_waiters.clone(),
@@ -553,6 +561,7 @@ impl<'a> Scheduled<'a> {
                     edit,
                     extra_stanza_nodes: vec![publication.node],
                     stanza_type: Some(stanza_type),
+                    send_scope: Some(send_scope),
                     caller_ack: Some(&mut ack_context),
                     send_observer: Some(Box::new(ScheduledWriteObserver {
                         handoff: Arc::clone(&handoff),
@@ -672,6 +681,21 @@ fn settle_scheduled_ack(
     {
         rollback_done = client.check_scheduled_phash(ack, repair, None);
     }
+    // An accepted group ack confirms the SKDM delivery this attempt
+    // marked, which is the settlement an older owed cleanup waits
+    // for; the optimistic mark alone never settles it.
+    if to.is_group()
+        && matches!(result, ScheduledAcknowledgement::Accepted)
+        && let Some(client) = client
+        && let Some(record) = context
+            .repair
+            .as_ref()
+            .and_then(|repair| repair.marked_devices.as_ref())
+        && let Some(crate::send::MarkedDevicesState::Marked(devices)) =
+            record.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
+    {
+        client.confirm_sender_key_delivery(&to.to_string(), devices);
+    }
     if (*publishes || to.is_group() || (!to.is_group() && context.scheduled_cancel_rkid.is_some()))
         && matches!(result, ScheduledAcknowledgement::Accepted)
         && let Some(phash) = ack.attrs().optional_string("phash")
@@ -731,7 +755,10 @@ fn settle_scheduled_ack(
 struct DetachedAckSettler {
     client: Option<Arc<Client>>,
     runtime: Arc<dyn wacore::runtime::Runtime>,
-    ack: futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>>,
+    ack: futures::channel::oneshot::Receiver<(
+        Arc<wacore_binary::OwnedNodeRef>,
+        wacore::time::Instant,
+    )>,
     parts_rx: futures::channel::oneshot::Receiver<SendAckContext>,
     handoff: Arc<ScheduledAckHandoff>,
     result_tx: futures::channel::oneshot::Sender<ScheduledAcknowledgement>,
@@ -835,19 +862,31 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
         // Phase 2: the one ack window. Its deadline was armed by the
         // sending hook on the runtime clock, so it expires 30 seconds
         // after the write began however late this task first polls.
-        // It races deadline-first against the ack receiver, so an ack
-        // buffered past the deadline cannot win a tie, and against the
-        // context transfer while it is still in flight. A timely ack
-        // is kept across a late transfer.
-        let mut deadline = handoff
-            .take_deadline()
-            .unwrap_or_else(|| runtime.sleep(Duration::from_secs(30)))
-            .fuse();
+        // The ack carries its arrival instant from the read loop, so
+        // the decision compares arrival against the deadline instant
+        // rather than poll order: a timely ack buffered while this
+        // task stayed unpolled across the boundary still counts, and
+        // one that arrived after the deadline never does. The rescue
+        // read runs in the same poll that first observes the deadline
+        // ready, so an ack arriving after that decision cannot
+        // resurrect the attempt.
+        let (deadline_future, deadline_at) = handoff.take_deadline().unwrap_or_else(|| {
+            (
+                runtime.sleep(Duration::from_secs(30)),
+                runtime.monotonic_time() + Duration::from_secs(30),
+            )
+        });
+        let mut deadline = deadline_future.fuse();
+        let timely = |ack: Option<(Arc<wacore_binary::OwnedNodeRef>, wacore::time::Instant)>| {
+            ack.and_then(|(node, arrived)| (arrived <= deadline_at).then_some(node))
+        };
         let ack_outcome: Option<Arc<wacore_binary::OwnedNodeRef>> = loop {
             let race = async {
                 match futures::future::select(&mut deadline, ack.as_mut()).await {
-                    futures::future::Either::Left(_) => None,
-                    futures::future::Either::Right((result, _)) => result.ok(),
+                    futures::future::Either::Left(_) => {
+                        timely(ack.as_mut().get_mut().try_recv().ok().flatten())
+                    }
+                    futures::future::Either::Right((result, _)) => timely(result.ok()),
                 }
             };
             futures::pin_mut!(race);
@@ -1068,7 +1107,12 @@ pub(crate) struct ScheduledAckHandoff {
     /// runtime clock at the moment the write begins. Arming here (not
     /// at the settler's first poll) is what makes the window immune
     /// to when the settler task happens to be scheduled.
-    deadline: std::sync::Mutex<Option<wacore::runtime::BoxFuture<'static, ()>>>,
+    deadline: std::sync::Mutex<
+        Option<(
+            wacore::runtime::BoxFuture<'static, ()>,
+            wacore::time::Instant,
+        )>,
+    >,
 }
 
 impl ScheduledAckHandoff {
@@ -1115,7 +1159,10 @@ impl ScheduledAckHandoff {
         if previous != HANDOFF_SENDING {
             let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
             if deadline.is_none() {
-                *deadline = Some(runtime.sleep(Duration::from_secs(30)));
+                *deadline = Some((
+                    runtime.sleep(Duration::from_secs(30)),
+                    runtime.monotonic_time() + Duration::from_secs(30),
+                ));
             }
         }
         self.wake();
@@ -1123,7 +1170,12 @@ impl ScheduledAckHandoff {
 
     /// Take the hook-armed deadline, if the sending hook ran. The
     /// settler is the only taker.
-    fn take_deadline(&self) -> Option<wacore::runtime::BoxFuture<'static, ()>> {
+    fn take_deadline(
+        &self,
+    ) -> Option<(
+        wacore::runtime::BoxFuture<'static, ()>,
+        wacore::time::Instant,
+    )> {
         self.deadline
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -1564,7 +1616,12 @@ mod tests {
         observer: ScheduledWriteObserver,
         result_rx: futures::channel::oneshot::Receiver<ScheduledAcknowledgement>,
         cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
-        ack_tx: Option<futures::channel::oneshot::Sender<Arc<wacore_binary::OwnedNodeRef>>>,
+        ack_tx: Option<
+            futures::channel::oneshot::Sender<(
+                Arc<wacore_binary::OwnedNodeRef>,
+                wacore::time::Instant,
+            )>,
+        >,
         /// Held contexts only: the filled ack context whose transfer to
         /// the settler the test controls (drop-transfer or explicit
         /// detach), so sending and transfer can be staged independently.
@@ -1618,7 +1675,7 @@ mod tests {
             let (ack_tx, ack_rx) = futures::channel::oneshot::channel();
             (ack_rx, Some(ack_tx), generation)
         } else {
-            let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+            let (ack_rx, generation) = client.try_register_timed_ack_waiter("CLAIMED-ID").unwrap();
             (ack_rx, None, generation)
         };
         let waiter_guard = crate::request::ResponseWaiterGuard::new(
@@ -2063,7 +2120,7 @@ mod tests {
         };
         tokio::time::pause();
         observer.sending();
-        let mut deadline = handoff
+        let (mut deadline, _deadline_at) = handoff
             .take_deadline()
             .expect("the sending hook arms the deadline");
         advance_paused_clock(29).await;
@@ -2135,7 +2192,7 @@ mod tests {
         let ack = crate::test_utils::node_to_owned_ref(&nack);
         waiter_freed_while_cell_held(&attempt.client, &attempt.cell, move || {
             observer.sending();
-            let _ = ack_tx.send(ack);
+            let _ = ack_tx.send((ack, wacore::time::Instant::now()));
         })
         .await;
 
@@ -2166,7 +2223,7 @@ mod tests {
     #[tokio::test]
     async fn caller_drop_frees_waiter_before_restoring_wire() {
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
-        let (ack_rx, generation) = client.try_register_ack_waiter("CLAIMED-ID").unwrap();
+        let (ack_rx, generation) = client.try_register_timed_ack_waiter("CLAIMED-ID").unwrap();
         drop(ack_rx);
         let waiter_guard = crate::request::ResponseWaiterGuard::new(
             client.response_waiters.clone(),

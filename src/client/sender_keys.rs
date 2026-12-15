@@ -70,6 +70,7 @@ impl Client {
         devices: &[Jid],
         generation: u64,
         notify: Option<futures::channel::oneshot::Sender<()>>,
+        chain: Option<wacore::send::SenderChainIdentity>,
     ) {
         self.device_topology.pend_sender_key_cold(
             group_jid,
@@ -77,7 +78,21 @@ impl Client {
             generation,
             std::sync::Arc::clone(&self.connection_generation),
             notify,
+            chain,
         );
+    }
+
+    /// Register devices whose warm marking write is in flight, so
+    /// warm reads treat them as cold until the pass reconciles.
+    #[inline(never)]
+    pub(crate) fn pend_sender_key_reconciling(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        self.device_topology
+            .pend_sender_key_reconciling(group_jid, devices, chain);
     }
 
     #[inline(never)]
@@ -86,17 +101,57 @@ impl Client {
     }
 
     #[inline(never)]
+    pub(crate) fn owed_sender_key_cold(
+        &self,
+        group_jid: &str,
+    ) -> Vec<(Jid, Option<wacore::send::SenderChainIdentity>)> {
+        self.device_topology.owed_sender_key_devices(group_jid)
+    }
+
+    #[inline(never)]
     pub(crate) fn has_pending_sender_key_cold(&self, group_jid: &str) -> bool {
         self.device_topology.has_pending_sender_key(group_jid)
     }
 
-    /// Settle pending devices after a confirmed cold write or a
-    /// confirmed warm marking, firing any rollback waiter whose
-    /// cleanup is now complete under its generation.
+    /// Settle pending devices after a confirmed cold write, firing
+    /// any rollback waiter whose cleanup is now complete under its
+    /// generation.
     #[inline(never)]
     pub(crate) fn confirm_sender_key_cold(&self, group_jid: &str, done: &[Jid]) {
-        self.device_topology
-            .confirm_sender_key_pending(group_jid, done);
+        self.device_topology.confirm_sender_key_pending(
+            group_jid,
+            done,
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
+    }
+
+    /// Settle owed cleanup after the server acked a replacement
+    /// delivery to these devices. An optimistic warm mark never
+    /// settles it: a nack can still undo that mark, and the waiter
+    /// it would fire restores a wire whose retry would then skip
+    /// the SKDM the nack un-marked.
+    #[inline(never)]
+    pub(crate) fn confirm_sender_key_delivery(&self, group_jid: &str, done: &[Jid]) {
+        if done.is_empty() {
+            return;
+        }
+        self.device_topology.confirm_sender_key_pending(
+            group_jid,
+            done,
+            crate::sender_key_device_cache::PendingSettle::Delivery,
+        );
+    }
+
+    /// Settle only the reconciling debt of a marking pass that
+    /// reconciled cleanly; owed cleanup from an earlier rejection
+    /// stays until a cold write or an acked delivery proves it.
+    #[inline(never)]
+    pub(crate) fn clear_sender_key_reconciling(&self, group_jid: &str, done: &[Jid]) {
+        self.device_topology.confirm_sender_key_pending(
+            group_jid,
+            done,
+            crate::sender_key_device_cache::PendingSettle::Reconciled,
+        );
     }
 
     /// Flip pending devices cold in a freshly loaded device map.

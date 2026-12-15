@@ -71,6 +71,11 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
+    /// The sending chain this stanza distributed, when it
+    /// distributed at all. A rollback that pends its cold cleanup
+    /// stamps the debt with it, so the retry can tell this chain's
+    /// stale marks from a successor chain's legitimate ones.
+    pub(crate) chain: Option<wacore::send::SenderChainIdentity>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -598,6 +603,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
+            chain: None,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);

@@ -535,6 +535,32 @@ impl Client {
         Ok(request_id)
     }
 
+    /// Capture the current connection as one coherent send scope:
+    /// generation, socket and shutdown signal sampled together and
+    /// re-validated, so a reconnect mid-capture retries instead of
+    /// pairing a successor socket with a predecessor generation.
+    /// `None` when no authenticated connection is up.
+    pub(crate) fn capture_send_scope(&self) -> Option<crate::send::SendScope> {
+        for _ in 0..2 {
+            let generation = self.connection_generation.load(Ordering::Acquire);
+            if self.authenticated_generation.load(Ordering::SeqCst) != generation
+                || !self.can_reach_server()
+            {
+                return None;
+            }
+            let socket = self.get_noise_socket().ok()?;
+            let shutdown = self.connection_shutdown_signal();
+            if self.connection_generation.load(Ordering::Acquire) == generation {
+                return Some(crate::send::SendScope {
+                    generation,
+                    socket,
+                    shutdown: Some(shutdown),
+                });
+            }
+        }
+        None
+    }
+
     /// Register a oneshot waiter for a server ack by message ID.
     /// Register an ACK waiter only if this message ID is not already pending.
     /// Returns the entry generation so timeout cleanup cannot remove a newer
@@ -550,6 +576,25 @@ impl Client {
         let generation = self
             .response_waiters_guard()
             .try_insert_guarded(message_id.to_string(), ResponseWaiter::Iq(tx))?;
+        Some((rx, generation))
+    }
+
+    /// Register a scheduled ack waiter that records the ack's
+    /// arrival instant at delivery (see `ResponseWaiter::TimedAck`).
+    pub(crate) fn try_register_timed_ack_waiter(
+        &self,
+        message_id: &str,
+    ) -> Option<(
+        futures::channel::oneshot::Receiver<(
+            Arc<wacore_binary::OwnedNodeRef>,
+            wacore::time::Instant,
+        )>,
+        NonZeroU64,
+    )> {
+        let (tx, rx) = futures::channel::oneshot::channel();
+        let generation = self
+            .response_waiters_guard()
+            .try_insert_guarded(message_id.to_string(), ResponseWaiter::TimedAck(tx))?;
         Some((rx, generation))
     }
 

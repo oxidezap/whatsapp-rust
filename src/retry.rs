@@ -2586,11 +2586,14 @@ impl Client {
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit(),
         )
         .await?;
-        self.update_sender_key_devices(
+        let mut distribution_guard = Some(distribution_guard);
+        self.update_sender_key_devices_guarded(
             &chat_key,
             &prepared.skdm_devices,
             topology_generation,
             Some(Arc::new(group_info.clone())),
+            Some(own_lid),
+            &mut distribution_guard,
         )
         .await;
         drop(distribution_guard);

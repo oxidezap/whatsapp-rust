@@ -1719,6 +1719,16 @@ pub(crate) type StreamSink = Box<dyn FnOnce(StreamedResponse<'_, '_>)>;
 pub(crate) enum ResponseWaiter {
     /// Classic request/response: hand the node to whoever is awaiting it.
     Iq(ResponseWaiterSender),
+    /// A scheduled publish/cancel ack, stamped with its arrival
+    /// instant at delivery: the settler's deadline decision must
+    /// use when the ack arrived, not when the settler next polls,
+    /// or a timely rejection buffered across the deadline is lost.
+    TimedAck(
+        futures::channel::oneshot::Sender<(
+            Arc<wacore_binary::OwnedNodeRef>,
+            wacore::time::Instant,
+        )>,
+    ),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
     GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
@@ -1904,7 +1914,7 @@ impl ResponseWaiterMap {
                 waiter.registered_epoch >= epoch
             }
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
-            ResponseWaiter::Iq(_) | ResponseWaiter::Stream(_) => true,
+            ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });
         self.sweep_epoch = self.sweep_epoch.wrapping_add(1);
     }

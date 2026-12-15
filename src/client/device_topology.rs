@@ -152,9 +152,37 @@ impl DeviceTopology {
         generation: u64,
         counter: Arc<AtomicU64>,
         notify: Option<futures::channel::oneshot::Sender<()>>,
+        chain: Option<wacore::send::SenderChainIdentity>,
     ) {
         self.sender_key_pending_or_init()
-            .pend(group_jid, devices, generation, counter, notify);
+            .pend(group_jid, devices, generation, counter, notify, chain);
+    }
+
+    #[inline(never)]
+    pub(crate) fn pend_sender_key_reconciling(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        self.sender_key_pending_or_init()
+            .pend_reconciling(group_jid, devices, chain);
+    }
+
+    #[inline(never)]
+    pub(crate) fn owed_sender_key_devices(
+        &self,
+        group_jid: &str,
+    ) -> Vec<(Jid, Option<wacore::send::SenderChainIdentity>)> {
+        self.sender_key_pending_arc()
+            .map_or_else(Vec::new, |state| state.owed_devices(group_jid))
+    }
+
+    #[inline(never)]
+    pub(crate) fn retire_sender_key_waiters(&self) {
+        if let Some(state) = self.sender_key_pending_arc() {
+            state.retire_stale_waiters();
+        }
     }
 
     #[inline(never)]
@@ -170,9 +198,14 @@ impl DeviceTopology {
     }
 
     #[inline(never)]
-    pub(crate) fn confirm_sender_key_pending(&self, group_jid: &str, done: &[Jid]) {
+    pub(crate) fn confirm_sender_key_pending(
+        &self,
+        group_jid: &str,
+        done: &[Jid],
+        settle: crate::sender_key_device_cache::PendingSettle,
+    ) {
         if let Some(state) = self.sender_key_pending_arc() {
-            state.confirm(group_jid, done);
+            state.confirm(group_jid, done, settle);
         }
     }
 
@@ -658,6 +691,7 @@ mod tests {
             7,
             Arc::clone(&counter),
             Some(tx),
+            None,
         );
         assert!(topology.has_pending_sender_key("group-a@g.us"));
         assert!(!topology.has_pending_sender_key("group-b@g.us"));
@@ -667,7 +701,11 @@ mod tests {
         );
         assert!(topology.sender_key_pending_bytes() > 0);
 
-        topology.confirm_sender_key_pending("group-b@g.us", std::slice::from_ref(&dev_a));
+        topology.confirm_sender_key_pending(
+            "group-b@g.us",
+            std::slice::from_ref(&dev_a),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
         assert!(
             futures::poll!(&mut rx).is_pending(),
             "confirming another group must not fire the waiter"
@@ -680,8 +718,13 @@ mod tests {
             6,
             Arc::clone(&counter),
             Some(stale_tx),
+            None,
         );
-        topology.confirm_sender_key_pending("group-b@g.us", std::slice::from_ref(&dev_b));
+        topology.confirm_sender_key_pending(
+            "group-b@g.us",
+            std::slice::from_ref(&dev_b),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
         assert!(
             matches!(
                 futures::poll!(&mut stale_rx),
@@ -690,7 +733,11 @@ mod tests {
             "a stale-generation waiter is dropped, not fired"
         );
 
-        topology.confirm_sender_key_pending("group-a@g.us", std::slice::from_ref(&dev_a));
+        topology.confirm_sender_key_pending(
+            "group-a@g.us",
+            std::slice::from_ref(&dev_a),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
         assert!(
             matches!(futures::poll!(&mut rx), std::task::Poll::Ready(Ok(()))),
             "the waiter fires once its devices settle"

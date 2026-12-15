@@ -1014,6 +1014,7 @@ impl Client {
                 }
                 ResponseWaiter::Phash(_)
                 | ResponseWaiter::GroupPhash(_, _)
+                | ResponseWaiter::TimedAck(_)
                 | ResponseWaiter::StatusSkdm(_) => {
                     warn!(target: "Client/IQ", "IQ id collided with a pending ack waiter; dropping it");
                 }
@@ -2579,6 +2580,13 @@ impl Client {
                     Self::warn_ack_waiter_dropped(&rejected);
                 }
             }
+            ResponseWaiter::TimedAck(sender) => {
+                subsystem::on_response(self, node.get());
+                let arrived = self.runtime.monotonic_time();
+                if let Err(rejected) = sender.send((Arc::clone(node), arrived)) {
+                    Self::warn_ack_waiter_dropped(&rejected.0);
+                }
+            }
             ResponseWaiter::Phash(waiter) => {
                 let _ = self.check_phash_against_ack(node.get(), waiter, None, None, None, false);
             }
@@ -2614,6 +2622,13 @@ impl Client {
                 subsystem::on_response(self, node.get());
                 if let Err(rejected) = sender.send(Arc::new(node)) {
                     Self::warn_ack_waiter_dropped(&rejected);
+                }
+            }
+            ResponseWaiter::TimedAck(sender) => {
+                subsystem::on_response(self, node.get());
+                let arrived = self.runtime.monotonic_time();
+                if let Err(rejected) = sender.send((Arc::new(node), arrived)) {
+                    Self::warn_ack_waiter_dropped(&rejected.0);
                 }
             }
             ResponseWaiter::Phash(waiter) => {
@@ -2694,7 +2709,7 @@ impl Client {
         let client = Arc::clone(self);
         self.runtime.spawn_detached(Box::pin(async move {
             let status = Jid::status_broadcast();
-            let _distribution_guard = client.group_distribution_lock(&status).await;
+            let mut distribution_guard = Some(client.group_distribution_lock(&status).await);
             if client.connection_generation.load(Ordering::Acquire) != waiter.connection_generation
             {
                 return;
@@ -2713,13 +2728,47 @@ impl Client {
             if client.response_waiters_guard().status_forget_epoch() != waiter.forget_epoch {
                 return;
             }
+            let own_lid = own_lid.clone();
             client
-                .update_sender_key_devices(
+                .update_sender_key_devices_guarded(
                     &status.to_string(),
                     &waiter.devices,
                     waiter.topology_generation,
                     Some(waiter.group_info.clone()),
+                    Some(&own_lid),
+                    &mut distribution_guard,
                 )
+                .await;
+            // The ack that admitted this marking is the delivery
+            // confirmation an older owed cleanup was waiting for.
+            client.confirm_sender_key_delivery(&status.to_string(), &waiter.devices);
+        }));
+    }
+
+    /// Record owed cold cleanup for a rejected group stanza whose
+    /// rollback cannot run under its own generation. The debt is
+    /// stamped with the chain that distributed, so the next send's
+    /// retry clears only this chain's stale marks and drops the
+    /// debt if a rotation superseded it. No completion waiter
+    /// rides it: the old generation's settler must not be signaled.
+    #[cold]
+    fn pend_rejected_cleanup(
+        self: &Arc<Self>,
+        group: &Jid,
+        devices: Vec<Jid>,
+        generation: u64,
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        if devices.is_empty() {
+            return;
+        }
+        let group_str = group.to_string();
+        self.pend_sender_key_cold(&group_str, &devices, generation, None, chain);
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            client
+                .sender_key_device_cache
+                .mark_forgotten(&group_str, devices.iter())
                 .await;
         }));
     }
@@ -2739,11 +2788,27 @@ impl Client {
                     .get_attr("code")
                     .or_else(|| node.get_attr("error"))
                     .is_some_and(|code| matches!(code.as_str().as_ref(), "420" | "421"));
-            return if required {
-                crate::send::GroupRollbackCompletion::Unconfirmed
-            } else {
-                crate::send::GroupRollbackCompletion::NotRequired
-            };
+            if required {
+                // The rollback will not run, but the warm marks it
+                // owed are still owed: pend them for the next send
+                // instead of losing the cleanup with the generation.
+                let devices = match &repair.marked_devices {
+                    Some(record) => match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => candidates,
+                        None => Vec::new(),
+                    },
+                    None => repair.waiter.ack_devices.clone(),
+                };
+                self.pend_rejected_cleanup(
+                    &repair.waiter.jid,
+                    devices,
+                    repair.generation,
+                    repair.group.as_ref().and_then(|group| group.chain),
+                );
+                return crate::send::GroupRollbackCompletion::Unconfirmed;
+            }
+            return crate::send::GroupRollbackCompletion::NotRequired;
         }
         if let Some(scheduled) = scheduled {
             if let (Some(id), Some(phash)) = (
@@ -2793,6 +2858,20 @@ impl Client {
                 return crate::send::GroupRollbackCompletion::Unconfirmed;
             };
             if self.connection_generation.load(Ordering::Acquire) != sent.connection_generation {
+                let devices = match &marked_devices {
+                    Some(record) => match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => candidates,
+                        None => Vec::new(),
+                    },
+                    None => waiter.ack_devices.clone(),
+                };
+                self.pend_rejected_cleanup(
+                    &waiter.jid,
+                    devices,
+                    sent.connection_generation,
+                    sent.chain,
+                );
                 return crate::send::GroupRollbackCompletion::Unconfirmed;
             }
             // Only the scheduled settler waits for rollback completion,
@@ -2807,6 +2886,7 @@ impl Client {
                 sent.connection_generation,
                 marked_devices,
                 completion_tx,
+                sent.chain,
             );
             return completion_rx.map_or(
                 crate::send::GroupRollbackCompletion::NotRequired,
@@ -2816,6 +2896,16 @@ impl Client {
         let Some(server) = node.get_attr("phash") else {
             return crate::send::GroupRollbackCompletion::NotRequired;
         };
+        // An acked group stanza confirms the SKDM delivery its
+        // marking recorded, match or mismatch alike; that is the
+        // settlement an older owed cleanup waits for. A nack code
+        // confirms nothing.
+        if group_devices.is_some()
+            && node.get_attr("code").is_none()
+            && node.get_attr("error").is_none()
+        {
+            self.confirm_sender_key_delivery(&waiter.jid.to_string(), &waiter.ack_devices);
+        }
         if server.as_str() == waiter.expected {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
@@ -2935,6 +3025,7 @@ impl Client {
         generation: u64,
         marked_devices: Option<crate::send::MarkedDevicesRecord>,
         completion: Option<futures::channel::oneshot::Sender<()>>,
+        chain: Option<wacore::send::SenderChainIdentity>,
     ) {
         let client = Arc::clone(self);
         let verified = completion.is_some();
@@ -2950,9 +3041,23 @@ impl Client {
             // it and the ack can only follow the write, so the un-marking lands
             // after the marking, and no send runs between the two steps.
             let metadata = client.lock_group_metadata(&group).await;
-            // A reconnect while waiting for the guard: the marks are the new
-            // connection's now.
+            // A reconnect while waiting for the guard retires this
+            // rollback, but not the cleanup it owed: the rejected
+            // devices are still warm in storage, so pend them for
+            // the next send (chain-stamped, no waiter signaled)
+            // instead of letting the generation change lose them.
             if client.connection_generation.load(Ordering::Acquire) != generation {
+                let devices = match &marked_devices {
+                    Some(record) => match record.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
+                            candidates
+                        }
+                        None => Vec::new(),
+                    },
+                    None => skdm_devices,
+                };
+                client.pend_rejected_cleanup(&group, devices, generation, chain);
                 return;
             }
             let evicted = if verified {
@@ -2971,9 +3076,20 @@ impl Client {
                     match taken {
                         Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
                         Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
-                            match client.warm_marked_candidates(&group_str, &candidates).await {
-                                Some(warm) => warm,
-                                None => {
+                            // Bounded like every other marking wait:
+                            // this task holds the group lane, so a
+                            // stalled read must reach the same
+                            // conservative fallback as a failed one
+                            // instead of parking later sends behind it.
+                            let read = wacore::runtime::timeout(
+                                &*client.runtime,
+                                crate::send::OWNED_MARKING_WAIT,
+                                client.warm_marked_candidates(&group_str, &candidates),
+                            )
+                            .await;
+                            match read {
+                                Ok(Some(warm)) => warm,
+                                _ => {
                                     warn!(
                                         "Failed to reconcile uncertain sender-key marks for {}: writing candidates cold without readback",
                                         group.observe()
@@ -2989,8 +3105,10 @@ impl Client {
             };
             // The generation may have rotated while the waits above
             // were parked. The admitted invalidation stands, but no
-            // new cold write or reset starts against successor state.
+            // new cold write or reset starts against successor
+            // state; the owed cleanup pends for the next send.
             if client.connection_generation.load(Ordering::Acquire) != generation {
+                client.pend_rejected_cleanup(&group, to_unmark, generation, chain);
                 return;
             }
             if to_unmark.is_empty() {
@@ -3018,23 +3136,25 @@ impl Client {
                         group.observe()
                     );
                     if marked_devices.is_some() {
-                        // Recheck immediately before registering: a
-                        // generation rotation during the failed write
-                        // must not poison successor state with this
-                        // generation's owed cleanup. The waiter also
-                        // carries the generation counter, so it can
-                        // only fire under this generation.
-                        if client.connection_generation.load(Ordering::Acquire)
-                            != generation
+                        // The owed cleanup survives a generation
+                        // rotation during the failed write: it pends
+                        // chain-stamped for the next send either way.
+                        // Only the completion waiter is
+                        // generation-scoped, so it rides along only
+                        // while this generation is still current.
+                        let notify = if evicted
+                            && client.connection_generation.load(Ordering::Acquire) == generation
                         {
-                            return;
-                        }
-                        let notify = if evicted { completion.take() } else { None };
+                            completion.take()
+                        } else {
+                            None
+                        };
                         client.pend_sender_key_cold(
                             &group_str,
                             &to_unmark,
                             generation,
                             notify,
+                            chain,
                         );
                         client
                             .sender_key_device_cache
@@ -3044,6 +3164,14 @@ impl Client {
                     } else if client.connection_generation.load(Ordering::Acquire)
                         != generation
                     {
+                        // No wholesale reset against successor state,
+                        // but the targeted cleanup still pends.
+                        client.pend_rejected_cleanup(
+                            &group,
+                            to_unmark.clone(),
+                            generation,
+                            chain,
+                        );
                         false
                     } else {
                         match client.reset_sender_key_device_tracking(&group_str).await {
@@ -4397,6 +4525,7 @@ mod tests {
                 generation,
                 Some(record),
                 Some(tx),
+                None,
             );
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
             assert!(
@@ -4439,6 +4568,7 @@ mod tests {
                 generation,
                 Some(record),
                 Some(tx),
+                None,
             );
             let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
             while client
@@ -4458,7 +4588,7 @@ mod tests {
             set_toggle.store(false, Ordering::Relaxed);
             reread_toggle.store(false, Ordering::Relaxed);
             client
-                .retry_pending_sender_key_cold(&group, &group.to_string())
+                .retry_pending_sender_key_cold(&group, &group.to_string(), None)
                 .await
                 .expect("pending retry must run after recovery");
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
@@ -4493,6 +4623,7 @@ mod tests {
                 generation,
                 None,
                 Some(tx),
+                None,
             );
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
             assert!(
@@ -4615,6 +4746,7 @@ mod tests {
                 generation,
                 Some(record),
                 Some(tx),
+                None,
             );
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
             assert!(
@@ -4638,6 +4770,7 @@ mod tests {
                 generation,
                 Some(record),
                 Some(tx),
+                None,
             );
             let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
             assert!(
@@ -4671,7 +4804,14 @@ mod tests {
                 vec![member.clone()]
             };
             let (tx, rx) = futures::channel::oneshot::channel::<()>();
-            client.spawn_group_send_rejected(group.clone(), devices, generation, record, Some(tx));
+            client.spawn_group_send_rejected(
+                group.clone(),
+                devices,
+                generation,
+                record,
+                Some(tx),
+                None,
+            );
             tokio::time::timeout(Duration::from_secs(5), entry.recv())
                 .await
                 .expect("rollback must park in the readback gate")
@@ -4709,6 +4849,7 @@ mod tests {
                 group.clone(),
                 vec![member.clone()],
                 generation,
+                None,
                 None,
                 None,
             );
@@ -4761,7 +4902,14 @@ mod tests {
                 vec![member.clone()]
             };
             let (tx, rx) = futures::channel::oneshot::channel::<()>();
-            client.spawn_group_send_rejected(group.clone(), devices, generation, record, Some(tx));
+            client.spawn_group_send_rejected(
+                group.clone(),
+                devices,
+                generation,
+                record,
+                Some(tx),
+                None,
+            );
             tokio::time::timeout(Duration::from_secs(5), entry.recv())
                 .await
                 .expect("cold write must park at the gate")
@@ -4836,6 +4984,7 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
+            chain: None,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

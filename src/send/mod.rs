@@ -468,8 +468,14 @@ fn devices_by_touched(
 /// cancelled after the warm write committed but before
 /// revalidation) spawns the same reconciliation detached, so a
 /// cancelled ordinary send cannot strand a stale warm mark that the
-/// next send would read as usable. The guard holds only a weak
-/// client reference plus the pass's own small inputs.
+/// next send would read as usable. The guard owns the group's
+/// distribution guard for the duration of the pass: cancellation
+/// therefore cannot release the lane while the detached cleanup
+/// still writes, which is what would let it erase a newer send's
+/// legitimate marks (and with them the rotation a later participant
+/// removal owes). The detached pass also re-checks the sending
+/// chain, so a rotation that somehow landed first makes it stand
+/// down instead of clearing the successor chain's marks.
 struct MarkingRevalidateGuard<'a> {
     armed: bool,
     client: std::sync::Weak<Client>,
@@ -478,6 +484,9 @@ struct MarkingRevalidateGuard<'a> {
     devices: std::borrow::Cow<'a, [Jid]>,
     snapshot_generation: u64,
     group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
+    sender: Option<Jid>,
+    chain: Option<wacore::send::SenderChainIdentity>,
+    distribution_guard: Option<async_lock::MutexGuardArc<()>>,
 }
 
 impl Drop for MarkingRevalidateGuard<'_> {
@@ -492,8 +501,46 @@ impl Drop for MarkingRevalidateGuard<'_> {
         let devices = self.devices.clone().into_owned();
         let snapshot_generation = self.snapshot_generation;
         let group_info = self.group_info.clone();
+        let sender = self.sender.clone();
+        let chain = self.chain;
+        let distribution_guard = self.distribution_guard.take();
         self.runtime.spawn_detached(Box::pin(async move {
-            client
+            // Passes that never held the lane (the unguarded wrapper)
+            // take it here, bounded: past the bound the devices pend
+            // as owed cold instead of clearing marks unserialized.
+            let _distribution_guard = match distribution_guard {
+                Some(guard) => Some(guard),
+                None => {
+                    let group = group_jid.parse::<Jid>().ok();
+                    match group {
+                        Some(group) => client.group_distribution_lock_bounded(&group).await.ok(),
+                        None => None,
+                    }
+                }
+            };
+            if _distribution_guard.is_none() {
+                client.pend_sender_key_cold(
+                    &group_jid,
+                    &devices,
+                    client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    None,
+                    chain,
+                );
+                client
+                    .sender_key_device_cache
+                    .mark_forgotten(&group_jid, devices.iter())
+                    .await;
+                return;
+            }
+            if let (Some(chain), Some(sender)) = (chain, sender.as_ref())
+                && client.own_sender_chain(&group_jid, sender).await != Some(chain)
+            {
+                client.clear_sender_key_reconciling(&group_jid, &devices);
+                return;
+            }
+            let outcome = client
                 .reconcile_sender_key_marking(
                     &group_jid,
                     &devices,
@@ -501,6 +548,7 @@ impl Drop for MarkingRevalidateGuard<'_> {
                     group_info.as_deref(),
                 )
                 .await;
+            client.settle_marking_outcome(&group_jid, &devices, &outcome, chain);
         }));
     }
 }
@@ -511,6 +559,9 @@ struct SkdmUpdate {
     to_str: String,
     devices: Vec<Jid>,
     stale_users: Vec<String>,
+    /// The identity this stanza sent as; its chain is the one the
+    /// marking pass must still belong to when it settles.
+    sender: Jid,
 }
 
 /// One send branch's result: the wire stanza plus the state the shared
@@ -1385,6 +1436,19 @@ pub(crate) enum ScheduledDmRepairMeta {
     },
 }
 
+/// One connection captured coherently for a caller-owned attempt:
+/// the socket that must write the stanza, the generation that
+/// socket belongs to, and that connection's shutdown signal. The
+/// pipeline derives its generation and shutdown from the scope, so
+/// a reconnect during preparation fails before the write (leaving
+/// the attempt retryable) instead of writing on the successor
+/// socket under the predecessor's settlement context.
+pub(crate) struct SendScope {
+    pub(crate) generation: u64,
+    pub(crate) socket: std::sync::Arc<crate::socket::NoiseSocket>,
+    pub(crate) shutdown: Option<wacore::runtime::ShutdownSignal>,
+}
+
 #[derive(Default)]
 pub(crate) struct SendPipelineOptions<'a> {
     /// Instant this operation is stamped with, when the caller already sampled
@@ -1399,7 +1463,7 @@ pub(crate) struct SendPipelineOptions<'a> {
     /// Only valid for peer sends; None preserves ordinary send behavior.
     pub(crate) expected_peer_identity: Option<[u8; 32]>,
     /// A peer recovery must use the socket its request generation names.
-    pub(crate) send_scope: Option<(u64, std::sync::Arc<crate::socket::NoiseSocket>)>,
+    pub(crate) send_scope: Option<SendScope>,
     pub(crate) send_observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
     pub(crate) edit: Option<EditAttribute>,
     pub(crate) extra_stanza_nodes: Vec<Node>,
@@ -2945,14 +3009,88 @@ impl Client {
         topology_generation: u64,
         group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
     ) {
+        let mut guard = None;
         self.update_sender_key_devices_inner(
             group_jid,
             devices,
             topology_generation,
             group_info,
             false,
+            None,
+            &mut guard,
         )
         .await;
+    }
+
+    /// Marking pass under the caller's distribution guard. The guard
+    /// slot is lent to the pass so cancellation transfers the lane
+    /// to the detached reconciliation instead of releasing it.
+    pub(crate) async fn update_sender_key_devices_guarded(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        topology_generation: u64,
+        group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
+        sender: Option<&Jid>,
+        distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
+    ) {
+        self.update_sender_key_devices_inner(
+            group_jid,
+            devices,
+            topology_generation,
+            group_info,
+            false,
+            sender,
+            distribution_guard,
+        )
+        .await;
+    }
+
+    /// Settle the pending debts one marking outcome proves gone.
+    /// A committed warm mark settles only this pass's reconciling
+    /// debt: owed cleanup from an earlier rejection stays until a
+    /// cold write or an acked replacement delivery, because this
+    /// stanza can still be nacked and un-marked, and firing the
+    /// older waiter now would restore a wire whose retry skips the
+    /// SKDM that nack removes. The touched subset a corrective
+    /// cold write already confirmed settles fully; a rotation
+    /// cleared every mark, so it settles fully too. An uncertain
+    /// outcome converts the pass's devices to owed cold cleanup.
+    #[inline(never)]
+    pub(crate) fn settle_marking_outcome(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        outcome: &MarkingOutcome,
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        match outcome {
+            MarkingOutcome::Committed => {
+                self.clear_sender_key_reconciling(group_jid, devices);
+            }
+            MarkingOutcome::CommittedFiltered(marked) => {
+                let touched: Vec<Jid> = devices
+                    .iter()
+                    .filter(|device| !marked.contains(device))
+                    .cloned()
+                    .collect();
+                self.confirm_sender_key_cold(group_jid, &touched);
+                self.clear_sender_key_reconciling(group_jid, marked);
+            }
+            MarkingOutcome::Cleared => {
+                self.confirm_sender_key_cold(group_jid, devices);
+            }
+            MarkingOutcome::Uncertain => {
+                self.pend_sender_key_cold(
+                    group_jid,
+                    devices,
+                    self.connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire),
+                    None,
+                    chain,
+                );
+            }
+        }
     }
 
     /// Phase 3 of a marking pass: reconcile topology changes that
@@ -3028,6 +3166,8 @@ impl Client {
         topology_generation: u64,
         group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
         record: bool,
+        sender: Option<&Jid>,
+        distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
     ) -> MarkedDevicesState {
         if devices.is_empty() {
             return MarkedDevicesState::Marked(Vec::new());
@@ -3100,6 +3240,25 @@ impl Client {
             (picked, snapshot_generation)
         };
 
+        // The chain this pass marks for, read under the caller's
+        // distribution guard so a rotation cannot swap it mid-pass.
+        let chain = match sender {
+            Some(sender) => self.own_sender_chain(group_jid, sender).await,
+            None => None,
+        };
+        // Register the in-flight mark before the write and flip the
+        // cached map cold: a concurrent send must not read these
+        // devices warm until reconciliation decides, or a
+        // replacement companion at a removed device's id inherits a
+        // mark for a key it never received. The warm write below
+        // invalidates the map on success, so the flip costs no
+        // steady-state re-read.
+        if !devices_to_mark.is_empty() {
+            self.pend_sender_key_reconciling(group_jid, &devices_to_mark, chain);
+            self.sender_key_device_cache
+                .mark_forgotten(group_jid, devices_to_mark.iter())
+                .await;
+        }
         // No invalidation on success: set_sender_key_status_for_devices
         // already drops the cached map when it actually writes new warm marks,
         // and an own-devices-only set (never memoized) writes nothing —
@@ -3112,6 +3271,9 @@ impl Client {
             devices: devices_to_mark.clone(),
             snapshot_generation,
             group_info: group_info.clone(),
+            sender: sender.cloned(),
+            chain,
+            distribution_guard: distribution_guard.take(),
         };
         // Phase 2: the warm write itself, holding no registry guard.
         let outcome = match self
@@ -3153,24 +3315,15 @@ impl Client {
             }
         };
         revalidate.armed = false;
+        *distribution_guard = revalidate.distribution_guard.take();
+        self.settle_marking_outcome(group_jid, &devices_to_mark, &outcome, chain);
         match outcome {
-            MarkingOutcome::Committed => {
-                // These devices were just confirmed warm by a landed
-                // write, so any pending cold cleanup for them is
-                // settled: a rollback waiter fires and its cleanup
-                // counts as confirmed.
-                self.confirm_sender_key_cold(group_jid, &devices_to_mark);
-                MarkedDevicesState::Marked(if record {
-                    devices_to_mark.to_vec()
-                } else {
-                    Vec::new()
-                })
-            }
+            MarkingOutcome::Committed => MarkedDevicesState::Marked(if record {
+                devices_to_mark.to_vec()
+            } else {
+                Vec::new()
+            }),
             MarkingOutcome::CommittedFiltered(marked) => {
-                // Every device this write targeted is settled: the
-                // untouched subset confirmed warm, the touched subset
-                // confirmed cold by the phase-3 write.
-                self.confirm_sender_key_cold(group_jid, &devices_to_mark);
                 MarkedDevicesState::Marked(if record { marked } else { Vec::new() })
             }
             MarkingOutcome::Cleared => MarkedDevicesState::Marked(Vec::new()),
@@ -3216,7 +3369,12 @@ impl Client {
     /// Apply one send's SKDM marking and stale-user invalidations.
     /// When a record is supplied it receives the devices actually
     /// marked, while the caller still holds the distribution guard.
-    async fn apply_skdm_update(&self, update: SkdmUpdate, record: Option<&MarkedDevicesRecord>) {
+    async fn apply_skdm_update(
+        &self,
+        update: SkdmUpdate,
+        record: Option<&MarkedDevicesRecord>,
+        distribution_guard: &mut Option<async_lock::MutexGuardArc<()>>,
+    ) {
         let outcome = self
             .update_sender_key_devices_inner(
                 &update.to_str,
@@ -3224,6 +3382,8 @@ impl Client {
                 update.topology_generation,
                 Some(std::sync::Arc::clone(&update.group_info)),
                 record.is_some(),
+                Some(&update.sender),
+                distribution_guard,
             )
             .await;
         if let Some(record) = record {
@@ -3283,10 +3443,43 @@ impl Client {
         }
     }
 
+    /// Owed devices whose cold retry may still run. A debt stamped
+    /// with a chain that is no longer current was superseded by a
+    /// rotation (which cleared the marks and redistributed), so it
+    /// is dropped instead of clearing the successor chain's
+    /// legitimate marks; dropping it fires its waiter, whose retry
+    /// then redistributes under the new chain.
+    async fn owed_retry_devices(&self, group_str: &str, sender: Option<&Jid>) -> Vec<Jid> {
+        let owed = self.owed_sender_key_cold(group_str);
+        if owed.iter().all(|(_, chain)| chain.is_none()) {
+            return owed.into_iter().map(|(device, _)| device).collect();
+        }
+        let current = match sender {
+            Some(sender) => self.own_sender_chain(group_str, sender).await,
+            None => None,
+        };
+        let (retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
+            (Vec::new(), Vec::new()),
+            |(mut retry, mut superseded), (device, chain)| {
+                if chain.is_none() || chain == current {
+                    retry.push(device);
+                } else {
+                    superseded.push(device);
+                }
+                (retry, superseded)
+            },
+        );
+        if !superseded.is_empty() {
+            self.confirm_sender_key_cold(group_str, &superseded);
+        }
+        retry
+    }
+
     pub(crate) async fn retry_pending_sender_key_cold(
         &self,
         group: &Jid,
         group_str: &str,
+        sender: Option<&Jid>,
     ) -> Result<(), SendError> {
         if !self.has_pending_sender_key_cold(group_str) {
             return Ok(());
@@ -3296,8 +3489,11 @@ impl Client {
         };
         if let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) {
             let group_owned = group_str.to_string();
+            let sender = sender.cloned();
             self.runtime.spawn_detached(Box::pin(async move {
-                let pending = client.pending_sender_key_cold(&group_owned);
+                let pending = client
+                    .owed_retry_devices(&group_owned, sender.as_ref())
+                    .await;
                 if pending.is_empty() {
                     drop(guard);
                     return;
@@ -3310,7 +3506,7 @@ impl Client {
         // No upgradeable client (teardown): run the retry inline
         // under the guard already taken rather than dropping the
         // one cleanup chance this send owed.
-        let pending = self.pending_sender_key_cold(group_str);
+        let pending = self.owed_retry_devices(group_str, sender).await;
         if pending.is_empty() {
             return Ok(());
         }
@@ -3336,7 +3532,10 @@ impl Client {
     ) -> futures::channel::oneshot::Receiver<()> {
         let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
         self.runtime.spawn_detached(Box::pin(async move {
-            client.apply_skdm_update(update, Some(&record)).await;
+            let mut guard = guard;
+            client
+                .apply_skdm_update(update, Some(&record), &mut guard)
+                .await;
             drop(guard);
             let _ = done_tx.send(());
         }));
@@ -4057,9 +4256,13 @@ impl Client {
         // Callers that already stamped their message hand the instant down; the
         // rest sample here so the pipeline below still has exactly one.
         let sent_at = sent_at.unwrap_or_else(|| SendInstant::from_runtime(&self.runtime));
-        let send_generation = self
-            .connection_generation
-            .load(std::sync::atomic::Ordering::Acquire);
+        let send_generation = send_scope.as_ref().map_or_else(
+            || {
+                self.connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+            },
+            |scope| scope.generation,
+        );
         // Sampled with the generation, and only for caller-owned attempts:
         // the live marking wait and the detached settler share this handle
         // instead of subscribing after the write, when a reconnect may
@@ -4067,7 +4270,12 @@ impl Client {
         // context from here, so the pipeline future does not carry it as
         // a separate local across every await.
         if let Some(context) = caller_ack.as_deref_mut() {
-            context.shutdown = Some(self.connection_shutdown_signal());
+            context.shutdown = Some(
+                send_scope
+                    .as_ref()
+                    .and_then(|scope| scope.shutdown.clone())
+                    .unwrap_or_else(|| self.connection_shutdown_signal()),
+            );
         }
         let is_scheduled = caller_ack
             .as_ref()
@@ -4305,6 +4513,19 @@ impl Client {
         {
             return Err(SendInternalError::ConnectionChangedDuringGroupPrepare.into());
         }
+        // The chain a rollback debt will be stamped with, read while
+        // the distribution guard still serializes rotation. Only a
+        // distributing group send can owe that debt.
+        let distributed_chain = match (
+            to.is_group(),
+            skdm_update
+                .as_ref()
+                .is_some_and(|update| !update.devices.is_empty()),
+            outbound_group_sender_identity.as_ref(),
+        ) {
+            (true, true, Some(sender)) => self.own_sender_chain(&to.to_string(), sender).await,
+            _ => None,
+        };
         let caller_handles_ack = caller_ack.is_some();
         let mut ack_marking_record: Option<MarkedDevicesRecord> = None;
         if let Some(context) = caller_ack.as_deref_mut() {
@@ -4423,6 +4644,7 @@ impl Client {
                             } else {
                                 AddressingMode::Pn
                             },
+                            chain: distributed_chain,
                         },
                     ),
                 );
@@ -4451,12 +4673,12 @@ impl Client {
         }
 
         let send = match send_scope {
-            Some((generation, socket)) => {
+            Some(scope) => {
                 Box::pin(self.send_node_observed_in_scope(
                     stanza_to_send,
                     send_observer,
-                    generation,
-                    socket,
+                    scope.generation,
+                    scope.socket,
                 ))
                 .await
             }
@@ -4528,7 +4750,12 @@ impl Client {
                 futures::pin_mut!(bounded, shutdown);
                 let _ = futures::future::select(bounded, shutdown).await;
             } else {
-                Box::pin(self.apply_skdm_update(*update, ack_marking_record.as_ref())).await;
+                Box::pin(self.apply_skdm_update(
+                    *update,
+                    ack_marking_record.as_ref(),
+                    &mut distribution_guard,
+                ))
+                .await;
             }
         }
         // Warm marking is visible; a waiting cold send may now re-resolve.
@@ -4678,12 +4905,12 @@ impl Client {
             }
 
             let to_str = to.to_string();
-            self.retry_pending_sender_key_cold(to, &to_str).await?;
-
             let (own_sending_jid, _) = match group_info.addressing_mode {
                 AddressingMode::Lid => (own_lid.clone(), "lid"),
                 AddressingMode::Pn => (own_jid.clone(), "pn"),
             };
+            self.retry_pending_sender_key_cold(to, &to_str, Some(&own_sending_jid))
+                .await?;
 
             // Memo identity must be the CACHED Arc: ensure_self_in_group clones
             // a fresh GroupRoutingInfo whenever self is absent from the snapshot, which
@@ -4955,6 +5182,7 @@ impl Client {
                                 to_str,
                                 devices,
                                 stale_users: prepared.stale_device_users,
+                                sender: own_sending_jid.clone(),
                             })
                         });
                     outbound_msg_secret = prepared.message_secret;
@@ -5049,6 +5277,7 @@ impl Client {
                             to_str,
                             devices: retry_prepared.skdm_devices,
                             stale_users: retry_prepared.stale_device_users,
+                            sender: own_sending_jid.clone(),
                         }));
                         outbound_msg_secret = retry_prepared.message_secret;
                         outbound_group_sender_identity = Some(retry_prepared.sender_identity);
