@@ -304,7 +304,12 @@ pub(crate) enum UserLookupKeys {
     },
     /// Unknown user - no LID-PN mapping exists.
     /// Could be either a LID or PN, we don't know.
-    Unknown { user: wacore_binary::CompactString },
+    Unknown {
+        user: wacore_binary::CompactString,
+    },
+    PnOnly {
+        user: wacore_binary::CompactString,
+    },
 }
 
 impl UserLookupKeys {
@@ -314,7 +319,7 @@ impl UserLookupKeys {
             Self::LidWithPn { lid, pn } | Self::PnWithLid { lid, pn } => {
                 (lid.as_str(), Some(pn.as_str()))
             }
-            Self::Unknown { user } => (user.as_str(), None),
+            Self::Unknown { user } | Self::PnOnly { user } => (user.as_str(), None),
         };
         std::iter::once(first).chain(second)
     }
@@ -323,7 +328,7 @@ impl UserLookupKeys {
     fn canonical_key(&self) -> &str {
         match self {
             Self::LidWithPn { lid, .. } | Self::PnWithLid { lid, .. } => lid,
-            Self::Unknown { user } => user,
+            Self::Unknown { user } | Self::PnOnly { user } => user,
         }
     }
 
@@ -342,6 +347,20 @@ impl UserLookupKeys {
                 (user, Server::Hosted),
                 (user, Server::HostedLid),
             ],
+            Self::PnOnly { user } => [
+                (user, Server::Pn),
+                (user, Server::Hosted),
+                (user, Server::Pn),
+                (user, Server::Hosted),
+            ],
+        }
+    }
+
+    fn signal_namespace_count(&self) -> usize {
+        if matches!(self, Self::PnOnly { .. }) {
+            2
+        } else {
+            SIGNAL_NAMESPACE_COUNT
         }
     }
 }
@@ -1002,7 +1021,7 @@ impl Client {
         match self.resolve_lookup_keys_for_jid(user).await {
             UserLookupKeys::LidWithPn { pn, .. } => Some(Jid::pn(pn)),
             UserLookupKeys::PnWithLid { lid, .. } => Some(Jid::lid(lid)),
-            UserLookupKeys::Unknown { .. } => None,
+            UserLookupKeys::Unknown { .. } | UserLookupKeys::PnOnly { .. } => None,
         }
     }
 
@@ -2792,7 +2811,11 @@ impl Client {
         lookup: &UserLookupKeys,
         device_ids: &[u16],
     ) {
-        for (key, server) in lookup.signal_namespaces() {
+        for (key, server) in lookup
+            .signal_namespaces()
+            .into_iter()
+            .take(lookup.signal_namespace_count())
+        {
             for &device_id in device_ids {
                 let mut jid = Jid::new(key, server);
                 jid.device = device_id;
@@ -3096,7 +3119,7 @@ impl Client {
             let mut candidates = String::new();
             let mut ranges = Vec::with_capacity(namespaces.len() * device_ids.len());
             for &device_id in device_ids {
-                for (key, server) in &namespaces {
+                for (key, server) in &namespaces[..lookup.signal_namespace_count()] {
                     let start = candidates.len();
                     wacore_binary::push_jid_to_string(key, *server, 0, device_id, &mut candidates);
                     ranges.push((start, candidates.len()));
@@ -3869,6 +3892,73 @@ impl Client {
                     && !current.devices.is_empty()
                     && (record.devices.is_empty() || migration_canonical_wins(current, &record))
                 {
+                    if backend.supports_device_account_types() {
+                        let pn_type = match backend.get_device_account_type(pn).await {
+                            Ok(value) => value,
+                            Err(error) => {
+                                warn!(
+                                    "Failed to read PN account type during migration: {}",
+                                    store_error_classification(&error)
+                                );
+                                return (false, None);
+                            }
+                        };
+                        let lid_type = match backend.get_device_account_type(lid).await {
+                            Ok(value) => value,
+                            Err(error) => {
+                                warn!(
+                                    "Failed to read LID account type during migration: {}",
+                                    store_error_classification(&error)
+                                );
+                                return (false, None);
+                            }
+                        };
+                        if pn_type.is_some() && lid_type.is_some() && pn_type != lid_type {
+                            let lookup = UserLookupKeys::PnOnly { user: pn.into() };
+                            if let Err(error) = self
+                                .merge_cleanup_orphans_with_lookup(
+                                    &Jid::pn(pn),
+                                    &lookup,
+                                    &mut record,
+                                )
+                                .await
+                            {
+                                warn!(
+                                    "Failed to enumerate PN companion orphans during migration: {error}"
+                                );
+                                return (false, None);
+                            }
+                            if !self.cold_lid_scope_valid(scope) {
+                                return (false, None);
+                            }
+                            let companions: Vec<u16> = record
+                                .devices
+                                .iter()
+                                .map(|device| device.device_id())
+                                .filter(|id| *id != 0)
+                                .collect();
+                            for device_id in &companions {
+                                if let Err(error) = self
+                                    .delete_sender_key_rows_for_lookup(&lookup, *device_id)
+                                    .await
+                                {
+                                    warn!(
+                                        "Failed to retire PN companion marks during migration: {}",
+                                        store_error_classification(&error)
+                                    );
+                                    return (false, None);
+                                }
+                            }
+                            self.delete_sessions_for_lookup_unflushed(&lookup, &companions)
+                                .await;
+                            if let Err(error) = maintenance.flush().await {
+                                warn!(
+                                    "Failed to persist PN companion retirement during migration: {error}"
+                                );
+                                return (false, None);
+                            }
+                        }
+                    }
                     record = current.clone();
                     canonical_won = true;
                 }
@@ -8622,6 +8712,97 @@ mod tests {
                 .map(|device| device.device_id())
                 .collect::<Vec<_>>(),
             vec![0]
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn migration_retires_old_pn_session_when_newer_lid_type_wins() {
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use wacore::types::jid::JidExt as _;
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let client = create_test_client().await;
+        let pn = Jid::pn("12025550165");
+        let lid = Jid::lid("100000000000165");
+        let backend = client.persistence_manager.backend();
+        for (jid, timestamp, account_type) in [(&pn, 100, Type::E2EE), (&lid, 200, Type::HOSTED)] {
+            backend
+                .update_device_list_with_account_type(
+                    DeviceListRecord {
+                        user: jid.user.clone().into(),
+                        devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                        timestamp,
+                        phash: None,
+                        raw_id: Some(1),
+                    },
+                    DeviceAccountTypeUpdate::Store(account_type),
+                )
+                .await
+                .unwrap();
+        }
+        setup_lid_pn(&client, &lid.user, &pn.user).await;
+        let old_session = pn.with_device(7).to_protocol_address();
+        let current_session = lid.with_device(7).to_protocol_address();
+        let unrelated_session = Jid::lid(pn.user.as_str())
+            .with_device(7)
+            .to_protocol_address();
+        client
+            .signal_cache
+            .put_session(
+                &old_session,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client
+            .signal_cache
+            .put_session(
+                &current_session,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client
+            .signal_cache
+            .put_session(
+                &unrelated_session,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+        assert!(
+            client
+                .migrate_device_registry_on_lid_discovery(&pn.user, &lid.user)
+                .await
+        );
+        assert!(
+            client
+                .migrate_signal_sessions_on_lid_discovery_scoped(&pn.user, &lid.user, None)
+                .await
+                .0
+        );
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&old_session, backend.as_ref())
+                .await
+                .unwrap(),
+            "the old PN companion must be retired before Signal migration"
+        );
+        assert!(
+            client
+                .signal_cache
+                .has_session(&current_session, backend.as_ref())
+                .await
+                .unwrap(),
+            "the winning LID companion must be preserved"
+        );
+        assert!(
+            client
+                .signal_cache
+                .has_session(&unrelated_session, backend.as_ref())
+                .await
+                .unwrap(),
+            "an unrelated LID with the same digits must be preserved"
         );
         client.signal_shutdown_sync();
     }

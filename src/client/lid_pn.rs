@@ -1268,6 +1268,10 @@ impl Client {
                     scope,
                 )
                 .await;
+            if !registry {
+                completed.push(false);
+                continue;
+            }
             let (signal, _) = self
                 .migrate_signal_sessions_on_lid_discovery_scoped(
                     &entry.phone_number,
@@ -3316,6 +3320,21 @@ mod tests {
             .await
             .unwrap();
 
+        let pn_session = wacore::types::jid::JidExt::to_protocol_address(
+            &Jid::pn(phone).with_device(7),
+        );
+        let lid_session = wacore::types::jid::JidExt::to_protocol_address(
+            &Jid::lid(lid).with_device(7),
+        );
+        client
+            .signal_cache
+            .put_session(
+                &pn_session,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+
         client
             .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
             .await
@@ -3325,6 +3344,21 @@ mod tests {
             "the failed type read leaves the PN row in place"
         );
         assert!(backend.get_devices(lid).await.unwrap().is_none());
+        assert!(
+            client
+                .signal_cache
+                .has_session(&pn_session, backend.as_ref())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&lid_session, backend.as_ref())
+                .await
+                .unwrap(),
+            "a failed registry move must not migrate Signal sessions"
+        );
 
         failing.store(false, Ordering::SeqCst);
         client
