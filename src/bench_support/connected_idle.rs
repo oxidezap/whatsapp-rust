@@ -21,7 +21,7 @@ use wacore::store::traits::Backend;
 use wacore::types::events::{Event, EventHandler, Subscription};
 use wacore::types::jid::{JidExt, make_sender_key_name};
 use wacore_binary::consts::{NOISE_PATTERN_XX, WA_CONN_HEADER};
-use wacore_binary::{Jid, Node, NodeRef, OwnedNodeRef, Server, builder::NodeBuilder, marshal};
+use wacore_binary::{Jid, Node, NodeRef, Server, builder::NodeBuilder, marshal};
 
 use crate::Client;
 use crate::client::ClientBuilder;
@@ -1205,7 +1205,7 @@ impl Wire {
         }
     }
 
-    fn frame(&self, body: &[u8]) -> Result<(Option<Bytes>, Option<OwnedNodeRef>, bool)> {
+    fn frame(&self, body: &[u8]) -> Result<(Option<Bytes>, Option<Bytes>, bool)> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match std::mem::replace(&mut *state, State::Closed) {
             State::Hello => {
@@ -1292,8 +1292,10 @@ impl Wire {
             } => {
                 let mut plain = BytesMut::from(body);
                 read.decrypt_in_place_with_counter(received, &mut plain)?;
-                let unpacked = wacore_binary::util::unpack(&plain)?;
-                let node = OwnedNodeRef::new(unpacked.into_owned())?;
+                // Borrowed decode over the decrypted buffer. The caller keeps
+                // this storage alive for one iteration, so the frame needs no
+                // second copy to hand the node an owned home.
+                let storage = wacore_binary::util::unpack_bytes(plain)?;
                 *state = State::Established {
                     read,
                     write,
@@ -1302,7 +1304,7 @@ impl Wire {
                         .context("receive counter exhausted")?,
                     sent,
                 };
-                Ok((None, Some(node), false))
+                Ok((None, Some(storage), false))
             }
             State::Closed => bail!("fixture connection closed"),
         }
@@ -1349,9 +1351,10 @@ impl Wire {
             if remaining.len() < 3 + length {
                 return Err(std::io::Error::other("truncated fixture frame").into());
             }
-            let (response, node, logged_in) = self.frame(&remaining[3..3 + length])?;
-            if let Some(node) = &node {
-                self.observe_delivery_receipt(node.get());
+            let (response, storage, logged_in) = self.frame(&remaining[3..3 + length])?;
+            let decoded = storage.as_deref().map(marshal::unmarshal_ref).transpose()?;
+            if let Some(node) = &decoded {
+                self.observe_delivery_receipt(node);
             }
             remaining = &remaining[3 + length..];
             if let Some(response) = response {
@@ -1367,8 +1370,7 @@ impl Wire {
                 )
                 .await?;
             }
-            let Some(node) = node else { continue };
-            let node = node.get();
+            let Some(node) = &decoded else { continue };
             if let Some(capture) = &self.outgoing_capture
                 && capture.accepts(node)
             {

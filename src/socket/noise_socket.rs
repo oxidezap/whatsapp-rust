@@ -347,6 +347,173 @@ mod tests {
         assert_eq!(&body[..], &second_plain[..]);
     }
 
+    /// A frame past the inline threshold takes the blocking path, which seals
+    /// into the batch buffer itself. The frame staged before it must survive
+    /// byte for byte and the offloaded frame must burn exactly one counter,
+    /// proven by decrypting it under counter 1.
+    #[tokio::test]
+    async fn a_large_frame_is_sealed_off_thread_behind_the_one_before_it() {
+        let key = [0x24u8; 32];
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::runtime_impl::TokioRuntime);
+        let write_key = Arc::new(NoiseCipher::new(&key).expect("32-byte key"));
+        let mut write_counter: u32 = 0;
+        let mut out_buf = BytesMut::new();
+
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(vec![0xA1u8; 40]),
+            &mut out_buf,
+        )
+        .await
+        .expect("first frame");
+        let first_frame = out_buf.to_vec();
+
+        let second_plain = vec![0xB2u8; INLINE_ENCRYPT_THRESHOLD + 1];
+        let wire_len = NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(second_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("offloaded frame");
+        assert_eq!(write_counter, 2, "the offloaded frame burns one counter");
+        assert_eq!(&out_buf[..first_frame.len()], &first_frame[..]);
+        assert_eq!(wire_len, frame_wire_len(second_plain.len()));
+
+        let second = &out_buf[first_frame.len()..];
+        let read_key = NoiseCipher::new(&key).expect("32-byte key");
+        let mut body = BytesMut::from(&second[FRAME_LENGTH_SIZE..]);
+        read_key
+            .decrypt_in_place_with_counter(1, &mut body)
+            .expect("the offloaded body must authenticate under its own counter");
+        assert_eq!(&body[..], &second_plain[..]);
+    }
+
+    /// Dropping this helper mid-await must leave the caller's staged frames
+    /// and counter untouched, so the batch can still be sent and extended.
+    /// The gated runtime holds the blocking seal behind an explicit release,
+    /// which makes the cancellation point deterministic. Payload size alone
+    /// cannot do that, since the blocking worker can finish before the first
+    /// poll returns.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn cancelling_a_large_frame_preserves_staged_frames_and_counter() {
+        struct GatedRuntime {
+            inner: Arc<dyn Runtime>,
+            released: Arc<tokio::sync::watch::Sender<bool>>,
+        }
+
+        #[async_trait::async_trait]
+        impl Runtime for GatedRuntime {
+            fn spawn(
+                &self,
+                future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+            ) -> wacore::runtime::AbortHandle {
+                self.inner.spawn(future)
+            }
+
+            fn sleep(
+                &self,
+                duration: std::time::Duration,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                self.inner.sleep(duration)
+            }
+
+            fn spawn_blocking(
+                &self,
+                f: Box<dyn FnOnce() + Send + 'static>,
+            ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+                let inner = Arc::clone(&self.inner);
+                let mut released = self.released.subscribe();
+                Box::pin(async move {
+                    let _ = released.wait_for(|value| *value).await;
+                    inner.spawn_blocking(f).await;
+                })
+            }
+
+            fn yield_now(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+                self.inner.yield_now()
+            }
+        }
+
+        let key = [0x25u8; 32];
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::runtime_impl::TokioRuntime);
+        let write_key = Arc::new(NoiseCipher::new(&key).expect("32-byte key"));
+        let mut write_counter: u32 = 0;
+        let mut out_buf = BytesMut::new();
+
+        let first_plain = vec![0xA1u8; 40];
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(first_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("first frame");
+        let staged = out_buf.to_vec();
+        assert_eq!(write_counter, 1);
+
+        let (release_tx, _release_rx) = tokio::sync::watch::channel(false);
+        let release_tx = Arc::new(release_tx);
+        let gated_runtime: Arc<dyn Runtime> = Arc::new(GatedRuntime {
+            inner: Arc::clone(&runtime),
+            released: Arc::clone(&release_tx),
+        });
+
+        let mut pending = Box::pin(NoiseSocket::encrypt_frame_into(
+            &gated_runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(vec![0xB2u8; 64 * 1024]),
+            &mut out_buf,
+        ));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        assert!(
+            matches!(pending.as_mut().poll(&mut cx), std::task::Poll::Pending),
+            "the gated seal must still be pending at cancellation"
+        );
+        drop(pending);
+        let _ = release_tx.send(true);
+        assert_eq!(
+            out_buf.to_vec(),
+            staged,
+            "staged frames survive cancellation"
+        );
+        assert_eq!(write_counter, 1, "a cancelled frame burns no counter");
+
+        let second_plain = vec![0xC3u8; 24];
+        NoiseSocket::encrypt_frame_into(
+            &runtime,
+            &write_key,
+            &mut write_counter,
+            bytes::Bytes::from(second_plain.clone()),
+            &mut out_buf,
+        )
+        .await
+        .expect("append after cancellation");
+        assert_eq!(write_counter, 2);
+
+        let read_key = NoiseCipher::new(&key).expect("32-byte key");
+        let mut first = BytesMut::from(&staged[FRAME_LENGTH_SIZE..]);
+        read_key
+            .decrypt_in_place_with_counter(0, &mut first)
+            .expect("staged frame still decrypts under counter 0");
+        assert_eq!(&first[..], &first_plain[..]);
+        let second = &out_buf[staged.len() + FRAME_LENGTH_SIZE..];
+        let mut body = BytesMut::from(second);
+        read_key
+            .decrypt_in_place_with_counter(1, &mut body)
+            .expect("next frame decrypts under counter 1");
+        assert_eq!(&body[..], &second_plain[..]);
+    }
+
     /// The AEAD grows and shrinks the buffer through this view, so every one of
     /// its operations has to be relative to the frame's own start. An absolute
     /// `resize` or `truncate` here would silently eat the frames already staged

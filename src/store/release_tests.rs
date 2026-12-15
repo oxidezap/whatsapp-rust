@@ -33,6 +33,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) second_gate_method: &'static str,
     pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
@@ -72,6 +73,7 @@ impl ProbeBackend {
                 second_gate_method: "",
                 second_gate_enabled: None,
                 fail_before_method: None,
+                fail_before_method_2: None,
                 fail_after_method: None,
                 detach_identity_writes: false,
                 identity_gate_key: None,
@@ -84,6 +86,15 @@ impl ProbeBackend {
             },
             dropped,
         )
+    }
+
+    pub(crate) fn should_fail_before(&self, method: &str) -> bool {
+        [&self.fail_before_method, &self.fail_before_method_2]
+            .iter()
+            .any(|slot| {
+                slot.as_ref()
+                    .is_some_and(|(m, failing)| *m == method && failing.load(Ordering::Relaxed))
+            })
     }
 
     pub(crate) async fn before_call(&self, method: &str) {

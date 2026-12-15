@@ -3,7 +3,7 @@
 use ::waproto::protobuf::Message as _;
 #[allow(unused_imports)]
 use ::waproto::protobuf::{MessageView as _, ViewEncode as _};
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct HeapWindow {
     pub regions: ::std::vec::Vec<crate::voip::mlow::smpl_tables_blob::tables::Region>,
@@ -11,6 +11,19 @@ pub struct HeapWindow {
     pub g_nrg: u32,
     pub g_pitch: u32,
     pub g_clk: u32,
+}
+impl ::core::clone::Clone for HeapWindow {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            regions: ::core::clone::Clone::clone(&self.regions),
+            g_cc: ::core::clone::Clone::clone(&self.g_cc),
+            g_nrg: ::core::clone::Clone::clone(&self.g_nrg),
+            g_pitch: ::core::clone::Clone::clone(&self.g_pitch),
+            g_clk: ::core::clone::Clone::clone(&self.g_clk),
+        }
+    }
 }
 impl ::core::default::Default for HeapWindow {
     fn default() -> Self {
@@ -218,11 +231,21 @@ impl ::waproto::protobuf::Message for HeapWindow {
         self.g_clk = 0;
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Region {
     pub base: u32,
     pub data: ::std::vec::Vec<u8>,
+}
+impl ::core::clone::Clone for Region {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            base: ::core::clone::Clone::clone(&self.base),
+            data: ::core::clone::Clone::clone(&self.data),
+        }
+    }
 }
 impl ::core::default::Default for Region {
     fn default() -> Self {
@@ -332,7 +355,7 @@ impl ::waproto::protobuf::Message for Region {
         self.data = ::std::vec::Vec::new();
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct LsfSeed {
     pub rot_8: ::std::vec::Vec<u8>,
@@ -351,6 +374,30 @@ pub struct LsfSeed {
     pub min_dist: ::std::vec::Vec<f32>,
     pub reg_cond: ::std::vec::Vec<f32>,
     pub qstep: ::std::vec::Vec<f32>,
+}
+impl ::core::clone::Clone for LsfSeed {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            rot_8: ::core::clone::Clone::clone(&self.rot_8),
+            rot_cond_8: ::core::clone::Clone::clone(&self.rot_cond_8),
+            st2_all_qlvls_8: ::core::clone::Clone::clone(&self.st2_all_qlvls_8),
+            st2_all_qlvl_dcmfs: ::core::clone::Clone::clone(&self.st2_all_qlvl_dcmfs),
+            st2_min_qi: ::core::clone::Clone::clone(&self.st2_min_qi),
+            st2_max_qi: ::core::clone::Clone::clone(&self.st2_max_qi),
+            cb_16: ::core::clone::Clone::clone(&self.cb_16),
+            cinv_16: ::core::clone::Clone::clone(&self.cinv_16),
+            cmf: ::core::clone::Clone::clone(&self.cmf),
+            cmf_cond: ::core::clone::Clone::clone(&self.cmf_cond),
+            lsf_sel: ::core::clone::Clone::clone(&self.lsf_sel),
+            lsf_extra: ::core::clone::Clone::clone(&self.lsf_extra),
+            mean: ::core::clone::Clone::clone(&self.mean),
+            min_dist: ::core::clone::Clone::clone(&self.min_dist),
+            reg_cond: ::core::clone::Clone::clone(&self.reg_cond),
+            qstep: ::core::clone::Clone::clone(&self.qstep),
+        }
+    }
 }
 impl ::core::default::Default for LsfSeed {
     fn default() -> Self {
@@ -1308,7 +1355,7 @@ impl ::waproto::protobuf::Message for LsfSeed {
         self.qstep.clear();
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct PitchSeed {
     pub blocksegs_bitstream: ::std::vec::Vec<u8>,
@@ -1318,6 +1365,23 @@ pub struct PitchSeed {
     pub blockseg_idx_dcmf: ::std::vec::Vec<u8>,
     pub delta_lag_dcmfs: ::std::vec::Vec<u8>,
     pub block_transition_dcmf: ::std::vec::Vec<u8>,
+}
+impl ::core::clone::Clone for PitchSeed {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            blocksegs_bitstream: ::core::clone::Clone::clone(&self.blocksegs_bitstream),
+            blocksegs2idx: ::core::clone::Clone::clone(&self.blocksegs2idx),
+            blocksegs_ix: ::core::clone::Clone::clone(&self.blocksegs_ix),
+            firstblock_range: ::core::clone::Clone::clone(&self.firstblock_range),
+            blockseg_idx_dcmf: ::core::clone::Clone::clone(&self.blockseg_idx_dcmf),
+            delta_lag_dcmfs: ::core::clone::Clone::clone(&self.delta_lag_dcmfs),
+            block_transition_dcmf: ::core::clone::Clone::clone(
+                &self.block_transition_dcmf,
+            ),
+        }
+    }
 }
 impl ::core::default::Default for PitchSeed {
     fn default() -> Self {
@@ -1582,7 +1646,7 @@ impl ::waproto::protobuf::Message for PitchSeed {
         self.block_transition_dcmf = ::std::vec::Vec::new();
     }
 }
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 #[non_exhaustive]
 pub struct CcSeed {
     pub nrgres_gain4_dcmf: ::std::vec::Vec<u8>,
@@ -1597,6 +1661,28 @@ pub struct CcSeed {
     pub n_pulses_dcmf_bgn: ::std::vec::Vec<u8>,
     pub n_pulses_dcmf_uv: ::std::vec::Vec<u8>,
     pub n_pulses_dcmf_v: ::std::vec::Vec<u8>,
+}
+impl ::core::clone::Clone for CcSeed {
+    #[inline(never)]
+    #[allow(clippy::clone_on_copy)]
+    fn clone(&self) -> Self {
+        Self {
+            nrgres_gain4_dcmf: ::core::clone::Clone::clone(&self.nrgres_gain4_dcmf),
+            nrgres_shape4_dcmf: ::core::clone::Clone::clone(&self.nrgres_shape4_dcmf),
+            fcbg_offset_dcmf: ::core::clone::Clone::clone(&self.fcbg_offset_dcmf),
+            acbgains_hr_dcmf: ::core::clone::Clone::clone(&self.acbgains_hr_dcmf),
+            fcbgains_v_dcmf: ::core::clone::Clone::clone(&self.fcbgains_v_dcmf),
+            fcbgains_v_delta_dcmf: ::core::clone::Clone::clone(
+                &self.fcbgains_v_delta_dcmf,
+            ),
+            acbgains_cb_hr_q14: ::core::clone::Clone::clone(&self.acbgains_cb_hr_q14),
+            gain_recon_base: ::core::clone::Clone::clone(&self.gain_recon_base),
+            gain_recon: ::core::clone::Clone::clone(&self.gain_recon),
+            n_pulses_dcmf_bgn: ::core::clone::Clone::clone(&self.n_pulses_dcmf_bgn),
+            n_pulses_dcmf_uv: ::core::clone::Clone::clone(&self.n_pulses_dcmf_uv),
+            n_pulses_dcmf_v: ::core::clone::Clone::clone(&self.n_pulses_dcmf_v),
+        }
+    }
 }
 impl ::core::default::Default for CcSeed {
     fn default() -> Self {
