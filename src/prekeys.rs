@@ -298,7 +298,14 @@ type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentit
 
 /// Scope of one cold LID lookup flight: the connection generation and
 /// own account identity it started under, plus the peer it asks about.
-pub(crate) type LidFlightKey = (u64, u64, Option<Jid>, Option<Jid>, Jid);
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LidFlightKey {
+    pub(crate) generation: u64,
+    pub(crate) account_revision: u64,
+    pub(crate) account_pn: Option<Jid>,
+    pub(crate) account_lid: Option<Jid>,
+    pub(crate) peer: Jid,
+}
 
 #[derive(Clone, Copy)]
 struct GroupIdentityMiss {
@@ -463,9 +470,9 @@ impl AdvBootstrapRegistry {
                 .keys()
                 .map(|key| {
                     // The map and leader lease each own the key.
-                    2 * (key.2.as_ref().map_or(0, HeapSize::heap_bytes)
-                        + key.3.as_ref().map_or(0, HeapSize::heap_bytes)
-                        + key.4.heap_bytes())
+                    2 * (key.account_pn.as_ref().map_or(0, HeapSize::heap_bytes)
+                        + key.account_lid.as_ref().map_or(0, HeapSize::heap_bytes)
+                        + key.peer.heap_bytes())
                         + size_of::<crate::send::LidQueryFlight>()
                         + 2 * size_of::<usize>()
                 })
@@ -1006,14 +1013,7 @@ impl Client {
                 return false;
             }
         }
-        let Ok((_sessions, _mapping)) = self
-            .device_list_identity_guards(
-                users,
-                #[cfg(feature = "metrics")]
-                None,
-            )
-            .await
-        else {
+        let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
             return false;
         };
         for user in users {

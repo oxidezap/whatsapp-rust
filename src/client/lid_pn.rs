@@ -515,9 +515,9 @@ impl Client {
     /// migration completed. Callers pass only completed work:
     /// skipped, interrupted, or failed migration stays pending so
     /// a later send or re-learn resumes it.
-    async fn clear_migration_pending(&self, entries: &[LidPnEntry], migration_flags: &[bool]) {
-        for (entry, needs_migration) in entries.iter().zip(migration_flags.iter()) {
-            if *needs_migration {
+    async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
+        for (entry, completed) in entries.iter().zip(completed.iter()) {
+            if *completed {
                 self.lid_pn_cache
                     .set_migration_pending(&entry.phone_number, &entry.lid, false)
                     .await;

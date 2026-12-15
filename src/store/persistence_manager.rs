@@ -446,9 +446,11 @@ enum DeviceSaveState {
 impl DeviceSaveState {
     fn from_u8(value: u8) -> Self {
         match value {
-            1 => Self::Dirty,
+            0 => Self::Clean,
             2 => Self::SaveInFlight,
-            _ => Self::Clean,
+            // Unknown bytes fail closed: treat as Dirty so a stray
+            // write can never silently skip a needed save.
+            _ => Self::Dirty,
         }
     }
 }
