@@ -537,8 +537,7 @@ async fn finish_send(
         .expect("send task")
 }
 
-/// Wait until a second caller has joined the registered lid flight,
-/// so answering the leader's query cannot race the joiner's claim.
+/// Answer the leader only after the second caller joined its lookup.
 async fn wait_for_lid_joiner(client: &Client) {
     crate::test_utils::poll_until("a second send to join the lid flight", || {
         client
@@ -547,7 +546,7 @@ async fn wait_for_lid_joiner(client: &Client) {
             .lock()
             .unwrap()
             .values()
-            .any(|flight| flight.joiners.load(std::sync::atomic::Ordering::SeqCst) > 0)
+            .any(|flight| flight.joined.load(std::sync::atomic::Ordering::Relaxed))
     })
     .await;
 }

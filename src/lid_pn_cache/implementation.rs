@@ -40,15 +40,15 @@ fn pack_contact_hash(hash: [u8; 3]) -> u32 {
     u32::from_be_bytes([0, hash[0], hash[1], hash[2]])
 }
 
-fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Option<&'a str> {
+fn pending_marker_key<'a>(phone: &str, buf: &'a mut [u8; 40]) -> Cow<'a, str> {
     let prefix = b"pending:";
     let total = prefix.len() + phone.len();
     if total > buf.len() {
-        return None;
+        return Cow::Owned(format!("pending:{phone}"));
     }
     buf[..prefix.len()].copy_from_slice(prefix);
     buf[prefix.len()..total].copy_from_slice(phone.as_bytes());
-    std::str::from_utf8(&buf[..total]).ok()
+    Cow::Borrowed(std::str::from_utf8(&buf[..total]).expect("ASCII prefix and UTF-8 phone"))
 }
 
 #[inline]
@@ -594,34 +594,16 @@ impl LidPnCache {
         // rides the persisted-marker cache under a prefixed key
         // (phone numbers are digits, so it cannot collide).
         if let Some(cache) = &self.persisted {
-            // Stack-buffered key for ordinary numbers (see
-            // migration_pending_marker); an insert still owns its key.
-            let mut buf = [0u8; 40];
-            match pending_marker_key(phone, &mut buf) {
-                Some(key) if pending => {
-                    cache.insert(Arc::from(key), Arc::from(lid)).await;
-                }
-                Some(key) => {
-                    if cache
-                        .get(key)
-                        .await
-                        .is_some_and(|stored| stored.as_ref() == lid)
-                    {
-                        cache.invalidate(key).await;
-                    }
-                }
-                None => {
-                    let key: Arc<str> = Arc::from(format!("pending:{phone}"));
-                    if pending {
-                        cache.insert(key, Arc::from(lid)).await;
-                    } else if cache
-                        .get(&*key)
-                        .await
-                        .is_some_and(|stored| stored.as_ref() == lid)
-                    {
-                        cache.invalidate(&*key).await;
-                    }
-                }
+            let mut buf = [0; 40];
+            let key = pending_marker_key(phone, &mut buf);
+            if pending {
+                cache.insert(Arc::from(key.as_ref()), Arc::from(lid)).await;
+            } else if cache
+                .get(&*key)
+                .await
+                .is_some_and(|stored| stored.as_ref() == lid)
+            {
+                cache.invalidate(&*key).await;
             }
         }
     }
@@ -629,15 +611,12 @@ impl LidPnCache {
     async fn migration_pending_marker(&self, phone: &str, lid: &str) -> bool {
         match &self.persisted {
             Some(cache) => {
-                // Stack-buffered probe key for ordinary phone numbers
-                // so the send-path read allocates nothing; over-long
-                // inputs fall back to a formatted heap key.
-                let mut buf = [0u8; 40];
-                let found = match pending_marker_key(phone, &mut buf) {
-                    Some(key) => cache.get(key).await,
-                    None => cache.get(&*format!("pending:{phone}")).await,
-                };
-                found.is_some_and(|stored| stored.as_ref() == lid)
+                let mut buf = [0; 40];
+                let key = pending_marker_key(phone, &mut buf);
+                cache
+                    .get(key.as_ref())
+                    .await
+                    .is_some_and(|stored| stored.as_ref() == lid)
             }
             None => false,
         }
@@ -1819,8 +1798,13 @@ mod tests {
         for len in [15, 32, 33] {
             let phone = "1".repeat(len);
             let mut buf = [0; 40];
-            assert_eq!(pending_marker_key(&phone, &mut buf).is_some(), len <= 32);
+            let key = pending_marker_key(&phone, &mut buf);
+            assert_eq!(matches!(key, Cow::Borrowed(_)), len <= 32);
+            assert_eq!(key, format!("pending:{phone}"));
             cache.set_migration_pending(&phone, lid, true).await;
+            cache
+                .set_migration_pending(&phone, "100000000000002", false)
+                .await;
             assert!(cache.migration_pending_marker(&phone, lid).await);
             assert!(
                 !cache

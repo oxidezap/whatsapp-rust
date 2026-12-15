@@ -28,8 +28,8 @@ pub enum SessionCheckoutError {
 /// check under the identities lock refused, so neither entry changed.
 /// `ProofFailed` means the live cached anchors did not prove the move.
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GuardedIdentityMove {
     NotApplied,
     Moved,

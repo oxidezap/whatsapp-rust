@@ -1796,14 +1796,12 @@ enum ColdLidOutcome {
 /// the live fetch: the next sequential send claims a flight of its own
 /// and asks again. Mirrors `AdvBootstrapFlight` in `prekeys.rs`.
 pub(crate) struct LidQueryFlight {
+    #[cfg(test)]
+    joined: std::sync::atomic::AtomicBool,
     result: std::sync::Mutex<Option<ColdLidOutcome>>,
     /// Closed when the leader lease drops, on completion or on
     /// cancellation alike, so a joiner can never wait on a dead leader.
     released: async_channel::Receiver<std::convert::Infallible>,
-    /// Joiners claimed under this flight. Test-only synchronization
-    /// signal so tests wait on the semantic event, not refcounts.
-    #[cfg(test)]
-    joiners: std::sync::atomic::AtomicUsize,
 }
 
 enum ColdLidClaim {
@@ -4652,6 +4650,7 @@ impl Client {
             return false;
         }
         let published = self.persistence_manager.lock_published_snapshot();
+        let device = published.device();
         self.connection_generation
             .load(std::sync::atomic::Ordering::Acquire)
             == generation
@@ -4659,8 +4658,8 @@ impl Client {
             && crate::store::persistence_manager::paired_identity_matches(
                 account_pn,
                 account_lid,
-                published.device().pn.as_ref(),
-                published.device().lid.as_ref(),
+                device.pn.as_ref(),
+                device.lid.as_ref(),
             )
     }
 
@@ -4703,16 +4702,16 @@ impl Client {
             if let Some(flight) = flights.get(&key) {
                 #[cfg(test)]
                 flight
-                    .joiners
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    .joined
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 return ColdLidClaim::Joined(std::sync::Arc::clone(flight));
             }
             let (release, released) = async_channel::bounded(1);
             let flight = std::sync::Arc::new(LidQueryFlight {
+                #[cfg(test)]
+                joined: std::sync::atomic::AtomicBool::new(false),
                 result: std::sync::Mutex::new(None),
                 released,
-                #[cfg(test)]
-                joiners: std::sync::atomic::AtomicUsize::new(0),
             });
             flights.insert(key.clone(), std::sync::Arc::clone(&flight));
             (flight, release)

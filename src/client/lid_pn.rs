@@ -1734,9 +1734,7 @@ impl Client {
                                 GuardedIdentityMove::NotApplied => {
                                     return IdentityMigrationStep::NotApplied;
                                 }
-                                GuardedIdentityMove::ProofFailed
-                                | GuardedIdentityMove::Discarded
-                                | _ => {
+                                _ => {
                                     return IdentityMigrationStep::Skipped;
                                 }
                             }
@@ -1754,9 +1752,7 @@ impl Client {
                             {
                                 GuardedIdentityMove::Moved => Disposition::Migrated,
                                 GuardedIdentityMove::Discarded => Disposition::Discarded,
-                                GuardedIdentityMove::NotApplied
-                                | GuardedIdentityMove::ProofFailed
-                                | _ => {
+                                _ => {
                                     return IdentityMigrationStep::NotApplied;
                                 }
                             }
