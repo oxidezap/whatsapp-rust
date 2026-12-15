@@ -2516,7 +2516,10 @@ impl Client {
                 .copied()
                 .collect()
         };
-        if !refused_floored.is_empty() {
+        // A result from a retired generation must not floor the
+        // surviving owners: their claims outlive cleanup, and the
+        // publication check below cannot take a stored deadline back.
+        if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
             self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
         }
 

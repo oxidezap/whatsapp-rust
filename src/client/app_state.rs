@@ -2760,15 +2760,35 @@ impl Client {
                 }
                 let mut recovery = CollectionRetryState::new(settles, stranded_elsewhere);
                 recovery.observe(&outcome);
-                let _ = self.schedule_app_state_retry_with_floor_and_obligation(
-                    outcome.retryable,
-                    scope,
-                    settles,
-                    recovery.stranded(),
-                    floor,
-                    false,
-                    join_obligation.clone(),
-                );
+                // Only the refused page waits out the floor; a sibling
+                // an earlier page left retryable keeps its ordinary
+                // schedule, in its own owner when unclaimed.
+                let (floored, ordinary): (Vec<WAPatchName>, Vec<WAPatchName>) = outcome
+                    .retryable
+                    .iter()
+                    .partition(|name| outcome.retry_floored.contains(name));
+                if !floored.is_empty() {
+                    let _ = self.schedule_app_state_retry_with_floor_and_obligation(
+                        floored,
+                        scope,
+                        settles,
+                        recovery.stranded(),
+                        floor,
+                        false,
+                        join_obligation.clone(),
+                    );
+                }
+                if !ordinary.is_empty() {
+                    let _ = self.schedule_app_state_retry_with_floor_and_obligation(
+                        ordinary,
+                        scope,
+                        settles,
+                        recovery.stranded(),
+                        Duration::ZERO,
+                        false,
+                        join_obligation.clone(),
+                    );
+                }
             }
             None => {
                 // An IQ timeout, a malformed response, a failed blob fetch
@@ -3037,7 +3057,7 @@ impl Client {
     /// past the sync itself: the critical scope carries the watchdog's deadline,
     /// and running out of it is not a reason to withhold what the connection has
     /// already earned.
-    fn scope_is_current(&self, scope: SyncScope) -> bool {
+    pub(crate) fn scope_is_current(&self, scope: SyncScope) -> bool {
         self.admits(scope) != Err(ScopeLost::Retired)
     }
 
@@ -4197,6 +4217,12 @@ impl Client {
             let mut scope = scope;
             let mut recovery = CollectionRetryState::new(settles, already_stranded);
             let mut pending = collections;
+            // Names a round here settled whose claim stayed as the
+            // bootstrap link (see the release below). If one merges
+            // back and is still owed when this owner exhausts, that
+            // report is new work and keeps a fresh-budget successor
+            // instead of dying with this budget.
+            let mut settled_names: Vec<WAPatchName> = Vec::new();
             // Split-settlement attachment for this owner, once taken.
             let mut obligation: Option<SplitSettlementAttach> = None;
             // Names the attached obligation slice covers, recorded with
@@ -4448,7 +4474,13 @@ impl Client {
                 }
 
                 if let Some(next_floor) = floor_to_merge {
-                    client.merge_retry_floor_for_collections(&pending, next_floor);
+                    // Only the refused page waits out the floor; a
+                    // sibling an earlier page left retryable keeps its
+                    // ordinary schedule.
+                    client.merge_retry_floor_for_collections(
+                        &outcome.retry_floored,
+                        next_floor,
+                    );
                 }
                 // Absorb merges landed during the round, then decide completion.
                 // The settles upgrade is tagged with its report's generation
@@ -4576,6 +4608,12 @@ impl Client {
                             registry.release_batched_retry_claim(name, &shared);
                         }
                     }
+                } else {
+                    for &name in outcome.synced.iter().chain(outcome.fatal.iter()) {
+                        if !pending.contains(&name) && !settled_names.contains(&name) {
+                            settled_names.push(name);
+                        }
+                    }
                 }
                 if pending.is_empty()
                     && let RetryProgress::Complete { bootstrap_outstanding } = progress
@@ -4636,6 +4674,18 @@ impl Client {
             let Some(client) = weak_client.upgrade() else {
                 return;
             };
+            // A settled name that merged back through its kept claim
+            // and is still owed is late work, not part of the budget
+            // that just exhausted: hand it to the successor closure
+            // with the other late names.
+            let remerged: Vec<WAPatchName> = pending
+                .iter()
+                .filter(|name| settled_names.contains(name))
+                .copied()
+                .collect();
+            if !remerged.is_empty() {
+                shared.merge(&remerged, None, None, None);
+            }
             let mut prepared = client.close_retry_and_prepare_successor(
                 &shared,
                 absorbed_generation,
@@ -12887,6 +12937,75 @@ mod global_iq_tests {
         assert!(
             !client.needs_initial_full_sync.is_armed(),
             "both names clean in the one owner settles the gate"
+        );
+    }
+
+    /// A name that settled, kept its claim as the bootstrap link, and
+    /// merged back before the owner's final admission is new work: when
+    /// the owner exhausts with it still owed, it keeps a fresh-budget
+    /// successor instead of dying with the sibling's budget. The
+    /// exhausted sibling stays stranded, so the gate stays armed.
+    #[tokio::test]
+    async fn a_remerged_settled_name_keeps_a_successor_at_exhaustion() {
+        let (client, transport, runtime) = gated_client().await;
+        let (_recorder, _subscription) = recorder_for(&client);
+        let scope = client.sync_scope(None);
+        assert!(
+            client
+                .needs_initial_full_sync
+                .settle(scope.generation(), true)
+        );
+        runtime.arm_next_sleep();
+        client.schedule_app_state_retry(
+            vec![WAPatchName::Regular, WAPatchName::RegularLow],
+            scope,
+            SyncSettles::InitialSync,
+            false,
+        );
+        await_sleeps(&runtime, 1).await;
+        let owner = retry_shared(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+            .expect("the owner claim is registered");
+        for frame in 0..8 {
+            runtime.release(1);
+            await_frames(&transport, frame + 1).await;
+            runtime.arm_next_sleep();
+            let pairs: &[(&str, Option<&str>)] = if frame == 0 {
+                &[("regular", Some("400")), ("regular_low", Some("500"))]
+            } else {
+                &[("regular", Some("500")), ("regular_low", Some("500"))]
+            };
+            answer_frame_at(&client, &transport, frame, pairs).await;
+            if frame == 0 {
+                await_sleeps(&runtime, 2).await;
+                client.schedule_app_state_retry(
+                    vec![WAPatchName::Regular],
+                    scope,
+                    SyncSettles::InitialSync,
+                    false,
+                );
+            } else if frame < 7 {
+                await_sleeps(&runtime, frame + 2).await;
+            }
+        }
+        crate::test_utils::poll_until("the successor claim", || {
+            retry_shared(&client, RetryClaimKey::Batched(WAPatchName::Regular))
+                .is_some_and(|shared| !Arc::ptr_eq(&shared, &owner))
+                && !claim_present(&client, RetryClaimKey::Batched(WAPatchName::RegularLow))
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the exhausted sibling keeps the gate armed"
+        );
+        await_sleeps(&runtime, 9).await;
+        runtime.release(1);
+        await_frames(&transport, 9).await;
+        assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
+        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the successor cleaning its name does not settle over the stranded sibling"
         );
     }
 
