@@ -10435,8 +10435,8 @@ mod tests {
                 .get_group_metadata(&group.to_string())
                 .await
                 .unwrap(),
-            Some(b"not-json".to_vec()),
-            "the corrupt blob is untouched"
+            None,
+            "recovery dropped the corrupt blob after the owed retirement"
         );
         client.signal_shutdown_sync();
     }
