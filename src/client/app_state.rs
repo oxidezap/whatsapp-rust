@@ -1028,6 +1028,26 @@ impl RetrySchedulerShared {
         true
     }
 
+    /// Record a floor for one collection this owner already owes,
+    /// without recording duplicate work: a pure floor propagation must
+    /// not put the name in `extra`, where the next fetch would fold it
+    /// back into a batch its own floor then rejects whole.
+    fn merge_floor(&self, name: WAPatchName, deadline: wacore::time::Instant) -> bool {
+        let mut state = self.lock_state();
+        if !state.accepting {
+            return false;
+        }
+        match state
+            .floors
+            .iter_mut()
+            .find(|(floored, _)| *floored == name)
+        {
+            Some((_, existing)) => *existing = (*existing).max(deadline),
+            None => state.floors.push((name, deadline)),
+        }
+        true
+    }
+
     /// Fold a newly covered name into this owner only while it has made no
     /// attempt yet, checked and recorded under the same lock. After a first
     /// attempt the caller gives the name its own scheduler instead, so it
@@ -1086,6 +1106,9 @@ impl RetrySchedulerShared {
             .extra
             .iter()
             .filter(|name| !collections.contains(name))
+            .filter(|&&name| {
+                !Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now)
+            })
             .copied()
             .collect();
         if !new_names.is_empty() {
@@ -1132,7 +1155,11 @@ impl RetrySchedulerShared {
         {
             state.admitted.settlement = Some(generation);
         }
-        state.extra.clear();
+        // Floored extras were not fetched by this admission; they stay
+        // recorded for the round after their floor.
+        state.extra.retain(|&name| {
+            Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now)
+        });
         state.attempted = true;
         AdmissionStep::Admitted
     }
@@ -1206,9 +1233,15 @@ impl RetrySchedulerShared {
     /// Fold merged extras into the caller's authoritative set, in place
     /// and under this lock, so no cloned snapshot is taken before the
     /// holder waits. Extras stay recorded here until admission seals.
-    fn merge_extra_into(&self, collections: &mut Vec<WAPatchName>) {
+    fn merge_extra_into(&self, collections: &mut Vec<WAPatchName>, now: wacore::time::Instant) {
         let state = self.lock_state();
         for &name in &state.extra {
+            // A name held by its own floor stays recorded here, out of
+            // this fetch: folding it in would let admission reject the
+            // whole batch for a sibling that may send now.
+            if Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now) {
+                continue;
+            }
             if !collections.contains(&name) {
                 collections.push(name);
             }
@@ -1403,6 +1436,27 @@ fn retry_floor_remaining(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShar
 async fn wait_for_retry_floor(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShared) {
     loop {
         let remaining = retry_floor_remaining(runtime, shared);
+        if remaining.is_zero() {
+            return;
+        }
+        runtime.sleep(remaining).await;
+    }
+}
+
+/// [`wait_for_retry_floor`] for a single-collection task owner: its
+/// collection's own deadline binds it, not only the owner-wide floor,
+/// or a per-collection backoff would spin the admission loop instead
+/// of sleeping.
+async fn wait_for_retry_floor_for(
+    runtime: &Arc<dyn Runtime>,
+    shared: &RetrySchedulerShared,
+    name: WAPatchName,
+) {
+    loop {
+        let remaining = shared
+            .not_before_for(name)
+            .map(|deadline| deadline.saturating_duration_since(runtime.monotonic_time()))
+            .unwrap_or(Duration::ZERO);
         if remaining.is_zero() {
             return;
         }
@@ -3290,7 +3344,7 @@ impl Client {
                 }),
             ] {
                 if let Some(SyncRegistryEntry::Claim(sibling)) = claims.entries.get(&sibling_key) {
-                    let _ = sibling.merge(&[name], None, None, Some(not_before));
+                    let _ = sibling.merge_floor(name, not_before);
                 }
             }
         }
@@ -3366,7 +3420,7 @@ impl Client {
                 }),
             ] {
                 if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
-                    let _ = owner.merge(&[name], None, None, not_before);
+                    let _ = owner.merge_floor(name, not_before.expect("floor checked nonzero"));
                 }
             }
         }
@@ -3456,7 +3510,7 @@ impl Client {
                     RetryRound,
                 }
                 let admission = loop {
-                    wait_for_retry_floor(&runtime, &shared).await;
+                    wait_for_retry_floor_for(&runtime, &shared, name).await;
                     let Some(client) = weak_client.upgrade() else {
                         debug!(target: "Client/AppState", "App state task retry cancelled: client is gone");
                         return;
@@ -3499,7 +3553,7 @@ impl Client {
                     if let Some(deadline) = client.collection_retry_floor_deadline(name)
                         && deadline > runtime.monotonic_time()
                     {
-                        let _ = shared.merge(&[name], None, None, Some(deadline));
+                        let _ = shared.merge_floor(name, deadline);
                         drop(client);
                         continue;
                     }
@@ -3837,7 +3891,8 @@ impl Client {
                         let key = SyncRegistryKey::Claim(RetryClaimKey::Task { name, full_sync });
                         if let Some(SyncRegistryEntry::Claim(task_owner)) = claims.entries.get(&key)
                         {
-                            let _ = task_owner.merge(&[name], None, None, not_before);
+                            let _ = task_owner
+                                .merge_floor(name, not_before.expect("floor checked present"));
                         }
                     }
                 }
@@ -5182,7 +5237,7 @@ impl Client {
         // floor and connection waits that precede this call, join the
         // authoritative set here, under the scheduler lock.
         if let Some(scheduler) = scheduler {
-            scheduler.merge_extra_into(collections);
+            scheduler.merge_extra_into(collections, self.runtime.monotonic_time());
         }
         if collections.is_empty() {
             return (outcome, None);
