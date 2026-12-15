@@ -185,7 +185,7 @@ impl DeviceTopology {
         }
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn pending_sender_key_devices(&self, group_jid: &str) -> Vec<Jid> {
         self.sender_key_pending_arc()
             .map_or_else(Vec::new, |state| state.pending_devices(group_jid))

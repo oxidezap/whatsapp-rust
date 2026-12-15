@@ -3002,6 +3002,7 @@ impl Client {
         (candidates, device_candidates)
     }
 
+    #[cfg(test)]
     pub(crate) async fn update_sender_key_devices(
         &self,
         group_jid: &str,
@@ -3057,7 +3058,7 @@ impl Client {
     /// cleared every mark, so it settles fully too. An uncertain
     /// outcome converts the pass's devices to owed cold cleanup.
     #[inline(never)]
-    pub(crate) fn settle_marking_outcome(
+    fn settle_marking_outcome(
         &self,
         group_jid: &str,
         devices: &[Jid],

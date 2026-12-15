@@ -456,7 +456,7 @@ impl PendingColdState {
 
     /// Devices of this group still owing a confirmed cold write.
     /// Empty (and unallocated) when nothing is owed.
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn pending_devices(&self, group_jid: &str) -> Vec<Jid> {
         let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
         groups

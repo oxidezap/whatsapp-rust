@@ -95,7 +95,7 @@ impl Client {
             .pend_sender_key_reconciling(group_jid, devices, chain);
     }
 
-    #[inline(never)]
+    #[cfg(test)]
     pub(crate) fn pending_sender_key_cold(&self, group_jid: &str) -> Vec<Jid> {
         self.device_topology.pending_sender_key_devices(group_jid)
     }
