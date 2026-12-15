@@ -436,6 +436,75 @@ pub(crate) fn skdm_memo_entry_stale_term(
 /// send_node() returns, i.e. after the socket write and before the server ack.
 /// WA Web marks only after the ack and skips it on a 420/421 nack; here the
 /// marking is optimistic and the nack undoes it (`check_phash_against_ack`).
+/// Outcome of one sender-key marking pass, shared by the inline
+/// epilogue and the detached reconciliation that runs it.
+enum MarkingOutcome {
+    Committed,
+    CommittedFiltered(Vec<Jid>),
+    Cleared,
+    Uncertain,
+}
+
+/// Devices whose candidate the touched set marks (or leaves
+/// untouched, when `want_touched` is false), in send order.
+#[inline(never)]
+fn devices_by_touched(
+    devices: &[Jid],
+    device_candidates: &[usize],
+    touched: &[bool],
+    want_touched: bool,
+) -> Vec<Jid> {
+    let mut selected = Vec::new();
+    for (device, candidate) in devices.iter().zip(device_candidates) {
+        if touched[*candidate] == want_touched {
+            selected.push(device.clone());
+        }
+    }
+    selected
+}
+
+/// Arms the phase-3 reconciliation for one marking pass. The inline
+/// happy path disarms it; dropping it armed (the sender future was
+/// cancelled after the warm write committed but before
+/// revalidation) spawns the same reconciliation detached, so a
+/// cancelled ordinary send cannot strand a stale warm mark that the
+/// next send would read as usable. The guard holds only a weak
+/// client reference plus the pass's own small inputs.
+struct MarkingRevalidateGuard<'a> {
+    armed: bool,
+    client: std::sync::Weak<Client>,
+    runtime: std::sync::Arc<dyn wacore::runtime::Runtime>,
+    group_jid: std::borrow::Cow<'a, str>,
+    devices: std::borrow::Cow<'a, [Jid]>,
+    snapshot_generation: u64,
+    group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
+}
+
+impl Drop for MarkingRevalidateGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Some(client) = self.client.upgrade() else {
+            return;
+        };
+        let group_jid = self.group_jid.clone().into_owned();
+        let devices = self.devices.clone().into_owned();
+        let snapshot_generation = self.snapshot_generation;
+        let group_info = self.group_info.clone();
+        self.runtime.spawn_detached(Box::pin(async move {
+            client
+                .reconcile_sender_key_marking(
+                    &group_jid,
+                    &devices,
+                    snapshot_generation,
+                    group_info.as_deref(),
+                )
+                .await;
+        }));
+    }
+}
+
 struct SkdmUpdate {
     topology_generation: u64,
     group_info: std::sync::Arc<wacore::client::context::GroupRoutingInfo>,
@@ -454,7 +523,7 @@ struct SendBranchOutput {
     /// Group sends: the identity (LID or PN) the secret must be keyed under,
     /// matching what `<meta target_sender_jid>` echoes back.
     group_sender_identity: Option<Jid>,
-    skdm_update: Option<SkdmUpdate>,
+    skdm_update: Option<Box<SkdmUpdate>>,
     /// Single-flight for cold group sends: held from SKDM target resolution
     /// through `update_sender_key_devices` in the epilogue so a concurrent
     /// cold send re-resolves against the winner's warm marking.
@@ -1188,6 +1257,13 @@ pub(crate) struct SendAckContext {
     /// See `ScheduledAckHandoff`. Absent on the group history path, whose
     /// caller holds its waiter guard locally instead.
     pub(crate) handoff: Option<std::sync::Arc<crate::features::scheduled::ScheduledAckHandoff>>,
+    /// Shutdown signal of the connection sampled with the generation at
+    /// pipeline start, before encryption and the write. The live marking
+    /// wait and the detached rollback wait share it instead of
+    /// subscribing again after the write, when a reconnect may already
+    /// have swapped in a successor signal that never fires for this
+    /// attempt. The handle does not hold the client.
+    pub(crate) shutdown: Option<wacore::runtime::ShutdownSignal>,
     /// Handed the filled context right after the transport write succeeds,
     /// before any post-write await (secret persistence, SKDM marking), so a
     /// caller-owned settler task owns the ack state from the write boundary
@@ -2497,7 +2573,8 @@ impl Client {
     ) -> std::sync::Arc<crate::sender_key_device_cache::SenderKeyDeviceMap> {
         use crate::sender_key_device_cache::SenderKeyDeviceMap;
         let pm = self.persistence_manager.clone();
-        self.sender_key_device_cache
+        let map = self
+            .sender_key_device_cache
             .get_or_init(group_jid, async {
                 let db_rows = pm
                     .get_sender_key_devices(group_jid)
@@ -2512,7 +2589,12 @@ impl Client {
                     });
                 std::sync::Arc::new(SenderKeyDeviceMap::from_db_rows(&db_rows))
             })
-            .await
+            .await;
+        // A pending cold cleanup outranks the rows this map loaded
+        // from: storage still calls the failed device warm, and the
+        // next send must redistribute to it regardless.
+        self.apply_pending_sender_key_cold(group_jid, &map);
+        map
     }
 
     /// Filter the resolved device set down to the subset still needing SKDM.
@@ -2806,12 +2888,62 @@ impl Client {
     /// would be one-directional: the retry-receipt forget path also excludes own
     /// devices (to stop an inbound retry tearing down our own session), so an own
     /// companion whose one SKDM encryption failed could never be re-sent one.
+    /// One touched-set candidate per recipient user, in first-seen
+    /// order, plus the candidate index each device maps to. Every
+    /// alias rides along (group-info mappings, then the LID-PN cache)
+    /// so a topology touch under either namespace marks the user.
+    #[inline(never)]
+    async fn marking_candidates(
+        &self,
+        devices: &[Jid],
+        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
+    ) -> (Vec<crate::client::member_index::MemberIndex>, Vec<usize>) {
+        let mut candidate_users: std::collections::HashMap<&str, usize> =
+            std::collections::HashMap::new();
+        let mut device_candidates: Vec<usize> = Vec::with_capacity(devices.len());
+        let mut builders: Vec<crate::client::member_index::MemberIndexBuilder> = Vec::new();
+        for device in devices {
+            let candidate = *candidate_users
+                .entry(device.user.as_str())
+                .or_insert_with(|| {
+                    builders.push(crate::client::member_index::MemberIndex::builder(3));
+                    builders.len() - 1
+                });
+            device_candidates.push(candidate);
+            let members = &mut builders[candidate];
+            members.insert(&device.user);
+            if let Some(pn) = group_info.and_then(|info| info.phone_jid_for_lid_user(&device.user))
+            {
+                members.insert(&pn.user);
+            }
+            if let Some(lid) =
+                group_info.and_then(|info| info.lid_user_for_phone_user(&device.user))
+            {
+                members.insert(lid);
+            }
+            if device.is_lid()
+                && let Some(alias) = self.lid_pn_cache.get_phone_number(&device.user).await
+            {
+                members.insert(&alias);
+            } else if !device.is_lid()
+                && let Some(alias) = self.lid_pn_cache.get_current_lid(&device.user).await
+            {
+                members.insert(&alias);
+            }
+        }
+        let candidates = builders
+            .into_iter()
+            .map(|builder| builder.build())
+            .collect();
+        (candidates, device_candidates)
+    }
+
     pub(crate) async fn update_sender_key_devices(
         &self,
         group_jid: &str,
         devices: &[Jid],
         topology_generation: u64,
-        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
+        group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
     ) {
         self.update_sender_key_devices_inner(
             group_jid,
@@ -2823,114 +2955,178 @@ impl Client {
         .await;
     }
 
+    /// Phase 3 of a marking pass: reconcile topology changes that
+    /// landed while the warm write was in flight. Runs with no
+    /// registry guard held across the alias lookup or the corrective
+    /// cold write, so a parked corrective write cannot stall other
+    /// groups' markings; the caller still holds the per-group
+    /// distribution guard throughout. A touch landing after the
+    /// touched-set computation below is a post-decision touch (the
+    /// same class as one landing after the write in the old
+    /// registry-held ordering) and redistributes next send.
+    #[inline(never)]
+    async fn reconcile_sender_key_marking(
+        &self,
+        group_jid: &str,
+        devices_to_mark: &[Jid],
+        snapshot_generation: u64,
+        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
+    ) -> MarkingOutcome {
+        if self.device_topology.current() == snapshot_generation {
+            return MarkingOutcome::Committed;
+        }
+        let (candidates, device_candidates) =
+            self.marking_candidates(devices_to_mark, group_info).await;
+        let touched_devices: Vec<Jid> = match self
+            .device_topology
+            .touched_since(snapshot_generation, &candidates)
+        {
+            None => devices_to_mark.to_vec(),
+            Some(touched) => {
+                devices_by_touched(devices_to_mark, &device_candidates, &touched, true)
+            }
+        };
+        if touched_devices.is_empty() {
+            return MarkingOutcome::Committed;
+        }
+        match self
+            .set_sender_key_status_for_devices(group_jid, &touched_devices, false, true)
+            .await
+        {
+            Ok(()) => MarkingOutcome::CommittedFiltered(
+                devices_to_mark
+                    .iter()
+                    .filter(|device| !touched_devices.contains(device))
+                    .cloned()
+                    .collect(),
+            ),
+            Err(error) => {
+                log::warn!(
+                    "Failed to un-mark touched sender key devices for {}: {:?}",
+                    ObservedJid::from(group_jid),
+                    error
+                );
+                self.sender_key_device_cache.invalidate(group_jid).await;
+                match self.rotate_own_sender_key_state(group_jid).await {
+                    Ok(()) => MarkingOutcome::Cleared,
+                    Err(rotate_err) => {
+                        log::warn!(
+                            "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
+                            ObservedJid::from(group_jid)
+                        );
+                        MarkingOutcome::Uncertain
+                    }
+                }
+            }
+        }
+    }
+
     async fn update_sender_key_devices_inner(
         &self,
         group_jid: &str,
         devices: &[Jid],
         topology_generation: u64,
-        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
+        group_info: Option<std::sync::Arc<wacore::client::context::GroupRoutingInfo>>,
         record: bool,
     ) -> MarkedDevicesState {
         if devices.is_empty() {
             return MarkedDevicesState::Marked(Vec::new());
         }
 
-        // Callers retain the distribution lock. Registry cleanup must finish either
-        // before this check or after the warm writes, never between them.
-        let _registry = self.device_topology.lock_registry().await;
-        let kept_devices: Vec<Jid>;
-        let devices_to_mark: &[Jid] = if self.device_topology.current() != topology_generation {
-            // One candidate per recipient user, carrying every alias the
-            // global check used to union into a single set. A recipient the
-            // topology touched since resolution may have gained a device
-            // that never received this send's SKDM, so its devices stay
-            // unmarked and redistribute next send. Untouched recipients keep
-            // their marks, so one busy member no longer discards a whole
-            // group's distribution record. An unprovable touched set (log
-            // overflow) still skips marking entirely.
-            let mut candidate_users: std::collections::HashMap<&str, usize> =
-                std::collections::HashMap::new();
-            let mut device_candidates: Vec<usize> = Vec::with_capacity(devices.len());
-            let mut builders: Vec<crate::client::member_index::MemberIndexBuilder> = Vec::new();
-            for device in devices {
-                let candidate = *candidate_users
-                    .entry(device.user.as_str())
-                    .or_insert_with(|| {
-                        builders.push(crate::client::member_index::MemberIndex::builder(3));
-                        builders.len() - 1
-                    });
-                device_candidates.push(candidate);
-                let members = &mut builders[candidate];
-                members.insert(&device.user);
-                if let Some(pn) =
-                    group_info.and_then(|info| info.phone_jid_for_lid_user(&device.user))
-                {
-                    members.insert(&pn.user);
-                }
-                if let Some(lid) =
-                    group_info.and_then(|info| info.lid_user_for_phone_user(&device.user))
-                {
-                    members.insert(lid);
-                }
-                if device.is_lid()
-                    && let Some(alias) = self.lid_pn_cache.get_phone_number(&device.user).await
-                {
-                    members.insert(&alias);
-                } else if !device.is_lid()
-                    && let Some(alias) = self.lid_pn_cache.get_current_lid(&device.user).await
-                {
-                    members.insert(&alias);
-                }
-            }
-            let candidates: Vec<_> = builders
-                .into_iter()
-                .map(|builder| builder.build())
-                .collect();
-            let Some(touched) = self
-                .device_topology
-                .touched_since(topology_generation, &candidates)
-            else {
-                return MarkedDevicesState::Marked(Vec::new());
-            };
-            match touched.iter().filter(|&&is_touched| is_touched).count() {
-                0 => devices,
-                count if count == touched.len() => {
-                    return MarkedDevicesState::Marked(Vec::new());
-                }
-                _ => {
-                    kept_devices = devices
-                        .iter()
-                        .zip(&device_candidates)
-                        .filter(|(_, candidate)| !touched[**candidate])
-                        .map(|(device, _)| device.clone())
-                        .collect();
-                    log::debug!(
-                        "sender-key marking kept {} of {} devices for {} after a topology change",
-                        kept_devices.len(),
-                        devices.len(),
-                        ObservedJid::from(group_jid)
-                    );
-                    &kept_devices
-                }
-            }
+        // Phase 1: choose which devices this write may mark. The
+        // registry guard covers only the generation snapshot and the
+        // touched-set decision; candidate aliases are built outside
+        // it except when the generation moved between the unlocked
+        // check and the guard. Phase 3 re-decides after the write, so
+        // no registry guard is held across the backend write and a
+        // marking parked there cannot stall other groups' sends.
+        let pre_candidates = if self.device_topology.current() != topology_generation {
+            Some(
+                self.marking_candidates(devices, group_info.as_deref())
+                    .await,
+            )
         } else {
-            devices
+            None
+        };
+        let (devices_to_mark, snapshot_generation): (std::borrow::Cow<'_, [Jid]>, u64) = {
+            let _registry = self.device_topology.lock_registry().await;
+            let snapshot_generation = self.device_topology.current();
+            let picked: std::borrow::Cow<'_, [Jid]> = if snapshot_generation != topology_generation
+            {
+                // One candidate per recipient user, carrying every alias the
+                // global check used to union into a single set. A recipient the
+                // topology touched since resolution may have gained a device
+                // that never received this send's SKDM, so its devices stay
+                // unmarked and redistribute next send. Untouched recipients keep
+                // their marks, so one busy member no longer discards a whole
+                // group's distribution record. An unprovable touched set (log
+                // overflow) still skips marking entirely.
+                let built;
+                let (candidates, device_candidates) = match &pre_candidates {
+                    Some(pair) => pair,
+                    None => {
+                        built = self
+                            .marking_candidates(devices, group_info.as_deref())
+                            .await;
+                        &built
+                    }
+                };
+                let Some(touched) = self
+                    .device_topology
+                    .touched_since(topology_generation, candidates)
+                else {
+                    return MarkedDevicesState::Marked(Vec::new());
+                };
+                match touched.iter().filter(|&&is_touched| is_touched).count() {
+                    0 => std::borrow::Cow::Borrowed(devices),
+                    count if count == touched.len() => {
+                        return MarkedDevicesState::Marked(Vec::new());
+                    }
+                    _ => {
+                        let kept_devices: Vec<Jid> =
+                            devices_by_touched(devices, device_candidates, &touched, false);
+                        log::debug!(
+                            "sender-key marking kept {} of {} devices for {} after a topology change",
+                            kept_devices.len(),
+                            devices.len(),
+                            ObservedJid::from(group_jid)
+                        );
+                        std::borrow::Cow::Owned(kept_devices)
+                    }
+                }
+            } else {
+                std::borrow::Cow::Borrowed(devices)
+            };
+            (picked, snapshot_generation)
         };
 
         // No invalidation on success: set_sender_key_status_for_devices
         // already drops the cached map when it actually writes new warm marks,
         // and an own-devices-only set (never memoized) writes nothing —
         // invalidating for it would force a DB re-read on every warm send.
-        enum MarkingOutcome {
-            Committed,
-            Cleared,
-            Uncertain,
-        }
+        let mut revalidate = MarkingRevalidateGuard {
+            armed: true,
+            client: self.self_weak.get().cloned().unwrap_or_default(),
+            runtime: std::sync::Arc::clone(&self.runtime),
+            group_jid: std::borrow::Cow::Borrowed(group_jid),
+            devices: devices_to_mark.clone(),
+            snapshot_generation,
+            group_info: group_info.clone(),
+        };
+        // Phase 2: the warm write itself, holding no registry guard.
         let outcome = match self
-            .set_sender_key_status_for_devices(group_jid, devices_to_mark, true, true)
+            .set_sender_key_status_for_devices(group_jid, &devices_to_mark, true, true)
             .await
         {
-            Ok(()) => MarkingOutcome::Committed,
+            Ok(()) => {
+                self.reconcile_sender_key_marking(
+                    group_jid,
+                    &devices_to_mark,
+                    snapshot_generation,
+                    group_info.as_deref(),
+                )
+                .await
+            }
             Err(e) => {
                 log::warn!(
                     "Failed to update sender key devices for {}: {:?}",
@@ -2942,10 +3138,8 @@ impl Client {
                 // cached map rather than risk serving pre-write state if rotation
                 // below also fails.
                 self.sender_key_device_cache.invalidate(group_jid).await;
-                // Release the registry lock before sender-key storage cleanup;
-                // callers still hold group_distribution_lock. Without a durable
+                // Callers still hold group_distribution_lock. Without a durable
                 // delivery mark, a later participant removal would skip rotation.
-                drop(_registry);
                 match self.rotate_own_sender_key_state(group_jid).await {
                     Ok(()) => MarkingOutcome::Cleared,
                     Err(rotate_err) => {
@@ -2958,12 +3152,27 @@ impl Client {
                 }
             }
         };
+        revalidate.armed = false;
         match outcome {
-            MarkingOutcome::Committed => MarkedDevicesState::Marked(if record {
-                devices_to_mark.to_vec()
-            } else {
-                Vec::new()
-            }),
+            MarkingOutcome::Committed => {
+                // These devices were just confirmed warm by a landed
+                // write, so any pending cold cleanup for them is
+                // settled: a rollback waiter fires and its cleanup
+                // counts as confirmed.
+                self.confirm_sender_key_cold(group_jid, &devices_to_mark);
+                MarkedDevicesState::Marked(if record {
+                    devices_to_mark.to_vec()
+                } else {
+                    Vec::new()
+                })
+            }
+            MarkingOutcome::CommittedFiltered(marked) => {
+                // Every device this write targeted is settled: the
+                // untouched subset confirmed warm, the touched subset
+                // confirmed cold by the phase-3 write.
+                self.confirm_sender_key_cold(group_jid, &devices_to_mark);
+                MarkedDevicesState::Marked(if record { marked } else { Vec::new() })
+            }
             MarkingOutcome::Cleared => MarkedDevicesState::Marked(Vec::new()),
             // The write may have committed before the error surfaced, and
             // retirement failed to clear it. Re-reading the candidate
@@ -2972,7 +3181,7 @@ impl Client {
             // uncertainty explicit for rollback to reconcile again.
             MarkingOutcome::Uncertain if record => {
                 match self
-                    .warm_marked_candidates(group_jid, devices_to_mark)
+                    .warm_marked_candidates(group_jid, &devices_to_mark)
                     .await
                 {
                     Some(warm) => MarkedDevicesState::Marked(warm),
@@ -2983,6 +3192,7 @@ impl Client {
         }
     }
 
+    #[inline(never)]
     pub(crate) async fn warm_marked_candidates(
         &self,
         group_jid: &str,
@@ -3012,7 +3222,7 @@ impl Client {
                 &update.to_str,
                 &update.devices,
                 update.topology_generation,
-                Some(&update.group_info),
+                Some(std::sync::Arc::clone(&update.group_info)),
                 record.is_some(),
             )
             .await;
@@ -3042,6 +3252,70 @@ impl Client {
             Ok(guard) => Ok(guard),
             Err(_) => Err(SendInternalError::GroupDistributionLockTimeout.into()),
         }
+    }
+
+    /// Kick off a retry of a pended cold cleanup before this send
+    /// resolves its SKDM targets. The retry itself runs detached,
+    /// owning the per-group guard it managed to take without
+    /// blocking, so a stalled retry write can never stall this send:
+    /// the pending flip in the device map still forces redistribution
+    /// to the affected devices, and either the retry's confirmed
+    /// cold write or this send's epilogue marking settles the entry
+    /// (whichever lands first; the loser rechecks or no-ops). When
+    /// the guard is busy or nothing pends, this send simply proceeds
+    /// on the pending flip alone. Sends to groups with nothing
+    /// pended pay one empty pending lookup.
+    /// One pending-retry cold write and its confirmation. Shared by the
+    /// detached retry and the inline teardown retry below.
+    async fn retry_pending_write(client: &Client, group_str: &str, pending: &[Jid]) {
+        match client
+            .set_sender_key_status_for_devices(group_str, pending, false, true)
+            .await
+        {
+            Ok(()) => client.confirm_sender_key_cold(group_str, pending),
+            Err(error) => {
+                log::warn!(
+                    "Failed to retry pending sender-key cold cleanup for {}: {:?}",
+                    ObservedJid::from(group_str),
+                    error
+                );
+            }
+        }
+    }
+
+    pub(crate) async fn retry_pending_sender_key_cold(
+        &self,
+        group: &Jid,
+        group_str: &str,
+    ) -> Result<(), SendError> {
+        if !self.has_pending_sender_key_cold(group_str) {
+            return Ok(());
+        }
+        let Some(guard) = self.try_group_distribution_lock(group).await else {
+            return Ok(());
+        };
+        if let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) {
+            let group_owned = group_str.to_string();
+            self.runtime.spawn_detached(Box::pin(async move {
+                let pending = client.pending_sender_key_cold(&group_owned);
+                if pending.is_empty() {
+                    drop(guard);
+                    return;
+                }
+                Self::retry_pending_write(&client, &group_owned, &pending).await;
+                drop(guard);
+            }));
+            return Ok(());
+        }
+        // No upgradeable client (teardown): run the retry inline
+        // under the guard already taken rather than dropping the
+        // one cleanup chance this send owed.
+        let pending = self.pending_sender_key_cold(group_str);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        Self::retry_pending_write(self, group_str, &pending).await;
+        Ok(())
     }
 
     /// Run one caller-owned group marking as a detached owned operation
@@ -3556,6 +3830,7 @@ impl Client {
             repair: None,
             ack_waiter_guard: None,
             handoff: None,
+            shutdown: None,
             detach: None,
         };
         let (send_observer, _, retry_publication) = self
@@ -3785,6 +4060,15 @@ impl Client {
         let send_generation = self
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
+        // Sampled with the generation, and only for caller-owned attempts:
+        // the live marking wait and the detached settler share this handle
+        // instead of subscribing after the write, when a reconnect may
+        // already have swapped in a successor signal. It rides in the
+        // context from here, so the pipeline future does not carry it as
+        // a separate local across every await.
+        if let Some(context) = caller_ack.as_deref_mut() {
+            context.shutdown = Some(self.connection_shutdown_signal());
+        }
         let is_scheduled = caller_ack
             .as_ref()
             .is_some_and(|context| context.has_scheduled_wire());
@@ -4187,10 +4471,14 @@ impl Client {
         // The stanza is on the wire: hand caller-owned ack state to its
         // settler now, before the post-write awaits below can be cancelled
         // with this future. Sender-key marking still runs here, ahead of
-        // any rollback the settler starts on the ack.
+        // any rollback the settler starts on the ack. The live marking
+        // wait keeps its own clone of the pre-write handle; the context
+        // copy moves to the settler.
+        let mut live_shutdown = None;
         if let Some(context) = caller_ack
             && let Some(detach) = context.detach.take()
         {
+            live_shutdown = context.shutdown.clone();
             detach(std::mem::take(context));
         }
         // Skip when the stanza id is borrowed from another message: binding the
@@ -4225,7 +4513,7 @@ impl Client {
             {
                 let done_rx = self.spawn_owned_skdm_marking(
                     client,
-                    update,
+                    *update,
                     std::sync::Arc::clone(record),
                     distribution_guard.take(),
                 );
@@ -4233,12 +4521,14 @@ impl Client {
                 // bounded deadline. The owned operation keeps the
                 // guard and finishes the admitted write regardless.
                 let bounded = wacore::runtime::timeout(&*self.runtime, OWNED_MARKING_WAIT, done_rx);
-                let shutdown =
-                    wacore::runtime::wait_for_shutdown(&self.connection_shutdown_signal());
+                let shutdown_signal = live_shutdown
+                    .clone()
+                    .unwrap_or_else(|| self.connection_shutdown_signal());
+                let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
                 futures::pin_mut!(bounded, shutdown);
                 let _ = futures::future::select(bounded, shutdown).await;
             } else {
-                Box::pin(self.apply_skdm_update(update, ack_marking_record.as_ref())).await;
+                Box::pin(self.apply_skdm_update(*update, ack_marking_record.as_ref())).await;
             }
         }
         // Warm marking is visible; a waiting cold send may now re-resolve.
@@ -4345,7 +4635,7 @@ impl Client {
         // Every arm of the prepare match below assigns these four.
         let outbound_msg_secret: Option<[u8; 32]>;
         let outbound_group_sender_identity: Option<Jid>;
-        let skdm_update: Option<SkdmUpdate>;
+        let skdm_update: Option<Box<SkdmUpdate>>;
         // A group stanza carries a phash on every send, and the server answers
         // with its own. `WAWebSendGroupSkmsgJob` compares them and, on a
         // mismatch, re-queries the group and resends to the devices it missed;
@@ -4359,7 +4649,7 @@ impl Client {
             // sender-key chain advance per (group, sender) at the cipher.
             let group_info = self
                 .groups()
-                .routing_info_with_freshness(to, group_metadata_freshness)
+                .routing_info_with_freshness_bounded(to, group_metadata_freshness)
                 .await?;
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
@@ -4388,6 +4678,7 @@ impl Client {
             }
 
             let to_str = to.to_string();
+            self.retry_pending_sender_key_cold(to, &to_str).await?;
 
             let (own_sending_jid, _) = match group_info.addressing_mode {
                 AddressingMode::Lid => (own_lid.clone(), "lid"),
@@ -4657,12 +4948,14 @@ impl Client {
                         prepared.skdm_devices
                     };
                     skdm_update = (!devices.is_empty() || !prepared.stale_device_users.is_empty())
-                        .then(|| SkdmUpdate {
-                            topology_generation,
-                            group_info: std::sync::Arc::clone(&group_info_for_memo),
-                            to_str,
-                            devices,
-                            stale_users: prepared.stale_device_users,
+                        .then(|| {
+                            Box::new(SkdmUpdate {
+                                topology_generation,
+                                group_info: std::sync::Arc::clone(&group_info_for_memo),
+                                to_str,
+                                devices,
+                                stale_users: prepared.stale_device_users,
+                            })
                         });
                     outbound_msg_secret = prepared.message_secret;
                     outbound_group_sender_identity = Some(prepared.sender_identity);
@@ -4750,13 +5043,13 @@ impl Client {
                             }
                         };
 
-                        skdm_update = Some(SkdmUpdate {
+                        skdm_update = Some(Box::new(SkdmUpdate {
                             topology_generation,
                             group_info: std::sync::Arc::clone(&group_info_for_memo),
                             to_str,
                             devices: retry_prepared.skdm_devices,
                             stale_users: retry_prepared.stale_device_users,
-                        });
+                        }));
                         outbound_msg_secret = retry_prepared.message_secret;
                         outbound_group_sender_identity = Some(retry_prepared.sender_identity);
                         group_ack_phash = retry_prepared.phash;
@@ -5166,7 +5459,7 @@ impl Client {
 
         let group_info = self
             .groups()
-            .routing_info_with_freshness(to, crate::cache::Freshness::Refresh)
+            .routing_info_with_freshness_bounded(to, crate::cache::Freshness::Refresh)
             .await?;
         let device_snapshot = self.persistence_manager.get_device_snapshot();
         let own_jid = device_snapshot
@@ -7645,6 +7938,7 @@ mod tests {
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
         let (peer, _) = seed_dm_wire_namespace_state(&client).await;
+        let expected_peer = peer.clone();
         client
             .ab_props()
             .apply_props(
@@ -7803,6 +8097,7 @@ mod tests {
                     1
                 );
 
+                let frames_before_ack = transport.sent_count();
                 let ack = NodeBuilder::new("ack")
                     .attr("class", "message")
                     .attr("id", id.as_str())
@@ -7818,7 +8113,8 @@ mod tests {
                     transport.sent_count() >= 2
                 })
                 .await;
-                let usync_seen = wait_for_usync_request(&transport, transport.sent_count()).await;
+                let usync_seen =
+                    wait_for_peer_device_query(&transport, frames_before_ack, &expected_peer).await;
                 assert!(usync_seen, "settler must refresh devices on the mismatch");
                 GatedRunningSummary {
                     scheduled_frames: scheduled_message_frame_count(&transport, id.as_str()).await,
@@ -10490,7 +10786,7 @@ mod tests {
                 &group_str,
                 &prepared.skdm_devices,
                 client.device_topology.current(),
-                Some(&group_info),
+                Some(group_info.clone()),
             )
             .await;
         let (_all, needs) = client
@@ -14740,18 +15036,41 @@ mod tests {
         let last_index = transport.sent_count() - 1;
         let stanza = crate::test_utils::decode_sent_iq(&transport, last_index).await;
         let node = stanza.get();
-        if let Some(participants) = node.get_optional_child("participants")
-            && let Some(children) = participants.children()
-        {
-            for child in children {
-                if let Some(jid) = child.attrs().optional_jid("jid") {
-                    assert!(
-                        !jid.is_hosted(),
-                        "status fanout must not include hosted devices: {jid}"
-                    );
-                }
+        let participants = node
+            .get_optional_child("participants")
+            .expect("status stanza must carry participants");
+        let children = participants
+            .children()
+            .expect("participants must list fanout entries");
+        assert!(!children.is_empty(), "participants must not be empty");
+        // Real wire shape: bare `<to jid="peer@s.whatsapp.net"/>` user
+        // entries (plus any device-level `<participant>` SKDM entries).
+        // The seeded primary must appear as a non-hosted entry for the
+        // peer user, and no entry may be a hosted device.
+        let mut primary_seen = false;
+        for child in children {
+            let Some(jid) = child.attrs().optional_jid("jid") else {
+                continue;
+            };
+            assert!(
+                !jid.is_hosted(),
+                "status fanout must not include hosted devices: {jid}"
+            );
+            assert!(
+                !(jid.is_same_user_as(&peer_pn) && jid.device() == 99),
+                "status fanout must not include the hosted device: {jid}"
+            );
+            if jid.device() == 0
+                && !jid.is_hosted()
+                && (jid.is_same_user_as(&peer_pn) || jid.is_same_user_as(&_peer_lid))
+            {
+                primary_seen = true;
             }
         }
+        assert!(
+            primary_seen,
+            "status fanout must include the seeded primary device"
+        );
     }
 
     /// `SendResult::message` is the message as the pipeline encoded it: the
@@ -15103,12 +15422,13 @@ mod tests {
             .await
             .expect("the send itself succeeds");
 
+        let frames_before_ack = transport.sent_count();
         assert!(
             deliver_dm_ack(&client, message_id, "2:notwhatwesent"),
             "the send's waiter must claim its own ack"
         );
 
-        let usync = wait_for_usync_request(&transport, 8).await;
+        let usync = wait_for_peer_device_query(&transport, frames_before_ack, &peer_pn).await;
         assert!(
             usync,
             "a disagreeing phash must ask the server for the device list again"
@@ -15133,16 +15453,19 @@ mod tests {
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
         let send_at = client.runtime.wall_time_secs_u64() + 7200;
+        let expected_peer = peer.clone();
         let mut prepared = client
             .scheduled()
             .prepare(peer, wa::Message::text("later"), send_at)
             .unwrap();
+        let frames_before_ack = std::cell::Cell::new(transport.sent_count());
         let (result, ()) = tokio::join!(prepared.publish(), async {
             let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
                 .await
                 .unwrap()
                 .unwrap();
             let id = stanza.attrs().optional_string("id").unwrap();
+            frames_before_ack.set(transport.sent_count());
             let ack = NodeBuilder::new("ack")
                 .attr("class", "message")
                 .attr("id", id.as_ref())
@@ -15154,7 +15477,9 @@ mod tests {
             result.unwrap().acknowledgement,
             crate::ScheduledAcknowledgement::Indeterminate
         );
-        assert!(wait_for_usync_request(&transport, 8).await);
+        assert!(
+            wait_for_peer_device_query(&transport, frames_before_ack.get(), &expected_peer).await
+        );
     }
 
     #[tokio::test]
@@ -15512,6 +15837,7 @@ mod tests {
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("edit", "7"));
         let scheduled = client.scheduled();
+        let frames_before_ack = std::cell::Cell::new(transport.sent_count());
         let (cancelled, ()) =
             tokio::join!(scheduled.unschedule(&target, "test-reveal-id"), async {
                 let stanza = tokio::time::timeout(std::time::Duration::from_secs(3), capture)
@@ -15526,6 +15852,7 @@ mod tests {
                     "the original cancel carries the unschedule meta"
                 );
                 let id = stanza.attrs().optional_string("id").unwrap();
+                frames_before_ack.set(transport.sent_count());
                 let ack = NodeBuilder::new("ack")
                     .attr("class", "message")
                     .attr("id", id.as_ref())
@@ -15540,7 +15867,7 @@ mod tests {
             ScheduledAcknowledgement::Indeterminate
         );
         assert!(
-            wait_for_usync_request(&transport, 8).await,
+            wait_for_peer_device_query(&transport, frames_before_ack.get(), &peer).await,
             "the mismatch drives the DM device refresh that finds missed devices"
         );
     }
@@ -16465,6 +16792,614 @@ mod tests {
         assert_eq!(reconciled, Some(vec![companion]));
     }
 
+    /// Drive a cold scheduled publish whose rollback cold write fails
+    /// precommit, leaving the primary warm in storage with its cleanup
+    /// pended. Shared by the redistribution and retry-stall controls.
+    /// Returns the preparation, the unrelated participant, and the
+    /// device-map generation from before the pend.
+    async fn pend_primary_fixture<'a>(
+        fixture: &'a GroupSendFixture,
+        cold_toggle: &Arc<std::sync::atomic::AtomicBool>,
+        code: &str,
+    ) -> (crate::PreparedScheduledMessage<'a>, Jid, u64) {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let client = &fixture.client;
+        let group_str = fixture.group.to_string();
+        let unrelated = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("seeded routing")
+            .participants[1]
+            .clone();
+        fixture.send_with_id("WARMUP").await;
+        client
+            .set_sender_key_status_for_devices(
+                &group_str,
+                std::slice::from_ref(&fixture.member),
+                false,
+                true,
+            )
+            .await
+            .expect("target member must go cold before the fault arms");
+        client.sender_key_device_cache.invalidate(&group_str).await;
+        let warm_map = client.skdm_device_map(&group_str).await;
+        let generation_before = warm_map.generation();
+        assert_eq!(
+            warm_map.device_has_key(&fixture.member.user, 0),
+            Some(false)
+        );
+        assert_eq!(warm_map.device_has_key(&unrelated.user, 0), Some(true));
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+        drop(publish);
+        cold_toggle.store(true, Ordering::Relaxed);
+        assert!(
+            fixture.deliver_nack(id.as_str(), code),
+            "the settler must claim the rejection"
+        );
+        let mut pended = false;
+        for _ in 0..16 {
+            if !client.pending_sender_key_cold(&group_str).is_empty() {
+                pended = true;
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(pended, "the failed cold write must pend per group");
+        tokio::time::resume();
+        (prepared, unrelated, generation_before)
+    }
+
+    /// A rollback cold write that fails before commit leaves the
+    /// rejected primary warm in storage. The cleanup pends per group:
+    /// the wire stays consumed, the cached map reads the primary cold
+    /// (memo generation bumped, and pending applied again after a
+    /// cache reload), unrelated warm rows survive, and the next group
+    /// send retries the cold write under the distribution lock,
+    /// redistributes the SKDM to the primary, and only then lets the
+    /// rollback confirm and restore the wire.
+    #[tokio::test]
+    async fn a_failed_rollback_cold_write_pends_and_the_next_send_redistributes() {
+        // 420 and 421 share the rejection path. One body drives both.
+        for code in ["420", "421"] {
+            failed_rollback_pends_case(code).await;
+        }
+    }
+
+    async fn failed_rollback_pends_case(code: &str) {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let cold_toggle = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("set_sender_key_status", cold_toggle.clone()));
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let group_str = fixture.group.to_string();
+        let (prepared, unrelated, generation_before) =
+            pend_primary_fixture(&fixture, &cold_toggle, code).await;
+
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "the wire stays unavailable until cleanup confirms"
+        );
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the precommit failure left the warm row in storage"
+        );
+        let pended_map = client.skdm_device_map(&group_str).await;
+        assert_eq!(
+            pended_map.device_has_key(&fixture.member.user, 0),
+            Some(false),
+            "the pending flip reads cold despite the warm row"
+        );
+        assert!(
+            pended_map.generation() > generation_before,
+            "the flip advances the memo generation"
+        );
+        client.sender_key_device_cache.invalidate(&group_str).await;
+        let reloaded_map = client.skdm_device_map(&group_str).await;
+        assert_eq!(
+            reloaded_map.device_has_key(&fixture.member.user, 0),
+            Some(false),
+            "pending applies again after a cache reload"
+        );
+        assert_eq!(
+            reloaded_map.device_has_key(&unrelated.user, 0),
+            Some(true),
+            "unrelated warm state survives the reload"
+        );
+        // The failure is still armed. The pended device is exactly the
+        // rejected primary, so a send resolving now redistributes to it
+        // instead of trusting the surviving warm row.
+        assert_eq!(
+            client.pending_sender_key_cold(&group_str),
+            vec![fixture.member.clone()],
+            "the persistent failure keeps exactly the rejected device pended"
+        );
+
+        cold_toggle.store(false, Ordering::Relaxed);
+        let frames_before = fixture.transport.sent_count();
+        let answerer = tokio::spawn({
+            let client = Arc::clone(&client);
+            let transport = Arc::clone(&fixture.transport);
+            let group = fixture.group.clone();
+            let participants = [fixture.member.clone(), unrelated.clone()];
+            async move {
+                let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
+                let request_id = loop {
+                    let mut found = None;
+                    for index in frames_before..transport.sent_count() {
+                        let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+                        let node = node.get();
+                        if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
+                            found = node.attrs().optional_string("id").map(|id| id.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(request_id) = found {
+                        break request_id;
+                    }
+                    assert!(
+                        wacore::time::Instant::now() < deadline,
+                        "recovered send must re-query group metadata"
+                    );
+                    tokio::task::yield_now().await;
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", request_id.clone())
+                    .attr("from", group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .children(
+                            participants
+                                .iter()
+                                .map(|participant| {
+                                    NodeBuilder::new("participant")
+                                        .attr("jid", participant.to_string())
+                                        .build()
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &request_id, &response).await;
+            }
+        });
+        fixture.send_with_id("NEXT").await;
+        tokio::time::timeout(Duration::from_secs(10), answerer)
+            .await
+            .expect("metadata answerer must finish")
+            .expect("metadata answerer must not panic");
+
+        let mut next_stanza = None;
+        for index in frames_before..fixture.transport.sent_count() {
+            let stanza = fixture.stanza(index).await;
+            if stanza.get().tag == "message"
+                && stanza.get().attrs().optional_string("id").as_deref() == Some("NEXT")
+            {
+                next_stanza = Some(stanza);
+                break;
+            }
+        }
+        let next_stanza = next_stanza.expect("next send must reach the wire");
+        let skdm_recipients: Vec<Jid> = next_stanza
+            .get()
+            .get_optional_child("participants")
+            .and_then(|participants| participants.children())
+            .map(|children| {
+                children
+                    .iter()
+                    .filter_map(|to| to.attrs().optional_jid("jid"))
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            skdm_recipients.contains(&fixture.member),
+            "the next send redistributes the SKDM to the affected primary: {skdm_recipients:?}"
+        );
+        assert!(
+            !skdm_recipients.contains(&unrelated),
+            "unrelated warm devices receive no new SKDM: {skdm_recipients:?}"
+        );
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+        let rows = client
+            .persistence_manager
+            .get_sender_key_devices(&group_str)
+            .await
+            .expect("rows must read after recovery");
+        let row_map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
+        assert_eq!(
+            row_map.device_has_key(&unrelated.user, 0),
+            Some(true),
+            "unrelated warm rows survive the whole cycle"
+        );
+        crate::test_utils::poll_until("pending cleanup settled", || {
+            client.pending_sender_key_cold(&group_str).is_empty()
+        })
+        .await;
+        crate::test_utils::poll_until("retry wire restored after confirmed cleanup", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+    }
+
+    /// The detached rollback wait must race the shutdown signal sampled
+    /// with the generation before the write. The connection rotates
+    /// after the write and before the 421 lands. The settler must then
+    /// report the rejection promptly on the original signal instead of
+    /// subscribing to the successor and waiting out the bound. The wire
+    /// stays consumed until cleanup confirms, and only then restores.
+    #[tokio::test]
+    async fn rollback_wait_uses_the_pre_write_shutdown_signal() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let cold_toggle = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("set_sender_key_status", cold_toggle.clone()));
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let group_str = fixture.group.to_string();
+        fixture.send_with_id("WARMUP").await;
+        client
+            .set_sender_key_status_for_devices(
+                &group_str,
+                std::slice::from_ref(&fixture.member),
+                false,
+                true,
+            )
+            .await
+            .expect("target member must go cold before the fault arms");
+        client.sender_key_device_cache.invalidate(&group_str).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let initial = fixture.drive_cold_send_until_marked(&mut publish).await;
+        assert_eq!(
+            initial.get().attrs().optional_string("id").as_deref(),
+            Some(id.as_str())
+        );
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+
+        client.reset_connection_shutdown();
+        cold_toggle.store(true, Ordering::Relaxed);
+        assert!(
+            fixture.deliver_nack(id.as_str(), "421"),
+            "the settler must claim the rejection"
+        );
+        let mut outcome = None;
+        for _ in 0..10 {
+            if let std::task::Poll::Ready(result) = futures::poll!(&mut publish) {
+                outcome = Some(result);
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::task::yield_now().await;
+        }
+        let outcome =
+            outcome.expect("publish must complete on the original signal, not the 30s bound");
+        assert!(
+            outcome.is_ok(),
+            "the rejected publish reports to its caller"
+        );
+        drop(publish);
+        assert!(
+            !prepared.has_retry_wire_for_tests(),
+            "shutdown alone must not restore the wire early"
+        );
+        tokio::time::resume();
+        cold_toggle.store(false, Ordering::Relaxed);
+        client.confirm_sender_key_cold(&group_str, std::slice::from_ref(&fixture.member));
+        crate::test_utils::poll_until("retry wire restored after confirmed cleanup", || {
+            prepared.has_retry_wire_for_tests()
+        })
+        .await;
+    }
+
+    /// The pending retry write itself can stall (parked backend)
+    /// before a send. The send must not hang inside admission: the
+    /// retry runs detached owning its guard, the cold send then
+    /// fails closed on the bounded distribution lock with no stanza,
+    /// and once the gate releases the retry settles the pending
+    /// entry so a following send redistributes and completes.
+    #[tokio::test]
+    async fn a_stalled_pending_retry_write_bounds_the_next_send() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let cold_toggle = Arc::new(AtomicBool::new(false));
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        let gate_toggle = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("set_sender_key_status", cold_toggle.clone()));
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(gate_toggle.clone());
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let group_str = fixture.group.to_string();
+        let (_prepared, unrelated, _generation) =
+            pend_primary_fixture(&fixture, &cold_toggle, "420").await;
+
+        gate_toggle.store(true, Ordering::Relaxed);
+        tokio::time::pause();
+        let frames_before = fixture.transport.sent_count();
+        let answerer = tokio::spawn({
+            let client = Arc::clone(&client);
+            let transport = Arc::clone(&fixture.transport);
+            let group = fixture.group.clone();
+            let participants = [fixture.member.clone(), unrelated.clone()];
+            async move {
+                let deadline = wacore::time::Instant::now() + Duration::from_secs(30);
+                let request_id = loop {
+                    let mut found = None;
+                    for index in frames_before..transport.sent_count() {
+                        let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+                        let node = node.get();
+                        if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
+                            found = node.attrs().optional_string("id").map(|id| id.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(request_id) = found {
+                        break request_id;
+                    }
+                    assert!(
+                        wacore::time::Instant::now() < deadline,
+                        "stalled-retry send must re-query group metadata"
+                    );
+                    tokio::task::yield_now().await;
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", request_id.clone())
+                    .attr("from", group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .children(
+                            participants
+                                .iter()
+                                .map(|participant| {
+                                    NodeBuilder::new("participant")
+                                        .attr("jid", participant.to_string())
+                                        .build()
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &request_id, &response).await;
+            }
+        });
+        let blocked = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("blocked"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("NEXT").unwrap()),
+                    )
+                    .await
+            }
+        });
+        for _ in 0..16 {
+            if blocked.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            blocked.is_finished(),
+            "the send must fail on the bounded lock, not hang in the retry"
+        );
+        assert!(
+            matches!(entry.try_recv(), Ok(())),
+            "the retry write must be the parked writer"
+        );
+        match blocked.await.expect("blocked task must not panic") {
+            Err(SendError::Internal(error)) => {
+                assert!(
+                    error.to_string().contains("distribution lock"),
+                    "unexpected blocked-send error: {error}"
+                );
+            }
+            other => panic!("blocked send must fail closed, got: {other:?}"),
+        }
+        assert_eq!(
+            scheduled_message_frame_count(&fixture.transport, "NEXT").await,
+            0,
+            "a send timed out behind the retry writes no stanza"
+        );
+
+        cold_toggle.store(false, Ordering::Relaxed);
+        unpark.send(()).await.expect("gate receiver must live");
+        tokio::time::resume();
+        crate::test_utils::poll_until("pending retry settles after release", || {
+            client.pending_sender_key_cold(&group_str).is_empty()
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(10), answerer)
+            .await
+            .expect("metadata answerer must finish")
+            .expect("metadata answerer must not panic");
+
+        fixture.send_with_id("AFTER-RETRY").await;
+        assert_eq!(
+            scheduled_message_frame_count(&fixture.transport, "AFTER-RETRY").await,
+            1,
+            "the following send reaches the wire"
+        );
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+    }
+
+    /// The caller-owned marking wait must race the shutdown signal
+    /// sampled with the generation before the write, not a fresh
+    /// subscription taken after it. The pipeline parks at the device
+    /// load after sampling. Rotating the connection there fires the
+    /// original signal and swaps in a successor. With the marking then
+    /// parked and the ack accepted, the caller must still complete
+    /// promptly instead of waiting out the marking deadline on the
+    /// successor signal.
+    #[tokio::test]
+    async fn owned_marking_wait_uses_the_pre_write_shutdown_signal() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark_load, parked_load) = async_channel::bounded(1);
+        let (entered_load_tx, entered_load) = async_channel::bounded(1);
+        let load_toggle = Arc::new(AtomicBool::new(false));
+        let (unpark_mark, parked_mark) = async_channel::bounded(1);
+        let (entered_mark_tx, entered_mark) = async_channel::bounded(1);
+        let mark_toggle = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "get_sender_key_devices";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(Arc::clone(&load_toggle));
+        probe.gate = Some(parked_load);
+        probe.entered = Some(entered_load_tx);
+        probe.gate2_method = "after:set_sender_key_status";
+        probe.gate2_once = true;
+        probe.gate2_enabled = Some(Arc::clone(&mark_toggle));
+        probe.gate2 = Some(parked_mark);
+        probe.entered2 = Some(entered_mark_tx);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let group_str = fixture.group.to_string();
+        fixture.send_with_id("WARMUP").await;
+        client
+            .set_sender_key_status_for_devices(
+                &group_str,
+                std::slice::from_ref(&fixture.member),
+                false,
+                true,
+            )
+            .await
+            .expect("target member must go cold before the gates arm");
+        client.sender_key_device_cache.invalidate(&group_str).await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        load_toggle.store(true, Ordering::Relaxed);
+        mark_toggle.store(true, Ordering::Relaxed);
+        let mut publish = Box::pin(prepared.publish());
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the device load gate: {done:?}"),
+                entered = entered_load.recv() => {
+                    entered.expect("entered channel must survive");
+                }
+            }
+        })
+        .await
+        .expect("the pipeline must park at the device load");
+        client.reset_connection_shutdown();
+        unpark_load.send(()).await.expect("gate receiver must live");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::select! {
+                biased;
+                done = &mut publish => panic!("publish finished before the marking gate: {done:?}"),
+                entered = entered_mark.recv() => {
+                    entered.expect("entered channel must survive");
+                }
+            }
+        })
+        .await
+        .expect("owned marking must park at the gate");
+        assert!(
+            fixture.deliver_ack(id.as_str(), None).await,
+            "the settler must claim the accepted ack"
+        );
+        let published = tokio::time::timeout(Duration::from_secs(5), &mut publish)
+            .await
+            .expect("caller must complete on the original signal, not the deadline");
+        assert!(published.is_ok(), "the accepted publish completes");
+        unpark_mark.send(()).await.expect("gate receiver must live");
+        for _ in 0..100 {
+            if fixture.member_has_sender_key().await == Some(true) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+    }
+
     /// The marking reread fails while the outcome is uncertain, then
     /// storage recovers before the rejection. Rollback reconciles at
     /// rollback time and un-marks only the committed devices, leaving
@@ -16653,18 +17588,48 @@ mod tests {
             "the gated write has not landed yet"
         );
 
-        // Advance virtual time in steps until the bounded epilogue wait
-        // and the ack deadline have both passed.
-        let mut result = None;
-        for _ in 0..10 {
-            if let std::task::Poll::Ready(done) = futures::poll!(&mut publish) {
-                result = Some(done.expect("publish must settle"));
-                break;
+        // The bounded marking wait registered its 30-second deadline
+        // before the gate signal above. Prove the limit directly while
+        // the backend gate stays held: pending just before it, ready
+        // just after it.
+        assert!(
+            futures::poll!(&mut publish).is_pending(),
+            "publish must wait on the stalled marking"
+        );
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            futures::poll!(&mut publish).is_pending(),
+            "publish must still wait just before the 30-second marking limit"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+
+        // Poll directly instead of wrapping in a second virtual timer,
+        // which would let the clock slip past the limit being measured.
+        // A real-time bound caps a hang, and virtual time must not move
+        // while polling.
+        let virtual_at_deadline = tokio::time::Instant::now();
+        let real_started = wacore::time::Instant::now();
+        let result = loop {
+            match futures::poll!(&mut publish) {
+                std::task::Poll::Ready(done) => {
+                    break done.expect("publish must settle");
+                }
+                std::task::Poll::Pending => {
+                    assert!(
+                        real_started.elapsed() < Duration::from_secs(5),
+                        "publish must return just past the 30-second marking limit"
+                    );
+                    tokio::task::yield_now().await;
+                }
             }
-            tokio::time::advance(Duration::from_secs(10)).await;
-            tokio::task::yield_now().await;
-        }
-        let result = result.expect("publish must return on the bounded wait");
+        };
+        assert_eq!(
+            tokio::time::Instant::now(),
+            virtual_at_deadline,
+            "polling must not advance virtual time"
+        );
         drop(publish);
         assert_eq!(
             result.acknowledgement,
@@ -17211,6 +18176,577 @@ mod tests {
             prepared.publish().await,
             Err(crate::ScheduledError::AlreadyAttempted)
         ));
+    }
+
+    /// Cold metadata path: with the routing cache evicted, a later
+    /// same-group send stalls on the metadata lock inside routing
+    /// resolution, before any bounded distribution acquisition. That
+    /// wait is bounded too, fails closed with no stanza and no group
+    /// query, and converges once the stalled marking releases.
+    #[tokio::test]
+    async fn a_cold_group_send_times_out_on_stalled_routing_after_cache_eviction() {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            stanza = capture => {
+                stanza.expect("capture must survive");
+            }
+        }
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            entered = entry.recv() => {
+                entered.expect("entered channel must survive");
+            }
+        }
+        drop(publish);
+
+        fixture
+            .client
+            .get_group_cache()
+            .invalidate(&fixture.group)
+            .await;
+        let frames_before = fixture.transport.sent_count();
+        let blocked = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("newer"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("BLOCKED-SEND").unwrap()),
+                    )
+                    .await
+            }
+        });
+        for _ in 0..10 {
+            if blocked.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(10)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            blocked.is_finished(),
+            "cold send must fail on the bounded routing wait"
+        );
+        match blocked.await.expect("blocked task must not panic") {
+            Err(SendError::Internal(error)) => {
+                assert!(
+                    error.to_string().contains("distribution lock"),
+                    "unexpected cold-send error: {error}"
+                );
+            }
+            other => panic!("cold send must fail closed, got: {other:?}"),
+        }
+        assert_eq!(
+            scheduled_message_frame_count(&fixture.transport, "BLOCKED-SEND").await,
+            0,
+            "a timed-out cold send writes no stanza"
+        );
+        for index in frames_before..fixture.transport.sent_count() {
+            let node = fixture.stanza(index).await;
+            assert_ne!(
+                node.get().attrs().optional_string("xmlns").as_deref(),
+                Some("w:g2"),
+                "no group query goes out while routing is blocked"
+            );
+        }
+
+        unpark.send(()).await.expect("gate receiver must live");
+        drop(client.group_distribution_lock(&fixture.group).await);
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the stalled marking converges after gate release"
+        );
+        tokio::time::resume();
+
+        let frames_before = fixture.transport.sent_count();
+        let answerer = tokio::spawn({
+            let client = Arc::clone(&client);
+            let transport = Arc::clone(&fixture.transport);
+            let group = fixture.group.clone();
+            let member = fixture.member.clone();
+            async move {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                let request_id = loop {
+                    let mut found = None;
+                    for index in frames_before..transport.sent_count() {
+                        let node = crate::test_utils::decode_sent_iq(&transport, index).await;
+                        let node = node.get();
+                        if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
+                            found = node.attrs().optional_string("id").map(|id| id.to_string());
+                            break;
+                        }
+                    }
+                    if let Some(request_id) = found {
+                        break request_id;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "recovered send must re-query group metadata"
+                    );
+                    tokio::task::yield_now().await;
+                };
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", request_id.clone())
+                    .attr("from", group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .children([NodeBuilder::new("participant")
+                            .attr("jid", member.to_string())
+                            .build()])
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&client, &request_id, &response).await;
+            }
+        });
+        fixture.send_with_id("AFTER-GATE").await;
+        tokio::time::timeout(Duration::from_secs(10), answerer)
+            .await
+            .expect("metadata answerer must finish")
+            .expect("metadata answerer must not panic");
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
+    }
+
+    /// A scheduled publish parked inside its marking backend write
+    /// must not stall an ordinary send to a different group behind
+    /// the global registry lock: that send writes and completes its
+    /// own marking while the first write is still parked. A topology
+    /// change touching the parked attempt's member meanwhile is
+    /// reconciled when the late write lands, leaving it cold instead
+    /// of warm-forever, while the completed send's marks survive.
+    #[tokio::test]
+    async fn an_ordinary_send_completes_while_a_scheduled_marking_write_is_parked() {
+        use crate::client::NodeFilter;
+        use crate::store::release::tests::ProbeBackend;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, entry) = async_channel::bounded(1);
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let unrelated = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("seeded routing")
+            .participants[1]
+            .clone();
+        let other_group: Jid = "120363000000000099@g.us".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                other_group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![fixture.own_sending.clone(), unrelated.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [(web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into())].into_iter(),
+            )
+            .await;
+
+        tokio::time::pause();
+        let mut prepared = client
+            .scheduled()
+            .prepare(
+                fixture.group.clone(),
+                wa::Message::text("later"),
+                client.runtime.wall_time_secs_u64() + 7200,
+            )
+            .unwrap();
+        let id = prepared.message_ref().unwrap().id().clone();
+        let mut publish = Box::pin(prepared.publish());
+        let capture = client.wait_for_sent_node(
+            NodeFilter::tag("message")
+                .attr("id", id.as_str())
+                .with_child("meta"),
+        );
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            stanza = capture => {
+                stanza.expect("capture must survive");
+            }
+        }
+        tokio::select! {
+            biased;
+            done = &mut publish => panic!("publish finished before the gate: {done:?}"),
+            entered = entry.recv() => {
+                entered.expect("entered channel must survive");
+            }
+        }
+        drop(publish);
+
+        let ordinary = tokio::spawn({
+            let client = Arc::clone(&client);
+            let other_group = other_group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        other_group,
+                        wa::Message::text("ordinary"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("B-SEND").unwrap()),
+                    )
+                    .await
+            }
+        });
+        for _ in 0..16 {
+            if ordinary.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            ordinary.is_finished(),
+            "the ordinary send must complete while the scheduled marking write is parked"
+        );
+        ordinary
+            .await
+            .expect("ordinary task must not panic")
+            .expect("ordinary send must succeed");
+        assert_eq!(
+            scheduled_message_frame_count(&fixture.transport, "B-SEND").await,
+            1,
+            "the ordinary stanza reached the wire"
+        );
+        let other_rows = client
+            .persistence_manager
+            .get_sender_key_devices(&other_group.to_string())
+            .await
+            .expect("other group rows must read");
+        assert_eq!(
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&other_rows)
+                .device_has_key(&unrelated.user, 0),
+            Some(true),
+            "the ordinary send marked its own group warm"
+        );
+
+        // A topology cleanup touches the parked attempt's member
+        // while its write is still in flight.
+        {
+            let registry = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&registry, [fixture.member.user.as_str()]);
+        }
+
+        unpark.send(()).await.expect("gate receiver must live");
+        tokio::time::resume();
+        let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
+        while fixture.member_has_sender_key().await != Some(false) {
+            assert!(
+                wacore::time::Instant::now() < deadline,
+                "the late commit must reconcile against the topology touch"
+            );
+            tokio::task::yield_now().await;
+        }
+        let other_rows = client
+            .persistence_manager
+            .get_sender_key_devices(&other_group.to_string())
+            .await
+            .expect("other group rows must read after convergence");
+        assert_eq!(
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&other_rows)
+                .device_has_key(&unrelated.user, 0),
+            Some(true),
+            "the completed send's marks survive the late reconciliation"
+        );
+    }
+
+    /// The corrective cold write of phase-3 reconciliation is gated
+    /// specifically: a topology touch lands while the first marking
+    /// write is parked, the touch forces a corrective write, and
+    /// while that corrective write is parked another group's send
+    /// still completes. Releasing it lands the affected member cold.
+    #[tokio::test]
+    async fn an_ordinary_send_completes_while_the_corrective_cold_write_is_parked() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(4);
+        let (entered, entry) = async_channel::bounded(4);
+        let gate_toggle = Arc::new(AtomicBool::new(true));
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = false;
+        probe.gate_enabled = Some(gate_toggle.clone());
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+        let unrelated = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("seeded routing")
+            .participants[1]
+            .clone();
+        let other_group: Jid = "120363000000000099@g.us".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                other_group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![fixture.own_sending.clone(), unrelated.clone()],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        async fn wait_entered(entry: &async_channel::Receiver<()>) {
+            let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match entry.try_recv() {
+                    Ok(()) => break,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        assert!(
+                            wacore::time::Instant::now() < deadline,
+                            "gated write must park"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => panic!("entered channel closed"),
+                }
+            }
+        }
+
+        tokio::time::pause();
+        let first_send = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("first"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("A-FIRST").unwrap()),
+                    )
+                    .await
+            }
+        });
+        wait_entered(&entry).await;
+        {
+            let registry = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&registry, [fixture.member.user.as_str()]);
+        }
+        unpark.send(()).await.expect("gate receiver must live");
+        wait_entered(&entry).await;
+
+        gate_toggle.store(false, Ordering::Relaxed);
+        let ordinary = tokio::spawn({
+            let client = Arc::clone(&client);
+            let other_group = other_group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        other_group,
+                        wa::Message::text("ordinary"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("B-SEND").unwrap()),
+                    )
+                    .await
+            }
+        });
+        for _ in 0..16 {
+            if ordinary.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            ordinary.is_finished(),
+            "group B must finish while group A's corrective write is parked"
+        );
+        ordinary
+            .await
+            .expect("ordinary task must not panic")
+            .expect("ordinary send must succeed");
+        let other_rows = client
+            .persistence_manager
+            .get_sender_key_devices(&other_group.to_string())
+            .await
+            .expect("other group rows must read");
+        assert_eq!(
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&other_rows)
+                .device_has_key(&unrelated.user, 0),
+            Some(true),
+            "group B marked warm while the corrective write was parked"
+        );
+
+        unpark.send(()).await.expect("gate receiver must live");
+        tokio::time::resume();
+        let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
+        while fixture.member_has_sender_key().await != Some(false) {
+            assert!(
+                wacore::time::Instant::now() < deadline,
+                "the corrective write must land the member cold after release"
+            );
+            tokio::task::yield_now().await;
+        }
+        first_send
+            .await
+            .expect("first task must not panic")
+            .expect("first send must succeed");
+        let other_rows = client
+            .persistence_manager
+            .get_sender_key_devices(&other_group.to_string())
+            .await
+            .expect("other group rows must read after convergence");
+        assert_eq!(
+            crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&other_rows)
+                .device_has_key(&unrelated.user, 0),
+            Some(true),
+            "group B's marks survive the corrective write"
+        );
+    }
+
+    /// Cancelling the ordinary inline sender after the phase-2 warm
+    /// write committed but before revalidation must not lose the
+    /// reconciliation: the stale warm mark stays observable in
+    /// storage until the corrective cold write lands, and the
+    /// detached reconciliation lands it even though the sender
+    /// future is gone.
+    #[tokio::test]
+    async fn cancelling_after_the_warm_commit_still_reconciles_touched_devices() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(4);
+        let (entered, entry) = async_channel::bounded(4);
+        let gate_toggle = Arc::new(AtomicBool::new(true));
+        probe.gate_method = "set_sender_key_status";
+        probe.gate_once = false;
+        probe.gate_enabled = Some(gate_toggle.clone());
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
+        let client = Arc::clone(&fixture.client);
+
+        async fn wait_entered(entry: &async_channel::Receiver<()>) {
+            let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                match entry.try_recv() {
+                    Ok(()) => break,
+                    Err(async_channel::TryRecvError::Empty) => {
+                        assert!(
+                            wacore::time::Instant::now() < deadline,
+                            "gated write must park"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    Err(async_channel::TryRecvError::Closed) => panic!("entered channel closed"),
+                }
+            }
+        }
+
+        tokio::time::pause();
+        let first_send = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = fixture.group.clone();
+            async move {
+                client
+                    .send_message_with_options(
+                        group,
+                        wa::Message::text("first"),
+                        SendOptions::default()
+                            .with_message_id(crate::MessageId::new("A-CANCEL").unwrap()),
+                    )
+                    .await
+            }
+        });
+        wait_entered(&entry).await;
+        {
+            let registry = client.device_topology.lock_registry().await;
+            client
+                .device_topology
+                .record_registry(&registry, [fixture.member.user.as_str()]);
+        }
+        unpark.send(()).await.expect("gate receiver must live");
+        wait_entered(&entry).await;
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the phase-2 commit is observable while revalidation is parked"
+        );
+
+        first_send.abort();
+        tokio::time::resume();
+        gate_toggle.store(false, Ordering::Relaxed);
+        let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
+        while fixture.member_has_sender_key().await != Some(false) {
+            let _ = unpark.try_send(());
+            assert!(
+                wacore::time::Instant::now() < deadline,
+                "reconciliation must land the touched member cold after cancellation"
+            );
+            tokio::task::yield_now().await;
+        }
+        assert!(first_send.await.is_err(), "the sender task was aborted");
     }
 
     /// Cubic #2250: a dropped publish rejected after the drop settles its
@@ -18075,7 +19611,7 @@ mod tests {
                 &group.to_string(),
                 &[lid.with_device(7)],
                 generation,
-                Some(&info),
+                Some(Arc::new(info.clone())),
             )
             .await;
         assert_ne!(
@@ -18493,13 +20029,18 @@ mod tests {
         client.handle_ack_response_arc(&Arc::new(owned))
     }
 
-    /// True once one of the first `limit` frames the client wrote is a usync
-    /// device query. Frames decrypt in order, so they are read in order.
-    async fn wait_for_usync_request(
+    /// True once a usync device query written at or after `from_index`
+    /// names `peer` in the peer's resolved query namespace. A query that
+    /// names only our own devices does not count. Frames decrypt in
+    /// order, so every frame from zero is still read in order and only
+    /// the acceptance window starts at `from_index`.
+    async fn wait_for_peer_device_query(
         transport: &Arc<crate::transport::mock::CapturingMockTransport>,
-        limit: usize,
+        from_index: usize,
+        peer: &Jid,
     ) -> bool {
-        for index in 0..limit {
+        let expected = peer.to_non_ad();
+        for index in 0..from_index.saturating_add(8) {
             let Ok(node) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
                 crate::test_utils::decode_sent_iq(transport, index),
@@ -18508,11 +20049,34 @@ mod tests {
             else {
                 return false;
             };
+            if index < from_index {
+                continue;
+            }
             let node = node.get();
-            if node.tag == "iq"
-                && node
+            if node.tag != "iq"
+                || !node
                     .get_attr("xmlns")
                     .is_some_and(|ns| ns.as_str() == "usync")
+            {
+                continue;
+            }
+            let Some(usync) = node.get_optional_child("usync") else {
+                continue;
+            };
+            let Some(query) = usync.get_optional_child("query") else {
+                continue;
+            };
+            if query.get_optional_child("devices").is_none() {
+                continue;
+            }
+            let Some(list) = usync.get_optional_child("list") else {
+                continue;
+            };
+            let users = list.children().unwrap_or_default();
+            if users
+                .iter()
+                .filter(|user| user.tag == "user")
+                .any(|user| user.attrs().optional_jid("jid") == Some(expected.clone()))
             {
                 return true;
             }

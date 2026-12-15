@@ -60,6 +60,56 @@ impl std::fmt::Debug for SenderKeyResetError {
 }
 
 impl Client {
+    /// Register devices owing a confirmed cold write (see
+    /// `PendingColdState`). The generation counter rides along so a
+    /// waiter can only ever fire for its own connection generation.
+    #[inline(never)]
+    pub(crate) fn pend_sender_key_cold(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        generation: u64,
+        notify: Option<futures::channel::oneshot::Sender<()>>,
+    ) {
+        self.device_topology.pend_sender_key_cold(
+            group_jid,
+            devices,
+            generation,
+            std::sync::Arc::clone(&self.connection_generation),
+            notify,
+        );
+    }
+
+    #[inline(never)]
+    pub(crate) fn pending_sender_key_cold(&self, group_jid: &str) -> Vec<Jid> {
+        self.device_topology.pending_sender_key_devices(group_jid)
+    }
+
+    #[inline(never)]
+    pub(crate) fn has_pending_sender_key_cold(&self, group_jid: &str) -> bool {
+        self.device_topology.has_pending_sender_key(group_jid)
+    }
+
+    /// Settle pending devices after a confirmed cold write or a
+    /// confirmed warm marking, firing any rollback waiter whose
+    /// cleanup is now complete under its generation.
+    #[inline(never)]
+    pub(crate) fn confirm_sender_key_cold(&self, group_jid: &str, done: &[Jid]) {
+        self.device_topology
+            .confirm_sender_key_pending(group_jid, done);
+    }
+
+    /// Flip pending devices cold in a freshly loaded device map.
+    #[inline(never)]
+    pub(crate) fn apply_pending_sender_key_cold(
+        &self,
+        group_jid: &str,
+        map: &crate::sender_key_device_cache::SenderKeyDeviceMap,
+    ) {
+        self.device_topology
+            .apply_sender_key_pending(group_jid, map);
+    }
+
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.set_sender_key_status", level = "debug", skip_all, fields(count = device_jids.len(), has_key = has_key), err(Debug)))]
     pub(crate) async fn set_sender_key_status_for_devices(
         &self,
@@ -157,6 +207,7 @@ impl Client {
             .await
     }
 
+    #[inline(never)]
     async fn reset_sender_key_device_tracking_scoped(
         &self,
         group_jid: &str,

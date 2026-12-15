@@ -170,16 +170,30 @@ impl Client {
             .await
     }
 
+    /// The cached per-group distribution mutex, shared by the blocking
+    /// and try forms below so the cache lookup exists once.
+    #[inline(never)]
+    async fn group_distribution_mutex(&self, group: &Jid) -> Arc<Mutex<()>> {
+        self.group_distribution_locks
+            .get_with_by_ref(group, async { Arc::new(Mutex::new(())) })
+            .await
+    }
+
     /// Acquire the per-group cold-distribution single-flight guard.
     pub(crate) async fn group_distribution_lock(
         &self,
         group: &Jid,
     ) -> async_lock::MutexGuardArc<()> {
-        self.group_distribution_locks
-            .get_with_by_ref(group, async { Arc::new(Mutex::new(())) })
-            .await
-            .lock_arc()
-            .await
+        self.group_distribution_mutex(group).await.lock_arc().await
+    }
+
+    /// Non-blocking form of [`Self::group_distribution_lock`]: `None`
+    /// when another operation already holds the group's guard.
+    pub(crate) async fn try_group_distribution_lock(
+        &self,
+        jid: &Jid,
+    ) -> Option<async_lock::MutexGuardArc<()>> {
+        self.group_distribution_mutex(jid).await.try_lock_arc()
     }
 
     /// Get the active noise socket, or error if not connected.

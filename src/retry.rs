@@ -1510,7 +1510,10 @@ impl Client {
         let group_info = if matches!(route, RetransmissionRoute::Group) {
             Some(
                 self.groups()
-                    .routing_info_with_freshness(&request.chat, request.group_metadata_freshness)
+                    .routing_info_with_freshness_bounded(
+                        &request.chat,
+                        request.group_metadata_freshness,
+                    )
                     .await?,
             )
         } else {
@@ -2174,7 +2177,7 @@ impl Client {
                 Some(routing) => routing,
                 None => {
                     groups
-                        .routing_info_with_freshness(chat, crate::cache::Freshness::Refresh)
+                        .routing_info_with_freshness_bounded(chat, crate::cache::Freshness::Refresh)
                         .await?
                 }
             };
@@ -2587,7 +2590,7 @@ impl Client {
             &chat_key,
             &prepared.skdm_devices,
             topology_generation,
-            Some(&group_info),
+            Some(Arc::new(group_info.clone())),
         )
         .await;
         drop(distribution_guard);

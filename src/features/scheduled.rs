@@ -523,6 +523,7 @@ impl<'a> Scheduled<'a> {
             runtime: Arc::clone(&client.runtime),
             ack,
             parts_rx,
+            handoff: Arc::clone(&handoff),
             result_tx,
             to: to.clone(),
             message: Arc::clone(&message),
@@ -537,6 +538,7 @@ impl<'a> Scheduled<'a> {
             repair: None,
             ack_waiter_guard: Some(guard),
             handoff: Some(Arc::clone(&handoff)),
+            shutdown: None,
             detach: Some(Box::new(move |parts| {
                 let _ = parts_tx.send(parts);
             })),
@@ -554,6 +556,7 @@ impl<'a> Scheduled<'a> {
                     caller_ack: Some(&mut ack_context),
                     send_observer: Some(Box::new(ScheduledWriteObserver {
                         handoff: Arc::clone(&handoff),
+                        runtime: Arc::clone(&client.runtime),
                         cancel,
                     })),
                     creation_sender: capture_author.then_some(&mut author),
@@ -730,6 +733,7 @@ struct DetachedAckSettler {
     runtime: Arc<dyn wacore::runtime::Runtime>,
     ack: futures::channel::oneshot::Receiver<Arc<wacore_binary::OwnedNodeRef>>,
     parts_rx: futures::channel::oneshot::Receiver<SendAckContext>,
+    handoff: Arc<ScheduledAckHandoff>,
     result_tx: futures::channel::oneshot::Sender<ScheduledAcknowledgement>,
     to: Jid,
     message: Arc<wa::Message>,
@@ -743,11 +747,13 @@ struct DetachedAckSettler {
 /// the caller used to await inline. A rejection also settles the publish
 /// wire back here, so a dropped caller cannot lose the retry.
 fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
+    use futures::FutureExt;
     let DetachedAckSettler {
         client,
         runtime,
         ack,
         parts_rx,
+        handoff,
         result_tx,
         to,
         message,
@@ -757,21 +763,65 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
     } = settler;
     let spawn_runtime = Arc::clone(&runtime);
     spawn_runtime.spawn_detached(Box::pin(async move {
-        let Ok(mut context) = parts_rx.await else {
-            drop(ack);
-            let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
-            return;
-        };
-        // A context that arrives merely claimed has no ack deadline yet.
-        // Wait for the claim to resolve. Sending starts the window below.
-        // A proven discard means the job never wrote, so restore the wire
-        // and free the waiter instead of waiting out an ack that cannot
-        // arrive.
-        let discarded = match &context.handoff {
-            Some(handoff) => handoff.wait_until_sending_or_discarded().await,
-            None => false,
-        };
+        // One ack window, started by the sending hook itself and raced
+        // against the ack receiver and the context transfer alike. The
+        // transfer can land before sending (a claimed context handed
+        // over early), after it (the caller drops mid-write), or long
+        // after it (the write returns late): the deadline is created
+        // when sending is first observed through the handoff, never
+        // when the context arrives, so a late transfer cannot restart
+        // the window and resurrect an ack that arrived after it. An ack
+        // resolved inside the window is kept even if the transfer
+        // lands after the deadline itself. A merely claimed attempt
+        // starts no timer; a proven discard restores instead of
+        // waiting out an ack that cannot arrive.
+        futures::pin_mut!(ack, parts_rx);
+        // Phase 1: the context transfer and the claim resolution race.
+        // Settlement needs both facts, and no ack timer runs while the
+        // attempt is merely claimed.
+        let mut context: Option<SendAckContext> = None;
+        let mut discarded = false;
+        {
+            let claim_wait = handoff.wait_until_sending_or_discarded();
+            futures::pin_mut!(claim_wait);
+            match futures::future::select(claim_wait.as_mut(), parts_rx.as_mut()).await {
+                futures::future::Either::Left((claim_discarded, _)) => {
+                    if claim_discarded {
+                        // The context can still be in flight behind the
+                        // discard proof; it carries the wire and waiter
+                        // guards the discard settlement owns.
+                        match parts_rx.as_mut().await {
+                            Ok(parts) => {
+                                context = Some(parts);
+                                discarded = true;
+                            }
+                            Err(_) => {
+                                let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+                                return;
+                            }
+                        }
+                    }
+                }
+                futures::future::Either::Right((parts, _)) => match parts {
+                    Ok(parts) => {
+                        context = Some(parts);
+                        let claim_discarded = match &context.as_ref().expect("just set").handoff {
+                            Some(ctx_handoff) => {
+                                ctx_handoff.wait_until_sending_or_discarded().await
+                            }
+                            None => false,
+                        };
+                        discarded = claim_discarded;
+                    }
+                    Err(_) => {
+                        let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+                        return;
+                    }
+                },
+            }
+        }
         if discarded {
+            let mut context = context.expect("discard settlement owns the transferred context");
             // Free the waiter before the wire becomes visible again, so
             // no retry can observe the restored wire under the old id.
             drop(context.ack_waiter_guard.take());
@@ -782,10 +832,54 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
             let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
             return;
         }
-        let ack = wacore::runtime::timeout(&*runtime, Duration::from_secs(30), ack)
-            .await
-            .ok()
-            .and_then(Result::ok);
+        // Phase 2: the one ack window. Its deadline was armed by the
+        // sending hook on the runtime clock, so it expires 30 seconds
+        // after the write began however late this task first polls.
+        // It races deadline-first against the ack receiver, so an ack
+        // buffered past the deadline cannot win a tie, and against the
+        // context transfer while it is still in flight. A timely ack
+        // is kept across a late transfer.
+        let mut deadline = handoff
+            .take_deadline()
+            .unwrap_or_else(|| runtime.sleep(Duration::from_secs(30)))
+            .fuse();
+        let ack_outcome: Option<Arc<wacore_binary::OwnedNodeRef>> = loop {
+            let race = async {
+                match futures::future::select(&mut deadline, ack.as_mut()).await {
+                    futures::future::Either::Left(_) => None,
+                    futures::future::Either::Right((result, _)) => result.ok(),
+                }
+            };
+            futures::pin_mut!(race);
+            if context.is_some() {
+                break race.await;
+            }
+            match futures::future::select(race, parts_rx.as_mut()).await {
+                futures::future::Either::Left((outcome, _)) => break outcome,
+                futures::future::Either::Right((parts, _)) => match parts {
+                    Ok(parts) => context = Some(parts),
+                    Err(_) => {
+                        let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+                        return;
+                    }
+                },
+            }
+        };
+        // The deadline can decide while the context is still in flight.
+        // Settlement still needs it: the transfer is owed by the write
+        // boundary or the context drop, and a dropped sender means the
+        // caller-side guards already settled this attempt.
+        if context.is_none() {
+            match parts_rx.as_mut().await {
+                Ok(parts) => context = Some(parts),
+                Err(_) => {
+                    let _ = result_tx.send(ScheduledAcknowledgement::Indeterminate);
+                    return;
+                }
+            }
+        }
+        let mut context = context.expect("the race only decides with a context");
+        let ack = ack_outcome;
         let settle = ScheduledAckSettle {
             client: client.as_ref(),
             to: &to,
@@ -818,10 +912,18 @@ fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
         if let crate::send::GroupRollbackCompletion::Waiting(done) = &mut rollback_done {
             let bounded =
                 wacore::runtime::timeout(&*runtime, crate::send::OWNED_MARKING_WAIT, &mut *done);
-            let finished = match &client {
-                Some(client) => {
-                    let shutdown =
-                        wacore::runtime::wait_for_shutdown(&client.connection_shutdown_signal());
+            // The context carries the signal sampled with the generation
+            // before the write. Subscribing here instead would land on a
+            // successor connection after a reconnect. The fallback only
+            // covers contexts no pipeline filled.
+            let shutdown_signal = context.shutdown.clone().or_else(|| {
+                client
+                    .as_ref()
+                    .map(|client| client.connection_shutdown_signal())
+            });
+            let finished = match &shutdown_signal {
+                Some(signal) => {
+                    let shutdown = wacore::runtime::wait_for_shutdown(signal);
                     futures::pin_mut!(bounded, shutdown);
                     match futures::future::select(bounded, shutdown).await {
                         futures::future::Either::Left((Ok(Ok(())), _)) => true,
@@ -889,6 +991,7 @@ struct CancelRepair {
 
 struct ScheduledWriteObserver {
     handoff: Arc<ScheduledAckHandoff>,
+    runtime: Arc<dyn wacore::runtime::Runtime>,
     cancel: Option<CancelRepair>,
 }
 
@@ -902,7 +1005,7 @@ impl wacore::socket::noise_socket::SendObserver for ScheduledWriteObserver {
     }
 
     fn sending(&self) {
-        self.handoff.mark_sending();
+        self.handoff.mark_sending(&*self.runtime);
         if let Some(cancel) = &self.cancel
             && let Some(client) = cancel.client.upgrade()
         {
@@ -961,6 +1064,11 @@ const HANDOFF_SENDING: u8 = 3;
 pub(crate) struct ScheduledAckHandoff {
     phase: AtomicU8,
     resolved: event_listener::Event,
+    /// The ack deadline, armed by the sending hook itself via the
+    /// runtime clock at the moment the write begins. Arming here (not
+    /// at the settler's first poll) is what makes the window immune
+    /// to when the settler task happens to be scheduled.
+    deadline: std::sync::Mutex<Option<wacore::runtime::BoxFuture<'static, ()>>>,
 }
 
 impl ScheduledAckHandoff {
@@ -968,6 +1076,7 @@ impl ScheduledAckHandoff {
         Self {
             phase: AtomicU8::new(HANDOFF_CALLER),
             resolved: event_listener::Event::new(),
+            deadline: std::sync::Mutex::new(None),
         }
     }
 
@@ -1001,9 +1110,24 @@ impl ScheduledAckHandoff {
         }
     }
 
-    fn mark_sending(&self) {
-        self.phase.store(HANDOFF_SENDING, Ordering::Release);
+    fn mark_sending(&self, runtime: &dyn wacore::runtime::Runtime) {
+        let previous = self.phase.swap(HANDOFF_SENDING, Ordering::AcqRel);
+        if previous != HANDOFF_SENDING {
+            let mut deadline = self.deadline.lock().unwrap_or_else(|p| p.into_inner());
+            if deadline.is_none() {
+                *deadline = Some(runtime.sleep(Duration::from_secs(30)));
+            }
+        }
         self.wake();
+    }
+
+    /// Take the hook-armed deadline, if the sending hook ran. The
+    /// settler is the only taker.
+    fn take_deadline(&self) -> Option<wacore::runtime::BoxFuture<'static, ()>> {
+        self.deadline
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     }
 
     /// Caller side of the exchange, from the ack context drop. True means
@@ -1441,6 +1565,10 @@ mod tests {
         result_rx: futures::channel::oneshot::Receiver<ScheduledAcknowledgement>,
         cell: Arc<std::sync::Mutex<Option<ScheduledWire>>>,
         ack_tx: Option<futures::channel::oneshot::Sender<Arc<wacore_binary::OwnedNodeRef>>>,
+        /// Held contexts only: the filled ack context whose transfer to
+        /// the settler the test controls (drop-transfer or explicit
+        /// detach), so sending and transfer can be staged independently.
+        context: Option<SendAckContext>,
     }
 
     fn settler_waiter_is_free(client: &Arc<Client>) -> bool {
@@ -1459,6 +1587,16 @@ mod tests {
     /// Worker claims the job, the caller context drops into the real
     /// settler, and the settler parks waiting for the claim to resolve.
     async fn settler_claimed_attempt(direct_ack: bool) -> SettlerAttempt {
+        settler_claimed_attempt_inner(direct_ack, true).await
+    }
+
+    /// Held variant: the caller context stays with the test so the
+    /// sending hook and the context transfer can be staged separately.
+    async fn settler_claimed_attempt_held() -> SettlerAttempt {
+        settler_claimed_attempt_inner(false, false).await
+    }
+
+    async fn settler_claimed_attempt_inner(direct_ack: bool, drop_context: bool) -> SettlerAttempt {
         use wacore::socket::noise_socket::SendObserver;
 
         let (client, _transport) = crate::test_utils::create_iq_test_client().await;
@@ -1506,6 +1644,7 @@ mod tests {
 
         let observer = ScheduledWriteObserver {
             handoff: Arc::clone(&handoff),
+            runtime: Arc::clone(&client.runtime),
             cancel: None,
         };
         assert!(!observer.should_discard(), "worker wins the claim");
@@ -1518,6 +1657,7 @@ mod tests {
             runtime: Arc::clone(&client.runtime),
             ack: ack_rx,
             parts_rx,
+            handoff: Arc::clone(&handoff),
             result_tx,
             to: "100000000000777@s.whatsapp.net".parse().unwrap(),
             message: Arc::new(wa::Message::text("claimed")),
@@ -1537,11 +1677,17 @@ mod tests {
             repair: None,
             ack_waiter_guard: Some(waiter_guard),
             handoff: Some(Arc::clone(&handoff)),
+            shutdown: None,
             detach: Some(Box::new(move |parts| {
                 let _ = parts_tx.send(parts);
             })),
         };
-        drop(context);
+        let context = if drop_context {
+            drop(context);
+            None
+        } else {
+            Some(context)
+        };
 
         SettlerAttempt {
             client,
@@ -1550,11 +1696,44 @@ mod tests {
             result_rx,
             cell,
             ack_tx,
+            context,
         }
     }
 
     async fn wait_for_settler_claim(attempt: &SettlerAttempt) {
         crate::test_utils::wait_for_notifier_listeners(&attempt.handoff.resolved, 1).await;
+    }
+
+    async fn advance_paused_clock(seconds: u64) {
+        tokio::time::advance(Duration::from_secs(seconds)).await;
+        tokio::task::yield_now().await;
+    }
+
+    async fn poll_settler_result(
+        result_rx: &mut futures::channel::oneshot::Receiver<ScheduledAcknowledgement>,
+    ) -> ScheduledAcknowledgement {
+        let started = wacore::time::Instant::now();
+        loop {
+            match futures::poll!(&mut *result_rx) {
+                std::task::Poll::Ready(result) => {
+                    break result.expect("settler must report a result");
+                }
+                std::task::Poll::Pending => {
+                    assert!(
+                        started.elapsed() < Duration::from_secs(5),
+                        "settler must report a result"
+                    );
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
+    }
+
+    fn claimed_ack() -> Node {
+        wacore_binary::builder::NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", "CLAIMED-ID")
+            .build()
     }
 
     /// Hold the wire cell, run the settlement trigger, and require the
@@ -1730,6 +1909,182 @@ mod tests {
         );
     }
 
+    /// Sending at t=0 starts the ack window. The write returns and the
+    /// pipeline detaches the context only at t=40, after an ack that
+    /// arrived at t=35. The late buffered ack must not bypass the t=30
+    /// deadline the window already passed.
+    #[tokio::test]
+    async fn ack_window_starts_at_sending_not_late_detach_transfer() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt_held().await;
+        wait_for_settler_claim(&attempt).await;
+        tokio::time::pause();
+        attempt.observer.sending();
+        crate::test_utils::poll_until("settler to enter the ack window", || {
+            attempt.handoff.resolved.total_listeners() == 0
+        })
+        .await;
+        advance_paused_clock(35).await;
+        let ack = claimed_ack();
+        assert!(
+            attempt
+                .client
+                .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)),
+            "the settler waiter must claim the ack"
+        );
+        advance_paused_clock(5).await;
+        let mut context = attempt.context.take().expect("held context");
+        let detach = context.detach.take().expect("pending detach");
+        detach(std::mem::take(&mut context));
+
+        let result = poll_settler_result(&mut attempt.result_rx).await;
+        assert_eq!(
+            result,
+            ScheduledAcknowledgement::Indeterminate,
+            "an ack past the sending-based deadline stays indeterminate"
+        );
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "a timed-out ack keeps the wire consumed"
+        );
+        assert!(
+            settler_waiter_is_free(&attempt.client),
+            "the settler releases the waiter after the timeout"
+        );
+    }
+
+    /// Same late transfer, but the ack arrived at t=10, inside the
+    /// window. The timely ack must survive the transfer at t=40 and
+    /// settle the send instead of being lost to the elapsed deadline.
+    #[tokio::test]
+    async fn ack_window_keeps_timely_ack_across_late_drop_transfer() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt_held().await;
+        wait_for_settler_claim(&attempt).await;
+        tokio::time::pause();
+        attempt.observer.sending();
+        crate::test_utils::poll_until("settler to enter the ack window", || {
+            attempt.handoff.resolved.total_listeners() == 0
+        })
+        .await;
+        advance_paused_clock(10).await;
+        let ack = claimed_ack();
+        assert!(
+            attempt
+                .client
+                .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)),
+            "the settler waiter must claim the ack"
+        );
+        advance_paused_clock(30).await;
+        drop(attempt.context.take().expect("held context"));
+
+        let result = poll_settler_result(&mut attempt.result_rx).await;
+        assert_eq!(
+            result,
+            ScheduledAcknowledgement::Accepted,
+            "a timely ack is not lost to a late transfer"
+        );
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "an accepted ack keeps the wire consumed"
+        );
+        assert!(
+            settler_waiter_is_free(&attempt.client),
+            "the settler releases the waiter after the ack"
+        );
+    }
+
+    /// Sending at t=0, the caller drops at t=2 and the context drop
+    /// transfers ownership then. The ack at t=31 is past the window
+    /// that started at sending, so the drop path settles the same
+    /// indeterminate outcome as the late-write path.
+    #[tokio::test]
+    async fn ack_window_runs_from_sending_when_drop_transfers_first() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let mut attempt = settler_claimed_attempt_held().await;
+        wait_for_settler_claim(&attempt).await;
+        tokio::time::pause();
+        attempt.observer.sending();
+        crate::test_utils::poll_until("settler to enter the ack window", || {
+            attempt.handoff.resolved.total_listeners() == 0
+        })
+        .await;
+        advance_paused_clock(2).await;
+        drop(attempt.context.take().expect("held context"));
+        advance_paused_clock(29).await;
+        let ack = claimed_ack();
+        attempt
+            .client
+            .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack));
+
+        let result = poll_settler_result(&mut attempt.result_rx).await;
+        assert_eq!(
+            result,
+            ScheduledAcknowledgement::Indeterminate,
+            "the window runs from sending, not from the drop transfer"
+        );
+        assert!(
+            attempt
+                .cell
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_none(),
+            "a timed-out ack keeps the wire consumed"
+        );
+    }
+
+    /// The ack deadline is armed by the sending hook itself, on the
+    /// runtime clock, at the moment sending runs. It expires 30
+    /// seconds later whether or not any settler task ever polls it,
+    /// and a merely claimed job arms nothing. The settler-side race
+    /// against this deadline is covered by the window tests above;
+    /// this control isolates the arming point from settler scheduling.
+    #[tokio::test]
+    async fn ack_deadline_arms_at_the_sending_hook_on_the_runtime_clock() {
+        use wacore::socket::noise_socket::SendObserver;
+
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        let handoff = Arc::new(ScheduledAckHandoff::new());
+        let observer = ScheduledWriteObserver {
+            handoff: Arc::clone(&handoff),
+            runtime: Arc::clone(&client.runtime),
+            cancel: None,
+        };
+        tokio::time::pause();
+        observer.sending();
+        let mut deadline = handoff
+            .take_deadline()
+            .expect("the sending hook arms the deadline");
+        advance_paused_clock(29).await;
+        assert!(
+            futures::poll!(deadline.as_mut()).is_pending(),
+            "the armed deadline must not fire before 30 seconds"
+        );
+        advance_paused_clock(2).await;
+        assert!(
+            futures::poll!(deadline.as_mut()).is_ready(),
+            "the armed deadline expires 30 seconds after sending, unpolled"
+        );
+
+        let claimed = Arc::new(ScheduledAckHandoff::new());
+        advance_paused_clock(31).await;
+        assert!(
+            claimed.take_deadline().is_none(),
+            "a merely claimed job arms no deadline"
+        );
+    }
+
     /// Hold the wire cell while the proven-discard settlement runs. The
     /// settler must free the waiter before it tries to restore the wire,
     /// so a retry can never observe a restored wire whose id is still
@@ -1844,6 +2199,7 @@ mod tests {
             repair: None,
             ack_waiter_guard: Some(waiter_guard),
             handoff: Some(handoff),
+            shutdown: None,
             detach: Some(Box::new(move |parts| {
                 let _ = parts_tx.send(parts);
             })),

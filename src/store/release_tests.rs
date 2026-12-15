@@ -32,11 +32,17 @@ pub(crate) struct ProbeBackend {
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
     pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
-    pub(crate) noop_group_delete: bool,
+    pub(crate) noop_group_delete: Arc<AtomicBool>,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
     gate_taken: AtomicBool,
+    pub(crate) gate2: Option<async_channel::Receiver<()>>,
+    pub(crate) entered2: Option<async_channel::Sender<()>>,
+    pub(crate) gate2_method: &'static str,
+    pub(crate) gate2_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) gate2_once: bool,
+    gate2_taken: AtomicBool,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
 }
@@ -59,11 +65,17 @@ impl ProbeBackend {
                 fail_before_method_2: None,
                 fail_after_method: None,
                 fail_after_enabled: None,
-                noop_group_delete: false,
+                noop_group_delete: Arc::new(AtomicBool::new(false)),
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
                 gate_taken: AtomicBool::new(false),
+                gate2: None,
+                entered2: None,
+                gate2_method: "save2",
+                gate2_enabled: None,
+                gate2_once: false,
+                gate2_taken: AtomicBool::new(false),
                 fail_save: false,
                 fail_maintenance: false,
             },
@@ -89,23 +101,53 @@ impl ProbeBackend {
     }
 
     pub(crate) async fn before_call(&self, method: &str) {
-        if method != self.gate_method {
+        Self::park_at_gate(
+            method,
+            self.gate_method,
+            &self.gate_enabled,
+            self.gate_once,
+            &self.gate_taken,
+            &self.entered,
+            &self.gate,
+        )
+        .await;
+        Self::park_at_gate(
+            method,
+            self.gate2_method,
+            &self.gate2_enabled,
+            self.gate2_once,
+            &self.gate2_taken,
+            &self.entered2,
+            &self.gate2,
+        )
+        .await;
+    }
+
+    async fn park_at_gate(
+        method: &str,
+        gate_method: &str,
+        gate_enabled: &Option<Arc<AtomicBool>>,
+        gate_once: bool,
+        gate_taken: &AtomicBool,
+        entered: &Option<async_channel::Sender<()>>,
+        gate: &Option<async_channel::Receiver<()>>,
+    ) {
+        if method != gate_method {
             return;
         }
-        if self
-            .gate_enabled
+        if gate_enabled
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
             return;
         }
-        if self.gate_once && self.gate_taken.swap(true, Ordering::SeqCst) {
+        if gate_once && gate_taken.swap(true, Ordering::SeqCst) {
             return;
         }
-        if let Some(entered) = &self.entered {
+        if let Some(entered) = entered {
             entered.send(()).await.expect("announce I/O");
         }
-        if let Some(gate) = &self.gate {
+        if let Some(gate) = gate {
             gate.recv().await.expect("unpark I/O");
         }
     }

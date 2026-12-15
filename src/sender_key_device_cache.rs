@@ -255,6 +255,7 @@ impl SenderKeyDeviceMap {
     /// that pins the per-device bound — a second copy would let the report and
     /// the bound drift apart, and the bound is the only thing standing between
     /// a layout change and a silent regression.
+    #[inline(never)]
     pub(crate) fn retained_bytes(&self) -> usize {
         // The one table left goes through `hash_table_bytes`, which accounts
         // for the buckets hashbrown really owns rather than the entries that
@@ -268,6 +269,226 @@ impl SenderKeyDeviceMap {
             .iter()
             .map(|(user, states)| user.len() + states.heap_bytes())
             .sum::<usize>()
+    }
+}
+
+/// One rollback owed a completion signal once its cleanup settles.
+/// The signal fires only while its connection generation is still
+/// current; a stale-generation waiter is dropped (closing its
+/// channel) at the next pend or confirm touch for its group, so
+/// error-only state cannot accumulate in this registry forever.
+struct PendingWaiter {
+    generation: u64,
+    counter: Arc<AtomicU64>,
+    devices: Vec<Jid>,
+    notify: futures::channel::oneshot::Sender<()>,
+}
+
+#[derive(Default)]
+struct PendingColdGroup {
+    // Deduplicated on pend. Rollback device lists are one group's
+    // failed targets, touched only on the error path, so a vec scan
+    // beats hashing machinery here too.
+    devices: Vec<Jid>,
+    waiters: Vec<PendingWaiter>,
+}
+
+/// Per-client registry of cold writes that never confirmed. A
+/// rollback whose targeted cold write failed precommit registers its
+/// devices here so the next send for the group retries the write and
+/// treats the devices as cold meanwhile, instead of the warm storage
+/// rows skipping their SKDM forever. Hosted lazily on
+/// `DeviceTopology` (see there) so idle clients allocate nothing for
+/// it and this inline cache type keeps its exact size. In-memory
+/// only, like the undeleted-blob quarantine: a restart loses the
+/// entries, and the surviving warm rows then need the ordinary
+/// rediscovery paths.
+pub(crate) struct PendingColdState {
+    // Groups with pended cleanups are rare and few, and the vec is
+    // absent on the ordinary path. A linear scan over that short vec
+    // keeps hashing machinery for this registry out of the binary.
+    groups: std::sync::Mutex<Option<Vec<(String, PendingColdGroup)>>>,
+}
+
+impl PendingColdState {
+    pub(crate) fn new() -> Self {
+        Self {
+            groups: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// Register `devices` as owing a confirmed cold write for the
+    /// group. `notify`, when present, fires once none of the
+    /// waiter's devices remain pending under its generation.
+    #[inline(never)]
+    pub(crate) fn pend(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        generation: u64,
+        counter: Arc<AtomicU64>,
+        notify: Option<futures::channel::oneshot::Sender<()>>,
+    ) {
+        let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let groups = groups.get_or_insert_default();
+        let pos = match groups.iter().position(|(group, _)| group == group_jid) {
+            Some(pos) => pos,
+            None => {
+                groups.push((group_jid.to_string(), PendingColdGroup::default()));
+                groups.len() - 1
+            }
+        };
+        let entry = &mut groups[pos].1;
+        for device in devices {
+            if !entry.devices.contains(device) {
+                entry.devices.push(device.clone());
+            }
+        }
+        entry
+            .waiters
+            .retain(|waiter| waiter.counter.load(Ordering::Acquire) == waiter.generation);
+        if let Some(notify) = notify {
+            entry.waiters.push(PendingWaiter {
+                generation,
+                counter,
+                devices: devices.to_vec(),
+                notify,
+            });
+        }
+    }
+
+    /// Devices of this group still owing a confirmed cold write.
+    /// Empty (and unallocated) when nothing pends.
+    #[inline(never)]
+    pub(crate) fn pending_devices(&self, group_jid: &str) -> Vec<Jid> {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .map(|(_, entry)| entry.devices.clone())
+            .unwrap_or_default()
+    }
+
+    #[inline(never)]
+    pub(crate) fn has_pending(&self, group_jid: &str) -> bool {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .is_some_and(|(_, entry)| !entry.devices.is_empty())
+    }
+
+    /// Settle `done` devices. Waiters whose devices are all settled
+    /// under their generation fire after the lock drops; stale
+    /// waiters are dropped instead of retained.
+    #[inline(never)]
+    pub(crate) fn confirm(&self, group_jid: &str, done: &[Jid]) {
+        let fired: Vec<futures::channel::oneshot::Sender<()>> = {
+            let mut groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(entries) = groups.as_mut() else {
+                return;
+            };
+            let Some(pos) = entries.iter().position(|(group, _)| group == group_jid) else {
+                return;
+            };
+            let entry = &mut entries[pos].1;
+            entry.devices.retain(|device| !done.contains(device));
+            let mut fired = Vec::new();
+            let mut remaining = Vec::new();
+            for waiter in std::mem::take(&mut entry.waiters) {
+                if waiter.counter.load(Ordering::Acquire) != waiter.generation {
+                    continue;
+                }
+                if waiter
+                    .devices
+                    .iter()
+                    .any(|device| entry.devices.contains(device))
+                {
+                    remaining.push(waiter);
+                } else {
+                    fired.push(waiter.notify);
+                }
+            }
+            entry.waiters = remaining;
+            let settled = entry.devices.is_empty() && entry.waiters.is_empty();
+            if settled {
+                entries.remove(pos);
+            }
+            if entries.is_empty() {
+                *groups = None;
+            }
+            fired
+        };
+        for tx in fired {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Flip this group's pending devices cold in a freshly loaded
+    /// map, so a reload from still-warm storage rows cannot
+    /// resurrect a distribution the pending cleanup already owes.
+    /// No-op when nothing pends for the group.
+    #[inline(never)]
+    pub(crate) fn apply_pending(&self, group_jid: &str, map: &SenderKeyDeviceMap) {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+        {
+            flip_devices_cold(map, &mut entry.1.devices.iter());
+        }
+    }
+
+    /// Retained bytes of the pending devices and waiters, for the
+    /// memory report. Zero when nothing pends.
+    #[inline(never)]
+    pub(crate) fn retained_bytes(&self) -> u64 {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(groups) = groups.as_ref() else {
+            return 0;
+        };
+        let mut bytes = (groups.capacity() * size_of::<(String, PendingColdGroup)>()) as u64;
+        for (group, entry) in groups {
+            bytes += group.len() as u64;
+            bytes += (entry.devices.capacity() * size_of::<Jid>()) as u64;
+            bytes += entry
+                .devices
+                .iter()
+                .map(|device| device.user.len() as u64)
+                .sum::<u64>();
+            bytes += hash_table_bytes(entry.waiters.capacity(), size_of::<PendingWaiter>()) as u64;
+            for waiter in &entry.waiters {
+                bytes += waiter.devices.capacity() as u64 * size_of::<Jid>() as u64;
+                bytes += waiter
+                    .devices
+                    .iter()
+                    .map(|device| device.user.len() as u64)
+                    .sum::<u64>();
+            }
+        }
+        bytes
+    }
+}
+
+/// Flip devices cold in place, advancing the map generation once iff
+/// at least one device actually transitioned. A device already cold
+/// must not advance the generation, or a retry storm would churn the
+/// warm memo with no-op misses.
+#[inline(never)]
+fn flip_devices_cold(map: &SenderKeyDeviceMap, devices: &mut dyn Iterator<Item = &Jid>) {
+    let mut changed = false;
+    for jid in devices {
+        if let Some(states) = map.devices.get(jid.user.as_str())
+            && let Some(state) = device_state(states.as_slice(), jid.device)
+            && state.has_key.swap(false, Ordering::Relaxed)
+        {
+            changed = true;
+        }
+    }
+    if changed {
+        // Release publishes the flip(s); the memo's Acquire load of the
+        // generation then also observes the cold state.
+        map.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -286,10 +507,9 @@ impl SenderKeyDeviceCache {
         config: &CacheEntryConfig,
         runtime: &Arc<dyn wacore::runtime::Runtime>,
     ) -> Self {
-        let Self { inner } = Self::new(config);
-        Self {
-            inner: inner.on_runtime(runtime),
-        }
+        let mut cache = Self::new(config);
+        cache.inner = cache.inner.on_runtime(runtime);
+        cache
     }
 
     /// Atomically get-or-init: returns cached value or runs `init` once per key.
@@ -313,31 +533,16 @@ impl SenderKeyDeviceCache {
     /// cold, so it is skipped. The DB write is the source of truth; this only
     /// keeps a live cache entry consistent with it. On a cache miss the next
     /// send rebuilds from the DB, which already carries the write.
+    #[inline(never)]
     pub(crate) async fn mark_forgotten<'a>(
         &self,
         group_jid: &str,
-        devices: impl Iterator<Item = &'a Jid> + Send,
+        mut devices: impl Iterator<Item = &'a Jid> + Send,
     ) {
         let Some(map) = self.inner.get(group_jid).await else {
             return;
         };
-        let mut changed = false;
-        for jid in devices {
-            if let Some(states) = map.devices.get(jid.user.as_str())
-                && let Some(state) = device_state(states.as_slice(), jid.device)
-                && state.has_key.swap(false, Ordering::Relaxed)
-            {
-                // Only a real high→low transition is a warm-state change; a
-                // device already cold must not advance the generation, or a
-                // retry storm would churn the warm memo with no-op misses.
-                changed = true;
-            }
-        }
-        if changed {
-            // Release publishes the flip(s); the memo's Acquire load of the
-            // generation then also observes the cold state.
-            map.generation.fetch_add(1, Ordering::Release);
-        }
+        flip_devices_cold(&map, &mut devices);
     }
 
     /// Drop cache entries whose map indexes the given (user, device_id). Needed

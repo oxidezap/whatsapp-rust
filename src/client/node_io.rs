@@ -2718,7 +2718,7 @@ impl Client {
                     &status.to_string(),
                     &waiter.devices,
                     waiter.topology_generation,
-                    Some(&waiter.group_info),
+                    Some(waiter.group_info.clone()),
                 )
                 .await;
         }));
@@ -2927,6 +2927,7 @@ impl Client {
     /// carry their recorded marks, so a dropped attempt that never
     /// reached marking un-marks nothing instead of erasing a newer
     /// send's marks under the same guard.
+    #[cold]
     fn spawn_group_send_rejected(
         self: &Arc<Self>,
         group: Jid,
@@ -2938,106 +2939,138 @@ impl Client {
         let client = Arc::clone(self);
         let verified = completion.is_some();
         self.runtime.spawn_detached(Box::pin(async move {
-            let work = async move {
-                // One distribution guard for both steps: the epilogue marks under
-                // it and the ack can only follow the write, so the un-marking lands
-                // after the marking, and no send runs between the two steps.
-                let metadata = client.lock_group_metadata(&group).await;
-                // A reconnect while waiting for the guard: the marks are the new
-                // connection's now.
-                if client.connection_generation.load(Ordering::Acquire) != generation {
-                    return false;
-                }
-                let evicted = if verified {
-                    metadata.invalidate_verified().await
-                } else {
-                    metadata.invalidate().await
-                };
-                // The record is written under this same guard before the
-                // epilogue drops it, so it is settled by the time the guard
-                // reaches this task. Ordinary sends carry no record and keep
-                // the planned-target un-marking their in-order guard gives.
-                let group_str = group.to_string();
-                let to_unmark = match &marked_devices {
-                    Some(record) => {
-                        let taken = record.lock().unwrap_or_else(|p| p.into_inner()).take();
-                        match taken {
-                            Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
-                            Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
-                                match client.warm_marked_candidates(&group_str, &candidates).await {
-                                    Some(warm) => warm,
-                                    None => {
-                                        warn!(
-                                            "Failed to reconcile uncertain sender-key marks for {}: writing candidates cold without readback",
-                                            group.observe()
-                                        );
-                                        candidates
-                                    }
-                                }
-                            }
-                            None => Vec::new(),
-                        }
-                    }
-                    None => skdm_devices,
-                };
-                // The generation may have rotated while the waits above
-                // were parked. The admitted invalidation stands, but no
-                // new cold write or reset starts against successor state.
-                if client.connection_generation.load(Ordering::Acquire) != generation {
-                    return false;
-                }
-                if to_unmark.is_empty() {
-                    return evicted;
-                }
-                let write_confirmed = match client
-                    .set_sender_key_status_for_devices(&group_str, &to_unmark, false, true)
-                    .await
-                {
-                    Ok(()) => true,
-                    Err(e) => {
-                        // The persisted rows still say warm; reloading them would skip
-                        // the SKDM again. Dropping the whole tracking forces a full
-                        // redistribution instead. Caller-owned rollbacks skip the
-                        // wholesale reset so unrelated warm rows survive, and stay
-                        // unconfirmed instead.
-                        warn!(
-                            "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
-                            group.observe()
-                        );
-                        if marked_devices.is_some()
-                            || client.connection_generation.load(Ordering::Acquire) != generation
-                        {
-                            false
-                        } else {
-                            match client.reset_sender_key_device_tracking(&group_str).await {
-                                Ok(()) => true,
-                                Err(e) => {
+            // The completion sender rides along in this block: it
+            // either fires here on confirmed cleanup, moves into the
+            // pending-cold registry on a pended cleanup (firing only
+            // under this generation when a later send settles it), or
+            // drops unsent, which the settler reads as unconfirmed.
+            // No task parks holding the client or the lane guard.
+            let mut completion = completion;
+            // One distribution guard for both steps: the epilogue marks under
+            // it and the ack can only follow the write, so the un-marking lands
+            // after the marking, and no send runs between the two steps.
+            let metadata = client.lock_group_metadata(&group).await;
+            // A reconnect while waiting for the guard: the marks are the new
+            // connection's now.
+            if client.connection_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            let evicted = if verified {
+                metadata.invalidate_verified().await
+            } else {
+                metadata.invalidate().await
+            };
+            // The record is written under this same guard before the
+            // epilogue drops it, so it is settled by the time the guard
+            // reaches this task. Ordinary sends carry no record and keep
+            // the planned-target un-marking their in-order guard gives.
+            let group_str = group.to_string();
+            let to_unmark = match &marked_devices {
+                Some(record) => {
+                    let taken = record.lock().unwrap_or_else(|p| p.into_inner()).take();
+                    match taken {
+                        Some(crate::send::MarkedDevicesState::Marked(devices)) => devices,
+                        Some(crate::send::MarkedDevicesState::Uncertain(candidates)) => {
+                            match client.warm_marked_candidates(&group_str, &candidates).await {
+                                Some(warm) => warm,
+                                None => {
                                     warn!(
-                                        "Failed to reset sender key tracking for {}: {e:?}",
+                                        "Failed to reconcile uncertain sender-key marks for {}: writing candidates cold without readback",
                                         group.observe()
                                     );
-                                    false
+                                    candidates
                                 }
                             }
                         }
+                        None => Vec::new(),
                     }
-                };
-                // The cold write may have committed while parked, and
-                // that admitted write stands. But a generation that
-                // rotated during the wait must not confirm completion
-                // or start the fallback reset above against successor
-                // state.
-                if client.connection_generation.load(Ordering::Acquire) != generation {
-                    return false;
                 }
-                write_confirmed && evicted
+                None => skdm_devices,
             };
+            // The generation may have rotated while the waits above
+            // were parked. The admitted invalidation stands, but no
+            // new cold write or reset starts against successor state.
+            if client.connection_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
+            if to_unmark.is_empty() {
+                if evicted && let Some(tx) = completion.take() {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+            let write_confirmed = match client
+                .set_sender_key_status_for_devices(&group_str, &to_unmark, false, true)
+                .await
+            {
+                Ok(()) => true,
+                Err(e) => {
+                    // The persisted rows still say warm; reloading them would skip
+                    // the SKDM again. Dropping the whole tracking forces a full
+                    // redistribution instead. Caller-owned rollbacks skip the
+                    // wholesale reset so unrelated warm rows survive: their
+                    // targeted cold write pends per group, the cached map
+                    // flips cold now, and the next send for the group retries
+                    // the write (see `retry_pending_sender_key_cold`) before
+                    // redistributing.
+                    warn!(
+                        "Failed to un-mark sender key devices after a rejected send to {}: {e:?}",
+                        group.observe()
+                    );
+                    if marked_devices.is_some() {
+                        // Recheck immediately before registering: a
+                        // generation rotation during the failed write
+                        // must not poison successor state with this
+                        // generation's owed cleanup. The waiter also
+                        // carries the generation counter, so it can
+                        // only fire under this generation.
+                        if client.connection_generation.load(Ordering::Acquire)
+                            != generation
+                        {
+                            return;
+                        }
+                        let notify = if evicted { completion.take() } else { None };
+                        client.pend_sender_key_cold(
+                            &group_str,
+                            &to_unmark,
+                            generation,
+                            notify,
+                        );
+                        client
+                            .sender_key_device_cache
+                            .mark_forgotten(&group_str, to_unmark.iter())
+                            .await;
+                        return;
+                    } else if client.connection_generation.load(Ordering::Acquire)
+                        != generation
+                    {
+                        false
+                    } else {
+                        match client.reset_sender_key_device_tracking(&group_str).await {
+                            Ok(()) => true,
+                            Err(e) => {
+                                warn!(
+                                    "Failed to reset sender key tracking for {}: {e:?}",
+                                    group.observe()
+                                );
+                                false
+                            }
+                        }
+                    }
+                }
+            };
+            // The cold write may have committed while parked, and
+            // that admitted write stands. But a generation that
+            // rotated during the wait must not confirm completion
+            // or start the fallback reset above against successor
+            // state.
+            if client.connection_generation.load(Ordering::Acquire) != generation {
+                return;
+            }
             // Signal only a confirmed rollback. Unresolved exits drop
             // the sender without sending, so the settler never treats
             // them as cleanup completion.
-            if work.await
-                && let Some(tx) = completion
-            {
+            if write_confirmed && evicted && let Some(tx) = completion.take() {
                 let _ = tx.send(());
             }
         }));
@@ -4380,8 +4413,10 @@ mod tests {
         }
 
         // Uncertain record, reread fails again, and the cold write
-        // itself fails: candidates land cold from the committed write,
-        // unrelated rows survive, but nothing may signal success.
+        // itself fails: candidates land cold from the committed write
+        // and unrelated rows survive, but nothing signals success
+        // while the cleanup pends. A later confirmed retry of the
+        // pending cold write settles it and signals.
         {
             let (mut probe, _dropped) = ProbeBackend::new();
             let set_toggle = Arc::new(AtomicBool::new(false));
@@ -4397,7 +4432,7 @@ mod tests {
             set_toggle.store(true, Ordering::Relaxed);
             reread_toggle.store(true, Ordering::Relaxed);
             let generation = client.connection_generation.load(Ordering::Acquire);
-            let (tx, rx) = futures::channel::oneshot::channel::<()>();
+            let (tx, mut rx) = futures::channel::oneshot::channel::<()>();
             client.spawn_group_send_rejected(
                 group.clone(),
                 Vec::new(),
@@ -4405,13 +4440,32 @@ mod tests {
                 Some(record),
                 Some(tx),
             );
-            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
+            while client
+                .pending_sender_key_cold(&group.to_string())
+                .is_empty()
+            {
+                assert!(
+                    wacore::time::Instant::now() < deadline,
+                    "the failed cold write must pend"
+                );
+                tokio::task::yield_now().await;
+            }
             assert!(
-                matches!(signaled, Ok(Err(_))),
-                "failed cold write must not signal confirmed rollback: {signaled:?}"
+                futures::poll!(&mut rx).is_pending(),
+                "a failed cold write pends instead of signaling confirmed rollback"
             );
             set_toggle.store(false, Ordering::Relaxed);
             reread_toggle.store(false, Ordering::Relaxed);
+            client
+                .retry_pending_sender_key_cold(&group, &group.to_string())
+                .await
+                .expect("pending retry must run after recovery");
+            let signaled = tokio::time::timeout(Duration::from_secs(5), rx).await;
+            assert!(
+                matches!(signaled, Ok(Ok(()))),
+                "confirmed pending cleanup signals success: {signaled:?}"
+            );
             assert_eq!(member_row(&client, &group, &member).await, Some(false));
             assert_eq!(
                 member_row(&client, &group, &unrelated).await,
@@ -4674,8 +4728,10 @@ mod tests {
 
         // Generation rotates while the cold write is parked after
         // committing. The admitted write stands, but the stale
-        // completion must not signal or start a reset afterwards.
-        for marked in [true, false] {
+        // completion must not signal or start a reset afterwards, and
+        // a failed write must not register pending cleanup for the
+        // successor generation either.
+        for (marked, fail_write) in [(true, false), (true, true), (false, true)] {
             let (mut probe, _dropped) = ProbeBackend::new();
             let set_toggle = Arc::new(AtomicBool::new(false));
             let (unpark, parked) = async_channel::bounded(1);
@@ -4686,7 +4742,7 @@ mod tests {
             probe.entered = Some(entered);
             let gate_toggle = Arc::new(AtomicBool::new(false));
             probe.gate_enabled = Some(gate_toggle.clone());
-            if !marked {
+            if fail_write {
                 probe.fail_after_method = Some("set_sender_key_status");
                 probe.fail_after_enabled = Some(set_toggle.clone());
             }
@@ -4731,6 +4787,12 @@ mod tests {
                 member_row(&client, &group, &unrelated).await,
                 Some(true),
                 "no reset starts against successor state"
+            );
+            assert!(
+                client
+                    .pending_sender_key_cold(&group.to_string())
+                    .is_empty(),
+                "stale-generation cleanup must not pend against successor state"
             );
         }
     }

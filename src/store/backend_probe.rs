@@ -219,7 +219,10 @@ macro_rules! forward_domains {
                             "synthetic failure before commit",
                         )));
                     }
-                    let result = if self.noop_group_delete {
+                    let result = if self
+                        .noop_group_delete
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
                         Ok(())
                     } else {
                         self.backend.delete_group_metadata(group_jid).await
