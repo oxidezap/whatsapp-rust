@@ -2304,9 +2304,19 @@ impl Client {
                 else {
                     return Ok(());
                 };
+                let generation = self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
                 let runtime = Arc::clone(&self.runtime);
                 runtime.spawn_detached(Box::pin(async move {
-                    loop {
+                    // Each iteration already waits out the bounded
+                    // lane timeout; a reconnect ends the deferral
+                    // instead of retrying a stale preparation.
+                    while client
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        == generation
+                    {
                         match client
                             .retransmit_message_prepared_inner(continuation.clone())
                             .await
@@ -2649,9 +2659,33 @@ impl Client {
                     return Ok(());
                 };
                 let pre_encoded = pre_encoded.map(<[u8]>::to_vec);
+                let generation = self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
                 let runtime = Arc::clone(&self.runtime);
                 runtime.spawn_detached(Box::pin(async move {
-                    let guard = client.group_distribution_lock(&chat).await;
+                    // Bounded lane waits, rechecked against the
+                    // connection generation, so a stuck lane or a
+                    // reconnect releases the deferred slot instead
+                    // of parking it forever.
+                    let guard = loop {
+                        if client
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            != generation
+                        {
+                            client
+                                .pending_retries
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner())
+                                .release_deferred(&key, owner);
+                            return;
+                        }
+                        match client.group_distribution_lock_bounded(&chat).await {
+                            Ok(guard) => break guard,
+                            Err(_) => continue,
+                        }
+                    };
                     if let Err(error) = client
                         .retransmit_status_message_locked(
                             chat,
