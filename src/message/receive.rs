@@ -3444,6 +3444,7 @@ impl Client {
     /// queued or claimed under a replacement account that never
     /// produced the event. Offline work stays eligible across a
     /// connection change while the binding is unchanged.
+    #[inline(never)]
     pub(crate) async fn schedule_unknown_device_sync_bound(
         self: &Arc<Self>,
         user_jid: Jid,

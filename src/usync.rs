@@ -1040,6 +1040,7 @@ impl Client {
     /// inside the streaming executor and before a response is
     /// accepted, so a refresh that waited cannot issue or commit on a
     /// replacement connection.
+    #[inline(never)]
     pub(crate) async fn get_user_devices_scoped(
         self: &std::sync::Arc<Self>,
         jids: &[Jid],
@@ -4511,16 +4512,7 @@ impl Client {
             // users: the next scoped refresh drains it before it may
             // succeed, instead of retiring the user over a stale
             // sender-key row or an uncleared reset.
-            let (account, revision) = match context.refresh_scope {
-                Some(scope) => (scope.account.clone(), scope.account_revision),
-                None => origin.clone().expect("unscoped commit captured its origin"),
-            };
-            if !self.pending_device_sync.retain_cleanup(
-                unfinished,
-                account.as_ref(),
-                revision,
-                || self.device_sync_account_and_revision(),
-            ) {
+            if !self.retain_unfinished_commit_cleanup(unfinished, &context, &origin) {
                 warn!(
                     "Device-list cleanup failed after the account moved; \
                      dropping the retained cleanup with its binding: {cleanup_error:?}"
@@ -4537,16 +4529,7 @@ impl Client {
         }
         if let Some(error) = backend_error {
             if !retain_later.is_empty() {
-                let (account, revision) = match context.refresh_scope {
-                    Some(scope) => (scope.account.clone(), scope.account_revision),
-                    None => origin.clone().expect("unscoped commit captured its origin"),
-                };
-                if !self.pending_device_sync.retain_cleanup(
-                    retain_later,
-                    account.as_ref(),
-                    revision,
-                    || self.device_sync_account_and_revision(),
-                ) {
+                if !self.retain_unfinished_commit_cleanup(retain_later, &context, &origin) {
                     warn!(
                         "Device-list cleanup retained after a backend publish failure \
                          was dropped with its binding after the account moved"
@@ -4556,6 +4539,50 @@ impl Client {
             return Err(error.into());
         }
 
+        self.finish_device_list_commit(
+            fetched_devices,
+            planned_users,
+            context,
+            origin,
+            deferred_cache_error,
+        )
+        .await
+    }
+
+    /// Retain unfinished commit cleanup under the binding the commit
+    /// originated under: the scoped refresh's own, or the origin
+    /// captured before publication for unscoped commits. Returns
+    /// whether the queue accepted the work under that binding.
+    #[inline(never)]
+    fn retain_unfinished_commit_cleanup(
+        &self,
+        cleanup: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+        context: &DeviceListIdentityContext<'_>,
+        origin: &Option<(Option<Jid>, u64)>,
+    ) -> bool {
+        let (account, revision) = match context.refresh_scope {
+            Some(scope) => (scope.account.clone(), scope.account_revision),
+            None => origin.clone().expect("unscoped commit captured its origin"),
+        };
+        self.pending_device_sync
+            .retain_cleanup(cleanup, account.as_ref(), revision, || {
+                self.device_sync_account_and_revision()
+            })
+    }
+
+    /// Tail of `commit_device_list_plan` after cleanup ran: report a
+    /// deferred cache failure (requeueing for repair first), run the
+    /// publication recheck, then return the fetched devices. Outlined
+    /// so the commit state machine does not carry this branch.
+    #[inline(never)]
+    async fn finish_device_list_commit(
+        &self,
+        fetched_devices: Vec<Jid>,
+        planned_users: Vec<Jid>,
+        context: DeviceListIdentityContext<'_>,
+        origin: Option<(Option<Jid>, u64)>,
+        deferred_cache_error: Option<(wacore::store::error::StoreError, bool)>,
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
         if let Some((error, aliases_evicted)) = deferred_cache_error {
             if context.refresh_scope.is_none() && aliases_evicted {
                 // Unscoped resolution: the durable write and the
@@ -9188,10 +9215,22 @@ mod tests {
             .await
             .expect("flush joins after the identity lock releases")
             .unwrap();
+        let sent_on_replacement = replacement.sent_count();
+        let first_on_replacement = if sent_on_replacement > 0 {
+            let frame = decode_sent_iq(&replacement, 0).await;
+            format!(
+                "tag={:?} id={:?} xmlns={:?} to={:?}",
+                frame.get().tag,
+                frame.get().attrs().optional_string("id"),
+                frame.get().attrs().optional_string("xmlns"),
+                frame.get().attrs().optional_string("to")
+            )
+        } else {
+            String::new()
+        };
         assert_eq!(
-            replacement.sent_count(),
-            0,
-            "no cold identity IQ lands on the replacement socket"
+            sent_on_replacement, 0,
+            "no cold identity IQ lands on the replacement socket (first frame: {first_on_replacement})"
         );
         assert_eq!(
             client.pending_device_sync.len(),
@@ -9662,10 +9701,10 @@ mod tests {
         // Answering delivers the reply; publication is joined by
         // waiting for the replacement roster itself, not just the
         // queue length (taking the batch already emptied it).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(5);
         while pds_record_devices(&client, &user).await != vec![0, 2] {
             assert!(
-                std::time::Instant::now() < deadline,
+                wacore::time::Instant::now() < deadline,
                 "follow-up flush publishes the replacement roster"
             );
             tokio::task::yield_now().await;
@@ -9870,7 +9909,11 @@ mod tests {
             vec![0, 2, 7],
             "a write that never happened keeps the previous roster"
         );
-        assert_eq!(client.pending_device_sync.len(), 1);
+        assert_eq!(
+            client.pending_device_sync.len(),
+            2,
+            "the user stays queued with its uncommitted cleanup retained for the drain recheck"
+        );
         assert!(
             has_session(&client, &session).await,
             "backend failure keeps the previous session"
@@ -9943,8 +9986,8 @@ mod tests {
         );
         assert_eq!(
             client.pending_device_sync.len(),
-            2,
-            "the backend failure keeps both users queued"
+            3,
+            "both users stay queued and the uncommitted user's cleanup is retained"
         );
         assert!(
             !has_session(&client, &session_a).await,
@@ -10265,8 +10308,8 @@ mod tests {
         );
         assert_eq!(
             client.pending_device_sync.len(),
-            1,
-            "the rejected batch stays queued"
+            2,
+            "the rejected batch stays queued with its reset cleanup retained"
         );
         assert!(
             has_session(&client, &session2).await && has_session(&client, &session7).await,
@@ -10539,7 +10582,11 @@ mod tests {
             result.is_err(),
             "a surviving PN flip row must not take the unscoped Ok path"
         );
-        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(
+            client.pending_device_sync.len(),
+            1,
+            "unconfirmed eviction queues the cache repair before propagating"
+        );
         assert!(
             !has_session(&client, &session).await,
             "cleanup owed by the durable commit still ran"
