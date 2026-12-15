@@ -248,6 +248,17 @@ impl IdentityContinuity {
         }
     }
 
+    /// Raw write generation, including mutations still in progress
+    /// (their `changing` guard increments it before any visible
+    /// change). Unavailable continuity reports a constant maximum;
+    /// readers that need freshness must revalidate what they read.
+    pub fn write_generation(&self) -> u64 {
+        match self.state.lock() {
+            Ok(state) => state.generation,
+            Err(_) => u64::MAX,
+        }
+    }
+
     pub fn snapshot(&self) -> Option<u64> {
         let state = self.state.lock().ok()?;
         // A send starting during a mutation must include that mutation in its
