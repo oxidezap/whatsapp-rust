@@ -12037,7 +12037,7 @@ mod global_iq_tests {
 
     async fn await_sleeps(runtime: &GatedSleepRuntime, count: usize) {
         crate::test_utils::poll_until("the gated scheduler sleeps to be recorded", || {
-            runtime.recorded().len() >= count
+            runtime.recorded_len() >= count
         })
         .await;
     }

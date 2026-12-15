@@ -4691,7 +4691,8 @@ mod tests {
             #[cfg(feature = "instance-clock")]
             return true;
             #[cfg(not(feature = "instance-clock"))]
-            !self.recorded().is_empty()
+            self.recorded_len()
+                > 0
         }
 
         /// Let the budget sleep elapse, confirm the retry is parked
@@ -4729,7 +4730,7 @@ mod tests {
                 self.release(1);
                 crate::test_utils::poll_until(
                     "the directed floor sleep or the retry frame",
-                    || self.recorded().len() >= 2 || transport.sent().len() > frames,
+                    || self.recorded_len() >= 2 || transport.sent().len() > frames,
                 )
                 .await;
                 if transport.sent().len() == frames {
