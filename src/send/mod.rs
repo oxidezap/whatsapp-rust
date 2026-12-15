@@ -534,11 +534,37 @@ impl Drop for MarkingRevalidateGuard<'_> {
                     .await;
                 return;
             }
-            if let (Some(chain), Some(sender)) = (chain, sender.as_ref())
-                && client.own_sender_chain(&group_jid, sender).await != Some(chain)
-            {
-                client.clear_sender_key_reconciling(&group_jid, &devices);
-                return;
+            if let (Some(chain), Some(sender)) = (chain, sender.as_ref()) {
+                match client.own_sender_chain_checked(&group_jid, sender).await {
+                    Ok(current) if current == Some(chain) => {}
+                    Ok(_) => {
+                        client.clear_sender_key_reconciling(&group_jid, &devices);
+                        return;
+                    }
+                    Err(error) => {
+                        // A failed lookup proves no rotation: keep
+                        // the devices owed cold instead of clearing
+                        // the pending check over stale warm rows.
+                        log::warn!(
+                            "sender-key chain lookup failed for {}: {error:?}",
+                            ObservedJid::from(&group_jid)
+                        );
+                        client.pend_sender_key_cold(
+                            &group_jid,
+                            &devices,
+                            client
+                                .connection_generation
+                                .load(std::sync::atomic::Ordering::Acquire),
+                            None,
+                            Some(chain),
+                        );
+                        client
+                            .sender_key_device_cache
+                            .mark_forgotten(&group_jid, devices.iter())
+                            .await;
+                        return;
+                    }
+                }
             }
             let outcome = client
                 .reconcile_sender_key_marking(
