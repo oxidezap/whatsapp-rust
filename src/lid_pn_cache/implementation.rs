@@ -54,13 +54,14 @@ struct CachedMapping {
     learning_source: LearningSource,
     #[serde(skip)]
     persisted: AtomicBool,
-    /// A learn worker owns this pair's persist/migration right now.
-    /// Distinguishes an unmarked pair whose repair is in flight
-    /// from one abandoned by scope retirement, per pair rather
-    /// than by the global mutation lock. Lives in the entry's
+    /// Discovery migration for this pair has not completed.
+    /// Tracked apart from mapping durability (`persisted`): a
+    /// durable mapping whose registry/Signal migration was skipped
+    /// by scope retirement or failed transiently stays pending so
+    /// a later send or re-learn resumes it. Lives in the entry's
     /// existing padding; the layout test pins the size.
     #[serde(skip)]
-    learn_active: AtomicBool,
+    migration_pending: AtomicBool,
     #[cfg(target_pointer_width = "64")]
     #[serde(skip)]
     lid_hash: [u8; 3],
@@ -79,7 +80,7 @@ impl From<LidPnEntry> for CachedMapping {
                 created_at: entry.created_at,
                 learning_source: entry.learning_source,
                 persisted: AtomicBool::new(false),
-                learn_active: AtomicBool::new(false),
+                migration_pending: AtomicBool::new(false),
                 lid_hash: [0; 3],
                 phone_hash: [0; 3],
             }
@@ -122,7 +123,7 @@ impl CachedMapping {
             created_at: entry.created_at,
             learning_source: entry.learning_source,
             persisted: AtomicBool::new(persisted),
-            learn_active: AtomicBool::new(false),
+            migration_pending: AtomicBool::new(false),
         }
     }
 
@@ -500,11 +501,10 @@ impl LidPnCache {
             .map(|e| CompactString::from(&*e.lid))
     }
 
-    /// Current LID plus whether the pair is durably persisted with its
-    /// discovery migration complete. A pair whose migration was
-    /// skipped or interrupted by scope retirement is unmarked (see
-    /// [`Self::mark_migration_pending`]), so the send path can resume
-    /// it instead of treating the mapping hit as fully learned.
+    /// Current LID, whether the pair is durably persisted, and
+    /// whether its discovery migration is still pending. The two
+    /// are tracked apart so the send path can resume unfinished
+    /// migration without rewriting a durable mapping.
     pub(crate) async fn get_current_lid_and_persisted(
         &self,
         phone: &str,
@@ -520,29 +520,17 @@ impl LidPnCache {
         Some((
             CompactString::from(&*entry.lid),
             persisted,
-            entry.learn_active.load(Ordering::Acquire),
+            entry.migration_pending.load(Ordering::Acquire),
         ))
     }
 
-    /// Mark whether a learn worker currently owns `phone -> lid`'s
-    /// persist/migration. No-op when the cached pair has moved on.
-    pub(crate) async fn set_learn_active(&self, phone: &str, lid: &str, active: bool) {
+    /// Mark whether `phone -> lid`'s discovery migration is still
+    /// pending. No-op when the cached pair has moved on.
+    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, active: bool) {
         if let Some(entry) = self.pn_to_entry.get(phone).await
             && &*entry.lid == lid
         {
-            entry.learn_active.store(active, Ordering::Release);
-        }
-    }
-
-    /// Unmark a persisted pair whose discovery migration did not run
-    /// to completion under its originating scope. The mapping row
-    /// stays durable; only the skip marker goes, so an exact re-learn
-    /// (or the send path's resume) re-runs the migration instead of
-    /// skipping it forever. No-op when the cached pair has moved on.
-    pub(crate) async fn mark_migration_pending(&self, phone: &str, lid: &str) {
-        let current = self.pn_to_entry.get(phone).await;
-        if current.as_ref().is_some_and(|entry| &*entry.lid == lid) {
-            self.invalidate_persisted(phone, current.as_deref()).await;
+            entry.migration_pending.store(active, Ordering::Release);
         }
     }
 
@@ -565,7 +553,11 @@ impl LidPnCache {
             }
             None => self.is_persisted(phone, lid).await,
         };
+        let migration_pending = self.pn_to_entry.get(phone).await.is_some_and(|entry| {
+            &*entry.lid == lid && entry.migration_pending.load(Ordering::Acquire)
+        });
         persisted
+            && !migration_pending
             && self
                 .lid_to_entry
                 .get(lid)

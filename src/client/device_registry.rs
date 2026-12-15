@@ -2045,7 +2045,8 @@ impl Client {
 
     #[cfg(test)]
     pub(crate) async fn migrate_device_registry_on_lid_discovery(&self, pn: &str, lid: &str) {
-        self.migrate_device_registry_on_lid_discovery_scoped(pn, lid, None)
+        let _ = self
+            .migrate_device_registry_on_lid_discovery_scoped(pn, lid, None)
             .await;
     }
 
@@ -2061,12 +2062,15 @@ impl Client {
             skip_all
         )
     )]
+    /// Whether the registry migration completed or had nothing to
+    /// do. Transient read/write failures and scope retirement
+    /// return `false` so the pair stays migration-pending.
     pub(crate) async fn migrate_device_registry_on_lid_discovery_scoped(
         &self,
         pn: &str,
         lid: &str,
         scope: Option<&crate::send::ColdLidScope>,
-    ) {
+    ) -> bool {
         let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
         match self
@@ -2074,16 +2078,16 @@ impl Client {
             .await
         {
             Ok(true) => {}
-            Ok(false) => return,
+            Ok(false) => return true,
             Err(error) => {
                 warn!(
                     "Skipping registry discovery migration after ownership lookup failure: {error:#}"
                 );
-                return;
+                return false;
             }
         }
         if !self.cold_lid_scope_valid(scope) {
-            return;
+            return false;
         }
         let backend = self.persistence_manager.backend();
 
@@ -2108,7 +2112,7 @@ impl Client {
                             warn!(
                                 "Failed to check canonical device registry during migration: {error}"
                             );
-                            return;
+                            return false;
                         }
                     }
                 };
@@ -2121,7 +2125,7 @@ impl Client {
                 record.user = Arc::from(lid);
 
                 if !self.cold_lid_scope_valid(scope) {
-                    return;
+                    return false;
                 }
                 let update_failed = backend.update_device_list(record.clone()).await.is_err();
                 if update_failed || !self.cold_lid_scope_valid(scope) {
@@ -2136,7 +2140,7 @@ impl Client {
                     if update_failed {
                         warn!("Failed to migrate device registry to LID");
                     }
-                    return;
+                    return false;
                 }
                 self.device_registry_cache
                     .insert(
@@ -2154,16 +2158,20 @@ impl Client {
                 // cache may carry resurrected data that shouldn't stick.
                 self.device_registry_cache.invalidate(&guard, pn).await;
                 if !self.cold_lid_scope_valid(scope) {
-                    return;
+                    return false;
                 }
                 if let Err(e) = backend.delete_devices(pn).await {
                     warn!("Failed to delete PN-keyed device row during LID migration: {e}");
+                    self.device_registry_cache.invalidate(&guard, pn).await;
+                    return false;
                 }
                 self.device_registry_cache.invalidate(&guard, pn).await;
+                true
             }
-            Ok(None) => {}
+            Ok(None) => true,
             Err(e) => {
                 warn!("Failed to check for PN device registry entry: {}", e);
+                false
             }
         }
     }

@@ -2314,7 +2314,18 @@ impl SignalStoreCache {
                 .record
                 .take()
                 .expect("guarded move holds the record until it lands");
+            // A pending counter reservation is keyed by address, not
+            // carried on the record after its first put. Transfer
+            // the marker to the destination under this same lock so
+            // a send to the new address still flushes synchronously
+            // until the destination write is durable; the donor
+            // marker stays until its tombstone lands.
+            let reservation_pending = state.reservation_pending.contains(from.as_str());
             state.put(to.as_str(), record);
+            if reservation_pending {
+                let destination = state.key_for(to.as_str());
+                state.reservation_pending.insert(destination);
+            }
             state.delete(from.as_str());
             state.evict_if_needed(self.max_entries);
             drop(admission);
