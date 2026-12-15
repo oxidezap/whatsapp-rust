@@ -103,6 +103,38 @@ struct PendingQueueState {
     /// the queue on rebind and terminal clearing: the state it would
     /// delete belongs to the old account's store.
     cleanup: Vec<RetainedDeviceCleanup>,
+    /// First position of each cleanup user in `cleanup`. The vec
+    /// keeps stored order for drains; this index turns the per-entry
+    /// merge lookups in retain/settle from scans of the whole vec
+    /// into one hash lookup each, so repeated failures over a large
+    /// retained set stay linear per batch instead of quadratic.
+    /// Rebuilt after settle removals shift positions. Settle can
+    /// still push a second entry for a user whose first entry is in
+    /// flight under another drain; the index keeps pointing at the
+    /// first entry, and merges scan past it only in that case.
+    cleanup_index: HashMap<Jid, usize>,
+}
+
+/// Push the removals `kept` does not have yet, in incoming order.
+/// Small lists scan linearly; once the stored list grows, a set
+/// keeps each merge linear in the sizes presented instead of their
+/// product, which a removal re-retained on every failed flush
+/// would otherwise pay per retry.
+fn merge_removals(kept: &mut Vec<(u16, Option<u32>)>, incoming: Vec<(u16, Option<u32>)>) {
+    if kept.len() < 16 {
+        for removal in incoming {
+            if !kept.contains(&removal) {
+                kept.push(removal);
+            }
+        }
+        return;
+    }
+    let mut seen: HashSet<(u16, Option<u32>)> = kept.iter().copied().collect();
+    for removal in incoming {
+        if seen.insert(removal) {
+            kept.push(removal);
+        }
+    }
 }
 
 /// Each `current_identity` callback runs under the queue mutex. Read only
@@ -418,28 +450,48 @@ impl PendingDeviceSync {
         Self::bind(state, current.as_ref(), current_revision);
         for entry in entries {
             state.offline.insert(entry.user.clone());
-            match state
-                .cleanup
-                .iter_mut()
-                .find(|kept| kept.user == entry.user)
-            {
-                Some(kept) => {
-                    for device_id in entry.removals {
-                        if !kept.removals.contains(&device_id) {
-                            kept.removals.push(device_id);
-                        }
-                    }
-                    if entry.reset.is_some() {
-                        kept.reset = entry.reset;
-                    }
-                    if entry.pending_registry_invalidation.is_some() {
-                        kept.pending_registry_invalidation = entry.pending_registry_invalidation;
-                    }
+            match state.cleanup_index.get(&entry.user).copied() {
+                Some(position) => {
+                    let kept = &mut state.cleanup[position];
+                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
+                    Self::merge_cleanup_entry(kept, entry);
                 }
-                None => state.cleanup.push(entry),
+                None => {
+                    state
+                        .cleanup_index
+                        .insert(entry.user.clone(), state.cleanup.len());
+                    state.cleanup.push(entry);
+                }
             }
         }
         true
+    }
+
+    /// Rebuild `cleanup_index` from `cleanup` after removals shifted
+    /// positions. First position per user wins, matching the merge
+    /// scan this index replaces.
+    fn rebuild_cleanup_index(state: &mut PendingQueueState) {
+        state.cleanup_index.clear();
+        for (position, entry) in state.cleanup.iter().enumerate() {
+            state
+                .cleanup_index
+                .entry(entry.user.clone())
+                .or_insert(position);
+        }
+    }
+
+    /// Merge `entry` into the retained record for the same user:
+    /// removals dedup in stored order, and a present reset or
+    /// registry invalidation replaces the stored one. Shared by
+    /// retain and settle re-retention so the two cannot drift.
+    fn merge_cleanup_entry(kept: &mut RetainedDeviceCleanup, entry: RetainedDeviceCleanup) {
+        merge_removals(&mut kept.removals, entry.removals);
+        if entry.reset.is_some() {
+            kept.reset = entry.reset;
+        }
+        if entry.pending_registry_invalidation.is_some() {
+            kept.pending_registry_invalidation = entry.pending_registry_invalidation;
+        }
     }
 
     /// Take retained cleanup for `users` only while the queue is still
@@ -539,6 +591,7 @@ impl PendingDeviceSync {
         state
             .cleanup
             .retain(|entry| !(entry.in_flight && users.contains(&entry.user)));
+        Self::rebuild_cleanup_index(state);
         if self.is_sealed() {
             return;
         }
@@ -549,25 +602,32 @@ impl PendingDeviceSync {
         for mut entry in remaining {
             entry.in_flight = false;
             state.offline.insert(entry.user.clone());
-            match state
-                .cleanup
-                .iter_mut()
-                .find(|kept| kept.user == entry.user && !kept.in_flight)
-            {
-                Some(kept) => {
-                    for device_id in entry.removals {
-                        if !kept.removals.contains(&device_id) {
-                            kept.removals.push(device_id);
-                        }
-                    }
-                    if entry.reset.is_some() {
-                        kept.reset = entry.reset;
-                    }
-                    if entry.pending_registry_invalidation.is_some() {
-                        kept.pending_registry_invalidation = entry.pending_registry_invalidation;
-                    }
+            // The merge target is the first entry for the user that
+            // is not in flight. The index points at the first entry
+            // overall; only when that entry is in flight under
+            // another drain does the scan for a later duplicate run.
+            let target = match state.cleanup_index.get(&entry.user).copied() {
+                Some(position) if !state.cleanup[position].in_flight => Some(position),
+                Some(_) => state
+                    .cleanup
+                    .iter()
+                    .position(|kept| kept.user == entry.user && !kept.in_flight),
+                None => None,
+            };
+            match target {
+                Some(position) => {
+                    let kept = &mut state.cleanup[position];
+                    debug_assert_eq!(kept.user, entry.user, "cleanup index desync");
+                    Self::merge_cleanup_entry(kept, entry);
                 }
-                None => state.cleanup.push(entry),
+                None => {
+                    let position = state.cleanup.len();
+                    state
+                        .cleanup_index
+                        .entry(entry.user.clone())
+                        .or_insert(position);
+                    state.cleanup.push(entry);
+                }
             }
         }
     }
@@ -1133,6 +1193,80 @@ mod tests {
             || (Some(account.clone()), 0),
         );
         assert!(!pending.has_cleanup(&reversed, Some(&account), epoch, revision));
+    }
+
+    #[test]
+    fn cleanup_merge_stays_consistent_after_settle_cycles() {
+        let pending = PendingDeviceSync::new();
+        let account = Jid::pn("12025550871");
+        let users: Vec<Jid> = (0..48)
+            .map(|n| Jid::pn(format!("1202555088{n:02}")))
+            .collect();
+        let make = |user: &Jid, device: u16| RetainedDeviceCleanup {
+            user: user.clone(),
+            removals: vec![(device, None)],
+            reset: None,
+            pending_registry_invalidation: None,
+            in_flight: false,
+        };
+        assert!(pending.retain_cleanup(
+            users.iter().map(|user| make(user, 7)).collect(),
+            Some(&account),
+            0,
+            || (Some(account.clone()), 0)
+        ));
+        let (_, epoch, revision) = pending.queued_binding().expect("queued by retain");
+        let all: HashSet<Jid> = users.iter().cloned().collect();
+        let taken = pending.begin_cleanup(&all, Some(&account), epoch, revision);
+        assert_eq!(taken.len(), users.len());
+
+        // Finish odd users; re-retain even ones with an extra removal.
+        let remaining: Vec<RetainedDeviceCleanup> = taken
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| n % 2 == 0)
+            .map(|(_, entry)| {
+                let mut remainder = entry.clone();
+                remainder.removals.push((8, None));
+                remainder
+            })
+            .collect();
+        pending.settle_cleanup(&all, remaining, Some(&account), epoch, revision, || {
+            (Some(account.clone()), 0)
+        });
+
+        // Re-retaining merges into the settled records by user: the
+        // duplicate removal dedupes, the new one appends in order.
+        assert!(pending.retain_cleanup(
+            vec![make(&users[0], 8), make(&users[0], 9)],
+            Some(&account),
+            0,
+            || (Some(account.clone()), 0)
+        ));
+        let late = Jid::pn("12025550899");
+        assert!(
+            pending.retain_cleanup(vec![make(&late, 7)], Some(&account), 0, || (
+                Some(account.clone()),
+                0
+            ))
+        );
+
+        let mut want: Vec<Jid> = users
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| n % 2 == 0)
+            .map(|(_, user)| user.clone())
+            .collect();
+        want.push(late);
+        let want_set: HashSet<Jid> = want.iter().cloned().collect();
+        let retaken = pending.begin_cleanup(&want_set, Some(&account), epoch, revision);
+        let order: Vec<Jid> = retaken.iter().map(|entry| entry.user.clone()).collect();
+        assert_eq!(order, want, "survivors keep settle order, late user last");
+        assert_eq!(
+            retaken[0].removals,
+            vec![(7, None), (8, None), (9, None)],
+            "re-retained removals merge once, in order"
+        );
     }
 
     #[test]

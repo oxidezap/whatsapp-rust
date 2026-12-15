@@ -852,6 +852,14 @@ impl Client {
         total: usize,
         failed: &[usize],
     ) -> impl Iterator<Item = usize> + use<'_> {
+        debug_assert!(
+            failed.windows(2).all(|pair| pair[0] < pair[1]),
+            "failed positions must be strictly increasing"
+        );
+        debug_assert!(
+            failed.last().is_none_or(|&last| last < total),
+            "failed positions must stay below total"
+        );
         let mut failed = failed.iter().copied().peekable();
         (0..total).filter(move |index| failed.next_if_eq(index).is_none())
     }
@@ -880,24 +888,37 @@ impl Client {
                 misses.push(user);
             }
         }
-        for user in misses {
-            let alias: Option<Jid> = match user.server.user_server() {
-                Server::Pn => self
-                    .lid_pn_cache
-                    .get_current_lid(&user.user)
-                    .await
-                    .map(|lid| Jid::lid(lid.as_str())),
-                Server::Lid => self
-                    .lid_pn_cache
-                    .get_phone_number(&user.user)
-                    .await
-                    .map(|pn| Jid::pn(pn.as_str())),
-                _ => None,
-            };
-            if let Some(alias) = alias
-                && present.contains(&(alias.user.as_str(), alias.server.user_server()))
-            {
-                resolved.insert(user.clone());
+        // Alias reads await the mapping cache per miss. Polling a
+        // bounded batch together overlaps store-backed reads, where
+        // each host get waits independently, without spawning tasks
+        // or holding new locks; local reads complete on their first
+        // poll either way. Batch results keep miss order, and the
+        // caller still rechecks its scope after this returns, since
+        // resolution awaited mapping reads.
+        const ALIAS_BATCH: usize = 64;
+        for batch in misses.chunks(ALIAS_BATCH) {
+            let aliases = futures::future::join_all(batch.iter().map(|user| async move {
+                match user.server.user_server() {
+                    Server::Pn => self
+                        .lid_pn_cache
+                        .get_current_lid(&user.user)
+                        .await
+                        .map(|lid| Jid::lid(lid.as_str())),
+                    Server::Lid => self
+                        .lid_pn_cache
+                        .get_phone_number(&user.user)
+                        .await
+                        .map(|pn| Jid::pn(pn.as_str())),
+                    _ => None,
+                }
+            }))
+            .await;
+            for (user, alias) in batch.iter().zip(aliases) {
+                if let Some(alias) = alias
+                    && present.contains(&(alias.user.as_str(), alias.server.user_server()))
+                {
+                    resolved.insert((*user).clone());
+                }
             }
         }
         resolved
