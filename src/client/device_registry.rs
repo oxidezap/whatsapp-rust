@@ -931,15 +931,35 @@ impl Client {
         // A response may teach a mapping after the caller's initial cache read.
         // Resolve each fetched identity once against one published mapping view.
         let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        let mut refreshed = HashSet::<wacore_binary::CompactString>::new();
+        // Namespace-qualified: a PN and an unrelated LID can share
+        // digits, and only a proven alias pair crosses namespaces.
+        let mut refreshed = HashSet::<(wacore_binary::CompactString, Server)>::new();
         for device in fetched {
-            if refreshed.contains(device.user.as_str()) {
+            if refreshed.contains(&(device.user.as_str().into(), device.server)) {
                 continue;
             }
             let lookup = self.resolve_lookup_keys_for_jid(device).await;
-            refreshed.extend(lookup.all_keys().map(wacore_binary::CompactString::from));
+            match &lookup {
+                UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } => {
+                    refreshed.insert((pn.as_str().into(), Server::Pn));
+                    refreshed.insert((pn.as_str().into(), Server::Hosted));
+                    refreshed.insert((lid.as_str().into(), Server::Lid));
+                    refreshed.insert((lid.as_str().into(), Server::HostedLid));
+                }
+                UserLookupKeys::Unknown { user } => {
+                    refreshed.insert((user.as_str().into(), device.server));
+                    let hosted = match device.server {
+                        Server::Pn => Some(Server::Hosted),
+                        Server::Lid => Some(Server::HostedLid),
+                        _ => None,
+                    };
+                    if let Some(hosted) = hosted {
+                        refreshed.insert((user.as_str().into(), hosted));
+                    }
+                }
+            }
         }
-        cached.retain(|device| !refreshed.contains(device.user.as_str()));
+        cached.retain(|device| !refreshed.contains(&(device.user.as_str().into(), device.server)));
     }
 
     /// Owned-key variant of `resolve_lookup_keys`. Test-only: production callers

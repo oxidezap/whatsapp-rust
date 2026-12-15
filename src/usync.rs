@@ -1666,9 +1666,9 @@ impl Client {
             );
             let DeviceListClaim {
                 lease,
-                uncovered,
-                covered,
-                wait,
+                mut uncovered,
+                mut covered,
+                mut wait,
                 stale_gap,
             } = self
                 .inbound_queues()
@@ -1680,10 +1680,16 @@ impl Client {
                     &self.device_topology,
                 );
             claimed_any = true;
-            // The joined publisher may need the permit held by the hook.
-            // Reject a mixed claim before it issues a partial fetch.
-            if !wait.is_empty() {
-                self.ensure_signal_maintenance_context()?;
+            // The joined publisher may need the permit a durability
+            // hook holds, so the hook never waits on it. It fetches
+            // the covered users itself instead: the metadata-only
+            // publication path still refuses maintenance-required
+            // replies inside the hook.
+            if !wait.is_empty() && self.ensure_signal_maintenance_context().is_err() {
+                let mut led: Vec<Jid> = uncovered.iter().cloned().collect();
+                led.append(&mut covered);
+                uncovered = std::sync::Arc::from(led);
+                wait.clear();
             }
             if uncovered.is_empty() {
                 let (still_missing, seq) = self
