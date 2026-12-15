@@ -2,11 +2,16 @@
 //! The SR's NTP timestamp is taken as a `now_ms` argument so this stays
 //! pure/no-clock (caller passes `wacore::time`).
 
-use super::engine::RTCP_MS;
-
-/// A report interval longer than this many RTCP periods means the stream paused: the window
-/// starts over at the next report instead of averaging across the silence.
-const RATE_WINDOW_RESET_MS: u64 = 3 * RTCP_MS;
+/// Default window for the current-receive-bitrate calculation, in milliseconds. This is the
+/// initial value of the Web setting `rtcp_cur_rx_bitrate_calc_win_sz` before per-account
+/// overrides, and it is a parameter of the estimator only. It is not the RTCP report interval:
+/// conflating the two is what produced the artificial pause reset this replaces.
+pub(crate) const DEFAULT_CUR_RX_BITRATE_WINDOW_MS: u64 = 1000;
+/// The window estimator keeps this many buckets, each a tenth of the window wide.
+const RATE_BUCKET_COUNT: usize = 10;
+/// The window estimator reports nothing until the retained buckets span this many buckets. Web
+/// initialises the threshold to one less than the bucket count.
+const RATE_BUCKET_FULL_THRESHOLD: u8 = (RATE_BUCKET_COUNT - 1) as u8;
 /// How many recent sequence numbers are remembered to ignore repeats in reception statistics.
 const SEEN_SEQUENCE_BITS: usize = 2048;
 const SEEN_SEQUENCE_WORDS: usize = SEEN_SEQUENCE_BITS / 64;
@@ -271,11 +276,12 @@ pub(crate) struct RtcpReceptionReport {
     /// Payload bytes received on the stream so far, modulo 2^32: the first word of the native
     /// report's extension.
     pub bytes_received: u32,
-    /// The stream's receive rate since the previous report, in bit/s: the extension's sixth word.
+    /// The stream's current receive rate in bit/s, from the estimator selecting between the
+    /// sample and window calculations: the extension's sixth word.
     pub receive_rate_bps: u32,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RtpReceptionStats {
     ssrc: Option<u32>,
     base_sequence: u16,
@@ -297,23 +303,203 @@ pub(crate) struct RtpReceptionStats {
     jitter_q4: u64,
     last_sender_report: u32,
     last_sender_report_at_ms: Option<u64>,
-    /// Payload bytes of the stream counted by [`Self::count_payload`], and as of the last report,
-    /// with when that report was made, for its receive rate.
+    /// Payload bytes of the stream counted by [`Self::count_payload`]. Every authenticated wire
+    /// arrival of the stream adds here, duplicates included. Packets rebuilt from FEC never reach
+    /// this total; they are recovery, not reception.
     payload_bytes: u64,
-    payload_bytes_prior: u64,
-    reported_at_ms: Option<u64>,
-    /// Bit `i` marks `max_sequence - i` as already counted, so a repeat or a late original after
-    /// its FEC rebuild neither adds to `received` nor to the payload total.
+    /// Bit `i` marks `max_sequence - i` as already counted for the received/expected interval, so
+    /// a repeat does not add to `received` a second time. Its bytes still count above.
     seen_sequences: [u64; SEEN_SEQUENCE_WORDS],
+    /// Estimator parameters, kept apart from the report cadence. The window is the Web
+    /// `rtcp_cur_rx_bitrate_calc_win_sz` setting and the flag selects the window estimator over
+    /// the sample estimator (Web `rtcp_use_new_cur_bitrate`). Neither has a settings source in
+    /// this crate yet, so the defaults are the Web initial values: a 1000 ms window and the
+    /// sample estimator. A caller with real settings sets both through
+    /// [`Self::set_bitrate_config`] without touching the estimators.
+    bitrate_window_ms: u64,
+    use_window_bitrate: bool,
+    /// Sample estimator state: the newest sample taken on an arrival, and the one before it.
+    /// A sample is taken when the previous sample is older than the window.
+    sample_time_ms: Option<u64>,
+    sample_bytes: u64,
+    prev_sample_time_ms: Option<u64>,
+    prev_sample_bytes: u64,
+    /// Window estimator state: ten buckets of bits, a tenth of the window each, with the current
+    /// and oldest bucket indices of the retained span.
+    buckets_bits: [u32; RATE_BUCKET_COUNT],
+    bucket_start_ms: Option<u64>,
+    bucket_retained_bits: u32,
+    bucket_current: u8,
+    bucket_oldest: u8,
+}
+
+impl Default for RtpReceptionStats {
+    fn default() -> Self {
+        Self {
+            ssrc: None,
+            base_sequence: 0,
+            max_sequence: 0,
+            sequence_cycles: 0,
+            received: 0,
+            expected_prior: 0,
+            received_prior: 0,
+            transit: None,
+            last_rtp_timestamp: None,
+            frame_span: None,
+            jitter_q4: 0,
+            last_sender_report: 0,
+            last_sender_report_at_ms: None,
+            payload_bytes: 0,
+            seen_sequences: [0; SEEN_SEQUENCE_WORDS],
+            bitrate_window_ms: DEFAULT_CUR_RX_BITRATE_WINDOW_MS,
+            use_window_bitrate: false,
+            sample_time_ms: None,
+            sample_bytes: 0,
+            prev_sample_time_ms: None,
+            prev_sample_bytes: 0,
+            buckets_bits: [0; RATE_BUCKET_COUNT],
+            bucket_start_ms: None,
+            bucket_retained_bits: 0,
+            bucket_current: 0,
+            bucket_oldest: 0,
+        }
+    }
 }
 
 impl RtpReceptionStats {
-    /// Counts the payload of a packet of the current stream, which [`Self::observe`] has just
-    /// seen.
-    pub(crate) fn count_payload(&mut self, ssrc: u32, bytes: usize) {
-        if self.ssrc == Some(ssrc) {
-            self.payload_bytes = self.payload_bytes.saturating_add(bytes as u64);
+    /// Set the bitrate estimator parameters. Changing the window invalidates samples and buckets
+    /// aligned to the old one, so both estimators restart.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn set_bitrate_config(&mut self, window_ms: u64, use_window_estimator: bool) {
+        self.bitrate_window_ms = window_ms;
+        self.use_window_bitrate = use_window_estimator;
+        self.sample_time_ms = None;
+        self.sample_bytes = 0;
+        self.prev_sample_time_ms = None;
+        self.prev_sample_bytes = 0;
+        self.buckets_bits = [0; RATE_BUCKET_COUNT];
+        self.bucket_start_ms = None;
+        self.bucket_retained_bits = 0;
+        self.bucket_current = 0;
+        self.bucket_oldest = 0;
+    }
+
+    /// Counts the payload bytes of one authenticated wire arrival of the current stream and feeds
+    /// both bitrate estimators at the arrival instant. Duplicates count here even though
+    /// [`Self::observe`] rejects them for the received interval, matching the Web counter, which
+    /// adds bytes before its duplicate check.
+    pub(crate) fn count_payload(&mut self, ssrc: u32, bytes: usize, arrival_ms: u64) {
+        if self.ssrc != Some(ssrc) {
+            return;
         }
+        self.payload_bytes = self.payload_bytes.saturating_add(bytes as u64);
+        self.window_update((bytes as u32).wrapping_mul(8), arrival_ms);
+        self.sample_update(arrival_ms);
+    }
+
+    fn sample_update(&mut self, now_ms: u64) {
+        if let Some(sampled_at) = self.sample_time_ms
+            && now_ms.saturating_sub(sampled_at) <= self.bitrate_window_ms
+        {
+            return;
+        }
+        self.prev_sample_time_ms = self.sample_time_ms;
+        self.prev_sample_bytes = self.sample_bytes;
+        self.sample_bytes = self.payload_bytes;
+        self.sample_time_ms = Some(now_ms);
+    }
+
+    fn sample_rate_bps(&self, now_ms: u64) -> u32 {
+        let Some(sampled_at) = self.sample_time_ms else {
+            return 0;
+        };
+        let (mut at, mut bytes) = (sampled_at, self.sample_bytes);
+        if now_ms.saturating_sub(sampled_at) < self.bitrate_window_ms
+            && let Some(prev_at) = self.prev_sample_time_ms
+        {
+            at = prev_at;
+            bytes = self.prev_sample_bytes;
+        }
+        if self.payload_bytes <= bytes {
+            return 0;
+        }
+        let elapsed = now_ms.saturating_sub(at);
+        if elapsed <= self.bitrate_window_ms / 2 {
+            return 0;
+        }
+        ((u128::from(self.payload_bytes - bytes) * 8000) / u128::from(elapsed))
+            .min(u128::from(u32::MAX)) as u32
+    }
+
+    fn reset_window(&mut self, now_ms: u64, bucket_ms: u64) {
+        self.buckets_bits = [0; RATE_BUCKET_COUNT];
+        self.bucket_current = 0;
+        self.bucket_oldest = 0;
+        self.bucket_retained_bits = 0;
+        self.bucket_start_ms = Some(now_ms.saturating_add(bucket_ms));
+    }
+
+    fn window_update(&mut self, bits: u32, now_ms: u64) {
+        let bucket_ms = self.bitrate_window_ms / RATE_BUCKET_COUNT as u64;
+        if bucket_ms == 0 {
+            self.reset_window(now_ms, 0);
+            self.buckets_bits[0] = bits;
+            self.bucket_retained_bits = bits;
+            return;
+        }
+        let Some(mut start) = self.bucket_start_ms else {
+            self.reset_window(now_ms, bucket_ms);
+            self.buckets_bits[0] = bits;
+            self.bucket_retained_bits = bits;
+            return;
+        };
+        if start <= now_ms && now_ms - start >= bucket_ms * RATE_BUCKET_COUNT as u64 {
+            self.reset_window(now_ms, bucket_ms);
+            self.buckets_bits[0] = bits;
+            self.bucket_retained_bits = bits;
+            return;
+        }
+        while start < now_ms {
+            self.bucket_current = (self.bucket_current + 1) % RATE_BUCKET_COUNT as u8;
+            if self.bucket_current == self.bucket_oldest {
+                let oldest = self.bucket_oldest as usize;
+                self.bucket_retained_bits = self
+                    .bucket_retained_bits
+                    .saturating_sub(self.buckets_bits[oldest]);
+                self.buckets_bits[oldest] = 0;
+                self.bucket_oldest = (self.bucket_oldest + 1) % RATE_BUCKET_COUNT as u8;
+            }
+            start = start.saturating_add(bucket_ms);
+        }
+        self.bucket_start_ms = Some(start);
+        let current = self.bucket_current as usize;
+        self.buckets_bits[current] = self.buckets_bits[current].saturating_add(bits);
+        self.bucket_retained_bits = self.bucket_retained_bits.saturating_add(bits);
+    }
+
+    fn window_rate_bps(&mut self, now_ms: u64) -> u32 {
+        self.window_update(0, now_ms);
+        let bucket_ms = self.bitrate_window_ms / RATE_BUCKET_COUNT as u64;
+        if bucket_ms == 0 {
+            return 0;
+        }
+        let span = (self.bucket_current + RATE_BUCKET_COUNT as u8 - self.bucket_oldest)
+            % RATE_BUCKET_COUNT as u8
+            + 1;
+        if span < RATE_BUCKET_FULL_THRESHOLD {
+            return 0;
+        }
+        let start = self.bucket_start_ms.unwrap_or(now_ms);
+        let in_current = start.saturating_sub(now_ms);
+        let effective = u64::from(span) * bucket_ms;
+        let Some(duration) = effective.checked_sub(in_current) else {
+            return 0;
+        };
+        if duration == 0 {
+            return 0;
+        }
+        ((u128::from(self.bucket_retained_bits) * 1000) / u128::from(duration))
+            .min(u128::from(u32::MAX)) as u32
     }
 
     fn mark_seen(&mut self, offset: usize) {
@@ -363,11 +549,16 @@ impl RtpReceptionStats {
         // the timestamp baseline. A fresh stream's first packet is newest by definition.
         let is_newest;
         if self.ssrc != Some(ssrc) {
+            // A new stream restarts every counter and estimator, but the bitrate parameters are
+            // configuration, not stream state, so they survive the renumbering.
+            let bitrate_config = (self.bitrate_window_ms, self.use_window_bitrate);
             *self = Self {
                 ssrc: Some(ssrc),
                 base_sequence: sequence,
                 max_sequence: sequence,
                 received: 1,
+                bitrate_window_ms: bitrate_config.0,
+                use_window_bitrate: bitrate_config.1,
                 ..Self::default()
             };
             self.mark_seen(0);
@@ -499,21 +690,11 @@ impl RtpReceptionStats {
         };
         self.expected_prior = expected;
         self.received_prior = self.received;
-        let receive_rate_bps = self
-            .reported_at_ms
-            .filter(|&at| now_ms > at)
-            .map(|at| {
-                let elapsed = now_ms - at;
-                if elapsed > RATE_WINDOW_RESET_MS {
-                    0
-                } else {
-                    let bits = self.payload_bytes.saturating_sub(self.payload_bytes_prior) * 8;
-                    (u128::from(bits) * 1000 / u128::from(elapsed)).min(u128::from(u32::MAX)) as u32
-                }
-            })
-            .unwrap_or(0);
-        self.payload_bytes_prior = self.payload_bytes;
-        self.reported_at_ms = Some(now_ms);
+        let receive_rate_bps = if self.use_window_bitrate {
+            self.window_rate_bps(now_ms)
+        } else {
+            self.sample_rate_bps(now_ms)
+        };
 
         let cumulative_lost =
             (expected as i64 - self.received as i64).clamp(-0x80_0000, 0x7f_ffff) as i32;
@@ -809,6 +990,32 @@ pub(crate) fn build_whatsapp_sender_report_with_sdes(
     let sdes = build_whatsapp_source_description(local_ssrc, cname, profile_extension);
     sender_report.extend_from_slice(&sdes);
     sender_report
+}
+
+/// The Receiver Report form of the native 1:1 report, for an interval in which this sender
+/// transmitted no RTP. It carries no sender info, and its report block keeps the same 24-byte
+/// extension at the same offsets as the Sender Report form: bytes received at block offset 24
+/// and receive rate at block offset 44.
+pub(crate) fn build_whatsapp_receiver_report_with_sdes(
+    local_ssrc: u32,
+    cname: &[u8; WHATSAPP_RTCP_CNAME_LEN],
+    report: Option<&RtcpReceptionReport>,
+    profile_extension: bool,
+) -> Vec<u8> {
+    let mut receiver_report = vec![0x80, RTCP_PT_RR, 0, 1];
+    if profile_extension {
+        receiver_report[0] |= 0x10;
+    }
+    receiver_report.extend_from_slice(&local_ssrc.to_be_bytes());
+    if let Some(report) = report {
+        receiver_report[0] |= 1;
+        encode_whatsapp_reception_report(report, &mut receiver_report);
+        let words = receiver_report.len() / 4 - 1;
+        receiver_report[2..4].copy_from_slice(&(words as u16).to_be_bytes());
+    }
+    let sdes = build_whatsapp_source_description(local_ssrc, cname, profile_extension);
+    receiver_report.extend_from_slice(&sdes);
+    receiver_report
 }
 
 #[cfg(test)]
@@ -1159,6 +1366,50 @@ mod tests {
     }
 
     #[test]
+    fn native_receiver_report_carries_the_extended_block_and_parses() {
+        let report = RtcpReceptionReport {
+            ssrc: 0x3333_4444,
+            fraction_lost: 85,
+            cumulative_lost: 1,
+            extended_highest_sequence: 23,
+            jitter: 7,
+            last_sender_report: 8,
+            delay_since_last_sender_report: 9,
+            bytes_received: 2_337,
+            receive_rate_bps: 10_589,
+        };
+        let compound = build_whatsapp_receiver_report_with_sdes(
+            0x1111_2222,
+            b"00000@pj000000.org",
+            Some(&report),
+            true,
+        );
+        assert_eq!(compound[0], 0x91, "V=2, profile bit, RC=1");
+        assert_eq!(compound[1], RTCP_PT_RR);
+        assert_eq!(compound.len(), 56 + 32, "RR with block, plus SDES");
+        assert_eq!(&compound[32..36], &2_337u32.to_be_bytes());
+        assert_eq!(&compound[52..56], &10_589u32.to_be_bytes());
+
+        let summary = summarize_rtcp(&compound).expect("extended RR compound");
+        assert_eq!(summary.packet_types, [RTCP_PT_RR, RTCP_PT_SDES]);
+        assert_eq!(summary.referenced_ssrcs, [report.ssrc]);
+        assert!(summary.uses_whatsapp_profile_extension);
+        assert_eq!(summary.sdes_cname_lengths, [WHATSAPP_RTCP_CNAME_LEN]);
+        assert_eq!(summary.report_blocks.len(), 1);
+        assert_eq!(summary.report_blocks[0].fraction_lost, 85);
+        assert_eq!(summary.report_blocks[0].cumulative_lost, 1);
+        assert_eq!(summary.report_blocks[0].profile_extension.len(), 24);
+        assert_eq!(
+            &summary.report_blocks[0].profile_extension[0..4],
+            &2_337u32.to_be_bytes()
+        );
+        assert_eq!(
+            &summary.report_blocks[0].profile_extension[20..24],
+            &10_589u32.to_be_bytes()
+        );
+    }
+
+    #[test]
     fn native_video_sender_report_matches_profile_structure() {
         let report = RtcpReceptionReport {
             ssrc: 0x3333_4444,
@@ -1204,7 +1455,7 @@ mod tests {
     fn reception_stats_report_the_bytes_received_and_the_rate_since_the_last_report() {
         let mut reception = RtpReceptionStats::default();
         reception.observe(0x1111, 1, 0, 1_000, 90_000);
-        reception.count_payload(0x1111, 800);
+        reception.count_payload(0x1111, 800, 1_000);
         let first = reception.report(1_000).expect("a stream");
         assert_eq!(first.bytes_received, 800);
         assert_eq!(
@@ -1213,45 +1464,157 @@ mod tests {
         );
         for sequence in 2..=101u16 {
             reception.observe(0x1111, sequence, 0, 1_000, 90_000);
-            reception.count_payload(0x1111, 1_000);
+            reception.count_payload(0x1111, 1_000, 1_000);
         }
         // Another stream's packets are not this one's.
-        reception.count_payload(0x2222, 50_000);
+        reception.count_payload(0x2222, 50_000, 1_000);
         let second = reception.report(2_000).expect("a stream");
         assert_eq!(second.bytes_received, 100_800);
         assert_eq!(second.receive_rate_bps, 800_000, "100 kB in a second");
     }
 
     #[test]
-    fn reception_stats_reset_the_rate_window_after_a_pause() {
+    fn reception_stats_sample_mode_matches_the_pause_vector() {
         let mut reception = RtpReceptionStats::default();
+        reception.set_bitrate_config(1_500, false);
         reception.observe(0x1111, 1, 0, 1_000, 90_000);
-        reception.count_payload(0x1111, 1_000);
+        reception.count_payload(0x1111, 1_000, 1_000);
         let first = reception.report(1_000).expect("a stream");
         assert_eq!(first.receive_rate_bps, 0);
 
         reception.observe(0x1111, 2, 0, 2_000, 90_000);
-        reception.count_payload(0x1111, 1_000);
+        reception.count_payload(0x1111, 1_000, 2_000);
         let second = reception.report(2_000).expect("a stream");
         assert_eq!(second.receive_rate_bps, 8_000, "1000 bytes in one second");
 
-        // Longer than three RTCP intervals: the old window would publish 12000 bytes over 18
-        // seconds. It is discarded instead, and this report anchors the next window.
+        // The sample before the pause is the fallback while the newest sample is younger than
+        // the window, so the rate spans the pause instead of zeroing.
         reception.observe(0x1111, 3, 0, 20_000, 90_000);
-        reception.count_payload(0x1111, 12_000);
+        reception.count_payload(0x1111, 12_000, 20_000);
         let third = reception.report(20_000).expect("a stream");
         assert_eq!(
-            third.receive_rate_bps, 0,
-            "no stale average across the pause"
+            third.receive_rate_bps, 5_473,
+            "13000 bytes over the 19000 ms since the pre-pause sample"
         );
 
         reception.observe(0x1111, 4, 0, 21_500, 90_000);
-        reception.count_payload(0x1111, 20_000);
+        reception.count_payload(0x1111, 20_000, 21_500);
         let fourth = reception.report(21_500).expect("a stream");
         assert_eq!(
             fourth.receive_rate_bps, 106_666,
             "the fresh interval reports only its own 20000 bytes"
         );
+    }
+
+    #[test]
+    fn reception_stats_window_mode_matches_the_pause_vector_for_both_windows() {
+        // The same pause series through the window estimator. The retained-span threshold makes
+        // the two window sizes disagree, which is the point: neither window approximates the
+        // other, so both stay explicit parameters.
+        for (window_ms, expected) in [(1_500, [0, 0, 0, 170_666]), (1_000, [0, 16_000, 0, 0])] {
+            let mut reception = RtpReceptionStats::default();
+            reception.set_bitrate_config(window_ms, true);
+            let mut rates = Vec::new();
+            for (sequence, at, bytes) in [
+                (1u16, 1_000u64, 1_000usize),
+                (2, 2_000, 1_000),
+                (3, 20_000, 12_000),
+                (4, 21_500, 20_000),
+            ] {
+                reception.observe(0x1111, sequence, 0, at, 90_000);
+                reception.count_payload(0x1111, bytes, at);
+                rates.push(reception.report(at).expect("a stream").receive_rate_bps);
+            }
+            assert_eq!(rates, expected, "window {window_ms} ms");
+        }
+    }
+
+    // The audit traffic series against the sample estimator. Sequences 1 to 20 arrive before the
+    // first report; the second report then separates a wire gap, a repair payload arriving alone,
+    // a rebuild, a late original and a duplicate. A rebuild never reaches these counters here.
+    #[test]
+    fn reception_stats_separate_wire_arrivals_from_recovery() {
+        // Each case runs the same arrival series with one element changed.
+        let series = |case: &str| -> RtcpReceptionReport {
+            let mut reception = RtpReceptionStats::default();
+            reception.set_bitrate_config(1_500, false);
+            for sequence in 1..=20u16 {
+                let at = 800 + u64::from(sequence) * 10;
+                reception.observe(0x1111, sequence, 0, at, 90_000);
+                reception.count_payload(0x1111, 100, at);
+            }
+            let _ = reception.report(1_000).expect("a stream");
+            reception.observe(0x1111, 21, 0, 1_100, 90_000);
+            reception.count_payload(0x1111, 100, 1_100);
+            if case == "full" {
+                reception.observe(0x1111, 22, 0, 1_200, 90_000);
+                reception.count_payload(0x1111, 100, 1_200);
+            }
+            reception.observe(0x1111, 23, 0, 1_300, 90_000);
+            reception.count_payload(0x1111, 100, 1_300);
+            if case.starts_with("parity") {
+                // The repair packet authenticates under the media stream: its bytes count.
+                reception.count_payload(0x1111, 137, 1_350);
+            }
+            if case.contains("fec") {
+                // The rebuild itself is recovery only. Nothing is counted for it here.
+            }
+            if case.contains("late") {
+                reception.observe(0x1111, 22, 0, 1_450, 90_000);
+                reception.count_payload(0x1111, 100, 1_450);
+            }
+            if case == "duplicate" {
+                assert!(!reception.observe(0x1111, 23, 0, 1_450, 90_000));
+                reception.count_payload(0x1111, 100, 1_450);
+            }
+            reception.report(2_500).expect("a stream")
+        };
+
+        let gap = series("gap");
+        assert_eq!(
+            (gap.bytes_received, gap.cumulative_lost, gap.fraction_lost),
+            (2_200, 1, 85)
+        );
+        assert_eq!(gap.receive_rate_bps, 9_940);
+
+        let parity = series("parity");
+        assert_eq!(
+            (
+                parity.bytes_received,
+                parity.cumulative_lost,
+                parity.fraction_lost
+            ),
+            (2_337, 1, 85),
+            "the repair payload counts, the gap stays lost"
+        );
+        assert_eq!(parity.receive_rate_bps, 10_589);
+
+        let parity_fec = series("parity+fec");
+        assert_eq!(
+            (parity_fec.bytes_received, parity_fec.cumulative_lost),
+            (parity.bytes_received, parity.cumulative_lost),
+            "the rebuild adds neither bytes nor a received packet"
+        );
+
+        let late = series("parity+fec+late");
+        assert_eq!(
+            late.bytes_received, 2_437,
+            "the late original adds its 100 bytes"
+        );
+        assert_eq!(late.cumulative_lost, 0, "and fills the expected range");
+        assert_eq!(late.receive_rate_bps, 11_062);
+
+        let duplicate = series("duplicate");
+        assert_eq!(
+            (
+                duplicate.bytes_received,
+                duplicate.cumulative_lost,
+                duplicate.fraction_lost
+            ),
+            (2_300, 1, 85),
+            "a duplicate's bytes count, its sequence does not"
+        );
+        assert_eq!(duplicate.receive_rate_bps, 10_414);
     }
 
     #[test]

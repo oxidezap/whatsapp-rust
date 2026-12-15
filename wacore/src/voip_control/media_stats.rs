@@ -474,9 +474,6 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         last_video_report_fraction_lost: now.last_video_report_fraction_lost,
         last_video_report_bytes_received: now.last_video_report_bytes_received,
         last_video_report_receive_rate_bps: now.last_video_report_receive_rate_bps,
-        reports_suppressed_by_gate: now
-            .reports_suppressed_by_gate
-            .saturating_sub(then.reports_suppressed_by_gate),
     }
 }
 
