@@ -108,6 +108,65 @@ pub fn parse_sender_retry_count(raw: Option<&str>) -> u8 {
     }
 }
 
+/// Closed bucket for a declared `<enc count>` on a received stanza. The
+/// production parser above folds absent, malformed and negative values into
+/// `0`, which is the right budget behaviour and useless for diagnosing one.
+/// This keeps those cases apart for the opt-in diagnostic counters only.
+#[cfg(feature = "metrics")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SenderRetryCountBucket {
+    /// No `count` attribute on the enc node.
+    Absent,
+    /// A `count` attribute was present but held no digit run to parse.
+    Malformed,
+    /// Declared count `0` (including a negative declared value, which the
+    /// parser admits as `0`).
+    Zero,
+    One,
+    Two,
+    Three,
+    Four,
+    /// Declared count at or above [`MAX_RETRY_COUNT`].
+    AtOrAboveCap,
+}
+
+#[cfg(feature = "metrics")]
+impl SenderRetryCountBucket {
+    /// Stable, low-cardinality label for metrics.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Absent => "absent",
+            Self::Malformed => "malformed",
+            Self::Zero => "0",
+            Self::One => "1",
+            Self::Two => "2",
+            Self::Three => "3",
+            Self::Four => "4",
+            Self::AtOrAboveCap => "ge5",
+        }
+    }
+}
+
+/// Classify a raw `<enc count>` attribute value for diagnostic reporting.
+/// Parsing follows [`parse_sender_retry_count`] exactly, except that absent
+/// and malformed stay distinct instead of collapsing to `0`.
+#[cfg(feature = "metrics")]
+pub fn classify_sender_retry_count(raw: Option<&str>) -> SenderRetryCountBucket {
+    let Some(raw) = raw else {
+        return SenderRetryCountBucket::Absent;
+    };
+    match parse_declared_count(raw) {
+        Some(RetryCount::Admitted(0)) => SenderRetryCountBucket::Zero,
+        Some(RetryCount::Admitted(1)) => SenderRetryCountBucket::One,
+        Some(RetryCount::Admitted(2)) => SenderRetryCountBucket::Two,
+        Some(RetryCount::Admitted(3)) => SenderRetryCountBucket::Three,
+        Some(RetryCount::Admitted(4)) => SenderRetryCountBucket::Four,
+        Some(RetryCount::Admitted(_)) => SenderRetryCountBucket::AtOrAboveCap,
+        Some(RetryCount::Refused) => SenderRetryCountBucket::AtOrAboveCap,
+        None => SenderRetryCountBucket::Malformed,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionRecreation {
     Missing,
@@ -716,6 +775,35 @@ mod tests {
         ] {
             assert_eq!(parse_sender_retry_count(raw), expected, "{raw:?}");
         }
+    }
+
+    #[test]
+    #[cfg(feature = "metrics")]
+    fn sender_retry_count_buckets_keep_absent_and_malformed_apart() {
+        use SenderRetryCountBucket as B;
+        for (raw, expected) in [
+            (None, B::Absent),
+            (Some(""), B::Malformed),
+            (Some("abc"), B::Malformed),
+            (Some("+"), B::Malformed),
+            (Some("0"), B::Zero),
+            (Some("-2"), B::Zero),
+            (Some("1"), B::One),
+            (Some("2"), B::Two),
+            (Some("3"), B::Three),
+            (Some("4"), B::Four),
+            (Some("5"), B::AtOrAboveCap),
+            (Some("5abc"), B::AtOrAboveCap),
+            (Some("99999999999999999999999999"), B::AtOrAboveCap),
+            (Some(" 3 "), B::Three),
+        ] {
+            assert_eq!(classify_sender_retry_count(raw), expected, "{raw:?}");
+        }
+        // Labels are metric label values. Drift silently breaks dashboards.
+        assert_eq!(B::Absent.label(), "absent");
+        assert_eq!(B::Malformed.label(), "malformed");
+        assert_eq!(B::Zero.label(), "0");
+        assert_eq!(B::AtOrAboveCap.label(), "ge5");
     }
 
     #[test]
