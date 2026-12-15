@@ -3555,10 +3555,9 @@ impl<'a> Groups<'a> {
                             && {
                                 // The readback must not hold the lane
                                 // past connection retirement.
-                                let shutdown = self.client.connection_shutdown_signal();
                                 let readback = metadata.written_blob_matches(&written_blob);
                                 futures::pin_mut!(readback);
-                                let retired = wacore::runtime::wait_for_shutdown(&shutdown);
+                                let retired = wacore::runtime::wait_for_shutdown(&query_shutdown);
                                 futures::pin_mut!(retired);
                                 matches!(
                                     futures::future::select(readback, retired).await,
