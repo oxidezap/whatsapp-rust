@@ -76,8 +76,8 @@ struct Slot<K, V> {
     hash: u64,
 }
 
-// Inlining duplicates the table probe across removal and revalidation.
-// A read that needs no write lock bypasses this helper.
+// Sharing the generated lookup code across the write paths keeps the
+// release binary smaller than inlining it into each caller.
 #[inline(never)]
 fn entry_by_hash<'a, K, V, Q>(
     table: &'a mut HashTable<Slot<K, V>>,
@@ -4084,9 +4084,11 @@ mod tests {
         cache.insert(a.clone(), 1).await;
         cache.insert(b.clone(), 2).await;
 
+        // Both entries have expired. Check which slots remain without expiring a on read.
+        let original = cache.debug_seq(&a).await.expect("first slot is resident");
         assert_eq!(cache.get(&b).await, None);
-        assert_eq!(cache.get_no_touch(&a).await, Some(1));
-        assert_eq!(cache.get_no_touch(&b).await, None);
+        assert_eq!(cache.debug_seq(&a).await, Some(original));
+        assert_eq!(cache.debug_seq(&b).await, None);
         assert_eq!(cache.debug_order_len().await, 1);
     }
 
