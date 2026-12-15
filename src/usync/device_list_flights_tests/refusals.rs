@@ -681,17 +681,20 @@ fn lid_row_with_pn(lid: &Jid, pn: &Jid, signature: Vec<u8>) -> wacore_binary::No
         .build()
 }
 
-/// Leader DM resolve over PN A+B. The server answers A under its LID
-/// with an unverifiable signature, so the targeted retry goes out for
-/// the LID only. The PN joiner for A is already waiting on the flight
-/// when the retry IQ is captured (but not yet answered). With
-/// `contradictory`, a second entry maps the same LID to a different PN.
-/// With `digit_collision`, an unrequested entry maps a PN whose digits
-/// equal A's LID digits to yet another LID.
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+enum RetryCase {
+    Phone,
+    HostedPhone,
+    HostedLid,
+    BothRequested,
+    Contradictory,
+    DigitCollision,
+}
+
+/// The response names A by LID with an invalid signature. A second
+/// caller joins under the original address before the retry completes.
 async fn narrower_lid_retry_setup(
-    contradictory: bool,
-    digit_collision: bool,
+    case: RetryCase,
 ) -> (
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
@@ -717,9 +720,17 @@ async fn narrower_lid_retry_setup(
             crate::lid_pn_cache::LearningSource::DeviceNotification,
         ))
         .await;
+    let subject = match case {
+        RetryCase::HostedPhone => a_pn.with_device_hosting(0, true),
+        RetryCase::HostedLid => a_lid.with_device_hosting(0, true),
+        _ => a_pn.clone(),
+    };
     let leader = tokio::spawn({
         let running = client.clone();
-        let users = vec![a_pn.clone(), b_pn.clone()];
+        let mut users = vec![subject.clone(), b_pn.clone()];
+        if matches!(case, RetryCase::BothRequested) {
+            users.push(a_lid.clone());
+        }
         async move { running.get_user_devices_owned(users).await }
     });
     let first = decode_sent_iq(&transport, 0).await;
@@ -739,7 +750,7 @@ async fn narrower_lid_retry_setup(
         .unwrap()[0]
         .clone();
     let mut rows = vec![bad_a, good_b];
-    if contradictory {
+    if matches!(case, RetryCase::Contradictory) {
         // A second entry for the same LID names a different PN, so the
         // response-local association is ambiguous.
         rows.insert(
@@ -747,7 +758,7 @@ async fn narrower_lid_retry_setup(
             lid_row_with_pn(&a_lid, &Jid::pn("12025550699"), vec![0xff; 16]),
         );
     }
-    if digit_collision {
+    if matches!(case, RetryCase::DigitCollision) {
         // An unrequested entry whose PN digits equal A's LID digits. It
         // names a different account in the other namespace and must not
         // make A's LID subject ambiguous. Its primaries are seeded so
@@ -820,14 +831,14 @@ async fn narrower_lid_retry_setup(
     );
     let joiner = tokio::spawn({
         let running = client.clone();
-        let users = vec![a_pn.clone()];
+        let users = vec![subject.clone()];
         async move { running.get_user_devices_owned(users).await }
     });
-    wait_for_flight_join(&client, &a_pn).await;
+    wait_for_flight_join(&client, &subject).await;
     (
         client,
         transport,
-        a_pn,
+        subject,
         a_lid,
         leader,
         joiner,
@@ -836,30 +847,38 @@ async fn narrower_lid_retry_setup(
     )
 }
 
-/// The PN joiner inherits the LID retry's refusal through the
-/// unambiguous response-local mapping, with code and backoff intact,
-/// and spends no IQ of its own.
 #[tokio::test]
-async fn pn_joiner_inherits_lid_retry_refusal_via_response_mapping() {
-    let (client, transport, _a_pn, _a_lid, leader, joiner, retry_iq, _next) =
-        narrower_lid_retry_setup(false, false).await;
-    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
-    let leader_error = leader.await.unwrap().unwrap_err();
-    assert!(
-        leader_error.to_string().contains("code=503"),
-        "{leader_error}"
-    );
-    let joiner_error = joiner.await.unwrap().unwrap_err();
-    assert!(
-        joiner_error.to_string().contains("code=503"),
-        "PN joiner inherits the translated refusal: {joiner_error}"
-    );
-    assert!(
-        joiner_error.to_string().contains("backoff=Some(45)"),
-        "backoff preserved: {joiner_error}"
-    );
-    assert_eq!(transport.sent_count(), 2, "joiner spends no IQ");
-    client.signal_shutdown_sync();
+async fn joiner_inherits_lid_retry_refusal_under_the_requested_address() {
+    for case in [
+        RetryCase::Phone,
+        RetryCase::BothRequested,
+        RetryCase::HostedPhone,
+        RetryCase::HostedLid,
+    ] {
+        let (client, transport, subject, lid, leader, joiner, retry_iq, next) =
+            narrower_lid_retry_setup(case).await;
+        answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+        let leader_error = leader.await.unwrap().unwrap_err();
+        let refusal = server_refusal(&leader_error).expect("scoped leader refusal");
+        assert_eq!(refusal.code, 503);
+        assert!(refusal.users.contains(&subject));
+        assert_eq!(
+            refusal.users.contains(&lid),
+            matches!(case, RetryCase::BothRequested)
+        );
+        let joiner_error = tokio::time::timeout(Duration::from_secs(5), joiner)
+            .await
+            .expect("joiner must not start another IQ")
+            .unwrap()
+            .unwrap_err();
+        let shared = server_refusal(&joiner_error).expect("scoped joiner refusal");
+        assert_eq!(shared.users, refusal.users);
+        assert_eq!(shared.code, 503);
+        assert_eq!(shared.backoff, Some(45));
+        assert!(shared.targeted_recovery);
+        assert_eq!(transport.sent_count(), next, "joiner spends no IQ");
+        client.signal_shutdown_sync();
+    }
 }
 
 /// Contradictory mappings (one LID, two PNs) cannot misattribute the
@@ -867,7 +886,7 @@ async fn pn_joiner_inherits_lid_retry_refusal_via_response_mapping() {
 #[tokio::test]
 async fn contradictory_alias_mapping_cannot_misattribute_refusal() {
     let (client, transport, a_pn, _a_lid, leader, joiner, retry_iq, next_index) =
-        narrower_lid_retry_setup(true, false).await;
+        narrower_lid_retry_setup(RetryCase::Contradictory).await;
     answer_iq_refusal(&client, &retry_iq, "503", "45").await;
     let leader_error = leader.await.unwrap().unwrap_err();
     assert!(
@@ -893,7 +912,7 @@ async fn contradictory_alias_mapping_cannot_misattribute_refusal() {
 #[tokio::test]
 async fn pn_joiner_inherits_lid_retry_refusal_despite_pn_digit_collision() {
     let (client, transport, _a_pn, _a_lid, leader, joiner, retry_iq, _next) =
-        narrower_lid_retry_setup(false, true).await;
+        narrower_lid_retry_setup(RetryCase::DigitCollision).await;
     answer_iq_refusal(&client, &retry_iq, "503", "45").await;
     let leader_error = leader.await.unwrap().unwrap_err();
     assert!(
@@ -960,6 +979,51 @@ fn lid_mapping(lid: &str, phone_number: &str) -> wacore::usync::UsyncLidMapping 
     }
 }
 
+#[test]
+fn refusal_translation_keeps_both_requested_aliases_once() {
+    let pn = Jid::pn("12025550141");
+    let lid = Jid::lid("100000000000141");
+    let mapping = lid_mapping(&lid.user, &pn.user);
+    let originals = [pn.clone(), lid.clone()];
+    for refused in [
+        vec![lid.clone()],
+        vec![pn.clone()],
+        vec![pn.clone(), lid.clone()],
+    ] {
+        let error = translate_refusal_subjects(
+            scoped_refusal_for_translation(refused, true),
+            &originals,
+            std::slice::from_ref(&mapping),
+        );
+        let (users, targeted, backoff) = refusal_translation_parts(&error);
+        assert_eq!(users.len(), 2);
+        assert!(users.contains(&lid) && users.contains(&pn));
+        assert!(targeted);
+        assert_eq!(backoff, Some(45));
+    }
+}
+
+#[test]
+fn refusal_translation_restores_hosted_subjects_without_crossing_namespaces() {
+    for user in [Jid::pn("12025550142"), Jid::lid("100000000000142")] {
+        let hosted = user.with_device_hosting(0, true);
+        let other = if user.server.is_lid_family() {
+            Jid::pn(user.user.as_str())
+        } else {
+            Jid::lid(user.user.as_str())
+        };
+        let error = translate_refusal_subjects(
+            scoped_refusal_for_translation(vec![user], true),
+            &[hosted.clone(), other],
+            &[],
+        );
+        assert_eq!(
+            refusal_translation_parts(&error),
+            (vec![hosted], true, Some(45))
+        );
+    }
+}
+
 /// A LID refusal subject matches mappings only through their LID side.
 /// A second mapping whose PN digits equal the subject's LID digits
 /// names another account and cannot make the match ambiguous. The
@@ -971,7 +1035,7 @@ fn refusal_translation_scopes_lid_subjects_to_lid_mappings() {
     let refusal = scoped_refusal_for_translation(vec![x_lid.clone()], true);
     let translated = translate_refusal_subjects(
         refusal,
-        std::slice::from_ref(&a_pn),
+        &[a_pn.clone(), x_lid.clone()],
         &[
             lid_mapping(x_lid.user.as_str(), a_pn.user.as_str()),
             lid_mapping("100000000000722", x_lid.user.as_str()),
@@ -993,7 +1057,7 @@ fn refusal_translation_scopes_pn_subjects_to_pn_mappings() {
     let refusal = scoped_refusal_for_translation(vec![x_pn.clone()], false);
     let translated = translate_refusal_subjects(
         refusal,
-        std::slice::from_ref(&a_lid),
+        &[a_lid.clone(), x_pn.clone()],
         &[
             lid_mapping(a_lid.user.as_str(), x_pn.user.as_str()),
             lid_mapping(x_pn.user.as_str(), "12025550732"),

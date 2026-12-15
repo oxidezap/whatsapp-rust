@@ -290,7 +290,8 @@ impl DeviceListFlights {
                 size_of::<(Jid, std::sync::Arc<DeviceListFlight>)>(),
             );
             for (user, flight) in by_generation {
-                // The lease has one inline Jid per key. Both copies own the user string.
+                // Buckets already include each map key. Only the lease's Jid
+                // remains to count inline, plus both copies of the user string.
                 bytes += size_of::<Jid>() + 2 * user.heap_bytes();
                 let id = std::sync::Arc::as_ptr(flight);
                 if id != *first.get_or_insert(id) {
@@ -499,86 +500,67 @@ fn server_refusal(error: &DeviceSyncError) -> Option<std::sync::Arc<ServerRefusa
     }))
 }
 
-/// Re-attribute a scoped refusal from a narrower retry onto the
-/// originally requested subjects. Retry subjects come from the failed
-/// ADV response, whose canonical user can differ in namespace from the
-/// requested subject (PN asked, LID answered). A retry subject maps
-/// back only through an unambiguous response-local lid mapping whose
-/// counterpart was actually requested; contradictory mappings keep the
-/// retry subject untranslated, so they can never misattribute. Runs
-/// only on the refusal path.
+/// A retry can name a different form of a requested account. Keep the
+/// original subjects so joiners can match the refusal by their flight key.
+/// Only an unambiguous mapping from this response can connect a PN and a LID.
 #[inline(never)]
 fn translate_refusal_subjects(
-    error: DeviceSyncError,
+    mut error: DeviceSyncError,
     originals: &[Jid],
     mappings: &[wacore::usync::UsyncLidMapping],
 ) -> DeviceSyncError {
-    let (users, targeted_recovery) = match error.kind() {
-        DeviceSyncErrorKind::IqServerRefusal {
-            users,
-            targeted_recovery,
-            ..
-        } => (users.clone(), *targeted_recovery),
-        _ => return error,
+    use std::collections::HashMap;
+    use wacore_binary::Server;
+
+    let DeviceSyncErrorKind::IqServerRefusal { users, .. } = error.0.as_mut() else {
+        return error;
     };
-    let mut translated: Vec<Jid> = Vec::with_capacity(users.len());
-    for user in &users {
-        if !translated.contains(user) {
-            translated.push(user.clone());
-        }
-        // Match only the subject's own namespace field, hosted forms
-        // included. Digits in the other namespace name a different
-        // account, so they can never supply a second counterpart. Two
-        // different counterparts in the same namespace make the
-        // association ambiguous.
-        let mut found: Option<(&str, wacore_binary::Server)> = None;
-        let mut ambiguous = false;
-        for mapping in mappings {
-            let counterpart = match user.server {
-                wacore_binary::Server::Lid | wacore_binary::Server::HostedLid
-                    if user.user == mapping.lid.as_str() =>
-                {
-                    Some((mapping.phone_number.as_str(), wacore_binary::Server::Pn))
-                }
-                wacore_binary::Server::Pn | wacore_binary::Server::Hosted
-                    if user.user == mapping.phone_number.as_str() =>
-                {
-                    Some((mapping.lid.as_str(), wacore_binary::Server::Lid))
-                }
-                _ => None,
-            };
-            if let Some(counterpart) = counterpart {
-                if found.is_some_and(|previous| previous != counterpart) {
-                    ambiguous = true;
-                    break;
-                }
-                found = Some(counterpart);
+    let requested: HashMap<_, _> = originals
+        .iter()
+        .map(|jid| ((jid.user.as_str(), jid.server), jid))
+        .collect();
+    let mut pairs = HashMap::new();
+    for mapping in mappings {
+        let pn = (mapping.phone_number.as_str(), Server::Pn);
+        let lid = (mapping.lid.as_str(), Server::Lid);
+        for (from, to) in [(pn, lid), (lid, pn)] {
+            let target = pairs.entry(from).or_insert(Some(to));
+            if *target != Some(to) {
+                *target = None;
             }
         }
-        if let Some((digits, server)) = found.filter(|_| !ambiguous) {
-            // The counterpart may have been requested in its hosted
-            // form; attribute to the exact requested subject.
-            let hosted = match server {
-                wacore_binary::Server::Pn => wacore_binary::Server::Hosted,
-                _ => wacore_binary::Server::HostedLid,
-            };
-            if let Some(original) = originals.iter().find(|original| {
-                original.user == digits && (original.server == server || original.server == hosted)
-            }) && !translated.contains(original)
+    }
+
+    let may_overlap = users.len() > 1;
+    let mut translated = Vec::with_capacity(users.len());
+    for user in users.drain(..) {
+        let account = (user.user.as_str(), user.server.user_server());
+        let alias = pairs
+            .get(&account)
+            .copied()
+            .flatten()
+            .filter(|other| pairs.get(other) == Some(&Some(account)));
+        let before = translated.len();
+        for (digits, server) in std::iter::once(account).chain(alias) {
+            if let Some(&original) = requested.get(&(digits, server)) {
+                translated.push(original.clone());
+            }
+            let hosted = server.with_hosting(true);
+            if hosted != server
+                && let Some(&original) = requested.get(&(digits, hosted))
             {
                 translated.push(original.clone());
             }
         }
-    }
-    match error.into_iq() {
-        Ok(iq) => DeviceSyncErrorKind::IqServerRefusal {
-            error: iq,
-            users: translated,
-            targeted_recovery,
+        if translated.len() == before {
+            translated.push(user);
         }
-        .into(),
-        Err(error) => error,
     }
+    if may_overlap {
+        wacore::types::jid::sort_dedup_by_user(&mut translated);
+    }
+    *users = translated;
+    error
 }
 
 /// First refusal among `flights` intersecting `still_missing`. The
