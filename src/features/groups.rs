@@ -118,6 +118,7 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
 /// Collapse identical duplicate rows to their first occurrence and reject
 /// conflicting rows for one group, before anything publishes. One copy of
 /// the check serves both bulk answers.
+#[inline(never)]
 fn checked_bulk_rows(
     rows: Vec<RawBatchResult>,
     conflict: &'static str,
@@ -144,6 +145,7 @@ fn checked_bulk_rows(
 /// variant, roster with wire phone numbers, addressing mode, and the
 /// announcement-group flag. Anything else is a contradiction the refresh
 /// must not guess between.
+#[inline(never)]
 fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
     match (left, right) {
         (RawBatchResult::Full(left), RawBatchResult::Full(right)) => {
@@ -172,6 +174,7 @@ const TRUNCATED_REFETCH_PARTICIPANT_BUDGET: u32 = 50_000;
 
 /// Split truncated entries into sequential refetch batches bounded by both
 /// cumulative participant count and [`BATCH_GROUP_INFO_LIMIT`] groups.
+#[inline(never)]
 fn truncated_refetch_batches(truncated: Vec<(Jid, u32)>) -> Vec<Vec<Jid>> {
     let mut batches = Vec::new();
     let mut batch: Vec<Jid> = Vec::new();
@@ -3596,6 +3599,12 @@ impl<'a> Groups<'a> {
     /// mutations per IQ checkpoint; a group changed during its request
     /// flight stops the refresh, and the caller must leave the dirty bit
     /// set instead of cleaning it.
+    ///
+    /// The refresh machinery is outlined (`inline(never)` here and on its
+    /// cold helpers): it runs once per dirty bit, so its state machines
+    /// stay out of the notification and publish callers instead of being
+    /// cloned into each of them.
+    #[inline(never)]
     pub(crate) async fn refresh_participating_groups(
         &self,
         scope: wacore::sync_engine::app_state::SyncScope,
@@ -3704,6 +3713,7 @@ impl<'a> Groups<'a> {
     /// scope are checked, mappings are learned, and the check repeats
     /// before the storage commit starts, so a stale answer leaves no side
     /// effects behind. A commit already started is never cancelled.
+    #[inline(never)]
     async fn publish_refreshed_group(
         &self,
         group: GroupMetadataResponse,
@@ -3815,6 +3825,7 @@ impl<'a> Groups<'a> {
     /// is evicted under the lane; failure to evict withholds the clean. The
     /// reads here are cancellable on retirement; an eviction once started
     /// runs to completion.
+    #[inline(never)]
     async fn verify_retention(
         &self,
         metadata: &GroupMetadataGuard<'_>,
@@ -3886,6 +3897,7 @@ impl<'a> Groups<'a> {
     /// nowhere. The per-publish check cannot see the later eviction, so
     /// the caller may clean only when each exact snapshot is still in L1
     /// or still matches the durable blob.
+    #[inline(never)]
     async fn verify_final_retention(
         &self,
         published: &[(Jid, Arc<GroupRoutingInfo>)],
@@ -3971,6 +3983,7 @@ impl<'a> Groups<'a> {
     /// Send one refresh IQ on the connection captured at refresh entry.
     /// A binding that no longer matches the live socket is a stale scope,
     /// not an IQ failure on the replacement connection.
+    #[inline(never)]
     async fn execute_bound_iq<S>(
         &self,
         spec: S,
@@ -4041,6 +4054,7 @@ impl<'a> Groups<'a> {
     /// The checkpoint is taken as this batch's IQ goes out, so a mutation
     /// that landed earlier in the refresh does not block these answers and
     /// one during the batch flight still aborts them.
+    #[inline(never)]
     async fn refetch_truncated_batch(
         &self,
         batch: Vec<Jid>,

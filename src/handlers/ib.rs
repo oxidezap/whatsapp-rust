@@ -498,6 +498,7 @@ async fn run_dirty_batch(
 /// check, so a completion that lands during the newsletter clean above is
 /// seen by the check instead of being lost between waits. Retirement
 /// (generation change or the captured shutdown signal) ends the wait.
+#[inline(never)]
 async fn wait_for_offline_completion(
     client: &Client,
     scope: crate::client::SyncScope,
