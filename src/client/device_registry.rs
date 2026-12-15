@@ -3706,6 +3706,16 @@ impl Client {
             .await
     }
 
+    pub(crate) async fn migrate_device_registry_on_lid_discovery_in_hook(
+        &self,
+        pn: &str,
+        lid: &str,
+        in_hook: bool,
+    ) -> bool {
+        self.migrate_device_registry_on_lid_discovery_in_hook_scoped(pn, lid, in_hook, None)
+            .await
+    }
+
     /// Preserve one pair's registry work as pending until its move
     /// confirms. The transition is pair-checked, so a superseded pair
     /// whose persisted LID no longer matches gains no pending status,
@@ -3732,11 +3742,12 @@ impl Client {
             skip_all
         )
     )]
-    pub(crate) async fn migrate_device_registry_on_lid_discovery_in_hook(
+    pub(crate) async fn migrate_device_registry_on_lid_discovery_in_hook_scoped(
         &self,
         pn: &str,
         lid: &str,
         in_hook: bool,
+        scope: Option<&crate::send::ColdLidScope>,
     ) -> bool {
         // The currency check and the pending preservation run before
         // maintenance and Mapping, for two reasons. The check awaits
@@ -3775,6 +3786,10 @@ impl Client {
                     return false;
                 }
             }
+            if !self.cold_lid_scope_valid(scope) {
+                self.mark_pair_registry_pending(pn, lid).await;
+                return false;
+            }
             self.mark_pair_registry_pending(pn, lid).await;
             let maintenance = match client.begin_signal_maintenance_for_migration(in_hook).await {
                 Ok(maintenance) => maintenance,
@@ -3784,6 +3799,9 @@ impl Client {
                 }
             };
             let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+            if !self.cold_lid_scope_valid(scope) {
+                return false;
+            }
             let members = MemberIndex::from_users([pn, lid]);
             if self.device_topology.unchanged_for(generation, &members) {
                 break (mapping_guard, maintenance);
@@ -3792,7 +3810,7 @@ impl Client {
             drop(maintenance);
         };
         let (outcome, deferred) = self
-            .migrate_device_registry_guarded(pn, lid, mapping_guard, maintenance)
+            .migrate_device_registry_guarded(pn, lid, mapping_guard, maintenance, scope)
             .await;
         if let Some(plan) = &deferred {
             self.publish_migration_cache(plan).await;
@@ -3821,8 +3839,12 @@ impl Client {
         lid: &str,
         _mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         maintenance: super::SignalMaintenance<'_>,
+        scope: Option<&crate::send::ColdLidScope>,
     ) -> (bool, Option<MigrationCachePublish>) {
         let guard = self.device_topology.lock_registry().await;
+        if !self.cold_lid_scope_valid(scope) {
+            return (false, None);
+        }
         let backend = self.persistence_manager.backend();
 
         match backend.get_devices(pn).await {
@@ -3962,6 +3984,9 @@ impl Client {
                 // the guarded writer: adapters without typed storage
                 // reject the typed call before writing, which would
                 // strand the PN row on every retry.
+                if !self.cold_lid_scope_valid(scope) {
+                    return (false, None);
+                }
                 let write_result = match update {
                     wacore::store::traits::DeviceAccountTypeUpdate::Preserve => {
                         backend.update_device_list(record.clone()).await
@@ -3972,12 +3997,23 @@ impl Client {
                             .await
                     }
                 };
-                if let Err(e) = write_result {
-                    // The backend row may have changed even on error, so the
-                    // change is recorded before the early return; the success
-                    // path records on publication below.
-                    self.device_topology.record_registry(&guard, [pn, lid]);
-                    warn!("Failed to migrate device registry to LID: {}", e);
+                if write_result.is_err() || !self.cold_lid_scope_valid(scope) {
+                    if let Err(e) = &write_result {
+                        warn!("Failed to migrate device registry to LID: {}", e);
+                    }
+                    if self.device_registry_cache.is_custom() {
+                        return (
+                            false,
+                            Some(MigrationCachePublish {
+                                canonical_user: Arc::clone(&record.user),
+                                lid: lid.to_owned(),
+                                pn: pn.to_owned(),
+                            }),
+                        );
+                    }
+                    self.device_registry_cache
+                        .invalidate_batch(&guard, &[pn, lid])
+                        .await;
                     return (false, None);
                 }
 
@@ -3991,6 +4027,16 @@ impl Client {
                     // await drain permits for a signal flush or
                     // Mapping for a mapping learn.
                     self.device_topology.record_registry(&guard, [lid, pn]);
+                    if !self.cold_lid_scope_valid(scope) {
+                        return (
+                            false,
+                            Some(MigrationCachePublish {
+                                canonical_user: Arc::clone(&record.user),
+                                lid: lid.to_owned(),
+                                pn: pn.to_owned(),
+                            }),
+                        );
+                    }
                     let delete_failed = if let Err(e) = backend.delete_devices(pn).await {
                         warn!("Failed to delete PN-keyed device row during LID migration: {e}");
                         true
@@ -4022,6 +4068,9 @@ impl Client {
                 // Always run the second invalidate; even if delete fails, the
                 // cache may carry resurrected data that shouldn't stick.
                 self.device_registry_cache.invalidate(&guard, pn).await;
+                if !self.cold_lid_scope_valid(scope) {
+                    return (false, None);
+                }
                 let delete_failed = if let Err(e) = backend.delete_devices(pn).await {
                     warn!("Failed to delete PN-keyed device row during LID migration: {e}");
                     true

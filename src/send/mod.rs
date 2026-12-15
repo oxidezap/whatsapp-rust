@@ -1789,6 +1789,102 @@ enum ColdLidOutcome {
     Failed,
 }
 
+/// One cold LID lookup in flight, shared by every concurrent send to the
+/// same PN peer on the same connection. The leader fetches and publishes
+/// the outcome here before its lease retires the registry entry, so a
+/// joiner reads the same verdict the leader got. Nothing is kept past
+/// the live fetch: the next sequential send claims a flight of its own
+/// and asks again. Mirrors `AdvBootstrapFlight` in `prekeys.rs`.
+pub(crate) struct LidQueryFlight {
+    #[cfg(test)]
+    joined: std::sync::atomic::AtomicBool,
+    result: std::sync::Mutex<Option<ColdLidOutcome>>,
+    /// Closed when the leader lease drops, on completion or on
+    /// cancellation alike, so a joiner can never wait on a dead leader.
+    released: async_channel::Receiver<std::convert::Infallible>,
+}
+
+enum ColdLidClaim {
+    Leader(LidQueryLease),
+    Joined(std::sync::Arc<LidQueryFlight>),
+}
+
+/// The claim that owns one registered flight. Dropping it retires the
+/// entry and releases joiners, whatever the fetch reached.
+struct LidQueryLease {
+    registry: std::sync::Arc<crate::prekeys::AdvBootstrapRegistry>,
+    key: crate::prekeys::LidFlightKey,
+    flight: std::sync::Arc<LidQueryFlight>,
+    _release: async_channel::Sender<std::convert::Infallible>,
+}
+
+impl Drop for LidQueryLease {
+    fn drop(&mut self) {
+        let mut flights = self
+            .registry
+            .lid_flights
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if flights
+            .get(&self.key)
+            .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
+        {
+            flights.remove(&self.key);
+        }
+        crate::client::release_after_burst_map(&mut flights);
+    }
+}
+
+/// The account, generation and connection a cold lookup started under,
+/// captured once for the life of one send's lookup. A flight result is
+/// only ever used while this scope is still current. Generation moving,
+/// own PN/LID changing under the same generation, or the connection
+/// signal firing each stop the original send with the stale-connection
+/// error. Only a genuinely new send captures a fresh scope.
+#[derive(Clone)]
+pub(crate) struct ColdLidScope {
+    generation: u64,
+    account_revision: u64,
+    account_pn: Option<Jid>,
+    account_lid: Option<Jid>,
+    shutdown: wacore::runtime::ShutdownSignal,
+}
+
+/// Borrowed branch scope: identity fields reference the device snapshot
+/// the send already read, so capturing and validating it clones no
+/// Jids on the warm path. Owned keys materialize only on a cache miss,
+/// at flight claim and at learn time.
+struct ColdLidScopeRef<'a> {
+    generation: u64,
+    account_revision: u64,
+    account_pn: Option<&'a Jid>,
+    account_lid: Option<&'a Jid>,
+    shutdown: wacore::runtime::ShutdownSignal,
+}
+
+/// Admission token for one synchronous migration mutation. `Scoped`
+/// holds the published snapshot against the next paired-identity
+/// publication until the mutation lands; `Unscoped` is the unrelated
+/// learning path, which has no account scope to retire.
+pub(crate) enum ColdLidAdmission<'a> {
+    Unscoped,
+    Scoped {
+        _snapshot: crate::store::persistence_manager::PublishedSnapshot<'a>,
+    },
+}
+
+impl ColdLidScopeRef<'_> {
+    fn to_owned(&self) -> ColdLidScope {
+        ColdLidScope {
+            generation: self.generation,
+            account_revision: self.account_revision,
+            account_pn: self.account_pn.map(|jid| jid.to_non_ad()),
+            account_lid: self.account_lid.map(|jid| jid.to_non_ad()),
+            shutdown: self.shutdown.clone(),
+        }
+    }
+}
+
 impl Client {
     pub(crate) fn new_message_id_at(&self, sent_at: SendInstant) -> crate::MessageId {
         let device = self.persistence_manager.get_device_snapshot();
@@ -4508,50 +4604,431 @@ impl Client {
         })
     }
 
-    async fn cold_query_lid_for_pn(&self, to: &Jid) -> ColdLidOutcome {
+    #[cfg(test)]
+    fn cold_lid_scope(&self) -> ColdLidScope {
+        let (device, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        self.cold_lid_scope_from_snapshot(&device, account_revision)
+            .to_owned()
+    }
+
+    /// Scope bound to one published snapshot, so a DM send's fanout
+    /// identity and its LID lookup always describe the same account even
+    /// if the live device changes during the cache await. Borrows the
+    /// snapshot fields and copies only the revision; clones no Jids.
+    fn cold_lid_scope_from_snapshot<'a>(
+        &self,
+        device: &'a crate::store::Device,
+        account_revision: u64,
+    ) -> ColdLidScopeRef<'a> {
+        ColdLidScopeRef {
+            generation: self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            account_revision,
+            account_pn: device.pn.as_ref(),
+            account_lid: device.lid.as_ref(),
+            shutdown: self.connection_shutdown_signal(),
+        }
+    }
+
+    /// The one scope validity check: generation and account revision
+    /// unchanged, identity fields unchanged against the live snapshot,
+    /// and the captured connection signal not fired. Reads the live
+    /// published snapshot once.
+    #[inline(never)]
+    fn cold_lid_scope_is_current(
+        &self,
+        generation: u64,
+        account_revision: u64,
+        account_pn: Option<&Jid>,
+        account_lid: Option<&Jid>,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
+        if shutdown.is_fired() {
+            return false;
+        }
+        let published = self.persistence_manager.lock_published_snapshot();
+        let device = published.device();
+        self.connection_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            == generation
+            && published.account_revision() == account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
+                account_pn,
+                account_lid,
+                device.pn.as_ref(),
+                device.lid.as_ref(),
+            )
+    }
+
+    fn ensure_cold_lid_scope_ref_current(
+        &self,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<(), SendError> {
+        if self.cold_lid_scope_is_current(
+            scope.generation,
+            scope.account_revision,
+            scope.account_pn,
+            scope.account_lid,
+            &scope.shutdown,
+        ) {
+            Ok(())
+        } else {
+            Err(ClientError::StaleConnectionGeneration.into())
+        }
+    }
+
+    /// Claim the live flight for this scope and peer, or register a new
+    /// one as its leader. The registry lock covers only the map lookup
+    /// and insert. Keying by generation and account means a reconnect
+    /// or an account replacement makes flights under the old scope
+    /// unjoinable, and their lease drops remove them for good.
+    fn claim_cold_lid_query(&self, scope: &ColdLidScopeRef<'_>, to: &Jid) -> ColdLidClaim {
+        let registry = std::sync::Arc::clone(self.adv_bootstrap());
+        let key = crate::prekeys::LidFlightKey {
+            generation: scope.generation,
+            account_revision: scope.account_revision,
+            account_pn: scope.account_pn.map(|jid| jid.to_non_ad()),
+            account_lid: scope.account_lid.map(|jid| jid.to_non_ad()),
+            peer: to.to_non_ad(),
+        };
+        let (flight, release) = {
+            let mut flights = registry
+                .lid_flights
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if let Some(flight) = flights.get(&key) {
+                #[cfg(test)]
+                flight
+                    .joined
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                return ColdLidClaim::Joined(std::sync::Arc::clone(flight));
+            }
+            let (release, released) = async_channel::bounded(1);
+            let flight = std::sync::Arc::new(LidQueryFlight {
+                #[cfg(test)]
+                joined: std::sync::atomic::AtomicBool::new(false),
+                result: std::sync::Mutex::new(None),
+                released,
+            });
+            flights.insert(key.clone(), std::sync::Arc::clone(&flight));
+            (flight, release)
+        };
+        ColdLidClaim::Leader(LidQueryLease {
+            registry,
+            key,
+            flight,
+            _release: release,
+        })
+    }
+
+    /// Admission for a synchronous cache mutation: validates the scope
+    /// against the published snapshot and returns the snapshot guard,
+    /// which the mutation holds until it lands so a paired-identity
+    /// publication cannot straddle check and mutation. An absent scope
+    /// (unrelated learning callers) admits unguarded. Generation and
+    /// shutdown are point checks: a same-account reconnect landing
+    /// during the synchronous mutation does not change which account
+    /// the entries belong to.
+    #[inline(never)]
+    pub(crate) fn cold_lid_scope_admission<'a>(
+        &'a self,
+        scope: Option<&ColdLidScope>,
+    ) -> Option<ColdLidAdmission<'a>> {
+        let Some(scope) = scope else {
+            return Some(ColdLidAdmission::Unscoped);
+        };
+        if scope.shutdown.is_fired()
+            || self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                != scope.generation
+        {
+            return None;
+        }
+        let published = self.persistence_manager.lock_published_snapshot();
+        (published.account_revision() == scope.account_revision
+            && crate::store::persistence_manager::paired_identity_matches(
+                scope.account_pn.as_ref(),
+                scope.account_lid.as_ref(),
+                published.device().pn.as_ref(),
+                published.device().lid.as_ref(),
+            ))
+        .then_some(ColdLidAdmission::Scoped {
+            _snapshot: published,
+        })
+    }
+
+    /// Validity predicate for migration mutation points. An absent
+    /// scope (unrelated learning callers) is always valid.
+    #[inline(never)]
+    pub(crate) fn cold_lid_scope_valid(&self, scope: Option<&ColdLidScope>) -> bool {
+        match scope {
+            None => true,
+            Some(scope) => self.cold_lid_scope_is_current(
+                scope.generation,
+                scope.account_revision,
+                scope.account_pn.as_ref(),
+                scope.account_lid.as_ref(),
+                &scope.shutdown,
+            ),
+        }
+    }
+
+    /// The stop every scope check shares: generation or account moved,
+    /// or the captured connection signal fired. The original send must
+    /// not restart under a successor scope or fall back on a verdict
+    /// from the retired connection.
+    pub(crate) fn ensure_cold_lid_scope_current(
+        &self,
+        scope: &ColdLidScope,
+    ) -> Result<(), SendError> {
+        if self.cold_lid_scope_is_current(
+            scope.generation,
+            scope.account_revision,
+            scope.account_pn.as_ref(),
+            scope.account_lid.as_ref(),
+            &scope.shutdown,
+        ) {
+            Ok(())
+        } else {
+            Err(ClientError::StaleConnectionGeneration.into())
+        }
+    }
+
+    /// Completes with the stale error when this scope retires. Each round
+    /// registers on the shared save notification before checking scope,
+    /// so a publish landing in between is seen by that check. A wakeup
+    /// only prompts the next check: fresh work that captured the new
+    /// revision after the snapshot swap keeps waiting even if the notify
+    /// call lands later, unrelated publishes rearm and keep waiting,
+    /// and a round trip back to the same identity still fails on the
+    /// revision.
+    async fn wait_cold_lid_scope_retired(&self, scope: &ColdLidScopeRef<'_>) -> SendError {
+        use futures::FutureExt as _;
+        loop {
+            let changed = self.persistence_manager.save_notification().listen();
+            if let Err(error) = self.ensure_cold_lid_scope_ref_current(scope) {
+                return error;
+            }
+            futures::select_biased! {
+                _ = wacore::runtime::wait_for_shutdown(&scope.shutdown).fuse() => {}
+                _ = changed.fuse() => {}
+            }
+        }
+    }
+
+    /// PN-to-LID resolution for one DM send. Outlined from
+    /// `send_dm_branch` so the cold path's locals do not live across
+    /// the whole send state machine.
+    #[inline(never)]
+    async fn resolve_cold_lid_for_dm_send(
+        &self,
+        to: &Jid,
+        device_snapshot: &crate::store::Device,
+        account_revision: u64,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        use futures::FutureExt as _;
+        // The scope is bound to the snapshot the send branch already
+        // read, before the cache await, and revalidated after it: a
+        // stale cache hit must not proceed with this sender after a
+        // move.
+        let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+        // Race the cache read against retirement like the cold
+        // query: a host-supplied remote cache can stall, and a
+        // retired scope must not wait on it. The post-read
+        // check still runs on both hits and misses.
+        let read = self
+            .lid_pn_cache
+            .get_current_lid_and_persisted(&to.user)
+            .fuse();
+        futures::pin_mut!(read);
+        let cached = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                return Err(error);
+            }
+            cached = read.as_mut() => cached,
+        };
+        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        match cached {
+            None => {
+                return Ok(Some(
+                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
+                ));
+            }
+            Some((lid, persisted, migration_pending)) if !persisted || migration_pending => {
+                // Mapping landed but its discovery migration
+                // is still pending (skipped or interrupted
+                // under a retired scope, or failed
+                // transiently), or the mapping itself is not
+                // durable yet. Resume under this send's scope
+                // instead of treating the hit as fully
+                // learned. Admission is nonblocking and the
+                // worker revalidates that the pair is still
+                // current and reciprocal, so a send never
+                // queues behind another learn and a stale
+                // alias is never replayed over a newer
+                // mapping; unfinished work stays pending for
+                // the next send. The wait races retirement
+                // like the cold query; the detached worker
+                // keeps running.
+                let resume = self
+                    .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
+                    .fuse();
+                futures::pin_mut!(resume);
+                let outcome = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    outcome = resume.as_mut() => outcome,
+                };
+                match outcome {
+                    Ok(()) => {}
+                    Err(crate::client::ScopedLearnError::Stale) => {
+                        return Err(ClientError::StaleConnectionGeneration.into());
+                    }
+                    Err(crate::client::ScopedLearnError::Learn(e)) => {
+                        log::warn!("Failed to resume LID migration for {}: {e:?}", to.observe());
+                    }
+                }
+                self.ensure_cold_lid_scope_ref_current(&scope)?;
+            }
+            Some(_) => {}
+        }
+        Ok(None)
+    }
+
+    /// Cold PN-to-LID lookup with live sharing: concurrent sends to the
+    /// same PN peer under the same scope join one fetch instead of each
+    /// spending their own identical usync IQ. The caller captures the
+    /// scope once and every response is checked against it before anything
+    /// is learned, published or returned. A moved or retired scope
+    /// stops this send with `StaleConnectionGeneration`. The loop
+    /// retries only on same-scope leader cancellation, where the
+    /// leader died without publishing and this scope still stands. A
+    /// genuinely new send captures its own fresh scope and proceeds
+    /// independently. Nothing outlives the fetch itself.
+    async fn cold_query_lid_for_pn(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<ColdLidOutcome, SendError> {
+        use futures::FutureExt as _;
+        loop {
+            // Before any flight admission, including takeover claims.
+            self.ensure_cold_lid_scope_ref_current(scope)?;
+            match self.claim_cold_lid_query(scope, to) {
+                ColdLidClaim::Leader(lease) => {
+                    // Race the fetch against scope retirement, biased to
+                    // retirement. Dropping the fetch future here never
+                    // cancels the detached learn worker if it was already
+                    // spawned; the lease drop on return wakes joiners
+                    // unpublished.
+                    let fetch = Box::pin(self.fetch_cold_lid_for_pn(to, scope)).fuse();
+                    futures::pin_mut!(fetch);
+                    let outcome = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
+                        }
+                        result = fetch.as_mut() => result?,
+                    };
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    *lease
+                        .flight
+                        .result
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(outcome);
+                    return Ok(outcome);
+                }
+                ColdLidClaim::Joined(flight) => {
+                    let published = futures::select_biased! {
+                        error = self.wait_cold_lid_scope_retired(scope).fuse() => {
+                            return Err(error);
+                        }
+                        _ = flight.released.recv().fuse() =>
+                            *flight.result.lock().unwrap_or_else(|p| p.into_inner()),
+                    };
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
+                    if let Some(outcome) = published {
+                        return Ok(outcome);
+                    }
+                    // Same-scope leader died without publishing. Its
+                    // lease has already retired the entry, so the next
+                    // claim under this unchanged scope leads a fresh
+                    // fetch instead of spinning on this flight.
+                }
+            }
+        }
+    }
+
+    async fn fetch_cold_lid_for_pn(
+        &self,
+        to: &Jid,
+        scope: &ColdLidScopeRef<'_>,
+    ) -> Result<ColdLidOutcome, SendError> {
         let sid = self.generate_request_id();
         let spec = wacore::iq::usync::LidQuerySpec::new(vec![to.to_non_ad()], sid);
         // Best-effort: WA Web also catches and warns on failure
         match self.execute(spec).await {
             Ok(resp) => {
+                // Recheck on receiving the IQ, before learning anything
+                // from it. An answer that arrives after the scope moved
+                // belongs to a connection and account this send no
+                // longer runs under.
+                self.ensure_cold_lid_scope_ref_current(scope)?;
                 // A per-user `<lid>` error is a failed lookup for this
                 // number, not an answered-empty mapping: the parser returns
                 // it as an empty success unless the caller checks.
                 if resp.errored_jids.iter().any(|j| j.user == to.user) {
-                    return ColdLidOutcome::Failed;
+                    return Ok(ColdLidOutcome::Failed);
                 }
                 let resolved = resp
                     .lid_mappings
                     .iter()
                     .any(|mapping| mapping.phone_number == to.user);
                 for mapping in &resp.lid_mappings {
-                    if let Err(e) = self
-                        .add_lid_pn_mapping(
+                    // Scoped admission inside the worker revalidates
+                    // after its lock queue wait, before recording.
+                    match self
+                        .add_lid_pn_mapping_scoped(
                             &mapping.lid,
                             &mapping.phone_number,
                             crate::lid_pn_cache::LearningSource::Usync,
+                            scope.to_owned(),
                         )
                         .await
                     {
-                        log::warn!(
-                            "Failed to persist LID mapping {} -> {}: {e:?}",
-                            ObservedJid::from(&mapping.phone_number),
-                            mapping.lid
-                        );
+                        Ok(()) => {}
+                        Err(crate::client::ScopedLearnError::Stale) => {
+                            return Err(ClientError::StaleConnectionGeneration.into());
+                        }
+                        Err(crate::client::ScopedLearnError::Learn(e)) => {
+                            log::warn!(
+                                "Failed to persist LID mapping {} -> {}: {e:?}",
+                                ObservedJid::from(&mapping.phone_number),
+                                ObservedJid::from(&mapping.lid)
+                            );
+                        }
                     }
+                    // Recheck before each next mapping. A scope move
+                    // during one mapping write stops the rest instead
+                    // of learning on under the new account or connection.
+                    self.ensure_cold_lid_scope_ref_current(scope)?;
                 }
-                if resolved {
+                Ok(if resolved {
                     ColdLidOutcome::Resolved
                 } else {
                     ColdLidOutcome::AnsweredNoLid
-                }
+                })
             }
             Err(e) => {
                 log::warn!(
                     "LID query failed for {}, falling back to PN: {e:?}",
                     to.observe()
                 );
-                ColdLidOutcome::Failed
+                Ok(ColdLidOutcome::Failed)
             }
         }
     }
@@ -4631,7 +5108,10 @@ impl Client {
                 }
             }
 
-            let device_snapshot = self.persistence_manager.get_device_snapshot();
+            let (device_snapshot_owned, account_revision) = self
+                .persistence_manager
+                .get_device_snapshot_and_account_revision();
+            let device_snapshot = &device_snapshot_owned;
             let own_jid = device_snapshot
                 .pn
                 .as_ref()
@@ -4649,11 +5129,12 @@ impl Client {
                 });
             }
 
-            // PN→LID mapping (WA Web: ManagePhoneNumberMappingJob)
-            let mut cold_lid_outcome = None;
-            if to.is_pn() && self.lid_pn_cache.get_current_lid(&to.user).await.is_none() {
-                cold_lid_outcome = Some(Box::pin(self.cold_query_lid_for_pn(to)).await);
-            }
+            let cold_lid_outcome = if to.is_pn() {
+                self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
+                    .await?
+            } else {
+                None
+            };
 
             // The LID-vs-PN wire namespace is an account-level decision: the
             // server 400-nacks LID-addressed DMs from accounts that are not
