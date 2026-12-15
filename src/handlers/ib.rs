@@ -1697,6 +1697,17 @@ mod tests {
         })
         .await;
         tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        // The bounded wait timed out with the drain still running: the
+        // groups-only batch must be parked in the extended wait, with
+        // no refresh sent early.
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no groups traffic before offline completion"
+        );
         client.complete_offline_sync(0).await;
         crate::test_utils::poll_until("groups refresh after completion", || {
             transport.sent_count() >= 1

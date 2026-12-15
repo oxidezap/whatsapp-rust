@@ -116,7 +116,7 @@ impl std::fmt::Debug for GroupNodeError {
 }
 use std::num::NonZeroU32;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{CompactString, Jid, Server};
+use wacore_binary::{CompactString, Jid, JidExt, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
 // Re-export AddressingMode from types::message for convenience
@@ -1230,11 +1230,7 @@ impl ProtocolNode for GroupMetadataResponse {
         let id_str = attrs
             .optional_string("id")
             .ok_or(GroupNodeError::MissingId)?;
-        let id = if id_str.contains('@') {
-            id_str.parse()?
-        } else {
-            Jid::group(id_str.as_ref())
-        };
+        let id = parse_group_id(id_str.as_ref())?;
 
         let subject = attrs
             .optional_string("subject")
@@ -1628,11 +1624,7 @@ impl ProtocolNode for GroupOverviewData {
         let id_str = attrs
             .optional_string("id")
             .ok_or(GroupNodeError::MissingId)?;
-        let id = if id_str.contains('@') {
-            id_str.parse()?
-        } else {
-            Jid::group(id_str.as_ref())
-        };
+        let id = parse_group_id(id_str.as_ref())?;
         let subject = attrs
             .optional_string("subject")
             .map(|value| value.into_owned());
@@ -3658,11 +3650,20 @@ impl JoinGroupResult {
 }
 
 fn parse_group_id(id_str: &str) -> Result<Jid, wacore_binary::jid::JidError> {
-    if id_str.contains('@') {
-        id_str.parse()
+    let id: Jid = if id_str.contains('@') {
+        id_str.parse()?
     } else {
-        Ok(Jid::group(id_str))
+        Jid::group(id_str)
+    };
+    // A group row naming a phone-number (or any non-group) JID is
+    // malformed: publishing it would store a roster under a key no
+    // group lookup owns.
+    if !id.is_group() {
+        return Err(wacore_binary::jid::JidError::InvalidFormat(
+            id_str.to_string(),
+        ));
     }
+    Ok(id)
 }
 
 /// Child tags of the join-response shapes, shared by the strict parser and
@@ -4237,7 +4238,10 @@ impl IqSpec for BatchGetGroupInfoIq {
         required_child(response, "groups")?;
         let mut rows = Vec::new();
         for container in response.get_children_by_tag("groups") {
-            rows.extend(collect_batch_group_rows(container, "group", false)?);
+            // Same container validation as the participating parser: a
+            // container carrying text instead of rows is malformed, not
+            // empty, even beside a container with the requested roster.
+            rows.extend(parse_refresh_entries(container, "group", false)?);
         }
         Ok(rows)
     }
