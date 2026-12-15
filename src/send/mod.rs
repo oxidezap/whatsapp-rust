@@ -3104,60 +3104,62 @@ impl Client {
     /// same class as one landing after the write in the old
     /// registry-held ordering) and redistributes next send.
     #[inline(never)]
-    async fn reconcile_sender_key_marking(
-        &self,
-        group_jid: &str,
-        devices_to_mark: &[Jid],
+    fn reconcile_sender_key_marking<'a>(
+        &'a self,
+        group_jid: &'a str,
+        devices_to_mark: &'a [Jid],
         snapshot_generation: u64,
-        group_info: Option<&wacore::client::context::GroupRoutingInfo>,
-    ) -> MarkingOutcome {
-        if self.device_topology.current() == snapshot_generation {
-            return MarkingOutcome::Committed;
-        }
-        let (candidates, device_candidates) =
-            self.marking_candidates(devices_to_mark, group_info).await;
-        let touched_devices: Vec<Jid> = match self
-            .device_topology
-            .touched_since(snapshot_generation, &candidates)
-        {
-            None => devices_to_mark.to_vec(),
-            Some(touched) => {
-                devices_by_touched(devices_to_mark, &device_candidates, &touched, true)
+        group_info: Option<&'a wacore::client::context::GroupRoutingInfo>,
+    ) -> wacore::runtime::BoxFuture<'a, MarkingOutcome> {
+        Box::pin(async move {
+            if self.device_topology.current() == snapshot_generation {
+                return MarkingOutcome::Committed;
             }
-        };
-        if touched_devices.is_empty() {
-            return MarkingOutcome::Committed;
-        }
-        match self
-            .set_sender_key_status_for_devices(group_jid, &touched_devices, false, true)
-            .await
-        {
-            Ok(()) => MarkingOutcome::CommittedFiltered(
-                devices_to_mark
-                    .iter()
-                    .filter(|device| !touched_devices.contains(device))
-                    .cloned()
-                    .collect(),
-            ),
-            Err(error) => {
-                log::warn!(
-                    "Failed to un-mark touched sender key devices for {}: {:?}",
-                    ObservedJid::from(group_jid),
-                    error
-                );
-                self.sender_key_device_cache.invalidate(group_jid).await;
-                match self.rotate_own_sender_key_state(group_jid).await {
-                    Ok(()) => MarkingOutcome::Cleared,
-                    Err(rotate_err) => {
-                        log::warn!(
-                            "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
-                            ObservedJid::from(group_jid)
-                        );
-                        MarkingOutcome::Uncertain
+            let (candidates, device_candidates) =
+                self.marking_candidates(devices_to_mark, group_info).await;
+            let touched_devices: Vec<Jid> = match self
+                .device_topology
+                .touched_since(snapshot_generation, &candidates)
+            {
+                None => devices_to_mark.to_vec(),
+                Some(touched) => {
+                    devices_by_touched(devices_to_mark, &device_candidates, &touched, true)
+                }
+            };
+            if touched_devices.is_empty() {
+                return MarkingOutcome::Committed;
+            }
+            match self
+                .set_sender_key_status_for_devices(group_jid, &touched_devices, false, true)
+                .await
+            {
+                Ok(()) => MarkingOutcome::CommittedFiltered(
+                    devices_to_mark
+                        .iter()
+                        .filter(|device| !touched_devices.contains(device))
+                        .cloned()
+                        .collect(),
+                ),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to un-mark touched sender key devices for {}: {:?}",
+                        ObservedJid::from(group_jid),
+                        error
+                    );
+                    self.sender_key_device_cache.invalidate(group_jid).await;
+                    match self.rotate_own_sender_key_state(group_jid).await {
+                        Ok(()) => MarkingOutcome::Cleared,
+                        Err(rotate_err) => {
+                            log::warn!(
+                                "Failed to retire group sender keys for {} after delivery-mark failure: {rotate_err}",
+                                ObservedJid::from(group_jid)
+                            );
+                            MarkingOutcome::Uncertain
+                        }
                     }
                 }
             }
-        }
+        })
     }
 
     async fn update_sender_key_devices_inner(
@@ -3428,20 +3430,27 @@ impl Client {
     /// pended pay one empty pending lookup.
     /// One pending-retry cold write and its confirmation. Shared by the
     /// detached retry and the inline teardown retry below.
-    async fn retry_pending_write(client: &Client, group_str: &str, pending: &[Jid]) {
-        match client
-            .set_sender_key_status_for_devices(group_str, pending, false, true)
-            .await
-        {
-            Ok(()) => client.confirm_sender_key_cold(group_str, pending),
-            Err(error) => {
-                log::warn!(
-                    "Failed to retry pending sender-key cold cleanup for {}: {:?}",
-                    ObservedJid::from(group_str),
-                    error
-                );
+    #[inline(never)]
+    fn retry_pending_write<'a>(
+        client: &'a Client,
+        group_str: &'a str,
+        pending: &'a [Jid],
+    ) -> wacore::runtime::BoxFuture<'a, ()> {
+        Box::pin(async move {
+            match client
+                .set_sender_key_status_for_devices(group_str, pending, false, true)
+                .await
+            {
+                Ok(()) => client.confirm_sender_key_cold(group_str, pending),
+                Err(error) => {
+                    log::warn!(
+                        "Failed to retry pending sender-key cold cleanup for {}: {:?}",
+                        ObservedJid::from(group_str),
+                        error
+                    );
+                }
             }
-        }
+        })
     }
 
     /// Owed devices whose cold retry may still run. A debt stamped
@@ -3450,30 +3459,37 @@ impl Client {
     /// is dropped instead of clearing the successor chain's
     /// legitimate marks; dropping it fires its waiter, whose retry
     /// then redistributes under the new chain.
-    async fn owed_retry_devices(&self, group_str: &str, sender: Option<&Jid>) -> Vec<Jid> {
-        let owed = self.owed_sender_key_cold(group_str);
-        if owed.iter().all(|(_, chain)| chain.is_none()) {
-            return owed.into_iter().map(|(device, _)| device).collect();
-        }
-        let current = match sender {
-            Some(sender) => self.own_sender_chain(group_str, sender).await,
-            None => None,
-        };
-        let (retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
-            (Vec::new(), Vec::new()),
-            |(mut retry, mut superseded), (device, chain)| {
-                if chain.is_none() || chain == current {
-                    retry.push(device);
-                } else {
-                    superseded.push(device);
-                }
-                (retry, superseded)
-            },
-        );
-        if !superseded.is_empty() {
-            self.confirm_sender_key_cold(group_str, &superseded);
-        }
-        retry
+    #[inline(never)]
+    fn owed_retry_devices<'a>(
+        &'a self,
+        group_str: &'a str,
+        sender: Option<&'a Jid>,
+    ) -> wacore::runtime::BoxFuture<'a, Vec<Jid>> {
+        Box::pin(async move {
+            let owed = self.owed_sender_key_cold(group_str);
+            if owed.iter().all(|(_, chain)| chain.is_none()) {
+                return owed.into_iter().map(|(device, _)| device).collect();
+            }
+            let current = match sender {
+                Some(sender) => self.own_sender_chain(group_str, sender).await,
+                None => None,
+            };
+            let (retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
+                (Vec::new(), Vec::new()),
+                |(mut retry, mut superseded), (device, chain)| {
+                    if chain.is_none() || chain == current {
+                        retry.push(device);
+                    } else {
+                        superseded.push(device);
+                    }
+                    (retry, superseded)
+                },
+            );
+            if !superseded.is_empty() {
+                self.confirm_sender_key_cold(group_str, &superseded);
+            }
+            retry
+        })
     }
 
     pub(crate) async fn retry_pending_sender_key_cold(

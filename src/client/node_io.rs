@@ -3018,6 +3018,7 @@ impl Client {
     /// reached marking un-marks nothing instead of erasing a newer
     /// send's marks under the same guard.
     #[cold]
+    #[inline(never)]
     fn spawn_group_send_rejected(
         self: &Arc<Self>,
         group: Jid,

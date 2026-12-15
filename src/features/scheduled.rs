@@ -642,6 +642,7 @@ struct ScheduledAckSettle<'a> {
 /// through the DM repair, which re-attaches the scheduled meta for a
 /// publish and the unschedule meta for a cancel, mirroring how WA Web's
 /// DM job passes `scheduledMsgMetadata` into its resend.
+#[inline(never)]
 fn settle_scheduled_ack(
     ack: Option<&Arc<wacore_binary::OwnedNodeRef>>,
     context: &mut SendAckContext,
@@ -773,6 +774,7 @@ struct DetachedAckSettler {
 /// the write boundary on, the filled context, with the same 30 s ack window
 /// the caller used to await inline. A rejection also settles the publish
 /// wire back here, so a dropped caller cannot lose the retry.
+#[inline(never)]
 fn spawn_scheduled_ack_settler(settler: DetachedAckSettler) {
     use futures::FutureExt;
     let DetachedAckSettler {
