@@ -540,7 +540,8 @@ async fn run_dirty_batch(
         );
         if moved || attempt_signal.is_fired() {
             if !client_clone.is_terminal() {
-                retain_dirty_work_quietly(&client_clone, scope, &requested, &outcome, &error).await;
+                let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
+                retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
             }
         } else if !client_clone.is_terminal() {
             // Reported unless the client is going away for good. A planned
