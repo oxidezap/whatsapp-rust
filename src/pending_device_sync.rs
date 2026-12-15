@@ -384,6 +384,30 @@ impl PendingDeviceSync {
     /// bound to the caller's account, epoch, and revision. A mismatch
     /// leaves the entries for their own binding's flush; the rebind
     /// that supersedes them clears them with the queue.
+    /// Whether cleanup is retained for any of `users` under exactly
+    /// this binding, without removing it. Lets a drain skip the
+    /// maintenance/registry waits when nothing is owed, and take the
+    /// work only once those waits are done.
+    pub(crate) fn has_cleanup(
+        &self,
+        users: &[Jid],
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+    ) -> bool {
+        let guard = self.lock();
+        let Some(state) = guard.as_ref() else {
+            return false;
+        };
+        state.account.as_ref() == expected_account
+            && state.epoch == expected_epoch
+            && state.account_revision == expected_revision
+            && state
+                .cleanup
+                .iter()
+                .any(|entry| users.contains(&entry.user))
+    }
+
     pub(crate) fn take_cleanup(
         &self,
         users: &[Jid],

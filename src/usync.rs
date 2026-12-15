@@ -8,6 +8,31 @@ use log::{debug, warn};
 use wacore::iq::usync::{DeviceListResponse, DeviceListSpec};
 use wacore_binary::{Jid, JidExt as _};
 
+/// Re-retains unfinished retained cleanup on drop, so an error or
+/// cancellation mid-drain cannot lose work whose roster already
+/// committed and therefore cannot be replanned.
+struct RetainedCleanupRestore {
+    client: std::sync::Arc<Client>,
+    account: Option<Jid>,
+    account_revision: u64,
+    items: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+}
+
+impl Drop for RetainedCleanupRestore {
+    fn drop(&mut self) {
+        if self.items.is_empty() {
+            return;
+        }
+        let items = std::mem::take(&mut self.items);
+        self.client.pending_device_sync.retain_cleanup(
+            items,
+            self.account.as_ref(),
+            self.account_revision,
+            || self.client.device_sync_account_and_revision(),
+        );
+    }
+}
+
 #[cfg(test)]
 #[path = "usync/hosted_recovery_tests.rs"]
 mod hosted_recovery_tests;
@@ -985,38 +1010,41 @@ impl Client {
         // this scope's binding before querying, so this refresh cannot
         // succeed (and the flush cannot retire the user) while a
         // sender-key deletion or identity reset is still owed.
-        let retained = self.pending_device_sync.take_cleanup(
+        // Take the retained work only after the maintenance and
+        // registry waits, with the scope rechecked behind them: an
+        // error or cancellation during a wait then leaves it
+        // retained, and an account change during a wait cannot let
+        // the old account's cleanup delete current state.
+        if self.pending_device_sync.has_cleanup(
             &users,
             scope.account.as_ref(),
             scope.epoch,
             scope.account_revision,
-        );
-        if !retained.is_empty() {
+        ) {
             if !scope.is_live(self) {
-                self.pending_device_sync.retain_cleanup(
-                    retained,
-                    scope.account.as_ref(),
-                    scope.account_revision,
-                    || self.device_sync_account_and_revision(),
-                );
                 return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
             let maintenance = self.begin_signal_maintenance().await?;
             let guard = self.device_topology.lock_registry().await;
-            if let Err((error, unfinished)) = self
-                .run_device_list_cleanup(retained, Some(&maintenance), &guard)
-                .await
-            {
-                drop(guard);
-                drop(maintenance);
-                self.pending_device_sync.retain_cleanup(
-                    unfinished,
-                    scope.account.as_ref(),
-                    scope.account_revision,
-                    || self.device_sync_account_and_revision(),
-                );
-                return Err(error);
+            if !scope.is_live(self) {
+                return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
             }
+            let mut restore = RetainedCleanupRestore {
+                client: std::sync::Arc::clone(self),
+                account: scope.account.clone(),
+                account_revision: scope.account_revision,
+                items: self.pending_device_sync.take_cleanup(
+                    &users,
+                    scope.account.as_ref(),
+                    scope.epoch,
+                    scope.account_revision,
+                ),
+            };
+            // On error or cancellation the unfinished work stays in
+            // `restore.items` and its drop re-retains it under the
+            // origin binding.
+            self.run_device_list_cleanup(&mut restore.items, Some(&maintenance), &guard)
+                .await?;
         }
         self.fetch_user_devices(users, Some(scope)).await
     }
@@ -4323,15 +4351,16 @@ impl Client {
                 );
             }
         }
-        let cleanup = Self::retained_cleanup(
+        let mut cleanup = Self::retained_cleanup(
             pending_removals,
             pending_identity_resets,
             committed_users.as_ref(),
         );
         let cleanup_result = self
-            .run_device_list_cleanup(cleanup, maintenance, guard)
+            .run_device_list_cleanup(&mut cleanup, maintenance, guard)
             .await;
-        if let Err((cleanup_error, unfinished)) = cleanup_result {
+        if let Err(cleanup_error) = cleanup_result {
+            let unfinished = cleanup;
             // The replacement roster is durable, so the unfinished
             // cleanup cannot be replanned from it. Retain it under
             // the originating binding (the scoped refresh's, or the
@@ -4539,28 +4568,23 @@ impl Client {
         entries
     }
 
-    /// Run cleanup owed by a durable publish. The replacement roster
-    /// is already committed, so replanning cannot rediscover this
-    /// work: on failure the unfinished remainder (the failed item
-    /// included; every step is idempotent) returns with the error
-    /// for the caller to retain under the originating binding.
+    /// Run cleanup owed by a durable publish, removing each entry
+    /// (and each finished step within it) from `entries` as it
+    /// completes. The replacement roster is already committed, so
+    /// replanning cannot rediscover this work: on failure or
+    /// cancellation the unfinished remainder stays in `entries`
+    /// (the failed step included; every step is idempotent) for the
+    /// caller to retain under the originating binding.
     #[inline(never)]
     async fn run_device_list_cleanup(
         &self,
-        entries: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+        entries: &mut Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
         maintenance: Option<&SignalMaintenance<'_>>,
         guard: &crate::client::device_topology::DeviceRegistryMutationGuard<'_>,
-    ) -> Result<
-        (),
-        (
-            DeviceSyncError,
-            Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
-        ),
-    > {
-        let mut entries = entries.into_iter();
-        while let Some(mut entry) = entries.next() {
-            let mut removals = std::mem::take(&mut entry.removals).into_iter();
-            while let Some(device_id) = removals.next() {
+    ) -> Result<(), DeviceSyncError> {
+        while !entries.is_empty() {
+            let entry = &mut entries[0];
+            while let Some(&device_id) = entry.removals.first() {
                 let outcome = async {
                     if device_id != 0 {
                         let maintenance = maintenance.ok_or(DeviceListMaintenanceRequired)?;
@@ -4580,12 +4604,13 @@ impl Client {
                     self.sender_key_device_cache
                         .invalidate_entries_for_device(&entry.user.user, device_id)
                         .await;
-                    entry.removals = std::iter::once(device_id).chain(removals).collect();
-                    return Err((error, std::iter::once(entry).chain(entries).collect()));
+                    return Err(error);
                 }
+                entry.removals.remove(0);
             }
-            if let Some(reset) = &entry.reset {
+            if entry.reset.is_some() {
                 let outcome = async {
+                    let reset = entry.reset.as_ref().expect("reset checked present");
                     for device in &reset.previous.devices {
                         if device.device_id() != 0
                             && let Err(e) = self
@@ -4608,14 +4633,17 @@ impl Client {
                         .map_err(DeviceSyncError::from)
                 }
                 .await;
-                if let Err(error) = outcome {
-                    return Err((error, std::iter::once(entry).chain(entries).collect()));
-                }
-                if reset.invalidate_registry {
+                outcome?;
+                let invalidate_registry = entry
+                    .reset
+                    .take()
+                    .is_some_and(|reset| reset.invalidate_registry);
+                if invalidate_registry {
                     self.invalidate_device_cache_guarded(&entry.user.user, guard)
                         .await;
                 }
             }
+            entries.remove(0);
         }
         Ok(())
     }
