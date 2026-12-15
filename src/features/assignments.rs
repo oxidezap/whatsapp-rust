@@ -1691,6 +1691,16 @@ impl ChatAssignments<'_> {
         if let Some(key) = dispatched_clear {
             current.dispatched_clears.insert(key);
         }
+        // Provenance is usable only while its live empty tombstone
+        // exists; drop it when the tombstone is removed or replaced
+        // (including mapped clears that never leave one). Persisted
+        // comparison tags are separate and survive independently.
+        current.dispatched_clears.retain(|key| {
+            current
+                .directory
+                .entry(key)
+                .is_some_and(|entry| entry.agent.is_empty())
+        });
         if explicit_removal && current.prune_state == PruneState::Clean {
             current.prune_state = PruneState::Dirty;
         }
@@ -1812,7 +1822,7 @@ impl ChatAssignments<'_> {
                     d.sequence = d.sequence.saturating_add(1);
                     let sequence = d.sequence;
                     d.insert_entry(
-                        key,
+                        key.clone(),
                         ChatEntry {
                             agent: id.clone().unwrap_or_default(),
                             sequence,
@@ -1823,6 +1833,42 @@ impl ChatAssignments<'_> {
                 }
                 if id.as_ref().is_some_and(|owner| d.agent(owner).is_none()) {
                     return AppStateDispatchOutcome::Skipped("pending agent");
+                }
+                if emit.is_some()
+                    && let Some(owner) = id.as_deref()
+                {
+                    // A dispatched assignment is this chat's latest
+                    // announcement even when the owner is unchanged:
+                    // refresh its comparison rank past any outstanding
+                    // clear for either form, so finalization cannot
+                    // let the older clear settle the newer assignment.
+                    // Preparation/publication copies (emit None) never
+                    // advance the rank.
+                    let mut targets = vec![key.clone()];
+                    if let Some(other) = &alt {
+                        targets.push(other.clone());
+                    }
+                    for comparison in [d.previous.as_mut(), d.pending.as_mut()]
+                        .into_iter()
+                        .flatten()
+                    {
+                        if let Some(target) = targets
+                            .iter()
+                            .find(|candidate| comparison.chats.contains_key(*candidate))
+                            .cloned()
+                        {
+                            comparison.chats.remove(&target);
+                            comparison.sequence = comparison.sequence.saturating_add(1);
+                            let sequence = comparison.sequence;
+                            comparison.insert_entry(
+                                target,
+                                ChatEntry {
+                                    agent: owner.to_owned(),
+                                    sequence,
+                                },
+                            );
+                        }
+                    }
                 }
                 if let Some(full) = emit {
                     self.emit_chat(chat, id, full);
@@ -2514,6 +2560,190 @@ mod tests {
             ["chat:alias@lid:none"],
             "second finish announces nothing more"
         );
+    }
+
+    /// Regression: a same-owner re-announcement is the chat's
+    /// latest delivery and must outrank an earlier dispatched clear
+    /// for the other alias form. The PN chat is assigned to a,
+    /// replacement A dispatches an unlinked LID clear and then
+    /// re-assigns PN to a; replacement B omits both forms and the
+    /// addresses link before completion.
+    #[tokio::test]
+    async fn same_owner_pn_reannouncement_outranks_older_lid_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(lid, None),
+                chat(pn, Some("a")),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:none")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:peer@s.whatsapp.net:a"),
+            "LID clear and PN re-assignment both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "re-announced PN assignment removed despite the older LID clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression (alias mirror): a same-owner LID re-announcement
+    /// after a dispatched PN clear is the latest delivery. The
+    /// newer assignment must outrank the older clear when a later
+    /// snapshot omits both forms and the addresses link.
+    #[tokio::test]
+    async fn same_owner_lid_reannouncement_outranks_older_pn_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(
+            &client,
+            vec![agent("b", None, false), chat(lid, Some("b"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("b", None, false),
+                chat(pn, None),
+                chat(lid, Some("b")),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:peer@s.whatsapp.net:none")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:alias@lid:b"),
+            "PN clear and LID re-assignment both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("b", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "re-announced LID assignment removed despite the older PN clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression: clear provenance is retained only while its live
+    /// tombstone exists. Clearing many mapped chats (known PN/LID
+    /// mapping, so apply leaves no live tombstone) must not grow
+    /// the dispatched-clears set on a client that never reloads.
+    #[tokio::test]
+    async fn dispatched_clear_provenance_retained_only_with_live_tombstone() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(&client, vec![agent("a", None, false)], false).await;
+        let mut clears = Vec::new();
+        for i in 0..24 {
+            let pn = format!("peer{i}@s.whatsapp.net");
+            client
+                .lid_pn_cache
+                .add(&LidPnEntry::new(
+                    format!("alias{i}"),
+                    format!("peer{i}"),
+                    LearningSource::Other,
+                ))
+                .await;
+            clears.push(chat(&pn, None));
+        }
+        sync(&client, clears, false).await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.dispatched_clears.is_empty(),
+                "mapped clears leave no live tombstone and no provenance: {:?}",
+                live.dispatched_clears
+            );
+        }
+        // Positive control: an unlinked clear leaves a live
+        // tombstone and its provenance; re-assigning replaces the
+        // tombstone and drops the provenance again.
+        let solo = "solo@s.whatsapp.net";
+        sync(&client, vec![chat(solo, None)], false).await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.dispatched_clears.contains(solo),
+                "unlinked dispatched clear retained with its tombstone"
+            );
+        }
+        sync(&client, vec![chat(solo, Some("a"))], false).await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                !live.dispatched_clears.contains(solo),
+                "provenance dropped once the tombstone is replaced"
+            );
+        }
     }
 
     /// Regression: a clear loaded from storage is not delivery
