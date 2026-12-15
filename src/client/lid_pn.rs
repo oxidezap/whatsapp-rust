@@ -184,6 +184,9 @@ struct MappingLearningMode {
     single: bool,
     migrate_in_worker: bool,
     repair_existing_tokens: bool,
+    /// Captured at spawn: the detached worker loses the inbound
+    /// durability hook's poll-scoped context.
+    in_hook: bool,
 }
 
 impl Client {
@@ -440,6 +443,7 @@ impl Client {
                 single: true,
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
+                in_hook: false,
             },
             Some(recorded),
         ));
@@ -484,6 +488,7 @@ impl Client {
                 single: false,
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
+                in_hook: false,
             },
             Some(recorded),
         ));
@@ -522,7 +527,9 @@ impl Client {
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
-                client.migrate_lid_pn_batch(storage, migration_work).await;
+                client
+                    .migrate_lid_pn_batch(storage, migration_work, false)
+                    .await;
             }))
             .detach();
         Ok(())
@@ -762,6 +769,7 @@ impl Client {
                     single,
                     migrate_in_worker,
                     repair_existing_tokens: migrate_in_worker,
+                    in_hook: false,
                 },
                 None,
             )
@@ -779,6 +787,11 @@ impl Client {
         recorded: Option<futures::channel::oneshot::Sender<()>>,
     ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch, MappingLearningError>>
     {
+        let mut mode = mode;
+        mode.in_hook = matches!(
+            self.ensure_signal_maintenance_context(),
+            Err(crate::client::SignalMaintenanceError::InInboundDurabilityHook)
+        );
         let client = Arc::clone(self);
         let (finished, completion) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
@@ -834,7 +847,8 @@ impl Client {
         // Release mapping before acquiring registry/session migration locks.
         drop(guard);
         if mode.migrate_in_worker {
-            self.migrate_lid_pn_batch(storage, migration_work).await;
+            self.migrate_lid_pn_batch(storage, migration_work, mode.in_hook)
+                .await;
             for (phone, lid) in token_repairs {
                 self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
             }
@@ -911,13 +925,18 @@ impl Client {
         &self,
         storage: Vec<LidPnMappingEntry>,
         migration_work: Vec<MigrationWork>,
+        in_hook: bool,
     ) {
         for (entry, work) in storage.iter().zip(migration_work.iter()) {
             if *work != MigrationWork::None {
                 // The migration records its own pending status under
                 // the mapping guard it already holds.
-                self.migrate_device_registry_on_lid_discovery(&entry.phone_number, &entry.lid)
-                    .await;
+                self.migrate_device_registry_on_lid_discovery_in_hook(
+                    &entry.phone_number,
+                    &entry.lid,
+                    in_hook,
+                )
+                .await;
             }
             if *work == MigrationWork::Full {
                 self.migrate_signal_sessions_on_lid_discovery(&entry.phone_number, &entry.lid)
@@ -1170,7 +1189,9 @@ impl Client {
                     let client = Arc::clone(self);
                     self.runtime
                         .spawn(Box::pin(async move {
-                            client.migrate_lid_pn_batch(storage, migration_work).await;
+                            client
+                                .migrate_lid_pn_batch(storage, migration_work, false)
+                                .await;
                         }))
                         .detach();
                 }

@@ -3555,6 +3555,16 @@ impl Client {
         pn: &str,
         lid: &str,
     ) -> bool {
+        self.migrate_device_registry_on_lid_discovery_in_hook(pn, lid, false)
+            .await
+    }
+
+    pub(crate) async fn migrate_device_registry_on_lid_discovery_in_hook(
+        &self,
+        pn: &str,
+        lid: &str,
+        in_hook: bool,
+    ) -> bool {
         // Maintenance before Mapping and Registry, as in the
         // notification paths: a type-changing migration flushes
         // companion session retirement, and that flush must not
@@ -3563,7 +3573,7 @@ impl Client {
             warn!("migrate_device_registry: client ownership unavailable");
             return false;
         };
-        let maintenance = match client.begin_signal_maintenance_for_migration().await {
+        let maintenance = match client.begin_signal_maintenance_for_migration(in_hook).await {
             Ok(maintenance) => maintenance,
             Err(error) => {
                 warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");

@@ -10010,6 +10010,9 @@ mod tests {
         );
         assert!(!remap_done.load(Ordering::SeqCst));
 
+        // The remap migration's own companion retirement deletes
+        // sender-key rows too; the gate only holds the patch.
+        enabled.store(false, Ordering::SeqCst);
         gate_tx.send(()).await.unwrap();
         assert!(patch.await.unwrap());
         remap.await.unwrap();
