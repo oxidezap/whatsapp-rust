@@ -191,6 +191,7 @@ impl PendingDeviceSync {
     /// Queue a user for the next `doPendingDeviceSync`. Returns `true` if
     /// newly queued. Takes `&Jid` and clones only on a real insert, so the
     /// dedup path does no allocation.
+    #[inline(never)]
     pub(crate) fn add_offline(
         &self,
         jid: &Jid,
@@ -233,6 +234,7 @@ impl PendingDeviceSync {
     /// lock cannot overwrite a newer generation's claim. A queued
     /// offline entry never blocks a claim, and a claim from a previous
     /// connection or account never blocks the live generation's claim.
+    #[inline(never)]
     pub(crate) fn add_online(
         &self,
         jid: &Jid,
@@ -302,6 +304,7 @@ impl PendingDeviceSync {
     /// when no state exists or the queue is empty. Lets a flush bind
     /// its scope before taking, against the binding the entries were
     /// actually queued under.
+    #[inline(never)]
     pub(crate) fn queued_binding(&self) -> Option<(Option<Jid>, u64, u64)> {
         let guard = self.lock();
         match guard.as_deref() {
@@ -320,6 +323,7 @@ impl PendingDeviceSync {
     /// if the device truly changed since queueing, the queued work is
     /// discarded through the one [`Self::bind`] path and nothing is
     /// taken.
+    #[inline(never)]
     pub(crate) fn take_offline_scoped(
         &self,
         expected_account: Option<&Jid>,

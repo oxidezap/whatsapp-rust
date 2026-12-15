@@ -4772,38 +4772,15 @@ impl Client {
         if let Err(cleanup_error) = cleanup_result {
             let mut unfinished = cleanup;
             unfinished.extend(retain_later);
-            // The replacement roster is durable, so the unfinished
-            // cleanup cannot be replanned from it. Retain it under
-            // the originating binding (the scoped refresh's, or the
-            // origin captured before publication) and queue the
-            // users: the next scoped refresh drains it before it may
-            // succeed, instead of retiring the user over a stale
-            // sender-key row or an uncleared reset.
-            if !self.retain_unfinished_commit_cleanup(unfinished, &context, &origin) {
-                warn!(
-                    "Device-list cleanup failed after the account moved; \
-                     dropping the retained cleanup with its binding: {cleanup_error:?}"
-                );
-            }
-            // The deferred cache failure still owes its repair
-            // queueing: returning here would skip
-            // finish_device_list_commit, and on the unscoped path
-            // nothing else queues the planned users.
-            if let Some((error, _)) = &deferred_cache_error {
-                let (account, revision) = match context.refresh_scope {
-                    Some(scope) => (scope.account.clone(), scope.account_revision),
-                    None => origin.clone().expect("unscoped commit captured its origin"),
-                };
-                self.requeue_planned_for_cache_repair(&planned_users, &account, revision, error);
-            }
-            if let Some(error) = backend_error {
-                warn!(
-                    "Device-list cleanup for committed users failed after a backend publish \
-                     failure; keeping the original backend error: {cleanup_error:?}"
-                );
-                return Err(error.into());
-            }
-            return Err(cleanup_error);
+            return self.fail_commit_cleanup(
+                unfinished,
+                cleanup_error,
+                backend_error,
+                &deferred_cache_error,
+                &planned_users,
+                &context,
+                &origin,
+            );
         }
         if let Some(error) = backend_error {
             if !retain_later.is_empty()
@@ -4825,6 +4802,56 @@ impl Client {
             deferred_cache_error,
         )
         .await
+    }
+
+    /// Cold tail of `commit_device_list_plan` when cleanup itself
+    /// failed: retain the unfinished work under the originating
+    /// binding, queue the deferred cache repair, then report the
+    /// error. Outlined so the commit state machine does not carry
+    /// this branch.
+    #[inline(never)]
+    fn fail_commit_cleanup(
+        &self,
+        unfinished: Vec<crate::pending_device_sync::RetainedDeviceCleanup>,
+        cleanup_error: DeviceSyncError,
+        backend_error: Option<wacore::store::error::StoreError>,
+        deferred_cache_error: &Option<(wacore::store::error::StoreError, bool)>,
+        planned_users: &[Jid],
+        context: &DeviceListIdentityContext<'_>,
+        origin: &Option<(Option<Jid>, u64)>,
+    ) -> Result<Vec<Jid>, DeviceSyncError> {
+        // The replacement roster is durable, so the unfinished
+        // cleanup cannot be replanned from it. Retain it under
+        // the originating binding (the scoped refresh's, or the
+        // origin captured before publication) and queue the
+        // users: the next scoped refresh drains it before it may
+        // succeed, instead of retiring the user over a stale
+        // sender-key row or an uncleared reset.
+        if !self.retain_unfinished_commit_cleanup(unfinished, context, origin) {
+            warn!(
+                "Device-list cleanup failed after the account moved; \
+                 dropping the retained cleanup with its binding: {cleanup_error:?}"
+            );
+        }
+        // The deferred cache failure still owes its repair
+        // queueing: returning here would skip
+        // finish_device_list_commit, and on the unscoped path
+        // nothing else queues the planned users.
+        if let Some((error, _)) = deferred_cache_error {
+            let (account, revision) = match context.refresh_scope {
+                Some(scope) => (scope.account.clone(), scope.account_revision),
+                None => origin.clone().expect("unscoped commit captured its origin"),
+            };
+            self.requeue_planned_for_cache_repair(planned_users, &account, revision, error);
+        }
+        if let Some(error) = backend_error {
+            warn!(
+                "Device-list cleanup for committed users failed after a backend publish \
+                 failure; keeping the original backend error: {cleanup_error:?}"
+            );
+            return Err(error.into());
+        }
+        Err(cleanup_error)
     }
 
     /// Retain unfinished commit cleanup under the binding the commit
@@ -5437,7 +5464,6 @@ impl Client {
     /// Capture the scope for one refresh claimed under `account` at
     /// `epoch`. `None` when no authenticated connection is live to bind
     /// to, in which case the refresh must not invalidate or query.
-    #[inline(never)]
     pub(crate) fn capture_device_refresh_scope(
         &self,
         account: &Option<Jid>,
