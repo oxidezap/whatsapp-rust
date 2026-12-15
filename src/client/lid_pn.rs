@@ -1644,18 +1644,19 @@ impl Client {
     #[inline(never)]
     async fn migrate_identity_key_step(
         &self,
-        pn_proto: &wacore::libsignal::protocol::ProtocolAddress,
-        lid_proto: &wacore::libsignal::protocol::ProtocolAddress,
-        pn_jid: &Jid,
-        lid_jid: &Jid,
+        (pn_proto, lid_proto): (
+            &wacore::libsignal::protocol::ProtocolAddress,
+            &wacore::libsignal::protocol::ProtocolAddress,
+        ),
+        (pn_jid, lid_jid): (&Jid, &Jid),
         backend: &dyn SignalStore,
         known_primary_alias: bool,
         scope: Option<&crate::send::ColdLidScope>,
     ) -> IdentityMigrationStep {
         use log::{info, warn};
-        match self.signal_cache.get_identity(&pn_proto, backend).await {
+        match self.signal_cache.get_identity(pn_proto, backend).await {
             Ok(Some(identity_data)) => {
-                match self.signal_cache.get_identity(&lid_proto, backend).await {
+                match self.signal_cache.get_identity(lid_proto, backend).await {
                     Ok(destination) => {
                         use wacore::store::signal_cache::GuardedIdentityMove;
                         // Both moves admit under the identities lock,
@@ -1682,8 +1683,8 @@ impl Client {
                             match self
                                 .signal_cache
                                 .move_identity_to_known_alias_guarded(
-                                    &pn_proto,
-                                    &lid_proto,
+                                    pn_proto,
+                                    lid_proto,
                                     expected,
                                     || self.cold_lid_scope_admission(scope),
                                 )
@@ -1708,8 +1709,8 @@ impl Client {
                             match self
                                 .signal_cache
                                 .move_identity_guarded(
-                                    &pn_proto,
-                                    &lid_proto,
+                                    pn_proto,
+                                    lid_proto,
                                     &identity_data,
                                     destination.as_deref(),
                                     || self.cold_lid_scope_admission(scope),
@@ -1940,10 +1941,8 @@ impl Client {
             // to overwrite a potentially-valid LID identity.
             match self
                 .migrate_identity_key_step(
-                    &pn_proto,
-                    &lid_proto,
-                    &pn_jid,
-                    &lid_jid,
+                    (&pn_proto, &lid_proto),
+                    (&pn_jid, &lid_jid),
                     backend,
                     known_primary_alias,
                     scope,
