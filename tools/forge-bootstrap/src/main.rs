@@ -9,20 +9,20 @@
 //! the behavior it replaces.
 #![allow(clippy::print_stdout, clippy::print_stderr)]
 
+use anyhow::{Context as _, anyhow, bail};
 use std::env;
-use std::error::Error;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-type Result<T> = std::result::Result<T, Box<dyn Error>>;
+type Result<T> = anyhow::Result<T>;
 
 fn main() -> ExitCode {
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("forge-bootstrap: {err}");
+            eprintln!("forge-bootstrap: {err:#}");
             ExitCode::FAILURE
         }
     }
@@ -59,21 +59,22 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
     let asset = format!("forge-{version}-{target}.tar.gz");
     let base = format!("https://github.com/0xtlt/forge/releases/download/{version}");
     let sums_path = stage.join("SHA256SUMS.txt");
-    download(&format!("{base}/SHA256SUMS.txt"), &sums_path)?;
+    download(&format!("{base}/SHA256SUMS.txt"), &sums_path)
+        .with_context(|| format!("downloading {base}/SHA256SUMS.txt"))?;
     let archive = stage.join(&asset);
-    download(&format!("{base}/{asset}"), &archive)?;
-    let sums = fs::read_to_string(&sums_path)?;
+    download(&format!("{base}/{asset}"), &archive)
+        .with_context(|| format!("downloading {base}/{asset}"))?;
+    let sums = fs::read_to_string(&sums_path)
+        .with_context(|| format!("reading {}", sums_path.display()))?;
     let expected = parse_sha256sums(&sums, &asset)
-        .ok_or_else(|| format!("SHA256SUMS.txt does not list {asset}"))?;
+        .ok_or_else(|| anyhow!("SHA256SUMS.txt does not list {asset}"))?;
     let actual = sha256_of(&archive)?;
     if actual != expected {
-        return Err(
-            format!("SHA-256 mismatch for {asset}: expected {expected}, got {actual}").into(),
-        );
+        bail!("SHA-256 mismatch for {asset}: expected {expected}, got {actual}");
     }
     println!("forge-bootstrap: SHA-256 verified ({actual})");
     let unpacked = stage.join("unpacked");
-    fs::create_dir(&unpacked)?;
+    fs::create_dir(&unpacked).with_context(|| format!("creating {}", unpacked.display()))?;
     checked(
         Command::new("tar")
             .arg("-xzf")
@@ -84,10 +85,10 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
     )?;
     let forge_bin = unpacked.join("bin").join("forge");
     if !forge_bin.is_file() {
-        return Err("Forge archive has no bin/forge".into());
+        bail!("Forge archive has no bin/forge");
     }
     if !find_plugin(&unpacked.join("backend")) {
-        return Err("Forge archive has no backend plugin".into());
+        bail!("Forge archive has no backend plugin");
     }
     let install_bin = forge_home.join("bin");
     let install_backend = forge_home.join("backend");
@@ -95,7 +96,8 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
     fs::create_dir_all(&install_backend)?;
     copy_tree(&unpacked.join("backend"), &install_backend)?;
     let forge_bin = install_bin.join("forge");
-    fs::copy(unpacked.join("bin").join("forge"), &forge_bin)?;
+    fs::copy(unpacked.join("bin").join("forge"), &forge_bin)
+        .context("installing the forge binary")?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -112,7 +114,7 @@ fn install(version: &str, target: &str, forge_home: &Path, stage: &Path) -> Resu
         .stderr(Stdio::null())
         .status()?;
     if !smoke.success() {
-        return Err("the forge binary in the archive does not run on this machine".into());
+        bail!("the forge binary in the archive does not run on this machine");
     }
     checked(
         Command::new(&forge_bin)
@@ -129,16 +131,15 @@ fn asset_target(os: &str, arch: &str) -> Result<&'static str> {
         ("linux", "aarch64" | "arm64") => Ok("aarch64-unknown-linux-gnu"),
         ("macos", "aarch64" | "arm64") => Ok("aarch64-apple-darwin"),
         ("windows", "x86_64" | "amd64") => Ok("x86_64-pc-windows-msvc"),
-        _ => Err(format!(
+        _ => Err(anyhow!(
             "no prebuilt Forge for {os}-{arch}: build it from source (https://github.com/0xtlt/forge#quick-start)"
-        )
-        .into()),
+        )),
     }
 }
 
 fn normalize_tag(raw: &str) -> Result<String> {
     if matches!(raw, "latest" | "stable" | "nightly") {
-        return Err(format!("FORGE_VERSION must pin a release tag, got {raw}").into());
+        bail!("FORGE_VERSION must pin a release tag, got {raw}");
     }
     let tag = if raw.chars().next().is_some_and(|c| c.is_ascii_digit()) {
         format!("v{raw}")
@@ -154,7 +155,7 @@ fn normalize_tag(raw: &str) -> Result<String> {
     if valid {
         Ok(tag)
     } else {
-        Err(format!("not a release tag: {raw}").into())
+        Err(anyhow!("not a release tag: {raw}"))
     }
 }
 
@@ -174,7 +175,7 @@ fn forge_home() -> Result<PathBuf> {
     let home = env::var_os("HOME")
         .filter(|v| !v.is_empty())
         .or_else(|| env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
-        .ok_or("neither FORGE_HOME nor HOME is set")?;
+        .ok_or_else(|| anyhow!("neither FORGE_HOME nor HOME is set"))?;
     Ok(PathBuf::from(home).join(".forge"))
 }
 
@@ -186,7 +187,7 @@ fn stage_dir() -> Result<PathBuf> {
         match fs::create_dir(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(Box::new(err)),
+            Err(err) => return Err(err.into()),
         }
     }
     unreachable!("stage_dir loop is unbounded until create_dir succeeds or errors")
@@ -202,7 +203,7 @@ fn reject_musl() -> Result<()> {
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     if text.to_lowercase().contains("musl") {
-        return Err("the Forge Linux release needs glibc".into());
+        bail!("the Forge Linux release needs glibc");
     }
     Ok(())
 }
@@ -233,7 +234,7 @@ fn download(url: &str, dest: &Path) -> Result<()> {
 fn sha256_of(path: &Path) -> Result<String> {
     match Command::new("sha256sum").arg(path).output() {
         Ok(output) if output.status.success() => first_field(&output.stdout),
-        Ok(output) => Err(format!("sha256sum failed with {}", output.status).into()),
+        Ok(output) => Err(anyhow!("sha256sum failed with {}", output.status)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             let output = Command::new("shasum")
                 .arg("-a")
@@ -241,11 +242,11 @@ fn sha256_of(path: &Path) -> Result<String> {
                 .arg(path)
                 .output()?;
             if !output.status.success() {
-                return Err(format!("shasum failed with {}", output.status).into());
+                return Err(anyhow!("shasum failed with {}", output.status));
             }
             first_field(&output.stdout)
         }
-        Err(err) => Err(Box::new(err)),
+        Err(err) => Err(err.into()),
     }
 }
 
@@ -254,7 +255,7 @@ fn first_field(bytes: &[u8]) -> Result<String> {
         .split_whitespace()
         .next()
         .map(str::to_lowercase)
-        .ok_or_else(|| "checksum tool printed no hash".into())
+        .ok_or_else(|| anyhow!("checksum tool printed no hash"))
 }
 
 fn find_plugin(dir: &Path) -> bool {
@@ -292,22 +293,21 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
         } else if kind.is_file() {
             fs::copy(entry.path(), &to)?;
         } else {
-            return Err(format!(
+            bail!(
                 "unsupported file type in Forge archive: {}",
                 entry.path().display()
-            )
-            .into());
+            );
         }
     }
     Ok(())
 }
 
 fn checked(cmd: &mut Command, what: &str) -> Result<()> {
-    let status = cmd.status()?;
+    let status = cmd.status().with_context(|| format!("running {what}"))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("{what} failed with {status}").into())
+        Err(anyhow!("{what} failed with {status}"))
     }
 }
 
@@ -315,7 +315,8 @@ fn append_lines(path: &Path, lines: &[String]) -> Result<()> {
     let mut file = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)?;
+        .open(path)
+        .with_context(|| format!("opening {}", path.display()))?;
     for line in lines {
         writeln!(file, "{line}")?;
     }
@@ -325,7 +326,7 @@ fn append_lines(path: &Path, lines: &[String]) -> Result<()> {
 fn required_env(name: &str) -> Result<String> {
     match env::var(name) {
         Ok(value) => Ok(value),
-        Err(_) => Err(format!("{name} is required").into()),
+        Err(_) => Err(anyhow!("{name} is required")),
     }
 }
 

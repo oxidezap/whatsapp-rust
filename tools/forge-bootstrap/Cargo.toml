@@ -6,5 +6,8 @@ rust-version = "1.95"
 publish = false
 license = "MIT"
 
+[dependencies]
+anyhow = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true
