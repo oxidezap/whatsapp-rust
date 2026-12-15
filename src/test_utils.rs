@@ -1314,7 +1314,7 @@ pub(crate) async fn answer_iq(
 
 #[cfg(test)]
 fn deliver_waiter(
-    client: &Arc<Client>,
+    _client: &Arc<Client>,
     sender: crate::client::ResponseWaiter,
     request_id: &str,
     response: &Node,
@@ -1322,9 +1322,7 @@ fn deliver_waiter(
     use crate::client::{ResponseWaiter, StreamedResponse};
 
     #[cfg(feature = "voip-control")]
-    client.bind_pending_call_link_join_ack(&response.as_node_ref());
-    #[cfg(not(feature = "voip-control"))]
-    let _ = client;
+    _client.bind_pending_call_link_join_ack(&response.as_node_ref());
     let delivered = node_to_owned_ref(response);
     match sender {
         ResponseWaiter::Iq(sender) => {

@@ -2645,18 +2645,19 @@ impl Client {
                 // A generation move between the sample above and the
                 // registration check rejects the handoff. Resample and
                 // retry until registered or terminal.
-                let _ = self
-                    .retain_until_admitted(live_scope, |scope| {
-                        self.retain_background_retry_quiet_with_obligation(
-                            scope,
-                            &requested,
-                            &outcome,
-                            &error,
-                            settlement.clone(),
-                            settlement.is_none() && critical_refused,
-                        )
-                    })
-                    .await;
+                // Boxed: the admission loop's state stays out of this
+                // task's future, whose size is budgeted.
+                let _ = Box::pin(self.retain_until_admitted(live_scope, |scope| {
+                    self.retain_background_retry_quiet_with_obligation(
+                        scope,
+                        &requested,
+                        &outcome,
+                        &error,
+                        settlement.clone(),
+                        settlement.is_none() && critical_refused,
+                    )
+                }))
+                .await;
             }
             if let Some(obligation) = &settlement
                 && let Some(outstanding) = obligation.report(false, scope.generation())
