@@ -109,8 +109,8 @@ pub struct BatchedSyncOutcome {
     pub skipped: Vec<WAPatchName>,
     /// Names refused on the page that carried a RetryAfter hint. A
     /// subset of `retryable`, kept separate so a caller applying the
-    /// server floor does not floor siblings an earlier page already
-    /// left retryable on their ordinary schedule.
+    /// server floor does not floor siblings that an earlier page
+    /// already left retryable on their ordinary schedule.
     pub retry_floored: Vec<WAPatchName>,
     pub reached_server: bool,
 }

@@ -393,6 +393,10 @@ impl GatedSleepRuntime {
         self.recorded.lock().expect("recorded sleeps mutex").clone()
     }
 
+    pub(crate) fn recorded_len(&self) -> usize {
+        self.recorded.lock().expect("recorded sleeps mutex").len()
+    }
+
     pub(crate) fn release(&self, count: usize) {
         self.permits.add_permits(count);
     }
