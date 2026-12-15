@@ -748,9 +748,11 @@ async fn wait_for_any_sync_release(
 
 /// Take the group-metadata lane and load the patchable snapshot for a
 /// participant action. `None` means the scope retired or the load failed;
-/// the caller withholds the ACK either way. A membership-changing action
-/// journals the mutation inside the lane acquisition, before the load,
-/// so a running bulk refresh cannot publish over it.
+/// the caller withholds the ACK either way. Add, Promote and Remove
+/// journal the mutation inside the lane acquisition, before the load, so
+/// a running bulk refresh cannot publish over it. Promote records because
+/// `add_participants` can rewrite routing aliases and a mode-conflicting
+/// snapshot can be dropped, even though membership itself is unchanged.
 async fn lock_and_load_patchable<'a>(
     client: &'a Arc<Client>,
     scope: crate::client::NotificationScope<'a>,
@@ -871,7 +873,7 @@ pub(crate) async fn handle_group_notification(
                     explicit_addressing_mode,
                     participants,
                     false,
-                    is_add,
+                    true,
                 )
                 .await
                 else {

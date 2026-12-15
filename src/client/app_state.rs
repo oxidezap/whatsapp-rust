@@ -6974,6 +6974,23 @@ impl Client {
         let spec = CleanDirtyBitsSpec::multiple(bits);
         self.execute(spec).await
     }
+
+    /// [`Self::clean_dirty_bits_batch`] bound to one captured connection.
+    /// The clean goes on that socket or not at all, so a bulletin from a
+    /// retired connection cannot clear its markers on the replacement.
+    pub(crate) async fn clean_dirty_bits_batch_in_scope(
+        &self,
+        bits: Vec<wacore::iq::dirty::DirtyBit>,
+        scope: &BoundConnection<'_>,
+    ) -> Result<(), crate::request::IqError> {
+        use wacore::iq::dirty::CleanDirtyBitsSpec;
+
+        if bits.is_empty() {
+            return Ok(());
+        }
+        let spec = CleanDirtyBitsSpec::multiple(bits);
+        self.execute_in_scope(spec, scope).await
+    }
 }
 
 #[cfg(test)]
