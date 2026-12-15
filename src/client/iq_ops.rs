@@ -17,6 +17,16 @@ fn privacy_read_receipts_disabled(
     }
 }
 
+struct ReadReceiptsRetryEpisode {
+    token: u64,
+    stamp: u64,
+    generation: u64,
+    episode: u64,
+    pn: Option<Jid>,
+    lid: Option<Jid>,
+    bound: Option<OwnedBoundConnection>,
+}
+
 impl Client {
     pub async fn set_passive(&self, passive: bool) -> Result<(), crate::request::IqError> {
         use wacore::iq::passive::PassiveModeSpec;
@@ -158,34 +168,57 @@ impl Client {
             .await
     }
 
+    /// Scoped privacy fetch for work bound to one connection. The
+    /// scope checks generation, socket, and shutdown before enqueue,
+    /// so a retired connection sends nothing.
+    async fn fetch_privacy_settings_bound(
+        &self,
+        bound: &OwnedBoundConnection,
+    ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {
+        use wacore::iq::privacy::PrivacySettingsSpec;
+        use wacore::iq::spec::IqSpec;
+
+        let scope = bound.bind(self);
+        let node = self
+            .send_iq_in_scope(PrivacySettingsSpec::new().build_iq(), &scope)
+            .await?;
+        PrivacySettingsSpec::new()
+            .parse_response(node.get())
+            .map_err(|e| crate::request::IqError::ParseError(Box::new(e)))
+    }
+
     /// Fetch settings and publish them under an already-admitted ticket.
     async fn fetch_and_publish_read_receipts(
         self: &Arc<Self>,
         ticket: crate::store::persistence_manager::ReadReceiptsPrefTicket,
         generation: u64,
-        expected_identity: Option<&(Option<Jid>, Option<Jid>)>,
+        bound: Option<&OwnedBoundConnection>,
     ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {
         use crate::store::persistence_manager::ReadReceiptsPublishOutcome;
 
         if self.connection_generation.load(Ordering::Acquire) != generation {
             return Err(crate::request::IqError::NotConnected);
         }
-        if let Some((pn, lid)) = expected_identity {
+        {
             let snapshot = self.persistence_manager.get_device_snapshot();
-            if !crate::store::persistence_manager::pref_identity_compatible(
-                pn,
-                lid,
-                &snapshot.pn,
-                &snapshot.lid,
-            ) {
+            if !ticket.identity_compatible(&snapshot) {
                 return Err(crate::request::IqError::NotConnected);
             }
         }
-        let settings = self.fetch_privacy_settings().await?;
+        let settings = match bound {
+            Some(bound) => self.fetch_privacy_settings_bound(bound).await?,
+            None => self.fetch_privacy_settings().await?,
+        };
         if let Some(disabled) = privacy_read_receipts_disabled(&settings) {
+            let bound_scope = bound.map(|bound| bound.bind(self));
             let (outcome, drive_save) = self
                 .persistence_manager
-                .publish_read_receipts(ticket, &self.connection_generation, disabled)
+                .publish_read_receipts(
+                    ticket,
+                    &self.connection_generation,
+                    disabled,
+                    bound_scope.as_ref(),
+                )
                 .await;
             if drive_save {
                 self.drive_read_receipts_save();
@@ -199,7 +232,15 @@ impl Client {
                 lid,
             } = outcome
             {
-                self.spawn_read_receipts_retry(token, stamp, generation, episode, pn, lid);
+                self.spawn_read_receipts_retry(ReadReceiptsRetryEpisode {
+                    token,
+                    stamp,
+                    generation,
+                    episode,
+                    pn,
+                    lid,
+                    bound: bound.cloned(),
+                });
             }
         }
         Ok(settings)
@@ -262,20 +303,87 @@ impl Client {
         }));
     }
 
+    /// Schedule a coalesced background privacy refresh for an
+    /// account_sync `<privacy>` notification bound to the connection
+    /// that delivered it. Claims the lead or records one trailing
+    /// refresh under the manager slot lock. The leader fetches and
+    /// publishes off the dispatch lane through the scoped send, then
+    /// claims the trailing ticket if a later notification queued one.
+    pub(crate) fn schedule_account_sync_refresh(
+        self: &Arc<Self>,
+        bound: OwnedBoundConnection,
+        snapshot: Arc<crate::store::Device>,
+    ) {
+        struct RefreshGuard {
+            pm: Arc<PersistenceManager>,
+            token: u64,
+            armed: bool,
+        }
+        impl Drop for RefreshGuard {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.pm.abandon_account_sync_refresh(self.token);
+                }
+            }
+        }
+
+        let generation = bound.generation;
+        let Some((ticket, token)) = self.persistence_manager.claim_account_sync_refresh(
+            generation,
+            &self.connection_generation,
+            &bound,
+            &snapshot.pn,
+            &snapshot.lid,
+            || bound.bind(self).ensure_current().is_ok(),
+        ) else {
+            return;
+        };
+        // Admission validated the captured identity under the slot
+        // lock. The leader rechecks each ticket's own identity before
+        // sending, so the stale snapshot is not pinned for the loop.
+        drop(snapshot);
+        let guard = RefreshGuard {
+            pm: self.persistence_manager.clone(),
+            token,
+            armed: true,
+        };
+        let client = Arc::clone(self);
+        self.runtime.spawn_detached(Box::pin(async move {
+            let mut guard = guard;
+            let mut ticket = ticket;
+            loop {
+                let _ = client
+                    .fetch_and_publish_read_receipts(ticket, generation, Some(&bound))
+                    .await;
+                match client.persistence_manager.next_account_sync_refresh(
+                    token,
+                    &client.connection_generation,
+                    &bound.socket,
+                    &bound.shutdown,
+                ) {
+                    Some(next) => ticket = next,
+                    None => break,
+                }
+            }
+            guard.armed = false;
+        }));
+    }
+
     /// One bounded retry per suppressed-opening episode. Waits for the
     /// pending sets to settle without holding the client, then runs
     /// the ticket reserved at the decision under the original scope
     /// generation and identity. Stops when the scope retires or a
     /// confirmed set intervenes.
-    fn spawn_read_receipts_retry(
-        self: &Arc<Self>,
-        token: u64,
-        stamp: u64,
-        scope_generation: u64,
-        episode: u64,
-        pn: Option<Jid>,
-        lid: Option<Jid>,
-    ) {
+    fn spawn_read_receipts_retry(self: &Arc<Self>, episode: ReadReceiptsRetryEpisode) {
+        let ReadReceiptsRetryEpisode {
+            token,
+            stamp,
+            generation: scope_generation,
+            episode,
+            pn,
+            lid,
+            bound,
+        } = episode;
         use crate::store::persistence_manager::ReadReceiptsRetryDecision;
 
         struct RetryGuard {
@@ -311,11 +419,12 @@ impl Client {
                 let Some(client) = weak.upgrade() else {
                     return;
                 };
+                let identity_refs = (identity.0.as_ref(), identity.1.as_ref());
                 match guard.pm.read_receipts_retry_decision(
                     token,
                     stamp,
                     &client.connection_generation,
-                    &identity,
+                    &identity_refs,
                 ) {
                     ReadReceiptsRetryDecision::Due(ticket) => {
                         guard.disarm();
@@ -323,7 +432,7 @@ impl Client {
                             .fetch_and_publish_read_receipts(
                                 ticket,
                                 scope_generation,
-                                Some(&identity),
+                                bound.as_ref(),
                             )
                             .await;
                         return;
@@ -392,12 +501,27 @@ impl Client {
             ("readreceipts", "none") => Some(true),
             _ => None,
         };
+        // The originating authenticated connection is captured before
+        // admission, so the gate wait cannot silently rebind this set
+        // to a successor socket. Ranking and the scoped submission
+        // both revalidate it; publication rechecks it again under the
+        // device lock.
+        let bound = match disabled {
+            Some(_) => Some(
+                self.capture_connection_scope()
+                    .map_err(|_| crate::request::IqError::NotConnected)?,
+            ),
+            None => None,
+        };
         let (mut ticket, gate) = match disabled {
             Some(_) => {
-                let (ticket, gate) = self.persistence_manager.begin_read_receipts_set(
-                    self.connection_generation.load(Ordering::Acquire),
-                    &self.connection_generation,
-                );
+                let generation = bound
+                    .as_ref()
+                    .expect("bound captured alongside a readreceipts set")
+                    .generation;
+                let (ticket, gate) = self
+                    .persistence_manager
+                    .begin_read_receipts_set(generation, &self.connection_generation);
                 (Some(ticket), gate)
             }
             None => (None, None),
@@ -416,22 +540,45 @@ impl Client {
         {
             return Err(crate::request::IqError::NotConnected);
         }
+        if let Some(bound) = bound.as_ref() {
+            bound
+                .ensure_current()
+                .map_err(|_| crate::request::IqError::NotConnected)?;
+        }
 
-        let response = if let Some(guard) = gate_guard {
-            self.execute_then(
-                SetPrivacySettingSpec::new(category, value),
-                Box::new(move || drop(guard)),
-            )
-            .await?
-        } else {
-            self.execute(SetPrivacySettingSpec::new(category, value))
+        // The scoped send revalidates the bound socket immediately
+        // before enqueue and sends only on it. The on-sent hook
+        // releases the send gate at submission, as the typed execute
+        // path did, so a queued setter submits behind this one without
+        // waiting for its answer.
+        let response = match (bound.as_ref(), gate_guard) {
+            (Some(bound), Some(guard)) => {
+                self.execute_in_scope_then(
+                    SetPrivacySettingSpec::new(category, value),
+                    bound,
+                    Box::new(move || drop(guard)),
+                )
                 .await?
+            }
+            (None, None) => {
+                self.execute(SetPrivacySettingSpec::new(category, value))
+                    .await?
+            }
+            // A readreceipts set without its bound scope and send gate
+            // is stale by construction; reject it rather than silently
+            // submitting unscoped on whatever connection is current.
+            _ => return Err(crate::request::IqError::NotConnected),
         };
 
         if let (Some(ticket), Some(disabled)) = (ticket, disabled) {
             let (_outcome, drive_save) = self
                 .persistence_manager
-                .publish_read_receipts(ticket, &self.connection_generation, disabled)
+                .publish_read_receipts(
+                    ticket,
+                    &self.connection_generation,
+                    disabled,
+                    bound.as_ref(),
+                )
                 .await;
             if drive_save {
                 self.drive_read_receipts_save();
@@ -570,13 +717,27 @@ fn build_ephemeral_setting_message(duration: u32, now_secs: i64) -> waproto::wha
 #[cfg(test)]
 mod tests {
     use super::build_ephemeral_setting_message;
-    use crate::test_utils::{answer_iq, create_iq_test_client, decode_sent_iq};
+    use crate::test_utils::{
+        answer_iq, authenticate_iq_test_client, create_iq_test_client, decode_sent_iq,
+    };
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
     use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
     use wacore_binary::Node;
     use wacore_binary::builder::NodeBuilder;
     use waproto::whatsapp as wa;
+
+    /// Read-receipts sets bind to the originating authenticated
+    /// connection, so these fixtures authenticate like a connected
+    /// client rather than only installing a socket.
+    async fn authenticated_iq_client() -> (
+        Arc<crate::client::Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let (client, transport) = create_iq_test_client().await;
+        authenticate_iq_test_client(&client);
+        (client, transport)
+    }
 
     fn gate(client: &Arc<crate::client::Client>) -> bool {
         client
@@ -730,7 +891,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_none_applies_to_next_dm_receipt() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         assert!(!gate(&client));
 
         run_set(
@@ -755,7 +916,7 @@ mod tests {
     async fn set_all_applies_to_next_dm_receipt() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -782,7 +943,7 @@ mod tests {
 
     #[tokio::test]
     async fn unrelated_set_leaves_gate_alone() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
 
         run_set(
             &client,
@@ -800,7 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_set_leaves_gate_alone() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
 
         let result = run_set(
             &client,
@@ -818,7 +979,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_fetch_cannot_overwrite_set() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
 
         let fetch = spawn_refresh(&client);
         let fetch_id = sent_id(&transport, 0).await;
@@ -857,7 +1018,7 @@ mod tests {
     async fn fetch_cannot_open_gate_over_pending_set() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -899,7 +1060,7 @@ mod tests {
     async fn failed_pending_set_keeps_disabled_gate_over_stale_fetch() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -940,7 +1101,7 @@ mod tests {
     async fn later_set_wins_when_sets_complete_in_reverse_order() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1005,7 +1166,7 @@ mod tests {
     /// `none` first, then `all`, and the local gate ends at `all`.
     #[tokio::test(flavor = "current_thread")]
     async fn queued_setters_keep_wire_order_with_local_gate() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         assert!(!gate(&client));
 
         // Fill the noise socket queue (capacity 8) by polling sends
@@ -1083,7 +1244,7 @@ mod tests {
     /// The setter holding the gate still submits first and applies.
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_gate_waiter_releases_queue_for_next_set() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
 
         let dummy = NodeBuilder::new("receipt")
             .attr("to", "12025550101@s.whatsapp.net")
@@ -1154,7 +1315,7 @@ mod tests {
         use crate::test_utils::poll_until;
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1191,7 +1352,7 @@ mod tests {
     async fn stale_gate_waiter_sends_nothing_after_generation_retires() {
         use std::sync::atomic::Ordering;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         assert!(!gate(&client));
 
         let dummy = NodeBuilder::new("receipt")
@@ -1295,6 +1456,7 @@ mod tests {
             .expect("client should build")
             .into_parts();
         install_iq_test_socket(&client, transport.clone());
+        authenticate_iq_test_client(&client);
         crate::test_utils::wait_for_lid_pn_startup(&client).await;
         (client, transport)
     }
@@ -1373,7 +1535,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_category_spellings_apply_and_unknown_values_do_not() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         assert!(!gate(&client));
 
         run_set(
@@ -1429,7 +1591,7 @@ mod tests {
     async fn lid_learned_mid_set_preserves_pending_scope() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1476,7 +1638,7 @@ mod tests {
     async fn known_lid_replacement_rejects_pending_set() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1533,6 +1695,7 @@ mod tests {
         let backend: Arc<dyn Backend> = Arc::new(backend);
         let (client, transport) =
             crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+        authenticate_iq_test_client(&client);
         (client, transport, backend, entered_rx, gate_tx, failing)
     }
 
@@ -1684,12 +1847,175 @@ mod tests {
         assert!(!reopened.get_device_snapshot().read_receipts_disabled);
     }
 
+    /// A same-value confirmation that lands while the first save is
+    /// parked in the backend (dirty already consumed by that save)
+    /// must still queue the drive: when the parked save then fails,
+    /// the running drive retries and persists with no third set and
+    /// no manual flush.
+    #[tokio::test]
+    async fn same_value_confirmation_during_failed_save_drives_retry() {
+        use crate::store::persistence_manager::PersistenceManager;
+        use crate::test_utils::poll_until;
+        use std::sync::atomic::Ordering;
+
+        let (client, transport, backend, entered_rx, gate_tx, failing) = gated_save_client().await;
+
+        let first = spawn_set(&client, PrivacyValue::None);
+        let first_id = sent_id(&transport, 0).await;
+        answer_iq(&client, &first_id, &iq_result(&first_id)).await;
+        first
+            .await
+            .expect("first finishes")
+            .expect("first succeeds");
+        assert!(gate(&client));
+        entered_rx.recv().await.expect("the first save is parked");
+
+        failing.store(true, Ordering::SeqCst);
+        let second = spawn_set(&client, PrivacyValue::None);
+        let second_id = sent_id(&transport, 1).await;
+        answer_iq(&client, &second_id, &iq_result(&second_id)).await;
+        second
+            .await
+            .expect("second finishes")
+            .expect("second succeeds");
+        assert!(gate(&client), "the same-value confirmation applies");
+
+        gate_tx.send(()).await.expect("release the failing save");
+        tokio::time::timeout(std::time::Duration::from_secs(2), entered_rx.recv())
+            .await
+            .expect("the same-value confirmation queued a retry drive")
+            .expect("the retry reached the backend");
+        failing.store(false, Ordering::SeqCst);
+        gate_tx.send(()).await.expect("release the retry save");
+
+        poll_until("the retry drive finishes", || {
+            !client.persistence_manager.read_receipts_save_in_flight()
+        })
+        .await;
+        let reopened = PersistenceManager::new(backend).await.unwrap();
+        assert!(
+            reopened.get_device_snapshot().read_receipts_disabled,
+            "the drive persisted the value with no third set or manual flush"
+        );
+    }
+
+    /// A setter ranked on one socket must never submit on a successor
+    /// installed on the same generation while it waits. The holder's
+    /// frame goes only to its originating socket and its publication
+    /// is rechecked against that socket; the queued waiter is rejected
+    /// at ranking after the gate wait instead of sending on the
+    /// replacement, and the gate is free for a fresh set afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    async fn set_ranked_on_replaced_socket_never_reaches_successor() {
+        use crate::test_utils::{install_iq_test_socket, poll_until};
+
+        let (client, transport) = authenticated_iq_client().await;
+        assert!(!gate(&client));
+
+        let dummy = NodeBuilder::new("receipt")
+            .attr("to", "12025550101@s.whatsapp.net")
+            .attr("type", "read")
+            .build();
+        let mut fillers = Vec::new();
+        for _ in 0..8 {
+            let mut filler = Box::pin(client.send_node(dummy.clone()));
+            assert!(futures::poll!(filler.as_mut()).is_pending());
+            fillers.push(filler);
+        }
+
+        let mut holder =
+            Box::pin(client.set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::None));
+        assert!(
+            futures::poll!(holder.as_mut()).is_pending(),
+            "the holder ranks and parks before enqueue"
+        );
+        let mut waiter =
+            Box::pin(client.set_privacy_setting(PrivacyCategory::ReadReceipts, PrivacyValue::All));
+        assert!(futures::poll!(waiter.as_mut()).is_pending());
+
+        let factory = crate::transport::mock::CapturingMockTransportFactory::new();
+        let transport_b = factory.transport();
+        install_iq_test_socket(&client, transport_b.clone());
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if transport.sent().len() == 9 {
+                    break;
+                }
+                let _ = futures::poll!(holder.as_mut());
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the holder submits after the queue drains");
+        assert_eq!(frame_set_value(&transport, 8).await, "none");
+        assert!(
+            transport_b.sent().is_empty(),
+            "nothing reached the successor socket"
+        );
+
+        let mut waiter_outcome = None;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let _ = futures::poll!(holder.as_mut());
+                if let std::task::Poll::Ready(result) = futures::poll!(waiter.as_mut()) {
+                    waiter_outcome = Some(result);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the waiter resolves at ranking without sending");
+        assert!(
+            matches!(
+                waiter_outcome.expect("waiter outcome"),
+                Err(crate::request::IqError::NotConnected)
+            ),
+            "a scope stale at ranking is rejected, not sent to the successor"
+        );
+        assert!(
+            transport_b.sent().is_empty(),
+            "the waiter never reached the successor socket"
+        );
+
+        let holder_id = sent_id(&transport, 8).await;
+        answer_iq(&client, &holder_id, &iq_result(&holder_id)).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                if futures::poll!(holder.as_mut()).is_ready() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the holder finishes");
+        assert!(
+            !gate(&client),
+            "the holder publication rechecks its originating socket and is suppressed"
+        );
+
+        let fresh = spawn_set(&client, PrivacyValue::None);
+        poll_until("the fresh set reaches the successor transport", || {
+            transport_b.sent().len() == 1
+        })
+        .await;
+        let fresh_id = sent_id(&transport_b, 0).await;
+        answer_iq(&client, &fresh_id, &iq_result(&fresh_id)).await;
+        fresh
+            .await
+            .expect("fresh finishes")
+            .expect("fresh succeeds on the successor scope");
+        assert!(gate(&client));
+    }
+
     #[tokio::test]
     async fn suppressed_startup_fetch_retries_after_pending_set_fails() {
         use crate::test_utils::poll_until;
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1731,7 +2057,7 @@ mod tests {
     async fn suppressed_startup_fetch_does_not_retry_after_set_succeeds() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1770,7 +2096,7 @@ mod tests {
     async fn ticket_identity_is_pinned_against_later_lid_change() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1892,7 +2218,7 @@ mod tests {
     async fn cancelled_set_does_not_suppress_later_fetch() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1930,7 +2256,7 @@ mod tests {
     async fn settling_second_set_does_not_unpend_first() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1979,7 +2305,7 @@ mod tests {
     async fn old_scope_set_neither_blocks_nor_settles_new_scope() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -1989,6 +2315,10 @@ mod tests {
         let _old_id = sent_id(&transport, 0).await;
 
         client.connection_generation.fetch_add(1, Ordering::AcqRel);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
 
         let fetch = spawn_refresh(&client);
         let fetch_id = sent_id(&transport, 1).await;
@@ -2045,7 +2375,7 @@ mod tests {
     /// later unchanged fetch also leaves the snapshot alone.
     #[tokio::test]
     async fn unchanged_set_stamps_without_snapshot_churn() {
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         assert!(!gate(&client));
 
         let fetch = spawn_refresh(&client);
@@ -2111,7 +2441,7 @@ mod tests {
     async fn publication_after_identity_change_cannot_land() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -2150,12 +2480,13 @@ mod tests {
         use crate::test_utils::poll_until;
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
             .await;
         client.connection_generation.store(2, Ordering::SeqCst);
+        client.authenticated_generation.store(2, Ordering::SeqCst);
 
         let set = spawn_set(&client, PrivacyValue::All);
         let set_id = sent_id(&transport, 0).await;
@@ -2198,7 +2529,7 @@ mod tests {
     async fn retired_scope_ticket_cannot_publish_after_account_returns() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))
@@ -2252,7 +2583,7 @@ mod tests {
     async fn refresh_without_usable_value_leaves_gate_alone() {
         use wacore::store::commands::DeviceCommand;
 
-        let (client, transport) = create_iq_test_client().await;
+        let (client, transport) = authenticated_iq_client().await;
         client
             .persistence_manager
             .process_command(DeviceCommand::SetReadReceiptsDisabled(true))

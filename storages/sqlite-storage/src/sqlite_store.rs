@@ -441,11 +441,27 @@ fn label_entries_exist(conn: &mut SqliteConnection) -> std::result::Result<bool,
     .get_result(conn)
 }
 
+const RETIREMENT_INTENTS_TABLE: &str = "group_retirement_intents";
+const CREATE_RETIREMENT_INTENTS: &str = include_str!("group_retirement_intents.sql");
+
+fn retirement_intents_exist(conn: &mut SqliteConnection) -> std::result::Result<bool, DieselError> {
+    use diesel::sql_types::Bool;
+    diesel::select(diesel::dsl::sql::<Bool>(
+        "EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'group_retirement_intents')",
+    ))
+    .get_result(conn)
+}
+
 fn account_scoped_tables(
     conn: &mut SqliteConnection,
 ) -> std::result::Result<impl Iterator<Item = &'static str> + use<>, DieselError> {
     let labels = label_entries_exist(conn)?.then_some(LABEL_ENTRIES_TABLE);
-    Ok(ACCOUNT_SCOPED_TABLES.iter().copied().chain(labels))
+    let intents = retirement_intents_exist(conn)?.then_some(RETIREMENT_INTENTS_TABLE);
+    Ok(ACCOUNT_SCOPED_TABLES
+        .iter()
+        .copied()
+        .chain(labels)
+        .chain(intents))
 }
 
 /// Check the indexed account ID without materializing credential BLOBs.
@@ -5380,6 +5396,87 @@ impl ProtocolStore for SqliteStore {
             .execute(conn)
             .map_err(database_error)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn put_group_retirement_intent(&self, group_jid: &str, token: &[u8; 16]) -> Result<()> {
+        let device_id = self.device_id;
+        let group_jid = group_jid.to_string();
+        let token = *token;
+        self.write_blocking(move |conn| {
+            use diesel::connection::SimpleConnection as _;
+
+            conn.batch_execute(CREATE_RETIREMENT_INTENTS)
+                .map_err(database_error)?;
+            diesel::sql_query(
+                "INSERT INTO group_retirement_intents (device_id, group_jid, token) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(device_id, group_jid) DO UPDATE SET token = excluded.token",
+            )
+            .into_boxed::<diesel::sqlite::Sqlite>()
+            .bind::<diesel::sql_types::Integer, _>(device_id)
+            .bind::<diesel::sql_types::Text, _>(&group_jid)
+            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .execute(conn)
+            .map_err(database_error)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn group_retirement_intent(&self, group_jid: &str) -> Result<Option<[u8; 16]>> {
+        let device_id = self.device_id;
+        let group_jid = group_jid.to_string();
+        self.read_query(move |conn| {
+            if !retirement_intents_exist(conn).map_err(database_error)? {
+                return Ok(None);
+            }
+            #[derive(diesel::QueryableByName)]
+            struct IntentRow {
+                #[diesel(sql_type = diesel::sql_types::Binary)]
+                token: Vec<u8>,
+            }
+            let row: Option<IntentRow> = diesel::sql_query(
+                "SELECT token FROM group_retirement_intents WHERE device_id = ?1 AND group_jid = ?2",
+            )
+            .into_boxed::<diesel::sqlite::Sqlite>()
+            .bind::<diesel::sql_types::Integer, _>(device_id)
+            .bind::<diesel::sql_types::Text, _>(&group_jid)
+            .get_result(conn)
+            .optional()
+            .map_err(database_error)?;
+            row.map(|row| {
+                row.token
+                    .try_into()
+                    .map_err(|_| StoreError::Validation("malformed group retirement intent token".into()))
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn clear_group_retirement_intent(
+        &self,
+        group_jid: &str,
+        token: &[u8; 16],
+    ) -> Result<bool> {
+        let device_id = self.device_id;
+        let group_jid = group_jid.to_string();
+        let token = *token;
+        self.write_blocking(move |conn| {
+            if !retirement_intents_exist(conn).map_err(database_error)? {
+                return Ok(false);
+            }
+            let deleted = diesel::sql_query(
+                "DELETE FROM group_retirement_intents WHERE device_id = ?1 AND group_jid = ?2 AND token = ?3",
+            )
+            .into_boxed::<diesel::sqlite::Sqlite>()
+            .bind::<diesel::sql_types::Integer, _>(device_id)
+            .bind::<diesel::sql_types::Text, _>(&group_jid)
+            .bind::<diesel::sql_types::Binary, _>(&token[..])
+            .execute(conn)
+            .map_err(database_error)?;
+            Ok(deleted > 0)
         })
         .await
     }

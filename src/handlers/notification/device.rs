@@ -49,7 +49,27 @@ pub(crate) async fn handle_encrypt_notification(client: &Arc<Client>, nr: &NodeR
     }
 }
 
-pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &NodeRef<'_>) {
+pub(crate) async fn handle_account_sync_notification(
+    client: &Arc<Client>,
+    nr: &NodeRef<'_>,
+    shutdown: &wacore::runtime::ShutdownSignal,
+    generation: u64,
+) {
+    // Captured before any await in this handler and only when a
+    // privacy child is present, from the dispatcher's own generation
+    // and shutdown signal. Pushname and device waits below therefore
+    // cannot rebind the refresh to a successor connection or account.
+    // The snapshot Arc is borrowed through validation and admission
+    // and dropped by the scheduler once admission has validated the
+    // identity, so no JID clones are made on this path.
+    let privacy_capture = if nr.get_optional_child("privacy").is_some() {
+        Some((
+            crate::client::OwnedBoundConnection::capture(client, generation, shutdown.clone()),
+            client.persistence_manager.get_device_snapshot(),
+        ))
+    } else {
+        None
+    };
     if let Some(new_push_name) = nr.attrs().optional_string("pushname") {
         client
             .clone()
@@ -93,6 +113,56 @@ pub(crate) async fn handle_account_sync_notification(client: &Arc<Client>, nr: &
             super::groups::handle_disappearing_mode_notification(client, nr);
         }
     }
+    // WA Web maps a `<privacy>` child to a background settings refresh
+    // (`forceUpdatePrivacySettings`). The child carries no values, so
+    // the work is only to schedule that refresh off the dispatch lane.
+    if let Some((bound, snapshot)) = privacy_capture {
+        handle_account_sync_privacy(client, nr, bound, snapshot);
+    }
+}
+
+/// Schedule a privacy refresh for an own-account `<privacy>` child.
+/// Sender validation is strict, matching Web's device-JID `from` parse:
+/// a valid own PN or LID in its correct address family is required,
+/// with device-qualified forms allowed. A missing or malformed `from`,
+/// an unrelated namespace, or an unknown own identity never schedules.
+fn handle_account_sync_privacy(
+    client: &Arc<Client>,
+    nr: &NodeRef<'_>,
+    bound: Option<crate::client::OwnedBoundConnection>,
+    snapshot: Arc<crate::store::Device>,
+) {
+    let Some(bound) = bound else {
+        debug!(target: "Client/AccountSync", "account_sync privacy without a bound connection");
+        return;
+    };
+    let Some(from_jid) = nr.attrs().optional_jid("from") else {
+        debug!(target: "Client/AccountSync", "account_sync privacy without a valid from");
+        return;
+    };
+    let is_own_account = if from_jid.server.is_pn_family() {
+        snapshot
+            .pn
+            .as_ref()
+            .is_some_and(|pn| pn.user == from_jid.user)
+    } else if from_jid.server.is_lid_family() {
+        snapshot
+            .lid
+            .as_ref()
+            .is_some_and(|lid| lid.user == from_jid.user)
+    } else {
+        false
+    };
+    if !is_own_account {
+        warn!(
+            target: "Client/AccountSync",
+            "Received account_sync privacy for another account: {}",
+            from_jid.observe()
+        );
+        return;
+    }
+
+    client.schedule_account_sync_refresh(bound, snapshot);
 }
 
 /// Handle encrypt/count notification (PreKey Low).
