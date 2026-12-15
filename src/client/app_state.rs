@@ -12974,7 +12974,14 @@ mod global_iq_tests {
             } else {
                 &[("regular", Some("500")), ("regular_low", Some("500"))]
             };
-            answer_frame_at(&client, &transport, frame, pairs).await;
+            let sent = crate::test_utils::decode_sent_iq(&transport, frame).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .expect("every IQ carries an id")
+                .into_owned();
+            crate::test_utils::answer_iq(&client, &id, &batch_result(&id, pairs)).await;
             if frame == 0 {
                 await_sleeps(&runtime, 2).await;
                 client.schedule_app_state_retry(
@@ -13001,7 +13008,14 @@ mod global_iq_tests {
         runtime.release(1);
         await_frames(&transport, 9).await;
         assert_eq!(asked_collections(&transport, 8).await, ["regular"]);
-        answer_frame_at(&client, &transport, 8, &[("regular", None)]).await;
+        let sent = crate::test_utils::decode_sent_iq(&transport, 8).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        crate::test_utils::answer_iq(&client, &id, &batch_result(&id, &[("regular", None)])).await;
         await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
         assert!(
             client.needs_initial_full_sync.is_armed(),
