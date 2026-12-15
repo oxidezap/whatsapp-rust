@@ -675,38 +675,21 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.get_with_hash(key).1
+        self.get_by_hash(self.hash_of(key), key)
     }
 
-    /// Like `get`, but also returns the hash computed for the probe so a
-    /// following insert can reuse it instead of hashing the key a second
-    /// time. The borrowed-query hash must already match the owned key
-    /// hash for the probe to work, which is the same assumption `get` makes.
-    fn get_with_hash<Q>(&self, key: &Q) -> (u64, Option<&Slot<K, V>>)
-    where
-        K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
-    {
-        let hash = self.hash_of(key);
-        let slot = self.table.find(hash, |slot| slot.key.borrow() == key);
-        (hash, slot)
-    }
-
-    /// Probe by a hash an earlier probe of the same key already computed.
-    /// The hasher is fixed per cache, so the value carries across awaits.
     fn get_by_hash<Q>(&self, hash: u64, key: &Q) -> Option<&Slot<K, V>>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
         self.table.find(hash, |slot| slot.key.borrow() == key)
     }
 
-    /// Mutable counterpart of [`CacheInner::get_by_hash`].
     fn get_mut_by_hash<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut Slot<K, V>>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
         self.table.find_mut(hash, |slot| slot.key.borrow() == key)
     }
@@ -732,8 +715,7 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let hash = self.hash_of(key);
-        let slot = self.table.find_mut(hash, |slot| slot.key.borrow() == key);
-        (hash, slot)
+        (hash, self.get_mut_by_hash(hash, key))
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &Slot<K, V>)> {
@@ -787,16 +769,29 @@ where
         self.remove_key_with_hash(key, self.hash_of(key))
     }
 
+    // Share the write-side probe between invalidation and revalidation
+    // after a read drops its lock.
+    #[inline(never)]
+    fn entry_by_hash<Q>(
+        &mut self,
+        hash: u64,
+        key: &Q,
+    ) -> Option<hashbrown::hash_table::OccupiedEntry<'_, Slot<K, V>>>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.table
+            .find_entry(hash, |slot| slot.key.borrow() == key)
+            .ok()
+    }
+
     fn remove_key_with_hash<Q>(&mut self, key: &Q, hash: u64) -> Option<Slot<K, V>>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let (slot, _) = self
-            .table
-            .find_entry(hash, |slot| slot.key.borrow() == key)
-            .ok()?
-            .remove();
+        let (slot, _) = self.entry_by_hash(hash, key)?.remove();
         self.order.remove(&slot.seq);
         Some(slot)
     }
@@ -1459,11 +1454,9 @@ where
         self.get_inner(key, None).await.1
     }
 
-    /// `get` that also returns the probe hash on the Managed path, so a
-    /// following double-check and insert can probe and place by it instead
-    /// of hashing the key again. Plain storage cannot probe by hash, so it
-    /// reports `None` and callers keep their current probes there. A given
-    /// hash probes by it directly without recomputing.
+    /// Managed storage keeps the same hasher across awaits, so the initial
+    /// hash also serves the double-check and insertion under the init lock.
+    /// Plain storage hashes internally and returns no hash.
     async fn get_inner<Q>(&self, key: &Q, hash: Option<u64>) -> (Option<u64>, Option<V>)
     where
         K: Borrow<Q>,
@@ -1483,15 +1476,9 @@ where
                 Storage::Plain(inner) => return (None, inner.get(key).cloned()),
                 Storage::Managed(inner) => inner,
             };
-            let (hash, entry) = match hash {
-                Some(hash) => (Some(hash), inner.get_by_hash(hash, key)),
-                None => {
-                    let (hash, entry) = inner.get_with_hash(key);
-                    (Some(hash), entry)
-                }
-            };
-            let Some(entry) = entry else {
-                return (hash, None);
+            let hash = hash.unwrap_or_else(|| inner.hash_of(key));
+            let Some(entry) = inner.get_by_hash(hash, key) else {
+                return (Some(hash), None);
             };
             let now = self.entry_time();
             if self.is_expired(entry, now) {
@@ -1524,22 +1511,25 @@ where
         if let Some((now, update)) = update {
             let mut guard = self.inner.write().await;
             let Storage::Managed(managed) = &mut *guard else {
-                return (hash, value);
+                return (Some(hash), value);
             };
+            // The hash survives the lock handoff, but another writer can
+            // replace or remove the slot before we acquire the write lock.
+            let Some(mut occupied) = managed.entry_by_hash(hash, key) else {
+                return (Some(hash), value);
+            };
+            let entry = occupied.get_mut();
             match update {
                 Update::Expire { seq, inserted_at } => {
-                    // A replacement may have arrived while the read lock was down.
-                    if let Some(entry) = managed.get(key)
-                        && (entry.seq, entry.inserted_at) == (seq, inserted_at)
+                    if (entry.seq, entry.inserted_at) == (seq, inserted_at)
                         && self.is_expired(entry, now)
                     {
-                        managed.remove_key(key);
+                        let (slot, _) = occupied.remove();
+                        managed.order.remove(&slot.seq);
                     }
                 }
                 Update::Renew => {
-                    if let Some(entry) = managed.get_mut(key)
-                        && self.needs_tti_renewal(entry, now)
-                    {
+                    if self.needs_tti_renewal(entry, now) {
                         entry.last_accessed_at = now;
                         #[cfg(test)]
                         self.tti_renewals
@@ -1549,7 +1539,7 @@ where
             }
         }
 
-        (hash, value)
+        (Some(hash), value)
     }
 
     pub async fn insert(&self, key: K, value: V) {
@@ -1673,11 +1663,8 @@ where
                 ret
             }
             Storage::Managed(inner) => {
-                let (hash, entry) = match hash {
-                    Some(hash) => (hash, inner.get_mut_by_hash(hash, &key)),
-                    None => inner.get_mut_with_hash(&key),
-                };
-                if let Some(entry) = entry {
+                let hash = hash.unwrap_or_else(|| inner.hash_of(&key));
+                if let Some(entry) = inner.get_mut_by_hash(hash, &key) {
                     let ret = value.clone();
                     entry.value = value;
                     entry.inserted_at = now;
@@ -4070,6 +4057,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_removes_only_the_matching_key_on_a_hash_collision() {
+        let cache = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        let (a, b) = (CollidingKey("a"), CollidingKey("b"));
+        cache.insert(a.clone(), 1).await;
+        cache.insert(b.clone(), 2).await;
+
+        assert_eq!(cache.get(&b).await, None);
+        assert_eq!(cache.get_no_touch(&a).await, Some(1));
+        assert_eq!(cache.get_no_touch(&b).await, None);
+        assert_eq!(cache.debug_order_len().await, 1);
+    }
+
+    #[tokio::test]
     async fn upsert_uses_equality_for_colliding_keys() {
         for cache in [
             PortableCache::builder().build(),
@@ -4446,6 +4448,42 @@ mod managed_hash_budget {
             Storage::Plain(_) => None,
         };
         assert_eq!(stored, Some(9), "replacement entry is stored");
+    }
+
+    #[tokio::test]
+    async fn managed_get_reuses_the_hash_when_expiring_an_entry() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let cache = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        cache.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+
+        assert_eq!(cache.get(&key).await, None);
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.entry_count_async().await, 0);
+        assert_eq!(cache.debug_order_len().await, 0);
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn managed_get_reuses_the_hash_when_renewing_an_entry() {
+        let clock = Arc::new(wacore::time::VirtualClock::new(0, Instant::ZERO).unwrap());
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let tti = Duration::from_secs(16);
+        let cache = PortableCache::builder()
+            .time_to_idle(tti)
+            .build()
+            .with_clock(Some(clock.clone()));
+        cache.insert(key.clone(), 7).await;
+        clock.advance(tti / TTI_RENEWAL_DIVISOR).unwrap();
+        reset_hashes(&hashes);
+
+        assert_eq!(cache.get(&key).await, Some(7));
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.tti_renewals(), 1);
     }
 
     #[tokio::test]
