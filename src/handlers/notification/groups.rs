@@ -3054,7 +3054,19 @@ mod tests {
     async fn a_retired_initial_sync_with_only_a_skipped_name_requeues_it_quietly() {
         use crate::client::batch_result;
 
-        let held = start_held_sync().await;
+        // Gated runtime so the retained scheduler's first budget sleep
+        // cannot elapse on wall time before authentication clears.
+        let runtime = crate::test_utils::GatedSleepRuntime::new();
+        let (gated_client, gated_transport) =
+            crate::test_utils::create_iq_test_client_with_runtime(
+                create_test_backend().await,
+                runtime.clone(),
+            )
+            .await;
+        crate::test_utils::wait_for_lid_pn_startup(&gated_client).await;
+        crate::test_utils::authenticate_iq_test_client(&gated_client);
+        let held =
+            start_held_sync_with(gated_client, gated_transport, &[WAPatchName::Regular]).await;
         let notifier = wacore::runtime::ShutdownNotifier::new();
         let runner = tokio::spawn(run_server_sync_collections(
             held.client.clone(),
@@ -3076,6 +3088,7 @@ mod tests {
         crate::test_utils::answer_iq(&held.client, &held.holder_id, &holder_response).await;
         let _ = held.holder.await;
         notifier.notify();
+        runtime.arm_next_sleep();
         crate::test_utils::answer_iq(
             &client,
             &initial_id,
@@ -3087,9 +3100,11 @@ mod tests {
         // batch now (correctly) refuses a response whose connection
         // stopped being reachable before it was polled, and this flip
         // is only meant to park the retained scheduler below. Its
-        // budget sleep still has to elapse before it asks, so flipping
-        // here still parks it deterministically.
+        // budget sleep is gated, so releasing it only after the flip
+        // parks the scheduler on reachability deterministically. No
+        // wall-clock delay can let it send first.
         client.set_logged_in_for_test(false, std::sync::atomic::Ordering::Relaxed);
+        runtime.release(1);
         crate::test_utils::poll_until("the scheduler to park on reachability", || {
             client.session_state_notifier.total_listeners() >= 1
         })

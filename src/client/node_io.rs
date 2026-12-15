@@ -2500,6 +2500,26 @@ impl Client {
         };
         let plan = CriticalSyncPlan::from_outcome(&outcome);
 
+        // Register the floor with any existing owners before the
+        // publication await below. An owner waking during that await
+        // must observe the hint at its admission. This merge creates
+        // no owner and no obligation. The full partition after the
+        // await folds the refused names into their scheduler and
+        // counts the background slice into the split obligation.
+        let refused_floored: Vec<WAPatchName> = if critical_retry_floor.is_zero() {
+            Vec::new()
+        } else {
+            outcome
+                .retry_floored
+                .iter()
+                .filter(|name| CRITICAL_COLLECTIONS.contains(name))
+                .copied()
+                .collect()
+        };
+        if !refused_floored.is_empty() {
+            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
+        }
+
         if !self
             .finish_critical_bootstrap(critical_scope, &plan, &outcome)
             .await
@@ -2521,12 +2541,10 @@ impl Client {
         let mut settlement = None;
         let mut routed_refused = false;
         if !critical_retry_floor.is_zero() {
-            let refused: Vec<WAPatchName> = outcome
-                .retryable
-                .iter()
-                .filter(|name| CRITICAL_COLLECTIONS.contains(name))
-                .copied()
-                .collect();
+            // Only the collections sent on the refused page wait out
+            // the floor. An earlier page's retryable sibling stays on
+            // its ordinary background schedule below.
+            let refused = &refused_floored;
             if !refused.is_empty() {
                 routed_refused = true;
                 settlement = self.schedule_refused_critical_floor(
@@ -2581,8 +2599,67 @@ impl Client {
         ]);
         let requested = to_sync.clone();
         let scope = self.sync_scope(None);
+        // Captured before the fetch, like every other attempt path: a
+        // planned retirement fires this signal without moving the scope
+        // generation, so the admission checks below cannot see it.
+        let attempt_signal = self.connection_shutdown_signal();
         let (outcome, error) =
             Box::pin(self.sync_collections_batched_attempt(to_sync, scope)).await;
+
+        // The fetch's error path returns a classified refusal without
+        // rechecking its bound guard, and the send can deliver that
+        // answer while this signal is already fired. This socket's
+        // classification and floor prove nothing on the replacement:
+        // retain the owed names quietly there, joining the split
+        // obligation when this slice transfers to the recovery
+        // scheduler, and vote this slice clean into it. A finished
+        // client falls through to the ordinary report below.
+        if attempt_signal.is_fired() && !self.is_terminal() {
+            let complete = !critical_refused && error.is_none() && outcome.all_synced();
+            if settlement.is_none() {
+                self.settle_bootstrap(scope, !complete);
+            }
+            let owed_nonempty = requested.iter().any(|name| !outcome.synced.contains(name));
+            if owed_nonempty {
+                let mut live_scope = scope;
+                live_scope.rebind(self.connection_generation.load(Ordering::SeqCst));
+                // A generation move between the sample above and the
+                // registration check rejects the handoff. Resample and
+                // retry until registered or terminal. Registration is
+                // synchronous, so the yield is what lets the move land.
+                loop {
+                    let registered = self.retain_background_retry_quiet_with_obligation(
+                        live_scope,
+                        &requested,
+                        &outcome,
+                        &error,
+                        if settlement.is_some() {
+                            settlement.clone()
+                        } else {
+                            None
+                        },
+                        settlement.is_none() && critical_refused,
+                    );
+                    if registered || self.is_terminal() {
+                        break;
+                    }
+                    if let Some(turn) = self.runtime.yield_now() {
+                        turn.await;
+                    }
+                    live_scope.rebind(self.connection_generation.load(Ordering::SeqCst));
+                    // Retained work rides the scheduler past this attempt,
+                    // so its deadline must not follow it into the resample.
+                    // An expired scope would fail admission on every pass.
+                    live_scope.deadline = None;
+                }
+            }
+            if let Some(obligation) = &settlement
+                && let Some(outstanding) = obligation.report(false, scope.generation())
+            {
+                self.settle_bootstrap(scope, outstanding);
+            }
+            return;
+        }
 
         let complete = !critical_refused && error.is_none() && outcome.all_synced();
 
@@ -2622,7 +2699,17 @@ impl Client {
                 WAPatchName::Regular | WAPatchName::RegularHigh | WAPatchName::RegularLow
             )
         });
-        let transfer = settlement.is_some() && (regular_retryable || error.is_some());
+        // A critical-only retry left in this slice transfers too, or
+        // its recovery would settle outside the split obligation and
+        // the gate could stand down ahead of it.
+        let critical_retryable = outcome.retryable.iter().any(|name| {
+            matches!(
+                name,
+                WAPatchName::CriticalBlock | WAPatchName::CriticalUnblockLow
+            )
+        });
+        let transfer =
+            settlement.is_some() && (regular_retryable || critical_retryable || error.is_some());
         let stranded_elsewhere = if settlement.is_some() {
             false
         } else {
@@ -4521,6 +4608,174 @@ mod tests {
             .store(true, Ordering::Relaxed);
     }
 
+    /// Test clock for the floor-assertion tests. Under instance-clock it
+    /// is a manually advanced virtual clock driving both deadlines and
+    /// sleeps, so a frame's position relative to the floor deadline is
+    /// exact. Otherwise it is the gated sleep runtime, where the floor
+    /// assertions stay behavioral (parked, then released) because real
+    /// elapsed time makes the remaining duration nondeterministic.
+    enum FloorTestClock {
+        #[cfg(feature = "instance-clock")]
+        Clocked(Arc<crate::VirtualClock>),
+        #[cfg(not(feature = "instance-clock"))]
+        Gated(Arc<crate::test_utils::GatedSleepRuntime>),
+    }
+
+    impl FloorTestClock {
+        async fn client() -> (
+            Arc<Client>,
+            Arc<crate::transport::mock::CapturingMockTransport>,
+            Arc<Self>,
+        ) {
+            #[cfg(feature = "instance-clock")]
+            {
+                let clock = Arc::new(
+                    crate::VirtualClock::new(1_700_000_000_000, wacore::time::Instant::ZERO)
+                        .unwrap(),
+                );
+                let backend: Arc<dyn wacore::store::traits::Backend> =
+                    Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+                let runtime = Arc::new(crate::ClockedRuntime::new(
+                    Arc::new(TokioRuntime),
+                    clock.clone(),
+                ));
+                let (client, transport) =
+                    crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+                crate::test_utils::wait_for_lid_pn_startup(&client).await;
+                prepare_initial_client(&client);
+                (client, transport, Arc::new(Self::Clocked(clock)))
+            }
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                let runtime = crate::test_utils::GatedSleepRuntime::new();
+                let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+                    create_test_backend().await,
+                    runtime.clone(),
+                )
+                .await;
+                prepare_initial_client(&client);
+                (client, transport, Arc::new(Self::Gated(runtime)))
+            }
+        }
+
+        fn arm_next_sleep(&self) {
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                let Self::Gated(runtime) = self;
+                runtime.arm_next_sleep();
+            }
+            #[cfg(feature = "instance-clock")]
+            let _ = self;
+        }
+
+        #[cfg(not(feature = "instance-clock"))]
+        fn release(&self, count: usize) {
+            let Self::Gated(runtime) = self;
+            runtime.release(count);
+        }
+
+        #[cfg(not(feature = "instance-clock"))]
+        fn recorded(&self) -> Vec<Duration> {
+            let Self::Gated(runtime) = self;
+            runtime.recorded()
+        }
+
+        /// The floored owner's budget sleep has registered (gated
+        /// runtime) or the frame count alone proves it is parked on
+        /// virtual sleeps that cannot elapse unfrozen (clocked).
+        fn budget_sleep_registered(&self) -> bool {
+            #[cfg(feature = "instance-clock")]
+            return true;
+            #[cfg(not(feature = "instance-clock"))]
+            !self.recorded().is_empty()
+        }
+
+        /// Let the budget sleep elapse, confirm the retry is parked
+        /// behind the floor with no frame sent, let the floor elapse,
+        /// and wait for the retry frame. `frames` is the sent count
+        /// while parked.
+        async fn advance_past_floor(
+            &self,
+            transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+            frames: usize,
+        ) {
+            #[cfg(feature = "instance-clock")]
+            {
+                use wacore::time::Clock as _;
+                let Self::Clocked(clock) = self;
+                advance_to_floor(
+                    clock,
+                    transport,
+                    clock.monotonic_time() + Duration::from_secs(2),
+                    frames,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                self.arm_next_sleep();
+                self.release(1);
+                crate::test_utils::poll_until("the directed floor sleep", || {
+                    self.recorded().len() >= 2
+                })
+                .await;
+                assert!(
+                    self.recorded()[1] > Duration::ZERO,
+                    "a floor sleep registered: {:?}",
+                    self.recorded()
+                );
+                assert_eq!(
+                    transport.sent().len(),
+                    frames,
+                    "the critical retry is still floored"
+                );
+                self.release(1);
+            }
+        }
+    }
+
+    /// Advance the virtual clock in bounded steps, asserting no new
+    /// frame appears strictly before `deadline`. Mirrors the helper of
+    /// the same name in the app_state floor tests.
+    #[cfg(feature = "instance-clock")]
+    async fn advance_to_floor(
+        clock: &crate::VirtualClock,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        deadline: wacore::time::Instant,
+        frames: usize,
+    ) {
+        use wacore::time::Clock as _;
+        let hard_cap = deadline + Duration::from_secs(2);
+        while transport.sent().len() == frames {
+            let now = clock.monotonic_time();
+            assert!(
+                now <= hard_cap,
+                "no frame within the grace after the floor deadline {deadline:?}"
+            );
+            if now < deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                clock
+                    .advance(remaining.min(Duration::from_millis(100)))
+                    .unwrap();
+            } else {
+                tokio::task::yield_now().await;
+                if transport.sent().len() > frames {
+                    break;
+                }
+                clock.advance(Duration::from_millis(100)).unwrap();
+            }
+            tokio::task::yield_now().await;
+            if clock.monotonic_time() < deadline {
+                assert_eq!(
+                    transport.sent().len(),
+                    frames,
+                    "a frame left before its floor deadline at {:?}",
+                    clock.monotonic_time()
+                );
+            }
+        }
+    }
+
     /// A global 400 on the critical sync is fatal for those collections. The
     /// background sync that follows must not re-ask them, the consumer hears
     /// the refusal in `fatal`, and the bootstrap gate stays armed.
@@ -4613,13 +4868,12 @@ mod tests {
         server.abort();
     }
 
-    /// A retryable global answer with a backoff hint floors only the
-    /// refused critical collections, through the shared retry scheduler.
-    /// Unrelated collections in the background sync go out immediately,
-    /// and the bootstrap stands down only once the floored critical
-    /// retry also lands clean.
+    /// The background round's fatal answer lands after its connection
+    /// signal fired, with no generation change. The refusal belongs to
+    /// the retiring socket: nothing publishes, the gate stays armed,
+    /// and the owed regulars recover quietly on the replacement.
     #[tokio::test]
-    async fn initial_global_503_backoff_floors_only_the_refused_critical_collections() {
+    async fn background_fatal_after_shutdown_signal_is_retained_quietly() {
         let runtime = crate::test_utils::GatedSleepRuntime::new();
         let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
             create_test_backend().await,
@@ -4627,6 +4881,128 @@ mod tests {
         )
         .await;
         prepare_initial_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+        // The gate parks the background worker after the 400 is
+        // classified and before it decides to report or retain. Firing
+        // retirement while it is parked proves the answer was received
+        // before the signal, with no reliance on task scheduling.
+        let gate = FatalSyncOutcomeGate::new();
+        client.install_fatal_sync_outcome_gate_for_test(Arc::clone(&gate));
+
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = crate::test_utils::spawn_scripted_iq_server(
+            &client,
+            &transport,
+            vec![
+                crate::test_utils::ScriptStep::Clean,
+                crate::test_utils::ScriptStep::Error("400", None),
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_client = Arc::clone(&client);
+        let initial = tokio::spawn(async move {
+            #[cfg(feature = "bench-harness")]
+            let startup_task = initial_client.bench_startup.begin();
+            initial_client
+                .run_initial_app_state_sync(
+                    generation,
+                    false,
+                    false,
+                    #[cfg(feature = "bench-harness")]
+                    &startup_task,
+                )
+                .await;
+        });
+        crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty()).await;
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the background frame", || transport.sent().len() >= 2).await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            asked.iter().any(|name| name == "regular_low"),
+            "the background round asks for the regulars, asked {asked:?}"
+        );
+
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_until_classified())
+            .await
+            .expect("the background 400 must be classified behind the gate");
+        assert!(
+            recorder.records().is_empty(),
+            "nothing publishes while the caller decision is parked: {:?}",
+            recorder.records()
+        );
+        client.notify_connection_shutdown();
+        gate.release_worker();
+
+        // Completion witness: the retained scheduler's gated budget
+        // sleep registers only once the background round has handed
+        // its owed work over instead of reporting the fatal.
+        crate::test_utils::poll_until("the retained scheduler budget sleep", || {
+            runtime.recorded().contains(&Duration::from_secs(1))
+        })
+        .await;
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown publishes nothing: {:?}",
+            recorder.records()
+        );
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the bootstrap stays armed while the retained work is owed"
+        );
+
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        client.reset_connection_shutdown();
+        runtime.release(1);
+        crate::test_utils::poll_until("the quietly retained recovery frame", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        answers.add_permits(1);
+        // The recovery scheduler lost its settle authority when the
+        // generation moved, by design. Its persisted version is the
+        // completion witness that the retained work actually recovered.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = client
+                    .persistence_manager
+                    .backend()
+                    .get_version(WAPatchName::Regular.as_str())
+                    .await
+                    .expect("the test backend should stay readable");
+                if stored.is_some() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retained recovery must persist a version");
+        assert!(
+            recorder.records().is_empty(),
+            "quiet retention publishes nothing at any point: {:?}",
+            recorder.records()
+        );
+        initial.abort();
+        server.abort();
+    }
+
+    /// A retryable global answer with a backoff hint floors only the
+    /// refused critical collections, through the shared retry scheduler.
+    /// Unrelated collections in the background sync go out immediately,
+    /// and the bootstrap stands down only once the floored critical
+    /// retry also lands clean.
+    #[tokio::test]
+    async fn initial_global_503_backoff_floors_only_the_refused_critical_collections() {
+        let (client, transport, runtime) = FloorTestClock::client().await;
         let answers = Arc::new(tokio::sync::Semaphore::new(0));
         let server = spawn_initial_server(
             &client,
@@ -4675,10 +5051,11 @@ mod tests {
         );
         answers.add_permits(1);
 
-        crate::test_utils::poll_until("the floored scheduler budget sleep", || {
-            !runtime.recorded().is_empty()
+        crate::test_utils::poll_until("the floored scheduler to park", || {
+            runtime.budget_sleep_registered()
         })
         .await;
+        #[cfg(not(feature = "instance-clock"))]
         assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
         assert_eq!(
             transport.sent().len(),
@@ -4686,22 +5063,7 @@ mod tests {
             "no critical retry goes out ahead of the floor"
         );
 
-        runtime.arm_next_sleep();
-        runtime.release(1);
-        crate::test_utils::poll_until("the directed floor sleep", || runtime.recorded().len() >= 2)
-            .await;
-        let floor = runtime.recorded()[1];
-        assert!(
-            floor <= Duration::from_secs(2) && floor > Duration::from_secs(1),
-            "the floored retry waits out the hint, recorded {floor:?}"
-        );
-        assert_eq!(
-            transport.sent().len(),
-            2,
-            "the critical retry is still floored"
-        );
-
-        runtime.release(1);
+        runtime.advance_past_floor(&transport, 2).await;
         crate::test_utils::poll_until("the floored critical frame", || transport.sent().len() >= 3)
             .await;
         let asked = asked_collections(&transport, 2).await;
@@ -4728,13 +5090,7 @@ mod tests {
     /// settles the bootstrap together with the background slice.
     #[tokio::test]
     async fn initial_global_503_floor_merges_into_an_existing_critical_owner() {
-        let runtime = crate::test_utils::GatedSleepRuntime::new();
-        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
-            create_test_backend().await,
-            runtime.clone(),
-        )
-        .await;
-        prepare_initial_client(&client);
+        let (client, transport, runtime) = FloorTestClock::client().await;
         let recorder = crate::test_utils::AppStateFailureRecorder::default();
         let _subscription = recorder.subscribe(&client);
 
@@ -4747,9 +5103,10 @@ mod tests {
             false,
         );
         crate::test_utils::poll_until("the existing owner budget sleep", || {
-            !runtime.recorded().is_empty()
+            runtime.budget_sleep_registered()
         })
         .await;
+        #[cfg(not(feature = "instance-clock"))]
         assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
 
         let answers = Arc::new(tokio::sync::Semaphore::new(0));
@@ -4826,28 +5183,14 @@ mod tests {
         })
         .await
         .expect("the background round must apply every collection it asked for");
+        #[cfg(not(feature = "instance-clock"))]
         assert_eq!(
             runtime.recorded(),
             vec![Duration::from_secs(1)],
             "no second scheduler or detached sleep was registered"
         );
 
-        runtime.arm_next_sleep();
-        runtime.release(1);
-        crate::test_utils::poll_until("the merged floor sleep", || runtime.recorded().len() >= 2)
-            .await;
-        let floor = runtime.recorded()[1];
-        assert!(
-            floor <= Duration::from_secs(2) && floor > Duration::from_secs(1),
-            "the existing owner waits out the merged hint, recorded {floor:?}"
-        );
-        assert_eq!(
-            transport.sent().len(),
-            2,
-            "the critical retry is still floored"
-        );
-
-        runtime.release(1);
+        runtime.advance_past_floor(&transport, 2).await;
         crate::test_utils::poll_until("the floored critical frame", || transport.sent().len() >= 3)
             .await;
         let asked = asked_collections(&transport, 2).await;

@@ -240,6 +240,52 @@ pub(crate) fn global_iq_outcome(error: &AppStateSyncFailure) -> Option<GlobalIqO
     Some(GlobalIqOutcome::RetryAfter(floor))
 }
 
+/// Parks the first fatally classified batched sync outcome after the
+/// classification and before the caller acts on it. Tests use it to fire
+/// connection retirement in that window with certainty instead of racing
+/// the answer against the signal.
+#[cfg(test)]
+pub(crate) struct FatalSyncOutcomeGate {
+    claimed: AtomicBool,
+    arrived: tokio::sync::Semaphore,
+    release: tokio::sync::Semaphore,
+}
+
+#[cfg(test)]
+impl FatalSyncOutcomeGate {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            claimed: AtomicBool::new(false),
+            arrived: tokio::sync::Semaphore::new(0),
+            release: tokio::sync::Semaphore::new(0),
+        })
+    }
+
+    async fn park(&self) {
+        if self.claimed.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.arrived.add_permits(1);
+        self.release
+            .acquire()
+            .await
+            .expect("the classification gate semaphore is never closed")
+            .forget();
+    }
+
+    pub(crate) async fn wait_until_classified(&self) {
+        self.arrived
+            .acquire()
+            .await
+            .expect("the classification gate semaphore is never closed")
+            .forget();
+    }
+
+    pub(crate) fn release_worker(&self) {
+        self.release.add_permits(1);
+    }
+}
+
 fn global_fatal_outcome(collections: &[WAPatchName]) -> BatchedSyncOutcome {
     BatchedSyncOutcome {
         fatal: collections.to_vec(),
@@ -2764,6 +2810,57 @@ impl Client {
         true
     }
 
+    /// [`retain_background_retry_quiet`](Self::retain_background_retry_quiet)
+    /// for a bootstrap slice whose fetch outlived its connection signal.
+    /// Every name the fetch did not sync is owed again, fatal buckets
+    /// included: their classification came from the retiring socket, so
+    /// they re-ask on the replacement and reclassify there. No floor
+    /// crosses over. `already_stranded` is the caller's to seed from
+    /// evidence outside this fetch, never from its discarded buckets.
+    /// A joined obligation counts the recovery slices into the same
+    /// split settlement, so the gate moves only when they resolve.
+    pub(crate) fn retain_background_retry_quiet_with_obligation(
+        self: &Arc<Self>,
+        scope: SyncScope,
+        requested: &[WAPatchName],
+        outcome: &BatchedSyncOutcome,
+        error: &Option<AppStateSyncFailure>,
+        join_obligation: Option<SplitSettlementAttach>,
+        already_stranded: bool,
+    ) -> bool {
+        if self.admits(scope).is_err() {
+            return false;
+        }
+        let classified = error
+            .as_ref()
+            .is_some_and(|error| global_iq_outcome(error).is_some());
+        let owed: Vec<WAPatchName> = if error.is_none() || classified {
+            let mut owed = outcome.retryable.clone();
+            for &name in outcome.fatal.iter().chain(outcome.skipped.iter()) {
+                if !owed.contains(&name) {
+                    owed.push(name);
+                }
+            }
+            owed
+        } else {
+            requested
+                .iter()
+                .filter(|name| !outcome.synced.contains(name))
+                .copied()
+                .collect()
+        };
+        let _ = self.schedule_app_state_retry_with_floor_and_obligation(
+            owed,
+            scope,
+            SyncSettles::InitialSync,
+            already_stranded,
+            Duration::ZERO,
+            false,
+            join_obligation,
+        );
+        true
+    }
+
     /// Wait until there is a connection to work on, or the client is finished.
     ///
     /// Returns whether one arrived. The internal half of
@@ -3063,6 +3160,22 @@ impl Client {
             .state
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        // A floor earned here binds the overlapping owners too: the
+        // batched claim and the sibling task claim for this name.
+        // Budgets and sync modes stay with their owners.
+        if let Some(not_before) = not_before {
+            for sibling_key in [
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
+                SyncRegistryKey::Claim(RetryClaimKey::Task {
+                    name,
+                    full_sync: !full_sync,
+                }),
+            ] {
+                if let Some(SyncRegistryEntry::Claim(sibling)) = claims.entries.get(&sibling_key) {
+                    let _ = sibling.merge(&[], None, None, Some(not_before));
+                }
+            }
+        }
         let existing = match claims.entries.get(&key) {
             Some(SyncRegistryEntry::Claim(shared)) => Some(Arc::clone(shared)),
             _ => None,
@@ -3083,6 +3196,72 @@ impl Client {
             .insert(key, SyncRegistryEntry::Claim(Arc::clone(&shared)));
         drop(claims);
         self.spawn_app_state_task_retry(name, full_sync, shared);
+    }
+
+    /// Merge a server-directed floor into every retry owner currently
+    /// claiming `names`, across both claim kinds and both task modes.
+    /// Owners that have not begun admission observe it at their floor
+    /// wait. Budgets stay with their owners. Used when a refusal inside
+    /// one retry loop earns the hint, so a sibling owner for the same
+    /// collection cannot send ahead of it on its local delay.
+    pub(crate) fn merge_retry_floor_for_collections(&self, names: &[WAPatchName], floor: Duration) {
+        if floor.is_zero() {
+            return;
+        }
+        let not_before = retry_not_before(&self.runtime, floor);
+        let claims = self
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for &name in names {
+            for key in [
+                SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
+                SyncRegistryKey::Claim(RetryClaimKey::Task {
+                    name,
+                    full_sync: true,
+                }),
+                SyncRegistryKey::Claim(RetryClaimKey::Task {
+                    name,
+                    full_sync: false,
+                }),
+            ] {
+                if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key) {
+                    let _ = owner.merge(&[], None, None, not_before);
+                }
+            }
+        }
+    }
+
+    /// Whether any retry owner claiming `name` is currently floored.
+    /// Admission checks the floor once, but a hint can land after it —
+    /// during the version reads between admission and send — so the
+    /// send paths recheck through here. Lock order is the established
+    /// registry-then-shared.
+    fn collection_retry_floor_pending(&self, name: WAPatchName) -> bool {
+        let claims = self
+            .app_state_syncing
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        for key in [
+            SyncRegistryKey::Claim(RetryClaimKey::Batched(name)),
+            SyncRegistryKey::Claim(RetryClaimKey::Task {
+                name,
+                full_sync: true,
+            }),
+            SyncRegistryKey::Claim(RetryClaimKey::Task {
+                name,
+                full_sync: false,
+            }),
+        ] {
+            if let Some(SyncRegistryEntry::Claim(owner)) = claims.entries.get(&key)
+                && !retry_floor_remaining(&self.runtime, owner).is_zero()
+            {
+                return true;
+            }
+        }
+        false
     }
 
     fn spawn_app_state_task_retry(
@@ -3279,12 +3458,7 @@ impl Client {
                                 }
                             }
                             Some(GlobalIqOutcome::RetryAfter(next_floor)) => {
-                                let _ = shared.merge(
-                                    &[],
-                                    None,
-                                    None,
-                                    retry_not_before(&runtime, next_floor),
-                                );
+                                client.merge_retry_floor_for_collections(&[name], next_floor);
                             }
                             None => {}
                         }
@@ -3677,6 +3851,16 @@ impl Client {
         if refused.is_empty() || floor.is_zero() {
             return None;
         }
+        // The critical watchdog deadline belongs to the bootstrap fetch
+        // that just refused. A server floor can outlive it by hours, and
+        // an expired scope can never reserve again, so the scheduler
+        // would exhaust its rounds without sending. The originating
+        // generation stays for settlement. The scheduler rebinds it on
+        // every round anyway.
+        let scope = SyncScope {
+            generation: scope.generation(),
+            deadline: None,
+        };
         self.schedule_app_state_retry_with_floor_and_obligation(
             refused,
             scope,
@@ -4158,12 +4342,7 @@ impl Client {
                 }
 
                 if let Some(next_floor) = floor_to_merge {
-                    let _ = shared.merge(
-                        &[],
-                        None,
-                        None,
-                        retry_not_before(&runtime, next_floor),
-                    );
+                    client.merge_retry_floor_for_collections(&pending, next_floor);
                 }
                 // Absorb merges landed during the round, then decide completion.
                 // The settles upgrade is tagged with its report's generation
@@ -4254,18 +4433,20 @@ impl Client {
                 pending.retain(|name| {
                     outcome.retryable.contains(name) || outcome.skipped.contains(name)
                 });
-                // Names this round synced keep no claim on this
+                // Names this round settled keep no claim on this
                 // scheduler, whether or not siblings remain owed.
-                // Releasing each synced name's claim under the registry
-                // lock, by identity, lets a fresh notification for it
-                // claim its own scheduler and budget instead of
-                // inheriting this owner's remaining attempts. Work that
-                // merged into this owner before the release is still in
-                // its extras and is fetched by a later round here. A
-                // fatal name keeps its claim: its evidence lives in this
-                // owner's settlement state, and a later covering report
-                // must merge here to supersede it.
-                for &name in &outcome.synced {
+                // Releasing each synced or fatally refused name's claim
+                // under the registry lock, by identity, lets a fresh
+                // notification for it claim its own scheduler and budget
+                // instead of inheriting this owner's remaining attempts.
+                // Work that merged into this owner before the release is
+                // still in its extras and keeps the claim for a later
+                // round here. Fatal evidence stays behind in this
+                // owner's settlement state (`gen_fatal_mask` and its
+                // obligation slice). It no longer holds the scheduling
+                // claim hostage: new work for the name gets a fresh
+                // budget instead of dying at this owner's exhaustion.
+                for &name in outcome.synced.iter().chain(outcome.fatal.iter()) {
                     if !pending.contains(&name) {
                         registry.release_batched_retry_claim(name, &shared);
                     }
@@ -4900,12 +5081,52 @@ impl Client {
         collections: Vec<WAPatchName>,
         scope: SyncScope,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
-        self.sync_collections_batched_with_outcome(
-            collections,
-            scope,
-            BatchedSyncRequest::default(),
-        )
-        .await
+        let (outcome, error) = self
+            .sync_collections_batched_with_outcome(
+                collections,
+                scope,
+                BatchedSyncRequest::default(),
+            )
+            .await;
+        #[cfg(test)]
+        self.park_after_fatal_sync_outcome_for_test(&outcome, &error)
+            .await;
+        (outcome, error)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_fatal_sync_outcome_gate_for_test(&self, gate: Arc<FatalSyncOutcomeGate>) {
+        *self
+            .fatal_sync_outcome_gate
+            .lock()
+            .expect("fatal sync outcome gate mutex") = Some(gate);
+    }
+
+    /// Holds a fatally classified outcome at the gate until the test
+    /// releases it. The caller has not resumed yet, so no decision made
+    /// from this outcome can precede the retirement the test fires while
+    /// the worker is parked here.
+    #[cfg(test)]
+    async fn park_after_fatal_sync_outcome_for_test(
+        &self,
+        outcome: &BatchedSyncOutcome,
+        error: &Option<AppStateSyncFailure>,
+    ) {
+        let classified_fatal = !outcome.fatal.is_empty()
+            || error.as_ref().is_some_and(|failure| {
+                matches!(global_iq_outcome(failure), Some(GlobalIqOutcome::Fatal))
+            });
+        if !classified_fatal {
+            return;
+        }
+        let gate = self
+            .fatal_sync_outcome_gate
+            .lock()
+            .expect("fatal sync outcome gate mutex")
+            .clone();
+        if let Some(gate) = gate {
+            gate.park().await;
+        }
     }
 
     async fn sync_collections_batched_inner(
@@ -5042,6 +5263,23 @@ impl Client {
                 return Ok(());
             }
 
+            // Admission checked the floor before the version reads that
+            // built these nodes. A hint landing across those reads
+            // holds this send: reservations drop with the outcome, the
+            // names stay retryable, and no attempt was spent.
+            if guard.is_some()
+                && pending
+                    .iter()
+                    .any(|name| self.collection_retry_floor_pending(*name))
+            {
+                warn!(
+                    target: "Client/AppState",
+                    "Batched sync: deferring {pending:?} behind a retry floor that landed after admission"
+                );
+                outcome.retryable.extend(pending);
+                return Ok(());
+            }
+
             let iq = app_state_sync_query(
                 collection_nodes,
                 authoritative,
@@ -5095,13 +5333,17 @@ impl Client {
                     // Bucket only the names this page actually sent, so a
                     // refusal cannot relabel held or already-synced siblings.
                     if let Some(global) = global_iq_outcome(&failure) {
-                        let refused = pending
+                        let refused: Vec<WAPatchName> = pending
                             .iter()
                             .filter(|name| requested.contains(**name))
-                            .copied();
+                            .copied()
+                            .collect();
                         match global {
                             GlobalIqOutcome::Fatal => outcome.fatal.extend(refused),
-                            GlobalIqOutcome::RetryAfter(_) => outcome.retryable.extend(refused),
+                            GlobalIqOutcome::RetryAfter(_) => {
+                                outcome.retry_floored.extend(refused.iter().copied());
+                                outcome.retryable.extend(refused);
+                            }
                         }
                     }
                     return Err(failure);
@@ -5523,6 +5765,16 @@ impl Client {
                 .ensure_current()
                 .map_err(|_| AppStateSyncFailureKind::StaleConnection)?;
         }
+        // A floor can land across that read too, merged into this
+        // collection's retry owner while admission already passed.
+        // Scheduler-driven attempts defer without spending one; the
+        // round re-admits after the floor wait. Callers without an
+        // attempt flag (the patch send, a manual sync) keep their
+        // existing behavior.
+        if attempted.is_some() && self.collection_retry_floor_pending(name) {
+            debug!(target: "Client/AppState", "Deferring app state sync task {name:?}: a retry floor landed across the version read");
+            return Ok(SyncOutcome::Deferred);
+        }
         if !authoritative && !stored.as_ref().is_some_and(|s| s.has_baseline()) {
             full_sync = true;
         }
@@ -5539,6 +5791,14 @@ impl Client {
         while has_more {
             if self.is_terminal() || !self.can_reach_server() {
                 debug!(target: "Client/AppState", "Stopping app state sync task {name:?}: no usable connection");
+                outcome = SyncOutcome::Deferred;
+                break;
+            }
+            // Same late-floor deferral as before the first page, per
+            // page: a hint landing during an earlier page holds the
+            // next send here instead of spending ahead of it.
+            if attempted.is_some() && self.collection_retry_floor_pending(name) {
+                debug!(target: "Client/AppState", "Deferring app state sync task {name:?}: a retry floor landed");
                 outcome = SyncOutcome::Deferred;
                 break;
             }
@@ -5573,9 +5833,21 @@ impl Client {
 
             let resp = match guard {
                 Some(guard) => {
-                    let local_attempted = AtomicBool::new(false);
-                    let attempted = attempted.unwrap_or(&local_attempted);
-                    self.send_iq_in_scope_tracked(iq, guard, attempted).await?
+                    // Fresh flag per page, latched into the round flag
+                    // before any error propagates: the tracked sender
+                    // resets its flag when a later page is rejected
+                    // before enqueue, and that must not erase an earlier
+                    // page that did reach the server.
+                    let page_attempted = AtomicBool::new(false);
+                    let result = self
+                        .send_iq_in_scope_tracked(iq, guard, &page_attempted)
+                        .await;
+                    if page_attempted.load(Ordering::Acquire)
+                        && let Some(attempted) = attempted
+                    {
+                        attempted.store(true, Ordering::Release);
+                    }
+                    result?
                 }
                 None => {
                     if let Some(attempted) = attempted {
@@ -12584,9 +12856,20 @@ mod global_iq_tests {
         });
         await_frames(&transport, 1).await;
         let gate = Arc::new(async_lock::Barrier::new(2));
-        backend.gate_next_version_read(Arc::clone(&gate));
+        // Park the second `regular` version read, not the first. The
+        // first belongs to page-one application. The next one is the
+        // page-two request construction read, which sits between the
+        // loop-top scope check and the tracked send this test covers.
+        // Page-one outcome is recorded by the time the batch gets
+        // there: its only `regular` application read already passed.
+        backend.gate_version_read_after(Some("regular"), 1, Arc::clone(&gate));
         answers.add_permits(1);
         gate.wait().await;
+        assert_eq!(
+            transport.sent().len(),
+            1,
+            "page two is constructed but not sent while parked"
+        );
         client.set_generation_for_test(generation + 1, Ordering::SeqCst);
         client
             .authenticated_generation
@@ -19199,9 +19482,10 @@ mod retry_scheduler_coalescing_tests {
 
     /// A plain refusal superseded by a later covering attempt. Regular
     /// is refused fatally while plain, RegularLow keeps the owner
-    /// alive, and the first InitialSync for Regular merges during the
-    /// next backoff. The covering clean round supersedes the refusal
-    /// for Regular without touching any other evidence.
+    /// alive, and the fatal round retires Regular's claim. The first
+    /// InitialSync for Regular therefore gets a fresh owner and budget
+    /// during the next backoff, and its clean round supersedes the
+    /// refusal for Regular without touching any other evidence.
     #[cfg(all(
         feature = "instance-clock",
         feature = "tokio-runtime",
@@ -19245,6 +19529,7 @@ mod retry_scheduler_coalescing_tests {
             retryable: vec![WAPatchName::Regular],
             ..Default::default()
         };
+        let sleeps_before_report = clock.sleeps.load(Ordering::Relaxed);
         client.report_background_attempt(
             "next backoff initial test",
             client.sync_scope(None),
@@ -19252,18 +19537,16 @@ mod retry_scheduler_coalescing_tests {
             &[WAPatchName::Regular],
             (late_outcome, None),
         );
-        clock.inner.advance(Duration::from_secs(3600)).unwrap();
-        crate::test_utils::poll_until("the covering frame", || transport.sent().len() >= 2).await;
-        let mut asked = asked_collections(&transport, 1).await;
-        asked.sort();
-        assert_eq!(asked, ["regular", "regular_low"]);
-        answer_frame_at(
-            &client,
-            &transport,
-            1,
-            &[("regular", None), ("regular_low", None)],
-        )
+        // The fresh owner's budget sleep must register before the
+        // advance, or its deadline lands beyond the frozen clock.
+        crate::test_utils::poll_until("the fresh owner budget sleep", || {
+            clock.sleeps.load(Ordering::Relaxed) > sleeps_before_report
+        })
         .await;
+        clock.inner.advance(Duration::from_secs(3600)).unwrap();
+        crate::test_utils::poll_until("both covering frames", || transport.sent().len() >= 3).await;
+        answer_frame_for(&client, &transport, "regular", None).await;
+        answer_frame_for(&client, &transport, "regular_low", None).await;
         crate::test_utils::poll_until("all claims to be released", || {
             batched_owner_count(&client) == 0
         })
@@ -19272,7 +19555,7 @@ mod retry_scheduler_coalescing_tests {
             !client.needs_initial_full_sync.is_armed(),
             "the covering clean answer supersedes the plain Regular refusal"
         );
-        assert_eq!(transport.sent().len(), 2);
+        assert_eq!(transport.sent().len(), 3);
     }
 
     /// Same-round callback with an unrelated fatal. Round three
@@ -21614,6 +21897,7 @@ mod critical_bootstrap_tests {
             fatal: fatal.to_vec(),
             retryable: retryable.to_vec(),
             skipped: skipped.to_vec(),
+            retry_floored: Vec::new(),
             reached_server,
         }
     }

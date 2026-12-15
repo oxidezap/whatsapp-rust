@@ -259,6 +259,48 @@ fn spawn_dirty_batch_task(
         .detach();
 }
 
+/// Register quiet retry work for the dirty resync, resampling the live
+/// generation when it moves between the caller's rebind and the
+/// registration check. The helper admits only the sampled scope, so a
+/// move landing in that gap used to drop the work after the server
+/// already accepted the clean. Retries until registered or the client
+/// is terminal. The yield is what lets the move land first.
+async fn retain_dirty_work_quietly(
+    client: &Arc<Client>,
+    scope: crate::client::SyncScope,
+    requested: &[WAPatchName],
+    outcome: &crate::client::BatchedSyncOutcome,
+    error: &Option<crate::client::AppStateSyncFailure>,
+) {
+    let mut scope = scope;
+    loop {
+        if client.retain_background_retry_quiet(
+            scope,
+            crate::client::SyncSettles::JustTheCollections,
+            requested,
+            outcome,
+            error,
+        ) {
+            return;
+        }
+        if client.is_terminal() {
+            return;
+        }
+        if let Some(turn) = client.runtime.yield_now() {
+            turn.await;
+        }
+        scope.rebind(
+            client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::SeqCst),
+        );
+        // Retained work rides the scheduler on the replacement, so the
+        // attempt deadline must not follow it into the resample. An
+        // expired scope would fail admission on every pass and spin here.
+        scope.deadline = None;
+    }
+}
+
 /// One barrier class to completion: optional offline wait, admission on
 /// `scope`, one grouped clean, then the syncd resync a marker in the class
 /// triggers. Split from the spawn so tests can await it with a retired
@@ -336,13 +378,7 @@ async fn run_dirty_batch(
             && (attempt_signal.is_fired() || client_clone.is_shutting_down())
         {
             let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
-            client_clone.retain_background_retry_quiet(
-                scope,
-                crate::client::SyncSettles::JustTheCollections,
-                &requested,
-                &owed,
-                &None,
-            );
+            retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
             return;
         }
         if client_clone.is_shutting_down() {
@@ -365,13 +401,7 @@ async fn run_dirty_batch(
         );
         if moved || attempt_signal.is_fired() {
             if !client_clone.is_terminal() {
-                client_clone.retain_background_retry_quiet(
-                    scope,
-                    crate::client::SyncSettles::JustTheCollections,
-                    &requested,
-                    &outcome,
-                    &error,
-                );
+                retain_dirty_work_quietly(&client_clone, scope, &requested, &outcome, &error).await;
             }
         } else if !client_clone.is_terminal() {
             // Reported unless the client is going away for good. A planned
@@ -1220,6 +1250,18 @@ mod tests {
     /// witnesses the batch task ran to its end.
     #[tokio::test]
     async fn dirty_sync_fatal_after_shutdown_retains_quietly_without_publishing() {
+        dirty_shutdown_scenario(true).await;
+    }
+
+    /// Cancellation ordering: retirement fires before the answer is
+    /// released, so the send may return a cancellation instead of the
+    /// fatal outcome. The dirty worker still retains the work quietly.
+    #[tokio::test]
+    async fn dirty_sync_cancelled_by_shutdown_before_answer_recovers_quietly() {
+        dirty_shutdown_scenario(false).await;
+    }
+
+    async fn dirty_shutdown_scenario(answer_first: bool) {
         let runtime = crate::test_utils::GatedSleepRuntime::new();
         let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
             crate::test_utils::create_test_backend().await,
@@ -1231,13 +1273,38 @@ mod tests {
         let _subscription = recorder.subscribe(&client);
         let answers = Arc::new(tokio::sync::Semaphore::new(0));
         let server = spawn_dirty_server(&client, &transport, "400", None, Arc::clone(&answers));
+        // The gate parks the worker after the 400 is classified and
+        // before the dirty worker decides what to do with it. Firing
+        // retirement while it is parked proves the answer was received
+        // before the signal, with no reliance on task scheduling.
+        let gate = crate::client::FatalSyncOutcomeGate::new();
+        if answer_first {
+            client.install_fatal_sync_outcome_gate_for_test(Arc::clone(&gate));
+        }
 
         let node = syncd_dirty_node();
         handle_ib_impl(client.clone(), &node.as_node_ref()).await;
         crate::test_utils::poll_until("the sync IQ", || transport.sent().len() >= 2).await;
         runtime.arm_next_sleep();
-        client.notify_connection_shutdown();
-        answers.add_permits(1);
+        if answer_first {
+            answers.add_permits(1);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                gate.wait_until_classified(),
+            )
+            .await
+            .expect("the 400 must be classified behind the gate");
+            assert!(
+                recorder.records().is_empty(),
+                "nothing publishes while the caller decision is parked: {:?}",
+                recorder.records()
+            );
+            client.notify_connection_shutdown();
+            gate.release_worker();
+        } else {
+            client.notify_connection_shutdown();
+            answers.add_permits(1);
+        }
 
         // The retained work registers a fresh scheduler: its gated
         // budget sleep is the witness the batch task processed the

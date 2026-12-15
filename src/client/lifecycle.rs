@@ -647,6 +647,8 @@ impl Client {
             media_conn_test_block_store: AtomicBool::new(false),
             #[cfg(test)]
             media_conn_test_in_store: AtomicU32::new(0),
+            #[cfg(test)]
+            fatal_sync_outcome_gate: std::sync::Mutex::new(None),
             #[cfg(feature = "client-lifecycle")]
             login_transition: std::sync::Mutex::new(()),
             send_active_receipts: AtomicU32::new(0),

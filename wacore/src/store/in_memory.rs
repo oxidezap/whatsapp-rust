@@ -672,7 +672,18 @@ pub struct InMemoryBackend {
 #[cfg(any(test, feature = "test-util"))]
 struct TestReadGates {
     signed_prekey: Option<Arc<async_lock::Barrier>>,
-    version: Option<Arc<async_lock::Barrier>>,
+    version: Option<TestVersionGate>,
+}
+
+/// A version-read gate. `name` restricts it to one collection. `skips`
+/// lets that many matching reads through first, so a harness can park a
+/// later read (a page-two request construction) instead of the first
+/// matching read it arms behind (page-one application).
+#[cfg(any(test, feature = "test-util"))]
+struct TestVersionGate {
+    name: Option<String>,
+    skips: usize,
+    barrier: Arc<async_lock::Barrier>,
 }
 
 impl InMemoryBackend {
@@ -905,6 +916,18 @@ impl InMemoryBackend {
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
+        self.gate_version_read_after(None, 0, gate);
+    }
+
+    /// Park the version read for `name` after `skips` matching reads
+    /// have passed. `None` matches every collection.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_version_read_after(
+        &self,
+        name: Option<&str>,
+        skips: usize,
+        gate: Arc<async_lock::Barrier>,
+    ) {
         let mut gates = self
             .read_gates
             .lock()
@@ -916,7 +939,11 @@ impl InMemoryBackend {
                     version: None,
                 })
             })
-            .version = Some(gate);
+            .version = Some(TestVersionGate {
+            name: name.map(str::to_owned),
+            skips,
+            barrier: gate,
+        });
     }
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
@@ -1532,12 +1559,27 @@ impl AppSyncStore for InMemoryBackend {
         {
             // Taken, not borrowed, so the guard never crosses the await and
             // only the first read after arming is gated.
-            let gate = self
-                .read_gates
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .as_mut()
-                .and_then(|gates| gates.version.take());
+            let gate = {
+                let mut gates = self
+                    .read_gates
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let slot = gates
+                    .as_mut()
+                    .and_then(|gates| gates.version.as_mut())
+                    .filter(|slot| slot.name.as_deref().is_none_or(|n| n == name));
+                match slot {
+                    Some(slot) if slot.skips > 0 => {
+                        slot.skips -= 1;
+                        None
+                    }
+                    Some(_) => gates
+                        .as_mut()
+                        .and_then(|gates| gates.version.take())
+                        .map(|slot| slot.barrier),
+                    None => None,
+                }
+            };
             if let Some(gate) = gate {
                 gate.wait().await;
                 gate.wait().await;
