@@ -214,6 +214,39 @@ impl Directory {
     fn forget(&mut self, key: &str) {
         self.chats.remove(key);
     }
+
+    /// Move one dispatched owner announcement to the end of every
+    /// pending comparison order. The entry the comparison already
+    /// holds for either alias form is updated in place and takes
+    /// the new rank, so an older dispatched bare clear cannot settle
+    /// this newer announcement at finalization. Callers run this
+    /// only for an announcement that actually dispatched.
+    fn refresh_announced_owner(&mut self, key: &str, alternate: Option<&str>, owner: &str) {
+        if self.previous.is_none() && self.pending.is_none() {
+            return;
+        }
+        for comparison in [self.previous.as_mut(), self.pending.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            let target = if comparison.chats.contains_key(key) {
+                Some(key)
+            } else {
+                alternate.filter(|other| comparison.chats.contains_key(*other))
+            };
+            if let Some(target) = target {
+                comparison.sequence = comparison.sequence.saturating_add(1);
+                let sequence = comparison.sequence;
+                if let Some(entry) = comparison.chats.get_mut(target) {
+                    if entry.agent != owner {
+                        entry.agent.clear();
+                        entry.agent.push_str(owner);
+                    }
+                    entry.sequence = sequence;
+                }
+            }
+        }
+    }
 }
 
 // The persisted shape splits each entry across the `chats` and `order`
@@ -449,6 +482,17 @@ enum DirectoryRewrite {
 enum Change {
     Agent(String, Option<Agent>),
     Chat(Jid, Option<String>),
+}
+
+/// The live chat keys one `Change::Chat` application touched.
+/// `alternate` names the other alias form, forgotten when the chat
+/// key was written. `delivered_clear` is true only when a dispatch
+/// left the chat key as a live empty tombstone. Dispatch uses this
+/// to update clear provenance for exactly these keys.
+struct ChatTouch {
+    key: String,
+    alternate: Option<String>,
+    delivered_clear: bool,
 }
 
 fn parse(m: &Mutation) -> Option<Change> {
@@ -913,11 +957,16 @@ impl ChatAssignments<'_> {
     }
 
     async fn is_current(&self, d: &Directory, key: &str, chat: &Jid) -> bool {
-        let Some(alt) = self.alternate(chat).await else {
+        let alt = self.alternate(chat).await;
+        Self::is_current_with_alternate(d, key, alt.as_deref())
+    }
+
+    fn is_current_with_alternate(d: &Directory, key: &str, alternate: Option<&str>) -> bool {
+        let Some(other) = alternate else {
             return true;
         };
-        d.entry(&alt).is_none()
-            || d.entry(key).map(|entry| entry.sequence) > d.entry(&alt).map(|entry| entry.sequence)
+        d.entry(other).is_none()
+            || d.entry(key).map(|entry| entry.sequence) > d.entry(other).map(|entry| entry.sequence)
     }
 
     /// Returns the known agent's chat JIDs in lexical order.
@@ -1056,7 +1105,7 @@ impl ChatAssignments<'_> {
         // before serialization.
         let pending = next.pending.take();
         for change in mutations.iter().filter_map(parse) {
-            self.apply(&mut next, change, None).await;
+            let _ = self.apply(&mut next, change, None).await;
         }
         next.pending = pending;
         let bytes =
@@ -1703,24 +1752,23 @@ impl ChatAssignments<'_> {
             }
         }
         let explicit_removal = matches!(change, Change::Agent(_, None) | Change::Chat(_, None));
-        let dispatched_clear = match &change {
-            Change::Chat(jid, None) => Some(jid.to_string()),
-            _ => None,
-        };
-        let outcome = self.apply(&mut current.directory, change, Some(full)).await;
-        if let Some(key) = dispatched_clear {
-            current.dispatched_clears.insert(key);
-        }
+        let (outcome, touch) = self.apply(&mut current.directory, change, Some(full)).await;
         // Provenance is usable only while its live empty tombstone
-        // exists; drop it when the tombstone is removed or replaced
-        // (including mapped clears that never leave one). Persisted
+        // exists. An agent change touches no live chat entry, and a
+        // chat change touched only the two keys apply reported, so
+        // updating those keys keeps the set exact. A mapped clear
+        // leaves no tombstone and drops both keys. Persisted
         // comparison tags are separate and survive independently.
-        current.dispatched_clears.retain(|key| {
-            current
-                .directory
-                .entry(key)
-                .is_some_and(|entry| entry.agent.is_empty())
-        });
+        if let Some(touch) = touch {
+            if let Some(other) = &touch.alternate {
+                current.dispatched_clears.remove(other);
+            }
+            if touch.delivered_clear {
+                current.dispatched_clears.insert(touch.key);
+            } else {
+                current.dispatched_clears.remove(&touch.key);
+            }
+        }
         if explicit_removal && current.prune_state == PruneState::Clean {
             current.prune_state = PruneState::Dirty;
         }
@@ -1754,7 +1802,7 @@ impl ChatAssignments<'_> {
         d: &mut Directory,
         change: Change,
         emit: Option<bool>,
-    ) -> AppStateDispatchOutcome {
+    ) -> (AppStateDispatchOutcome, Option<ChatTouch>) {
         match change {
             Change::Agent(id, agent) => {
                 let new = agent.is_some() && d.agent(&id).is_none();
@@ -1778,16 +1826,32 @@ impl ChatAssignments<'_> {
                             .build(),
                     ));
                     if new {
-                        for jid in d.keys_for_agent(&id) {
-                            if let Ok(chat) = jid.parse()
-                                && self.is_current(d, jid, &chat).await
-                            {
-                                self.emit_chat(chat, Some(id.clone()), full);
+                        // Collect first because the refresh below
+                        // mutates the comparisons the borrowed keys
+                        // point into. Each chat here was stored while
+                        // its agent was unknown and never dispatched,
+                        // so this dispatch is its first announcement
+                        // and must refresh its comparison rank.
+                        let has_comparison = d.previous.is_some() || d.pending.is_some();
+                        let mut announce: Vec<(Option<String>, Jid, Option<String>)> = Vec::new();
+                        for key in d.keys_for_agent(&id) {
+                            if let Ok(chat) = key.parse::<Jid>() {
+                                let alternate = self.alternate(&chat).await;
+                                if Self::is_current_with_alternate(d, key, alternate.as_deref()) {
+                                    let key = has_comparison.then(|| key.clone());
+                                    announce.push((key, chat, alternate));
+                                }
                             }
+                        }
+                        for (key, chat, alternate) in announce {
+                            if let Some(key) = &key {
+                                d.refresh_announced_owner(key, alternate.as_deref(), &id);
+                            }
+                            self.emit_chat(chat, Some(id.clone()), full);
                         }
                     }
                 }
-                AppStateDispatchOutcome::Event("DeviceAgentUpdate")
+                (AppStateDispatchOutcome::Event("DeviceAgentUpdate"), None)
             }
             Change::Chat(chat, id) => {
                 let key = chat.to_string();
@@ -1835,10 +1899,10 @@ impl ChatAssignments<'_> {
                         }
                     }
                 }
-                if id.is_some()
-                    || (alt.is_none()
-                        && (chat.server.is_lid_family() || chat.server.is_pn_family()))
-                {
+                let tombstone = id.is_none()
+                    && alt.is_none()
+                    && (chat.server.is_lid_family() || chat.server.is_pn_family());
+                if id.is_some() || tombstone {
                     d.sequence = d.sequence.saturating_add(1);
                     let sequence = d.sequence;
                     d.insert_entry(
@@ -1851,49 +1915,36 @@ impl ChatAssignments<'_> {
                 } else {
                     d.forget(&key);
                 }
+                let delivered_clear = emit.is_some() && tombstone;
                 if id.as_ref().is_some_and(|owner| d.agent(owner).is_none()) {
-                    return AppStateDispatchOutcome::Skipped("pending agent");
+                    return (
+                        AppStateDispatchOutcome::Skipped("pending agent"),
+                        Some(ChatTouch {
+                            key,
+                            alternate: alt,
+                            delivered_clear,
+                        }),
+                    );
                 }
                 if emit.is_some()
                     && let Some(owner) = id.as_deref()
                 {
-                    // A dispatched assignment is this chat's latest
-                    // announcement even when the owner is unchanged:
-                    // refresh its comparison rank past any outstanding
-                    // clear for either form, so finalization cannot
-                    // let the older clear settle the newer assignment.
-                    // Preparation/publication copies (emit None) never
-                    // advance the rank.
-                    let mut targets = vec![key.clone()];
-                    if let Some(other) = &alt {
-                        targets.push(other.clone());
-                    }
-                    for comparison in [d.previous.as_mut(), d.pending.as_mut()]
-                        .into_iter()
-                        .flatten()
-                    {
-                        if let Some(target) = targets
-                            .iter()
-                            .find(|candidate| comparison.chats.contains_key(*candidate))
-                            .cloned()
-                        {
-                            comparison.chats.remove(&target);
-                            comparison.sequence = comparison.sequence.saturating_add(1);
-                            let sequence = comparison.sequence;
-                            comparison.insert_entry(
-                                target,
-                                ChatEntry {
-                                    agent: owner.to_owned(),
-                                    sequence,
-                                },
-                            );
-                        }
-                    }
+                    // Preparation copies (emit None) never advance
+                    // the rank. Only this dispatched announcement
+                    // does, even when the owner is unchanged.
+                    d.refresh_announced_owner(&key, alt.as_deref(), owner);
                 }
                 if let Some(full) = emit {
                     self.emit_chat(chat, id, full);
                 }
-                AppStateDispatchOutcome::Event("ChatAssignmentUpdate")
+                (
+                    AppStateDispatchOutcome::Event("ChatAssignmentUpdate"),
+                    Some(ChatTouch {
+                        key,
+                        alternate: alt,
+                        delivered_clear,
+                    }),
+                )
             }
         }
     }
@@ -2701,6 +2752,121 @@ mod tests {
             recorded_events(&recorder),
             ["chat:alias@lid:none"],
             "re-announced LID assignment removed despite the older PN clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression: a same-owner assignment that dispatched while its
+    /// agent was still unknown announces later through the agent
+    /// registration. That later announcement is a real dispatch and
+    /// must outrank the earlier dispatched clear for the other alias.
+    #[tokio::test]
+    async fn pending_agent_pn_announcement_outranks_older_lid_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(&client, vec![chat(pn, Some("c"))], false).await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                chat(lid, None),
+                chat(pn, Some("c")),
+                agent("c", None, false),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:none")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:peer@s.whatsapp.net:c"),
+            "LID clear and agent-triggered PN assignment both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("c", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "agent-announced PN assignment removed despite the older LID clear"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:peer@s.whatsapp.net:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression (alias mirror): a LID assignment pending its agent
+    /// announces through the agent registration after a dispatched PN
+    /// clear, and that announcement must outrank the clear.
+    #[tokio::test]
+    async fn pending_agent_lid_announcement_outranks_older_pn_clear() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(&client, vec![chat(lid, Some("c"))], false).await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                chat(pn, None),
+                chat(lid, Some("c")),
+                agent("c", None, false),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:peer@s.whatsapp.net:none")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:alias@lid:c"),
+            "PN clear and agent-triggered LID assignment both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("c", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "agent-announced LID assignment removed despite the older PN clear"
         );
         finish_current(&api).await;
         assert_eq!(
