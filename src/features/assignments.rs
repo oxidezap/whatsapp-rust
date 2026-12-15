@@ -6,7 +6,7 @@ use crate::appstate_sync::Mutation;
 use crate::client::{AppStateDispatchOutcome, Client};
 use crate::features::chat_actions::AppStateError;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
@@ -433,20 +433,25 @@ pub(crate) struct LiveDirectory {
     // independently of this set.
     dispatched_clears: HashSet<String>,
     // Alias resolutions committed by the latest preparation, one
-    // per prepared mutation position. Dispatch applies the
+    // per prepared chat-assignment position. Dispatch applies the
     // committed resolution for its position instead of resolving
     // the cache again, so an expiry between the phases cannot
-    // diverge from the committed directory. Replaced by the next
-    // preparation, cleared when the batch finishes dispatching or
-    // on reload, and never persisted.
+    // diverge from the committed directory. Entries leave as
+    // their dispatch consumes them. The rest clear at the batch
+    // end, at operation end, or on reload, and never persist.
     committed_alternates: Option<CommittedAlternates>,
 }
 
-/// The committed alias resolution for one prepared batch.
+/// The committed alias resolutions for one prepared batch. The
+/// map holds chat positions only, so a batch of mostly foreign
+/// mutations retains nothing for them. A present key with a
+/// `None` value is a resolution that came back empty at
+/// preparation time. An absent key means no preparation covered
+/// that position, and dispatch resolves the cache live instead.
 struct CommittedAlternates {
     version: u64,
     total: u32,
-    alternates: Vec<Option<String>>,
+    alternates: HashMap<u32, Option<String>>,
 }
 
 impl LiveDirectory {
@@ -865,6 +870,13 @@ impl ChatAssignments<'_> {
         {
             slot.commit_in_flight = None;
             slot.incomplete = false;
+            // The operation that owned preparation has ended, and
+            // callers hold its lock here. No successor preparation
+            // can have installed a stash yet. Drop whatever entries
+            // dispatch skipped so they cannot answer a later batch.
+            if let Some(live) = slot.live.as_mut() {
+                live.committed_alternates = None;
+            }
         }
     }
 
@@ -1143,14 +1155,15 @@ impl ChatAssignments<'_> {
         // but dispatch never runs. The full comparison is restored
         // before serialization.
         let pending = next.pending.take();
-        let mut alternates: Vec<Option<String>> = Vec::with_capacity(mutations.len());
-        for mutation in mutations {
-            match parse(mutation) {
-                Some(change) => {
-                    let (_, touch, _) = self.apply(&mut next, change, None, None).await;
-                    alternates.push(touch.and_then(|touch| touch.alternate));
-                }
-                None => alternates.push(None),
+        let mut alternates: HashMap<u32, Option<String>> = HashMap::new();
+        for (index, mutation) in mutations.iter().enumerate() {
+            let Some(change) = parse(mutation) else {
+                continue;
+            };
+            let (_, touch, _) = self.apply(&mut next, change, None, None).await;
+            if let Some(touch) = touch {
+                let position = u32::try_from(index + 1).unwrap_or(u32::MAX);
+                alternates.insert(position, touch.alternate);
             }
         }
         next.pending = pending;
@@ -1183,11 +1196,19 @@ impl ChatAssignments<'_> {
                 };
             }
             current.durable_bytes = Some(bytes.clone());
-            current.committed_alternates = Some(CommittedAlternates {
-                version: state.version,
-                total: u32::try_from(mutations.len()).unwrap_or(u32::MAX),
-                alternates,
-            });
+            // A batch with no chat assignments commits no
+            // resolutions. Installing an empty stash would retain
+            // the marker for nothing, and keeping a predecessor
+            // stash alive would let its keys answer a later batch.
+            current.committed_alternates = if alternates.is_empty() {
+                None
+            } else {
+                Some(CommittedAlternates {
+                    version: state.version,
+                    total: u32::try_from(mutations.len()).unwrap_or(u32::MAX),
+                    alternates,
+                })
+            };
             if replace {
                 current.generation += 1;
                 let token = current.generation;
@@ -1271,6 +1292,29 @@ impl ChatAssignments<'_> {
             return;
         };
         self.flush_pending_prune_locked(current).await;
+    }
+
+    /// Release the committed resolutions of one finished batch.
+    /// The identity check matters. A delayed finish for an older
+    /// batch runs after a successor preparation installed its own
+    /// stash, and it must leave that stash alone. Only the batch
+    /// the caller names clears, and only while it still owns the
+    /// stash. A client that never initialized assignments state
+    /// pays nothing here.
+    #[inline(never)]
+    pub(crate) async fn clear_committed_alternates(&self, version: u64, total: u32) {
+        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+            return;
+        };
+        let mut slot = slot_mutex.lock().await;
+        if let Some(live) = slot.live.as_mut()
+            && live
+                .committed_alternates
+                .as_ref()
+                .is_some_and(|stash| stash.version == version && stash.total == total)
+        {
+            live.committed_alternates = None;
+        }
     }
 
     /// Locked core of [`Self::flush_pending_prune`]: true when no prune
@@ -1578,8 +1622,8 @@ impl ChatAssignments<'_> {
     /// not-ready and emits nothing. A direction resolving to a
     /// third form is a stale alias, not a reciprocal pair, and
     /// those entries stay separate.
-    async fn collect_finalization_removals<R, G, CF, Fut, Fut2>(
-        previous: &Directory,
+    async fn collect_finalization_removals<'a, R, G, CF, Fut, Fut2>(
+        previous: &'a Directory,
         live: &Directory,
         mut generation: G,
         mut resolve: R,
@@ -1592,83 +1636,94 @@ impl ChatAssignments<'_> {
         CF: FnMut(String, String) -> Fut2,
         Fut2: Future<Output = bool>,
     {
-        struct Scanned {
-            key: String,
+        struct Scanned<'a> {
+            key: &'a str,
             jid: Jid,
             agent_empty: bool,
             masked_sequence: u64,
             tagged_clear: bool,
             alternate: Option<String>,
         }
+        fn find(parent: &mut [usize], mut index: usize) -> usize {
+            while parent[index] != index {
+                let next = parent[index];
+                parent[index] = parent[next];
+                index = next;
+            }
+            index
+        }
         'attempts: for _ in 0..MAX_FINALIZATION_SCAN_ATTEMPTS {
             let generation_at_scan = generation();
-            let mut scanned: Vec<Scanned> = Vec::new();
-            let mut resolutions: Vec<(Jid, Option<String>)> = Vec::new();
+            let mut scanned: Vec<Scanned<'a>> = Vec::new();
             for (key, entry) in previous.sorted_chats() {
                 let Ok(jid) = key.parse::<Jid>() else {
                     continue;
                 };
-                let alt = resolve(jid.clone()).await;
-                resolutions.push((jid.clone(), alt.clone()));
+                let alternate = resolve(jid.clone()).await;
                 scanned.push(Scanned {
-                    key: key.clone(),
+                    key,
                     masked_sequence: entry.sequence & !LIVE_ORDER_TAG,
                     tagged_clear: entry.agent.is_empty() && entry.sequence & LIVE_ORDER_TAG != 0,
                     jid,
                     agent_empty: entry.agent.is_empty(),
-                    alternate: alt,
+                    alternate,
                 });
-            }
-            let mut agent_removals: Vec<String> = Vec::new();
-            for (id, _) in previous.sorted_agents() {
-                if live.agent(id).is_none() {
-                    agent_removals.push(id.clone());
-                }
             }
             if generation() == generation_at_scan {
                 let mut stable = true;
-                for (jid, alt) in &resolutions {
-                    if &resolve(jid.clone()).await != alt {
+                for entry in &scanned {
+                    if resolve(entry.jid.clone()).await != entry.alternate {
                         stable = false;
                         break;
                     }
                 }
                 if stable {
-                    let index_of: HashMap<&str, usize> = scanned
-                        .iter()
-                        .enumerate()
-                        .map(|(index, entry)| (entry.key.as_str(), index))
-                        .collect();
-                    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
-                    for entry in &scanned {
-                        if let Some(other) = &entry.alternate
-                            && index_of.contains_key(other.as_str())
+                    let mut index_of: HashMap<&str, usize> = HashMap::with_capacity(scanned.len());
+                    for (index, entry) in scanned.iter().enumerate() {
+                        index_of.insert(entry.key, index);
+                    }
+                    // Pairs as scan indices. Scanned entries are
+                    // in key order, so index order is key order
+                    // and sorting pairs settles confirm calls in
+                    // the same sequence key pairs did. No key
+                    // string clones for edges that never group.
+                    let mut pairs: Vec<(usize, usize)> = Vec::new();
+                    for (index, entry) in scanned.iter().enumerate() {
+                        if let Some(other) = entry.alternate.as_deref()
+                            && let Some(&other_index) = index_of.get(other)
                         {
-                            let pair = if entry.key < *other {
-                                (entry.key.clone(), other.clone())
-                            } else {
-                                (other.clone(), entry.key.clone())
-                            };
-                            pairs.insert(pair);
+                            pairs.push((index.min(other_index), index.max(other_index)));
                         }
                     }
-                    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
-                    for (first, second) in &pairs {
-                        let first_alt = scanned[index_of[first.as_str()]].alternate.as_deref();
-                        let second_alt = scanned[index_of[second.as_str()]].alternate.as_deref();
-                        let reciprocal = first_alt == Some(second.as_str())
-                            && second_alt == Some(first.as_str());
-                        let single = (first_alt == Some(second.as_str()) && second_alt.is_none())
-                            || (second_alt == Some(first.as_str()) && first_alt.is_none());
-                        if reciprocal || (single && confirm(first.clone(), second.clone()).await) {
-                            adjacency
-                                .entry(first.as_str())
-                                .or_default()
-                                .push(second.as_str());
-                            adjacency
-                                .entry(second.as_str())
-                                .or_default()
-                                .push(first.as_str());
+                    pairs.sort_unstable();
+                    pairs.dedup();
+                    let mut parent: Vec<usize> = Vec::new();
+                    let mut grouped = false;
+                    for &(first, second) in &pairs {
+                        let first_alt = scanned[first].alternate.as_deref();
+                        let second_alt = scanned[second].alternate.as_deref();
+                        let reciprocal = first_alt == Some(scanned[second].key)
+                            && second_alt == Some(scanned[first].key);
+                        let single = (first_alt == Some(scanned[second].key)
+                            && second_alt.is_none())
+                            || (second_alt == Some(scanned[first].key) && first_alt.is_none());
+                        if reciprocal
+                            || (single
+                                && confirm(
+                                    scanned[first].key.to_owned(),
+                                    scanned[second].key.to_owned(),
+                                )
+                                .await)
+                        {
+                            if parent.is_empty() {
+                                parent = (0..scanned.len()).collect();
+                            }
+                            let first_root = find(&mut parent, first);
+                            let second_root = find(&mut parent, second);
+                            if first_root != second_root {
+                                parent[first_root.max(second_root)] = first_root.min(second_root);
+                                grouped = true;
+                            }
                         } else if single {
                             return None;
                         }
@@ -1676,6 +1731,12 @@ impl ChatAssignments<'_> {
                     if generation() != generation_at_scan {
                         continue 'attempts;
                     }
+                    let agent_removals: Vec<String> = previous
+                        .sorted_agents()
+                        .into_iter()
+                        .filter(|(id, _)| live.agent(id).is_none())
+                        .map(|(id, _)| id.to_owned())
+                        .collect();
                     // Delivery evidence is a tagged tombstone in the
                     // group, sequenced (tag masked off) after the
                     // candidate owner was announced. An older
@@ -1683,63 +1744,83 @@ impl ChatAssignments<'_> {
                     // assignment, and an untagged stored clear proves
                     // no delivery at all, so a clear whose dispatch
                     // never ran still emits here.
-                    let mut visited: HashSet<usize> = HashSet::new();
-                    let mut candidates: Vec<(&str, &Jid)> = Vec::new();
-                    for start in 0..scanned.len() {
-                        if visited.contains(&start) {
-                            continue;
-                        }
-                        let mut component: Vec<usize> = Vec::new();
-                        let mut stack = vec![start];
-                        visited.insert(start);
-                        while let Some(index) = stack.pop() {
-                            component.push(index);
-                            if let Some(neighbors) = adjacency.get(scanned[index].key.as_str()) {
-                                for neighbor in neighbors {
-                                    let neighbor_index = index_of[*neighbor];
-                                    if visited.insert(neighbor_index) {
-                                        stack.push(neighbor_index);
-                                    }
-                                }
-                            }
-                        }
-                        let candidate = component
+                    let mut candidates: Vec<usize> = Vec::new();
+                    let consider = |run: &[(usize, usize)], candidates: &mut Vec<usize>| {
+                        let Some(candidate) = run
                             .iter()
-                            .copied()
+                            .map(|&(_, index)| index)
                             .filter(|&index| !scanned[index].agent_empty)
                             .max_by_key(|&index| {
-                                (scanned[index].masked_sequence, scanned[index].key.as_str())
-                            });
-                        let Some(candidate) = candidate else {
-                            continue;
+                                (scanned[index].masked_sequence, scanned[index].key)
+                            })
+                        else {
+                            return;
                         };
-                        let settled = component.iter().any(|&index| {
+                        let settled = run.iter().any(|&(_, index)| {
                             scanned[index].tagged_clear
                                 && scanned[index].masked_sequence
                                     > scanned[candidate].masked_sequence
                         });
                         if settled {
-                            continue;
+                            return;
                         }
-                        let mut live_keys: Vec<&str> = component
-                            .iter()
-                            .map(|&index| scanned[index].key.as_str())
-                            .collect();
-                        if let Some(other) = scanned[candidate].alternate.as_deref() {
-                            live_keys.push(other);
+                        // Runs arrive in key order and the
+                        // candidate alternate checks last. On
+                        // a sequence tie the last entry wins,
+                        // as it did when the alternate was
+                        // appended after the component keys.
+                        let mut best: Option<(u64, &str, &ChatEntry)> = None;
+                        for &(_, index) in run {
+                            if let Some(entry) = live.entry(scanned[index].key) {
+                                let named =
+                                    (entry.sequence & !LIVE_ORDER_TAG, scanned[index].key, entry);
+                                if best.is_none_or(|current| {
+                                    (named.0, named.1) >= (current.0, current.1)
+                                }) {
+                                    best = Some(named);
+                                }
+                            }
                         }
-                        let still_assigned = live_keys
-                            .iter()
-                            .filter_map(|key| live.entry(key))
-                            .max_by_key(|entry| entry.sequence & !LIVE_ORDER_TAG)
-                            .is_some_and(|entry| !entry.agent.is_empty());
+                        if let Some(other) = scanned[candidate].alternate.as_deref()
+                            && let Some(entry) = live.entry(other)
+                        {
+                            let named = (entry.sequence & !LIVE_ORDER_TAG, other, entry);
+                            if best
+                                .is_none_or(|current| (named.0, named.1) >= (current.0, current.1))
+                            {
+                                best = Some(named);
+                            }
+                        }
+                        let still_assigned =
+                            best.is_some_and(|(_, _, entry)| !entry.agent.is_empty());
                         if !still_assigned {
-                            candidates
-                                .push((scanned[candidate].key.as_str(), &scanned[candidate].jid));
+                            candidates.push(candidate);
+                        }
+                    };
+                    if grouped {
+                        let mut order: Vec<(usize, usize)> = (0..scanned.len())
+                            .map(|index| (find(&mut parent, index), index))
+                            .collect();
+                        order.sort_unstable();
+                        let mut start = 0;
+                        while start < order.len() {
+                            let mut end = start + 1;
+                            while end < order.len() && order[end].0 == order[start].0 {
+                                end += 1;
+                            }
+                            consider(&order[start..end], &mut candidates);
+                            start = end;
+                        }
+                    } else {
+                        for index in 0..scanned.len() {
+                            consider(&[(index, index)], &mut candidates);
                         }
                     }
-                    candidates.sort_by_key(|(key, _)| *key);
-                    let chat_clears = candidates.into_iter().map(|(_, jid)| jid.clone()).collect();
+                    candidates.sort_by_key(|&index| scanned[index].key);
+                    let chat_clears = candidates
+                        .into_iter()
+                        .map(|index| scanned[index].jid.clone())
+                        .collect();
                     return Some((chat_clears, agent_removals));
                 }
             }
@@ -1941,20 +2022,31 @@ impl ChatAssignments<'_> {
             }
         }
         let explicit_removal = matches!(change, Change::Agent(_, None) | Change::Chat(_, None));
-        let committed_alternate = ctx.and_then(|(version, position, total)| {
-            let stash = current.committed_alternates.as_ref()?;
-            if stash.version != version || stash.total != total {
-                return None;
-            }
-            let index = usize::try_from(position).ok()?.checked_sub(1)?;
-            stash.alternates.get(index).cloned()
-        });
+        // Consume this position's committed resolution. Removal
+        // moves the string instead of cloning it here and again
+        // in apply, and it frees each entry as dispatch passes it.
+        // An absent key keeps the outer `None` that tells apply
+        // to resolve the cache live. A present key holding `None`
+        // keeps the inner `None` preparation resolved.
+        let mut committed_alternate: Option<Option<String>> = None;
+        let mut stash_drained = false;
+        if let Some((version, position, total)) = ctx
+            && let Some(stash) = current.committed_alternates.as_mut()
+            && stash.version == version
+            && stash.total == total
+        {
+            committed_alternate = stash.alternates.remove(&position);
+            stash_drained = stash.alternates.is_empty();
+        }
+        if stash_drained {
+            current.committed_alternates = None;
+        }
         let (outcome, touch, rank_changed) = self
             .apply(
                 &mut current.directory,
                 change,
                 Some(full),
-                committed_alternate.as_ref(),
+                committed_alternate,
             )
             .await;
         // Provenance is usable only while its live empty tombstone
@@ -2015,7 +2107,7 @@ impl ChatAssignments<'_> {
         d: &mut Directory,
         change: Change,
         emit: Option<bool>,
-        committed_alternate: Option<&Option<String>>,
+        committed_alternate: Option<Option<String>>,
     ) -> (AppStateDispatchOutcome, Option<ChatTouch>, bool) {
         match change {
             Change::Agent(id, agent) => {
@@ -2076,7 +2168,7 @@ impl ChatAssignments<'_> {
             Change::Chat(chat, id) => {
                 let key = chat.to_string();
                 let alt = match committed_alternate {
-                    Some(committed) => committed.clone(),
+                    Some(committed) => committed,
                     None => self.alternate(&chat).await,
                 };
                 if let Some(other) = &alt {
@@ -3718,6 +3810,523 @@ mod tests {
                 .is_none(),
             "PN owner removed by the committed clear resolution"
         );
+    }
+
+    /// Regression: a mixed Regular batch whose tail is not an
+    /// assignment must still release the committed alias
+    /// resolutions. Positions 3 and 4 never reach assignment
+    /// dispatch, so a stash freed only by a dispatch at the last
+    /// position would outlive the batch.
+    #[tokio::test]
+    async fn committed_alternates_released_when_batch_tail_is_not_assignment() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let unrelated = || Mutation {
+            index: vec!["somethingElse".into()],
+            operation: SyncdOperation::Set,
+            action_value: Some(Default::default()),
+        };
+        let prepared = api
+            .prepare(
+                &[
+                    agent("b", None, false),
+                    chat(lid, Some("b")),
+                    unrelated(),
+                    unrelated(),
+                ],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        api.dispatch(&agent("b", None, false), true, Some((2, 1, 4)))
+            .await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 4)))
+            .await;
+        // Positions 3 and 4 are foreign mutations. Production
+        // routing never calls assignment dispatch for them.
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates.is_none(),
+                "committed resolutions released despite the foreign tail"
+            );
+        }
+        assert!(
+            api.assigned_agent(&pn.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "PN owner removed by the committed resolution"
+        );
+        assert_eq!(
+            api.assigned_agent(&lid.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+        api.end_operation().await;
+        drop(operation);
+    }
+
+    /// Regression: an invalid assignment in the tail reaches
+    /// dispatch and stops there. It must not keep the committed
+    /// resolutions of the valid chat before it alive.
+    #[tokio::test]
+    async fn committed_alternates_released_when_batch_tail_is_invalid() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let mut malformed = chat(lid, None);
+        malformed.action_value = Some(Default::default());
+        let prepared = api
+            .prepare(&[chat(lid, Some("b")), malformed.clone()], false, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
+            .await;
+        let outcome = api.dispatch(&malformed, true, Some((2, 2, 2))).await;
+        assert_eq!(
+            outcome,
+            AppStateDispatchOutcome::Malformed("business assignment")
+        );
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates.is_none(),
+                "committed resolutions released despite the invalid tail"
+            );
+            assert!(
+                live.directory.entry(pn).is_none(),
+                "PN owner removed by the committed resolution"
+            );
+        }
+        api.end_operation().await;
+        drop(operation);
+    }
+
+    /// Regression: a resolution that came back empty at
+    /// preparation time is committed evidence. It stays in the
+    /// stash as a present key holding `None`, so dispatch uses
+    /// it instead of resolving a link learned after preparation.
+    /// A dispatch with no preparation for its batch resolves
+    /// live, as before.
+    #[tokio::test]
+    async fn committed_empty_resolution_wins_over_late_link() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("b", None, false), chat(lid, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            let stash = live
+                .committed_alternates
+                .as_ref()
+                .expect("chat position committed a resolution");
+            assert_eq!(
+                stash.alternates.len(),
+                1,
+                "only the chat position holds an entry, not the agent position"
+            );
+            assert_eq!(
+                stash.alternates.get(&2),
+                Some(&None),
+                "the empty resolution is present, not absent"
+            );
+        }
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
+            .await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
+            .await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert_eq!(
+                live.directory.entry(pn).map(|entry| entry.agent.as_str()),
+                Some("a"),
+                "committed empty resolution kept the PN owner"
+            );
+            assert_eq!(
+                live.directory.entry(lid).map(|entry| entry.agent.as_str()),
+                Some("b")
+            );
+            assert!(live.committed_alternates.is_none());
+        }
+        // No preparation covered version 3. Dispatch resolves
+        // the live cache, which now links the pair.
+        api.dispatch(&chat(lid, Some("a")), true, Some((3, 1, 1)))
+            .await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.directory.entry(pn).is_none(),
+                "unprepared dispatch resolved the live link and dropped the PN owner"
+            );
+        }
+        api.end_operation().await;
+        drop(operation);
+    }
+
+    /// Regression: a batch-end prune flush in the middle of a
+    /// batch must not release the stash. Dispatch still owes
+    /// the later positions their committed resolutions, even
+    /// if the first dispatch already ran and the cache moved.
+    #[tokio::test]
+    async fn prune_flush_mid_batch_preserves_committed_alternates() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let pn2 = "peer2@s.whatsapp.net";
+        let lid2 = "alias2@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(pn, Some("a")),
+                chat(pn2, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias2", "peer2", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[chat(lid, Some("b")), chat(lid2, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer2").await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 2)))
+            .await;
+        api.flush_pending_prune().await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            let stash = live
+                .committed_alternates
+                .as_ref()
+                .expect("flush left the second position committed");
+            assert!(
+                stash.alternates.contains_key(&2),
+                "second position resolution survived the flush"
+            );
+        }
+        api.dispatch(&chat(lid2, Some("b")), true, Some((2, 2, 2)))
+            .await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(live.committed_alternates.is_none());
+            assert!(live.directory.entry(pn).is_none());
+            assert!(live.directory.entry(pn2).is_none());
+            assert_eq!(
+                live.directory.entry(lid2).map(|entry| entry.agent.as_str()),
+                Some("b")
+            );
+        }
+        api.end_operation().await;
+        drop(operation);
+    }
+
+    /// Regression: finishing one page must not release the next
+    /// page stash. A stale dispatch leaves its entry in place,
+    /// the guarded batch-end clear for page one releases only
+    /// that page, and page two keeps its committed resolution
+    /// through a clear named for page one and a prune flush.
+    #[tokio::test]
+    async fn old_page_finish_preserves_next_page_committed_alternates() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let pn2 = "peer2@s.whatsapp.net";
+        let lid2 = "alias2@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                agent("b", None, false),
+                chat(pn, Some("a")),
+                chat(pn2, Some("a")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias2", "peer2", LearningSource::Other))
+            .await;
+        let unrelated = || Mutation {
+            index: vec!["somethingElse".into()],
+            operation: SyncdOperation::Set,
+            action_value: Some(Default::default()),
+        };
+        // Page one.
+        let operation = api.begin_operation().await;
+        let state2 = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[chat(lid, Some("b")), chat(lid2, Some("b")), unrelated()],
+                false,
+                &state2,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state2, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer2").await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 1, 3)))
+            .await;
+        let stale = api
+            .dispatch(&chat(lid2, Some("b")), true, Some((1, 2, 3)))
+            .await;
+        assert_eq!(
+            stale,
+            AppStateDispatchOutcome::Skipped("stale assignment dispatch")
+        );
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates
+                    .as_ref()
+                    .is_some_and(|stash| stash.alternates.contains_key(&2)),
+                "stale dispatch left its entry for the batch end"
+            );
+        }
+        api.clear_committed_alternates(2, 3).await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(live.committed_alternates.is_none());
+            assert_eq!(
+                live.directory.entry(pn2).map(|entry| entry.agent.as_str()),
+                Some("a"),
+                "batch-end clear released the stash without applying the skipped chat"
+            );
+        }
+        api.end_operation().await;
+        drop(operation);
+        // Page two. The second pair links again before preparation.
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias2", "peer2", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state3 = wacore::appstate::hash::HashState {
+            version: 3,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[chat(lid2, Some("b")), unrelated()], false, &state3)
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state3, prepared).await.unwrap();
+        api.clear_committed_alternates(2, 3).await;
+        api.flush_pending_prune().await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates
+                    .as_ref()
+                    .is_some_and(|stash| stash.version == 3 && stash.total == 2),
+                "old page finish left the new page stash alone"
+            );
+            assert_eq!(
+                live.directory.entry(pn2).map(|entry| entry.agent.as_str()),
+                Some("a")
+            );
+        }
+        client.lid_pn_cache.evict_reverse_for_tests("alias2").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer2").await;
+        api.dispatch(&chat(lid2, Some("b")), true, Some((3, 1, 2)))
+            .await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(live.committed_alternates.is_none());
+            assert!(
+                live.directory.entry(pn2).is_none(),
+                "new page dispatch used its committed resolution"
+            );
+            assert_eq!(
+                live.directory.entry(lid2).map(|entry| entry.agent.as_str()),
+                Some("b")
+            );
+        }
+        api.end_operation().await;
+        drop(operation);
+    }
+
+    /// Regression: an operation that ends after a partial
+    /// dispatch releases the entries dispatch never reached.
+    #[tokio::test]
+    async fn end_operation_releases_unreached_committed_alternates() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[chat(lid, Some("a")), chat(lid, Some("a"))], false, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.dispatch(&chat(lid, Some("a")), true, Some((2, 1, 2)))
+            .await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates
+                    .as_ref()
+                    .is_some_and(|stash| stash.alternates.contains_key(&2)),
+                "unreached position still held before operation end"
+            );
+        }
+        api.end_operation().await;
+        {
+            let slot = api.directory().lock().await;
+            let live = slot.live.as_ref().expect("live view initialized");
+            assert!(
+                live.committed_alternates.is_none(),
+                "operation end released the unreached entry"
+            );
+        }
+        drop(operation);
     }
 
     /// Regression: clear provenance is retained only while its live

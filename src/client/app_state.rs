@@ -6771,6 +6771,14 @@ impl Client {
             .await;
         }
         if collection == WAPatchName::Regular {
+            // The batch has dispatched in full, whatever its tail
+            // held. Release its committed alias resolutions before
+            // the prune flush. The identity guard keeps a delayed
+            // finish for this batch from clearing a successor
+            // batch stash a newer preparation already installed.
+            self.chat_assignments()
+                .clear_committed_alternates(version, u32::try_from(total).unwrap_or(u32::MAX))
+                .await;
             self.chat_assignments().flush_pending_prune().await;
         }
     }
