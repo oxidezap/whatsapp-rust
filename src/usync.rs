@@ -9980,13 +9980,11 @@ mod tests {
     }
 
     /// A mapped PN/LID pair can carry two different signed rows in
-    /// one batch. When only the LID row lands ([0,7]) and the PN row
-    /// ([0,8]) fails, cleanup may only retire what the landed roster
-    /// dropped (device 8); device 7 stays listed durably, so its
-    /// session and sender-key state must survive until a retry lands
-    /// the PN roster.
+    /// one batch. They collapse to the final canonical roster
+    /// before storage, so only that roster is written and cleanup
+    /// retires exactly what it dropped.
     #[tokio::test]
-    async fn pending_device_sync_alias_pair_partial_commit_cleans_only_landed_roster() {
+    async fn pending_device_sync_alias_pair_collapses_to_final_roster() {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use wacore_binary::builder::NodeBuilder;
@@ -10070,6 +10068,11 @@ mod tests {
         pds_seed_sender_row(&client, group, &pn.with_device(8)).await;
         client.schedule_unknown_device_sync(pn.clone(), true).await;
 
+        // Alias rows collapse to the final canonical roster before
+        // storage: only the PN row [0, 8] is written, so the
+        // one-row failure budget never trips and cleanup follows
+        // that roster alone. Partial writes across distinct users
+        // are covered by the partial-commit test above.
         let answer = alias_pair_wire_response(&lid, &pn);
         pds_flush_answering_node(&client, &transport, &answer).await;
         let durable = client
@@ -10078,50 +10081,33 @@ mod tests {
             .get_devices(&lid.user)
             .await
             .unwrap()
-            .expect("the LID row landed durably");
+            .expect("the collapsed roster landed durably");
         assert_eq!(
             durable
                 .devices
                 .iter()
                 .map(|device| device.device_id())
                 .collect::<Vec<_>>(),
-            vec![0, 7],
-            "only the first (LID) row landed"
-        );
-        assert_eq!(client.pending_device_sync.len(), 1);
-        assert!(
-            has_session(&client, &session7).await,
-            "device 7 is still listed by the landed roster and must keep its session"
-        );
-        assert!(
-            pds_has_sender_row(&client, group, &pn.with_device(7)).await,
-            "device 7 sender-key row survives the partial commit"
-        );
-        assert!(
-            !has_session(&client, &session8).await,
-            "device 8 was dropped by the landed roster and is retired"
-        );
-        assert!(
-            !pds_has_sender_row(&client, group, &pn.with_device(8)).await,
-            "device 8 sender-key row is retired by the landed roster"
-        );
-
-        fail_limit.store(usize::MAX, Ordering::SeqCst);
-        let answer = alias_pair_wire_response(&lid, &pn);
-        pds_flush_answering_node(&client, &transport, &answer).await;
-        assert_eq!(client.pending_device_sync.len(), 0);
-        assert_eq!(
-            pds_record_devices(&client, &pn).await,
             vec![0, 8],
-            "the retry lands the PN roster last"
+            "only the final canonical roster is written"
         );
+        assert_eq!(client.pending_device_sync.len(), 0);
+        assert_eq!(pds_record_devices(&client, &pn).await, vec![0, 8]);
         assert!(
             !has_session(&client, &session7).await,
-            "the retry retires device 7 once its roster lands"
+            "device 7 is dropped by the final roster and retired"
         );
         assert!(
             !pds_has_sender_row(&client, group, &pn.with_device(7)).await,
-            "the retry cleans up device 7 sender-key state"
+            "device 7 sender-key row is retired by the final roster"
+        );
+        assert!(
+            has_session(&client, &session8).await,
+            "device 8 is still listed by the final roster and keeps its session"
+        );
+        assert!(
+            pds_has_sender_row(&client, group, &pn.with_device(8)).await,
+            "device 8 sender-key row survives"
         );
         client.signal_shutdown_sync();
     }
