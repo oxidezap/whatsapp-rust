@@ -4987,6 +4987,7 @@ impl Client {
     /// is owed; queue the planned users under the origin binding for
     /// the next offline flush instead of failing the caller.
     #[inline(never)]
+    #[inline(never)]
     fn requeue_planned_for_cache_repair(
         &self,
         planned_users: &[Jid],
@@ -5019,6 +5020,7 @@ impl Client {
     /// (the write outcome is unknown or a cached replacement may
     /// hide the old roster from a replan) and the drain rechecks it
     /// against the then-current roster before deleting anything.
+    #[inline(never)]
     fn retained_cleanup(
         pending_removals: Vec<(Option<usize>, &Jid, u16, Option<u32>)>,
         pending_identity_resets: Vec<PendingIdentityReset<'_>>,
@@ -5095,6 +5097,7 @@ impl Client {
     /// checks (has, begin, settle) instead of rebuilding it or
     /// scanning a user list per retained entry. An empty input
     /// returns an empty set without allocating.
+    #[inline(never)]
     #[inline(never)]
     async fn cleanup_users_with_aliases(&self, users: &[Jid]) -> std::collections::HashSet<Jid> {
         let mut seen = std::collections::HashSet::with_capacity(users.len());
