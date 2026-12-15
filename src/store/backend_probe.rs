@@ -160,7 +160,6 @@ macro_rules! forward_domains {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;
                 fn set_sender_key_status<'s, 'a, 'b, 'c>(this: &'s Self, group_jid: &'a str, entries: &'b [(&'c str, bool)]) -> Result<()>;
                 fn clear_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
-                fn delete_sender_key_device_rows<'s, 'a, 'b>(this: &'s Self, device_jids: &'a [&'b str]) -> Result<()>;
                 fn clear_all_sender_key_devices<'s>(this: &'s Self) -> Result<()>;
                 fn get_lid_mapping<'s, 'a>(this: &'s Self, lid: &'a str) -> Result<Option<LidPnMappingEntry>>;
                 fn get_pn_mapping<'s, 'a>(this: &'s Self, phone: &'a str) -> Result<Option<LidPnMappingEntry>>;
@@ -174,7 +173,6 @@ macro_rules! forward_domains {
                 fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
-                fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn put_group_metadata<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, blob: &'b [u8]) -> Result<()>;
                 fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
@@ -202,6 +200,75 @@ macro_rules! forward_domains {
                 fn delete_pending_inbound_if<'s, 'a>(this: &'s Self, key: PendingInboundKey<'a>, expected: PendingInboundRevision, max_bytes: usize, lease: PendingInboundLease) -> Result<PendingInboundMutation>;
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
+            }
+            fn delete_sender_key_device_rows<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                device_jids: &'a [&'b str],
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_sender_key_device_rows").await;
+                    if self.should_fail_before("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_sender_key_delete_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && device_jids.iter().any(|jid| jid.contains(needle.as_str()))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_sender_key_device_rows(device_jids).await;
+                    self.before_call("after:delete_sender_key_device_rows").await;
+                    if self.fail_after_method == Some("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn delete_devices<'s, 'a, 'async_trait>(
+                &'s self,
+                user: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_devices").await;
+                    if self.should_fail_before("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_delete_devices_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && user.contains(needle.as_str())
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_devices(user).await;
+                    self.before_call("after:delete_devices").await;
+                    if self.fail_after_method == Some("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
             fn update_device_lists<'s, 'async_trait>(
                 &'s self,

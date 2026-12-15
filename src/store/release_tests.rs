@@ -30,6 +30,8 @@ pub(crate) struct ProbeBackend {
     pub(crate) gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_sender_key_delete_for: Option<(String, Arc<AtomicBool>)>,
+    pub(crate) fail_delete_devices_for: Option<(String, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
     pub(crate) fail_device_lists_after: Option<usize>,
     /// Toggleable variant of `fail_device_lists_after`: tests that
@@ -60,6 +62,8 @@ impl ProbeBackend {
                 gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
+                fail_sender_key_delete_for: None,
+                fail_delete_devices_for: None,
                 fail_after_method: None,
                 fail_device_lists_after: None,
                 fail_device_lists_after_limit: None,

@@ -53,10 +53,13 @@ pub(crate) struct RetainedDeviceCleanup {
     pub(crate) removals: Vec<(u16, Option<u32>)>,
     pub(crate) reset: Option<RetainedIdentityReset>,
     /// Registry invalidation still owed after the reset's Signal
-    /// cleanup landed. Tracked apart from `reset` so a failed or
-    /// cancelled invalidation is retained as itself instead of
-    /// being dropped with the consumed reset.
-    pub(crate) pending_registry_invalidation: bool,
+    /// cleanup landed, carrying the consumed reset as evidence.
+    /// Tracked apart from `reset` so a failed or cancelled
+    /// invalidation is retained as itself instead of being dropped
+    /// with the consumed reset, and so the retry can still tell the
+    /// roster the invalidation was planned against from a successor
+    /// roster that landed since.
+    pub(crate) pending_registry_invalidation: Option<RetainedIdentityReset>,
     /// A drain currently owns this entry. It stays visible while in
     /// flight so a concurrent refresh cannot mistake cleanup in
     /// progress for cleanup completed; only the drain's settle
@@ -396,7 +399,9 @@ impl PendingDeviceSync {
                     if entry.reset.is_some() {
                         kept.reset = entry.reset;
                     }
-                    kept.pending_registry_invalidation |= entry.pending_registry_invalidation;
+                    if entry.pending_registry_invalidation.is_some() {
+                        kept.pending_registry_invalidation = entry.pending_registry_invalidation;
+                    }
                 }
                 None => state.cleanup.push(entry),
             }
@@ -520,7 +525,9 @@ impl PendingDeviceSync {
                     if entry.reset.is_some() {
                         kept.reset = entry.reset;
                     }
-                    kept.pending_registry_invalidation |= entry.pending_registry_invalidation;
+                    if entry.pending_registry_invalidation.is_some() {
+                        kept.pending_registry_invalidation = entry.pending_registry_invalidation;
+                    }
                 }
                 None => state.cleanup.push(entry),
             }
@@ -908,7 +915,7 @@ mod tests {
             user: user.clone(),
             removals,
             reset: None,
-            pending_registry_invalidation: false,
+            pending_registry_invalidation: None,
             in_flight: false,
         };
         assert!(
