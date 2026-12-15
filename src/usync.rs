@@ -3569,7 +3569,11 @@ impl Client {
                     }
                 } else if self.device_topology.current() != generation {
                     let members = device_response_users(response);
-                    if !self.device_topology.unchanged_for(generation, &members) {
+                    if self
+                        .device_topology
+                        .touched_since(generation, std::slice::from_ref(&members))
+                        .is_none_or(|touched| touched[0])
+                    {
                         return Ok(None);
                     }
                 }
@@ -14585,6 +14589,41 @@ mod tests {
             cached
                 .iter()
                 .any(|jid| jid.device == 7 && jid.server == wacore_binary::Server::Hosted)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_survives_a_verdict_only_forget() {
+        use wacore::usync::{UserDeviceList, UsyncDevice};
+
+        let client = create_test_client().await;
+        let user = Jid::pn("12025550101");
+        let response = authenticated_response_fixture(
+            &client,
+            DeviceListResponse {
+                device_lists: vec![UserDeviceList {
+                    user: user.clone(),
+                    devices: vec![UsyncDevice::new(0, None)],
+                    phash: None,
+                    key_index_bytes: None,
+                }],
+                lid_mappings: Vec::new(),
+            },
+        )
+        .await;
+        let generation = client.device_topology.current();
+        let guard = client.device_topology.lock_registry().await;
+        client
+            .device_topology
+            .record_forget_registry(&guard, [user.user.as_str()]);
+        drop(guard);
+        let published = client
+            .try_process_refreshed_device_list_response(&response, Freshness::Refresh, generation)
+            .await
+            .unwrap();
+        assert!(
+            published.is_some(),
+            "forgetting an absence must not reject a fresh response"
         );
     }
 
