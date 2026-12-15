@@ -287,7 +287,7 @@ async fn retain_dirty_work_quietly(
     outcome: &crate::client::BatchedSyncOutcome,
     error: &Option<crate::client::AppStateSyncFailure>,
 ) {
-    let _ = client
+    if !client
         .retain_until_admitted(scope, |scope| {
             client.retain_background_retry_quiet(
                 scope,
@@ -297,7 +297,10 @@ async fn retain_dirty_work_quietly(
                 error,
             )
         })
-        .await;
+        .await
+    {
+        warn!("dirty resync work could not be retained before the client finished");
+    }
 }
 
 /// One barrier class to completion: optional offline wait, admission on
