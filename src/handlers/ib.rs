@@ -279,7 +279,7 @@ fn spawn_dirty_batch_task(
 /// registration check. The helper admits only the sampled scope, so a
 /// move landing in that gap used to drop the work after the server
 /// already accepted the clean. Retries until registered or the client
-/// is terminal. The yield is what lets the move land first.
+/// is terminal.
 async fn retain_dirty_work_quietly(
     client: &Arc<Client>,
     scope: crate::client::SyncScope,
@@ -287,35 +287,17 @@ async fn retain_dirty_work_quietly(
     outcome: &crate::client::BatchedSyncOutcome,
     error: &Option<crate::client::AppStateSyncFailure>,
 ) {
-    let mut scope = scope;
-    let mut backoff = std::time::Duration::from_millis(10);
-    loop {
-        if client.retain_background_retry_quiet(
-            scope,
-            crate::client::SyncSettles::JustTheCollections,
-            requested,
-            outcome,
-            error,
-        ) {
-            return;
-        }
-        if client.is_terminal() {
-            return;
-        }
-        // Bounded sleep, not a yield: repeated generation churn must
-        // not spin this loop at full speed.
-        client.runtime.sleep(backoff).await;
-        backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
-        scope.rebind(
-            client
-                .connection_generation
-                .load(std::sync::atomic::Ordering::SeqCst),
-        );
-        // Retained work rides the scheduler on the replacement, so the
-        // attempt deadline must not follow it into the resample. An
-        // expired scope would fail admission on every pass and spin here.
-        scope.deadline = None;
-    }
+    let _ = client
+        .retain_until_admitted(scope, |scope| {
+            client.retain_background_retry_quiet(
+                scope,
+                crate::client::SyncSettles::JustTheCollections,
+                requested,
+                outcome,
+                error,
+            )
+        })
+        .await;
 }
 
 /// One barrier class to completion: optional offline wait, admission on

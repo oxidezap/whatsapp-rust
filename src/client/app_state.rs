@@ -3040,6 +3040,54 @@ impl Client {
         true
     }
 
+    /// Drive a quiet registration to admission. `attempt` registers under
+    /// the scope it is handed and reports whether the scheduler took the
+    /// work. Admission refuses only on a retired generation or an expired
+    /// deadline, so a refusal is resampled against the live generation
+    /// with the attempt deadline cleared: retained work rides the
+    /// scheduler on the replacement, and an expired deadline would fail
+    /// every pass. The first refusal resamples at once, after a yield
+    /// when the runtime offers one, so the common single-reconnect case
+    /// keeps its latency and no sleep is consumed on that path.
+    /// Successive refusals sleep on a bounded doubling backoff instead:
+    /// `TokioRuntime::yield_now` is `None`, and repeated generation churn
+    /// must not spin this loop at full speed. Returns whether the work
+    /// was admitted. A terminal client ends the loop unregistered, as
+    /// both callers did inline.
+    pub(crate) async fn retain_until_admitted<Attempt>(
+        self: &Arc<Self>,
+        scope: SyncScope,
+        mut attempt: Attempt,
+    ) -> bool
+    where
+        Attempt: FnMut(SyncScope) -> bool,
+    {
+        let mut scope = scope;
+        let mut backoff: Option<Duration> = None;
+        loop {
+            if attempt(scope) {
+                return true;
+            }
+            if self.is_terminal() {
+                return false;
+            }
+            match backoff {
+                None => {
+                    if let Some(turn) = self.runtime.yield_now() {
+                        turn.await;
+                    }
+                    backoff = Some(Duration::from_millis(10));
+                }
+                Some(delay) => {
+                    self.runtime.sleep(delay).await;
+                    backoff = Some((delay * 2).min(Duration::from_secs(1)));
+                }
+            }
+            scope.rebind(self.connection_generation.load(Ordering::SeqCst));
+            scope.deadline = None;
+        }
+    }
+
     /// Wait until there is a connection to work on, or the client is finished.
     ///
     /// Returns whether one arrived. The internal half of
@@ -16381,6 +16429,194 @@ mod retry_scheduler_coalescing_tests {
                 "no duplicate fetch for retained work"
             );
         }
+    }
+
+    /// Runtime control for the admission loop tests: no yield, like
+    /// `TokioRuntime`, and sleeps that record their duration and finish
+    /// at once, so a refusal sequence runs deterministically with no
+    /// wall-clock waiting.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    struct AdmissionSleepRuntime {
+        inner: crate::TokioRuntime,
+        sleeps: std::sync::Mutex<Vec<Duration>>,
+        yields: AtomicUsize,
+    }
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    impl AdmissionSleepRuntime {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: crate::TokioRuntime,
+                sleeps: std::sync::Mutex::new(Vec::new()),
+                yields: AtomicUsize::new(0),
+            })
+        }
+
+        fn recorded(&self) -> Vec<Duration> {
+            self.sleeps.lock().expect("recorded sleeps mutex").clone()
+        }
+    }
+
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    impl Runtime for AdmissionSleepRuntime {
+        fn spawn(
+            &self,
+            future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+        ) -> wacore::runtime::AbortHandle {
+            self.inner.spawn(future)
+        }
+
+        fn sleep(&self, duration: Duration) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.sleeps
+                .lock()
+                .expect("recorded sleeps mutex")
+                .push(duration);
+            Box::pin(async {})
+        }
+
+        fn spawn_blocking(
+            &self,
+            f: Box<dyn FnOnce() + Send + 'static>,
+        ) -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> {
+            self.inner.spawn_blocking(f)
+        }
+
+        fn yield_now(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+            self.yields.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    /// Successive generation moves between the resample and the next
+    /// admission check must admit once the generation stabilizes, with
+    /// exactly one registration. The first refusal resamples at once,
+    /// with no sleep, so the common single-move case keeps its latency
+    /// and a gated sleep runtime never has its armed sleep consumed
+    /// here. Refusals after that sleep on the bounded doubling backoff.
+    /// The attempt closure stands in for `admits`: it moves the
+    /// generation under the sampled scope while scripted moves remain,
+    /// then admits only the live generation with no deadline.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn retain_until_admitted_resamples_at_once_then_backs_off_until_admission() {
+        let runtime = AdmissionSleepRuntime::new();
+        let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        runtime
+            .sleeps
+            .lock()
+            .expect("recorded sleeps mutex")
+            .clear();
+
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_scope = SyncScope {
+            generation,
+            deadline: Some(wacore::time::Instant::now() + Duration::from_secs(600)),
+        };
+        let bumps_left = Arc::new(AtomicUsize::new(3));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let registrations = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let client2 = Arc::clone(&client);
+        let bumps = Arc::clone(&bumps_left);
+        let seen2 = Arc::clone(&seen);
+        let attempts2 = Arc::clone(&attempts);
+        let registrations2 = Arc::clone(&registrations);
+        let admitted = client
+            .retain_until_admitted(initial_scope, |scope| {
+                attempts2.fetch_add(1, Ordering::SeqCst);
+                seen2.lock().expect("seen scopes mutex").push(scope);
+                if bumps.load(Ordering::SeqCst) > 0 {
+                    bumps.fetch_sub(1, Ordering::SeqCst);
+                    let now = client2.connection_generation.load(Ordering::SeqCst);
+                    client2.set_generation_for_test(now + 1, Ordering::SeqCst);
+                    return false;
+                }
+                registrations2.fetch_add(1, Ordering::SeqCst);
+                scope.generation() == client2.connection_generation.load(Ordering::SeqCst)
+                    && scope.deadline.is_none()
+            })
+            .await;
+
+        assert!(
+            admitted,
+            "the work registers once the generation stabilizes"
+        );
+        assert_eq!(
+            registrations.load(Ordering::SeqCst),
+            1,
+            "no duplicate registration"
+        );
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            4,
+            "three scripted moves, then admission"
+        );
+        let seen = seen.lock().expect("seen scopes mutex");
+        let generations: Vec<u64> = seen.iter().map(|scope| scope.generation()).collect();
+        assert_eq!(
+            generations,
+            vec![generation, generation + 1, generation + 2, generation + 3],
+            "each refusal resamples the live generation"
+        );
+        assert!(
+            seen[0].deadline.is_some(),
+            "the attempt scope carries its deadline"
+        );
+        assert!(
+            seen[1..].iter().all(|scope| scope.deadline.is_none()),
+            "the resample clears the attempt deadline for the handoff: {seen:?}"
+        );
+        assert_eq!(
+            runtime.yields.load(Ordering::SeqCst),
+            1,
+            "only the first refusal yields, and this runtime yields nothing"
+        );
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_millis(10), Duration::from_millis(20)],
+            "the first refusal sleeps never; successive refusals back off bounded"
+        );
+    }
+
+    /// A terminal client ends the admission loop unregistered, after the
+    /// refusal that observed it and before any further sleep.
+    #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn retain_until_admitted_stops_unregistered_when_terminal() {
+        let runtime = AdmissionSleepRuntime::new();
+        let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            crate::test_utils::create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        runtime
+            .sleeps
+            .lock()
+            .expect("recorded sleeps mutex")
+            .clear();
+
+        let scope = client.sync_scope(None);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts2 = Arc::clone(&attempts);
+        let client2 = Arc::clone(&client);
+        let admitted = client
+            .retain_until_admitted(scope, |_| {
+                if attempts2.fetch_add(1, Ordering::SeqCst) == 2 {
+                    client2.signal_shutdown_sync();
+                }
+                false
+            })
+            .await;
+
+        assert!(!admitted, "terminal work is dropped, never registered");
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(runtime.recorded(), vec![Duration::from_millis(10)]);
     }
 
     /// A participating slice that exhausts its budget keeps the gate armed

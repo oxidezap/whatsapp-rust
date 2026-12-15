@@ -2643,33 +2643,19 @@ impl Client {
                 live_scope.rebind(self.connection_generation.load(Ordering::SeqCst));
                 // A generation move between the sample above and the
                 // registration check rejects the handoff. Resample and
-                // retry until registered or terminal. Registration is
-                // synchronous, so the yield is what lets the move land.
-                loop {
-                    let registered = self.retain_background_retry_quiet_with_obligation(
-                        live_scope,
-                        &requested,
-                        &outcome,
-                        &error,
-                        if settlement.is_some() {
-                            settlement.clone()
-                        } else {
-                            None
-                        },
-                        settlement.is_none() && critical_refused,
-                    );
-                    if registered || self.is_terminal() {
-                        break;
-                    }
-                    if let Some(turn) = self.runtime.yield_now() {
-                        turn.await;
-                    }
-                    live_scope.rebind(self.connection_generation.load(Ordering::SeqCst));
-                    // Retained work rides the scheduler past this attempt,
-                    // so its deadline must not follow it into the resample.
-                    // An expired scope would fail admission on every pass.
-                    live_scope.deadline = None;
-                }
+                // retry until registered or terminal.
+                let _ = self
+                    .retain_until_admitted(live_scope, |scope| {
+                        self.retain_background_retry_quiet_with_obligation(
+                            scope,
+                            &requested,
+                            &outcome,
+                            &error,
+                            settlement.clone(),
+                            settlement.is_none() && critical_refused,
+                        )
+                    })
+                    .await;
             }
             if let Some(obligation) = &settlement
                 && let Some(outstanding) = obligation.report(false, scope.generation())
