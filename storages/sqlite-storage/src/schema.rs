@@ -42,11 +42,12 @@ diesel::table! {
     device_registry (user_id, device_id) {
         user_id -> Text,
         devices_json -> Text,
-        timestamp -> Integer,
+        timestamp -> BigInt,
         phash -> Nullable<Text>,
         device_id -> Integer,
         updated_at -> Integer,
         raw_id -> Nullable<Integer>,
+        adv_account_type -> Nullable<Integer>,
     }
 }
 

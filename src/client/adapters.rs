@@ -65,6 +65,31 @@ impl SignalMaintenance<'_> {
             self.flush().await
         })
     }
+
+    /// Lookup-carrying variant for callers that resolved aliases
+    /// before taking Mapping: retirement must not resolve again
+    /// under the guards, because that resolution awaits the custom
+    /// mapping cache a reentrant learn would stall on.
+    #[inline(never)]
+    pub(crate) fn clear_device_record_for_lookup<'a>(
+        &'a self,
+        user: &'a str,
+        lookup: &'a device_registry::UserLookupKeys,
+        record: &'a wacore::store::traits::DeviceListRecord,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), SignalMaintenanceError>> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            let _change = self
+                .client
+                .signal_cache
+                .identity_continuity
+                .changing([user]);
+            self.client
+                .clear_device_record_for_lookup_unflushed(lookup, record)
+                .await;
+            self.flush().await
+        })
+    }
 }
 
 impl Client {
@@ -131,6 +156,42 @@ impl Client {
                     connection_generation,
                     semaphore_generation,
                 });
+            }
+        })
+    }
+
+    /// Maintenance scope for LID-discovery migration. A public
+    /// mapping learned inside an inbound durability hook already
+    /// runs under the drain permit the hook's caller owns, so
+    /// acquiring every permit would deadlock against that caller;
+    /// the hook scope carries no permits and its flush is the raw
+    /// cache flush that permit-holding paths already use. Outside
+    /// the hook this is exactly [`Self::begin_signal_maintenance`].
+    /// `in_hook` carries the context across the detached mapping
+    /// worker, which loses the hook's poll-scoped marker.
+    #[inline(never)]
+    pub(crate) fn begin_signal_maintenance_for_migration(
+        self: &Arc<Self>,
+        in_hook: bool,
+    ) -> wacore::runtime::BoxFuture<'_, Result<SignalMaintenance<'_>, SignalMaintenanceError>> {
+        Box::pin(async move {
+            let context = self.ensure_signal_maintenance_context();
+            if in_hook
+                || matches!(
+                    context,
+                    Err(SignalMaintenanceError::InInboundDurabilityHook)
+                )
+            {
+                return Ok(SignalMaintenance {
+                    client: self.as_ref(),
+                    _permits: Vec::new(),
+                    connection_generation: self.connection_generation.load(Ordering::Acquire),
+                    semaphore_generation: self.message_semaphore_generation.load(Ordering::SeqCst),
+                });
+            }
+            match context {
+                Ok(()) => self.begin_signal_maintenance().await,
+                Err(error) => Err(error),
             }
         })
     }
