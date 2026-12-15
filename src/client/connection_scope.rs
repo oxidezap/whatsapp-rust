@@ -102,6 +102,28 @@ impl BoundConnection<'_> {
         Ok(())
     }
 
+    /// Whether the binding still matches the identity and revision
+    /// under a held published-snapshot guard. Send admission checks
+    /// this inside the guard so no paired-identity publication can
+    /// land between the check and the queue insertion it fences.
+    pub(crate) fn account_binding_matches(
+        &self,
+        snapshot: &crate::store::persistence_manager::PublishedSnapshot<'_>,
+    ) -> bool {
+        match &self.account_binding {
+            None => true,
+            Some(binding) => {
+                let account = crate::store::persistence_manager::effective_paired_identity(
+                    snapshot.device().pn.as_ref(),
+                    snapshot.device().lid.as_ref(),
+                )
+                .map(|jid| jid.to_non_ad());
+                account.as_ref() == binding.account.as_ref()
+                    && snapshot.account_revision() == binding.account_revision
+            }
+        }
+    }
+
     pub(crate) fn account_binding_current(&self) -> bool {
         match &self.account_binding {
             None => true,

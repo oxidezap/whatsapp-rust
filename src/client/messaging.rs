@@ -64,23 +64,46 @@ impl Client {
         accepted: Option<&AtomicBool>,
         admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        // Account-bound admission is decided at the capacity grant:
-        // the enqueue future and the binding-retirement future race,
-        // retirement polled first, so a frame whose account changed
-        // while it waited for queue capacity never enters the queue,
-        // and a grant that lands under the live binding is admitted.
+        // Account-bound admission is decided at queue insertion,
+        // not in a separate poll: each poll rechecks the binding
+        // inside the published-snapshot read guard (which fences
+        // paired-identity publication) and the pending-sync queue
+        // lock (which fences epoch advances), then polls the
+        // enqueue future once. Capacity waits happen outside both
+        // fences; the retirement future only supplies the wakeup
+        // when the account changes while the queue is full. A grant
+        // that lands under the live binding is admitted, and a
+        // frame whose account changed while it waited never enters
+        // the queue.
         let receiver = match admission {
             Some(admission) if admission.account_binding.is_some() => {
-                use futures::FutureExt as _;
+                use std::future::Future as _;
+                use std::task::Poll;
+                let epoch = admission
+                    .account_binding
+                    .as_ref()
+                    .expect("binding checked present")
+                    .epoch;
                 let enqueue = socket.enqueue_send_observed(plaintext, observer);
                 let retired = admission.wait_account_binding_retired();
                 futures::pin_mut!(enqueue, retired);
-                futures::select_biased! {
-                    _ = retired.fuse() => {
-                        return Err(ClientError::StaleConnectionGeneration);
+                futures::future::poll_fn(|cx| {
+                    if retired.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
                     }
-                    receiver = enqueue.fuse() => receiver?,
-                }
+                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                        let snapshot = self.persistence_manager.lock_published_snapshot();
+                        if !admission.account_binding_matches(&snapshot) {
+                            return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                        }
+                        enqueue
+                            .as_mut()
+                            .poll(cx)
+                            .map(|result| result.map_err(ClientError::from))
+                    });
+                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                })
+                .await?
             }
             _ => socket.enqueue_send_observed(plaintext, observer).await?,
         };

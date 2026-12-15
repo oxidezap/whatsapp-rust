@@ -43,12 +43,24 @@ use wacore_binary::Jid;
 /// longer derive. Retained under the originating account binding and
 /// drained before the next scoped refresh for the user may succeed,
 /// so a failed deletion is retried as itself, not rediscovered.
+#[derive(Clone)]
 pub(crate) struct RetainedDeviceCleanup {
     pub(crate) user: Jid,
     pub(crate) removals: Vec<u16>,
     pub(crate) reset: Option<RetainedIdentityReset>,
+    /// Registry invalidation still owed after the reset's Signal
+    /// cleanup landed. Tracked apart from `reset` so a failed or
+    /// cancelled invalidation is retained as itself instead of
+    /// being dropped with the consumed reset.
+    pub(crate) pending_registry_invalidation: bool,
+    /// A drain currently owns this entry. It stays visible while in
+    /// flight so a concurrent refresh cannot mistake cleanup in
+    /// progress for cleanup completed; only the drain's settle
+    /// removes or re-retains it.
+    pub(crate) in_flight: bool,
 }
 
+#[derive(Clone)]
 pub(crate) struct RetainedIdentityReset {
     /// Roster from before the reset; the retry needs its device list
     /// to know which companion state to clear.
@@ -375,6 +387,7 @@ impl PendingDeviceSync {
                     if entry.reset.is_some() {
                         kept.reset = entry.reset;
                     }
+                    kept.pending_registry_invalidation |= entry.pending_registry_invalidation;
                 }
                 None => state.cleanup.push(entry),
             }
@@ -411,8 +424,14 @@ impl PendingDeviceSync {
                 .any(|entry| users.contains(&entry.user))
     }
 
+    /// Begin draining retained cleanup for `users` under exactly
+    /// this binding. Entries stay in place marked in flight: a
+    /// concurrent refresh still sees the debt (and its publication
+    /// recheck fails) until [`Self::settle_cleanup`] removes the
+    /// finished work or re-retains the remainder. An entry already
+    /// in flight is not handed out twice.
     #[inline(never)]
-    pub(crate) fn take_cleanup(
+    pub(crate) fn begin_cleanup(
         &self,
         users: &[Jid],
         expected_account: Option<&Jid>,
@@ -430,15 +449,89 @@ impl PendingDeviceSync {
             return Vec::new();
         }
         let mut taken = Vec::new();
-        let mut index = 0;
-        while index < state.cleanup.len() {
-            if users.contains(&state.cleanup[index].user) {
-                taken.push(state.cleanup.remove(index));
-            } else {
-                index += 1;
+        for entry in &mut state.cleanup {
+            if !entry.in_flight && users.contains(&entry.user) {
+                entry.in_flight = true;
+                taken.push(entry.clone());
             }
         }
         taken
+    }
+
+    /// Settle a drain begun by [`Self::begin_cleanup`]: remove the
+    /// in-flight entries for `users`, then merge the unfinished
+    /// remainder back as retained work under the same binding. If
+    /// the account moved meanwhile the remainder belongs to the old
+    /// account's store and is dropped with its in-flight markers,
+    /// exactly like a rejected [`Self::retain_cleanup`].
+    #[inline(never)]
+    pub(crate) fn settle_cleanup(
+        &self,
+        users: &[Jid],
+        remaining: Vec<RetainedDeviceCleanup>,
+        expected_account: Option<&Jid>,
+        expected_epoch: u64,
+        expected_revision: u64,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) {
+        let mut guard = self.lock();
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        if state.account.as_ref() != expected_account
+            || state.epoch != expected_epoch
+            || state.account_revision != expected_revision
+        {
+            return;
+        }
+        state
+            .cleanup
+            .retain(|entry| !(entry.in_flight && users.contains(&entry.user)));
+        if self.is_sealed() {
+            return;
+        }
+        let (current, current_revision) = current_identity();
+        if current.as_ref() != expected_account || current_revision != expected_revision {
+            return;
+        }
+        for mut entry in remaining {
+            entry.in_flight = false;
+            state.offline.insert(entry.user.clone());
+            match state
+                .cleanup
+                .iter_mut()
+                .find(|kept| kept.user == entry.user && !kept.in_flight)
+            {
+                Some(kept) => {
+                    for device_id in entry.removals {
+                        if !kept.removals.contains(&device_id) {
+                            kept.removals.push(device_id);
+                        }
+                    }
+                    if entry.reset.is_some() {
+                        kept.reset = entry.reset;
+                    }
+                    kept.pending_registry_invalidation |= entry.pending_registry_invalidation;
+                }
+                None => state.cleanup.push(entry),
+            }
+        }
+    }
+
+    /// Run `admit` under the queue lock while `epoch` is still the
+    /// live binding epoch. Send admission fences its final account
+    /// check and nonblocking queue insertion inside this section, so
+    /// a bind or terminal clear (which advance the epoch under the
+    /// same lock) linearizes wholly before or after the insertion.
+    pub(crate) fn admit_under_epoch<T>(&self, epoch: u64, admit: impl FnOnce() -> T) -> Option<T> {
+        let guard = self.lock();
+        if self.is_sealed() {
+            return None;
+        }
+        match guard.as_deref() {
+            Some(state) if state.epoch == epoch => Some(admit()),
+            _ => None,
+        }
     }
 
     /// Release every online claim. Ordinary disconnect does this and
@@ -806,6 +899,8 @@ mod tests {
             user: user.clone(),
             removals,
             reset: None,
+            pending_registry_invalidation: false,
+            in_flight: false,
         };
         assert!(
             pending.retain_cleanup(vec![entry(vec![7])], Some(&account_a), 0, || {
@@ -824,7 +919,7 @@ mod tests {
         // A take under a foreign binding leaves the entry in place.
         assert!(
             pending
-                .take_cleanup(
+                .begin_cleanup(
                     std::slice::from_ref(&user),
                     Some(&account_b),
                     epoch,
@@ -832,7 +927,7 @@ mod tests {
                 )
                 .is_empty()
         );
-        let taken = pending.take_cleanup(
+        let taken = pending.begin_cleanup(
             std::slice::from_ref(&user),
             Some(&account_a),
             epoch,
@@ -840,6 +935,55 @@ mod tests {
         );
         assert_eq!(taken.len(), 1);
         assert_eq!(taken[0].removals, vec![7, 8]);
+        // In flight stays visible and is not handed out twice; a
+        // concurrent refresh must not read it as completed cleanup.
+        assert!(pending.has_cleanup(
+            std::slice::from_ref(&user),
+            Some(&account_a),
+            epoch,
+            revision
+        ));
+        assert!(
+            pending
+                .begin_cleanup(
+                    std::slice::from_ref(&user),
+                    Some(&account_a),
+                    epoch,
+                    revision
+                )
+                .is_empty()
+        );
+        // Settling with a remainder re-retains exactly the remainder.
+        pending.settle_cleanup(
+            std::slice::from_ref(&user),
+            vec![entry(vec![8])],
+            Some(&account_a),
+            epoch,
+            revision,
+            || (Some(account_a.clone()), 0),
+        );
+        let retaken = pending.begin_cleanup(
+            std::slice::from_ref(&user),
+            Some(&account_a),
+            epoch,
+            revision,
+        );
+        assert_eq!(retaken.len(), 1);
+        assert_eq!(retaken[0].removals, vec![8]);
+        pending.settle_cleanup(
+            std::slice::from_ref(&user),
+            Vec::new(),
+            Some(&account_a),
+            epoch,
+            revision,
+            || (Some(account_a.clone()), 0),
+        );
+        assert!(!pending.has_cleanup(
+            std::slice::from_ref(&user),
+            Some(&account_a),
+            epoch,
+            revision
+        ));
 
         // Rebinding to another account drops retained cleanup with the queue.
         assert!(
@@ -853,7 +997,7 @@ mod tests {
         let (_, epoch_b, revision_b) = pending.queued_binding().expect("queued under B");
         assert!(
             pending
-                .take_cleanup(
+                .begin_cleanup(
                     std::slice::from_ref(&user),
                     Some(&account_b),
                     epoch_b,

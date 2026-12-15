@@ -3433,6 +3433,24 @@ impl Client {
         is_offline: bool,
     ) {
         let (account, account_revision) = self.device_sync_account_and_revision();
+        self.schedule_unknown_device_sync_bound(user_jid, is_offline, account, account_revision)
+            .await;
+    }
+
+    /// Admission under the producer's account binding, captured when
+    /// the producer accepted the event. A producer that waits (a
+    /// detached retry handler behind a device lookup) must not
+    /// sample the account after the wait: its contact would be
+    /// queued or claimed under a replacement account that never
+    /// produced the event. Offline work stays eligible across a
+    /// connection change while the binding is unchanged.
+    pub(crate) async fn schedule_unknown_device_sync_bound(
+        self: &Arc<Self>,
+        user_jid: Jid,
+        is_offline: bool,
+        account: Option<Jid>,
+        account_revision: u64,
+    ) {
         if is_offline {
             if self.pending_device_sync.add_offline(
                 &user_jid,

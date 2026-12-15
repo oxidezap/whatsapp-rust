@@ -437,6 +437,22 @@ struct PublishedDeviceSnapshot {
     account_revision: u64,
 }
 
+/// Read guard over the published snapshot; see
+/// [`PersistenceManager::lock_published_snapshot`].
+pub(crate) struct PublishedSnapshot<'a> {
+    published: std::sync::RwLockReadGuard<'a, PublishedDeviceSnapshot>,
+}
+
+impl PublishedSnapshot<'_> {
+    pub(crate) fn device(&self) -> &Device {
+        &self.published.device
+    }
+
+    pub(crate) fn account_revision(&self) -> u64 {
+        self.published.account_revision
+    }
+}
+
 /// Effective paired identity: PN when known, else LID. Learning the
 /// non-effective pairing (the LID under a known PN, or a PN-side
 /// detail change under a known PN) names the same bound account, so
@@ -857,6 +873,20 @@ impl PersistenceManager {
             .read()
             .expect("snapshot publication only swaps prepared Arcs");
         (published.device.clone(), published.account_revision)
+    }
+
+    /// Hold the published snapshot's read lock. While the guard
+    /// lives no paired-identity publication can land, so a caller
+    /// can fence a check of the snapshot identity/revision against
+    /// a synchronous action (send admission's queue insertion)
+    /// without the account changing between the two.
+    pub(crate) fn lock_published_snapshot(&self) -> PublishedSnapshot<'_> {
+        PublishedSnapshot {
+            published: self
+                .device_snapshot
+                .read()
+                .expect("snapshot publication only swaps prepared Arcs"),
+        }
     }
 
     /// Fires on every device snapshot publication beside the saver's own
