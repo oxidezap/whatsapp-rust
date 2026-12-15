@@ -1670,6 +1670,497 @@ async fn test_group_settings_notifications_do_not_invalidate_cache() {
     }
 }
 
+fn participant_1() -> Jid {
+    "12025550101@s.whatsapp.net".parse().unwrap()
+}
+
+fn participant_2() -> Jid {
+    "12025550102@s.whatsapp.net".parse().unwrap()
+}
+
+fn group_query_full_result(
+    request_id: &str,
+    group: &Jid,
+    participants: &[Jid],
+) -> wacore_binary::Node {
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", request_id)
+        .attr("from", group)
+        .children([NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Test Group")
+            .attr("addressing_mode", "pn")
+            .children(
+                participants
+                    .iter()
+                    .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
+            )
+            .build()])
+        .build()
+}
+
+async fn pending_query_id(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> String {
+    // Notification processing can put an ACK frame ahead of the query, so
+    // scan frames in wire order for the first group query at or after the
+    // caller's index instead of assuming the query owns a fixed slot.
+    // Frames decode in that same order, starting at `index`. The scan is
+    // bounded by one total deadline, not by a frame count. A fixed count
+    // either stops before a query that arrives after many frames or
+    // waits through frames that will never be sent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut frame_index = index;
+    let mut received = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "no w:g2 query at or after index {index} within the deadline \
+                 after {received} frame(s) received"
+            );
+        }
+        let sent = tokio::time::timeout(
+            remaining,
+            crate::test_utils::decode_sent_iq(transport, frame_index),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no w:g2 query at or after index {index} within the deadline \
+                 after {received} frame(s) received"
+            )
+        });
+        received += 1;
+        let node = sent.get();
+        if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
+            return node
+                .attrs()
+                .optional_string("id")
+                .expect("an IQ carries an id")
+                .to_string();
+        }
+        frame_index += 1;
+    }
+}
+
+async fn seed_warm_snapshot(client: &crate::Client, group: &Jid, participants: Vec<Jid>) {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    client
+        .get_group_cache()
+        .insert(
+            group.clone(),
+            Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn)),
+        )
+        .await;
+}
+
+fn spawn_refresh(
+    client: &Arc<crate::Client>,
+    group: &Jid,
+) -> tokio::task::JoinHandle<
+    Result<Arc<wacore::client::context::GroupRoutingInfo>, crate::features::GroupError>,
+> {
+    let client = client.clone();
+    let group = group.clone();
+    tokio::spawn(async move {
+        client
+            .groups()
+            .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+            .await
+    })
+}
+
+async fn assert_group_gone(client: &crate::Client, group: &Jid) {
+    assert!(
+        client.get_group_cache().get(group).await.is_none(),
+        "the drain must invalidate the group's cached snapshot"
+    );
+    assert!(
+        client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .is_none(),
+        "the drain must invalidate the group's persisted snapshot"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
+    use wacore::client::context::GroupRoutingInfo;
+
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    // The checkpoint the handler records at notice receipt, before the
+    // detached drain starts. The query below begins after it.
+    let notice_seq = client.note_groups_dirty();
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let fresh = query.await.unwrap().unwrap();
+    assert_eq!(fresh.participants, [participant_1(), participant_2()]);
+    assert!(client.get_group_cache().get(&group).await.is_some());
+
+    // The group's drain turn, awaited directly after the publish it races.
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(notice_seq)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+
+    let cached = client
+        .get_group_cache()
+        .get(&group)
+        .await
+        .expect("a refresh begun after the notice must survive that notice's drain");
+    assert_eq!(cached.participants, [participant_1(), participant_2()]);
+    let blob = client
+        .persistence_manager
+        .backend()
+        .get_group_metadata(&group.to_string())
+        .await
+        .unwrap()
+        .expect("the persisted refresh must survive the drain");
+    let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+    assert_eq!(persisted.participants, [participant_1(), participant_2()]);
+
+    let sent_before = transport.sent().len();
+    let again = client.groups().routing_info(&group).await.unwrap();
+    assert!(Arc::ptr_eq(&again, &cached));
+    assert_eq!(
+        transport.sent().len(),
+        sent_before,
+        "surviving the drain must not cost a second group query"
+    );
+}
+
+#[tokio::test]
+async fn a_refresh_begun_before_groups_dirty_is_invalidated_by_the_drain() {
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    // The query is on the wire before the notice checkpoint is recorded.
+    // Its answer lands after the checkpoint and publishes before the drain.
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    let notice_seq = client.note_groups_dirty();
+
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+    assert!(client.get_group_cache().get(&group).await.is_some());
+
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(notice_seq)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+    assert_group_gone(&client, &group).await;
+}
+
+#[tokio::test]
+async fn a_second_groups_dirty_invalidates_a_refresh_from_between_notices() {
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    let first_notice = client.note_groups_dirty();
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+
+    // The first notice's drain spares the refresh that answered it. A second
+    // notice, recorded after that query began, invalidates it.
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(first_notice)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(first_notice);
+    assert!(client.get_group_cache().get(&group).await.is_some());
+
+    let second_notice = client.note_groups_dirty();
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(second_notice)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(second_notice);
+    assert_group_gone(&client, &group).await;
+}
+
+#[tokio::test]
+async fn a_local_patch_after_groups_dirty_does_not_protect_the_snapshot() {
+    let (client, _) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    let notice_seq = client.note_groups_dirty();
+
+    client
+        .process_node(Arc::new(participant_notification(
+            "patch-after-dirty",
+            "add",
+        )))
+        .await;
+    let patched = client
+        .get_group_cache()
+        .get(&group)
+        .await
+        .expect("the participant patch must publish before the drain runs");
+    assert_eq!(patched.participants, [participant_1(), participant_2()]);
+
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(notice_seq)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+    assert_group_gone(&client, &group).await;
+}
+
+#[tokio::test]
+async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    let notice_seq = client.note_groups_dirty();
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+
+    // The patch publishes a new snapshot allocation for the same roster.
+    // The proof recorded for the refresh allocation must not spare it.
+    client
+        .process_node(Arc::new(participant_notification(
+            "patch-after-proof",
+            "add",
+        )))
+        .await;
+    let patched = client
+        .get_group_cache()
+        .get(&group)
+        .await
+        .expect("the participant patch must publish before the drain runs");
+    assert!(!Arc::ptr_eq(&patched, &published));
+    assert_eq!(patched.participants, [participant_1(), participant_2()]);
+
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(notice_seq)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+    assert_group_gone(&client, &group).await;
+}
+
+#[tokio::test]
+async fn a_duplicate_drain_turn_for_one_notice_spares_the_same_refresh() {
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    let notice_seq = client.note_groups_dirty();
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+
+    // A notice that names the group twice drains it twice. Both turns see
+    // the same proof, which lives until the notice finishes.
+    for _ in 0..2 {
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice_seq)
+            .await;
+        assert!(
+            client.get_group_cache().get(&group).await.is_some(),
+            "duplicate drain turns must not discard a proven refresh"
+        );
+    }
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+    assert!(client.get_group_cache().get(&group).await.is_some());
+}
+
+#[tokio::test]
+async fn a_failed_put_records_no_proof_and_the_drain_drops_the_stale_blob() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    probe.fail_before_method = Some(("put_group_metadata", failing.clone()));
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    crate::test_utils::wait_for_lid_pn_startup(&client).await;
+    let group: Jid = GROUP.parse().unwrap();
+
+    // An older valid blob is already persisted when the notice lands.
+    let old_blob = serde_json::to_vec(&GroupRoutingInfo::new(
+        vec![participant_1()],
+        AddressingMode::Pn,
+    ))
+    .unwrap();
+    client
+        .persistence_manager
+        .backend()
+        .put_group_metadata(&group.to_string(), &old_blob)
+        .await
+        .unwrap();
+
+    let notice_seq = client.note_groups_dirty();
+    failing.store(true, Ordering::Release);
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    // Best-effort publication still serves the fresh snapshot in memory.
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+    assert!(client.get_group_cache().get(&group).await.is_some());
+
+    failing.store(false, Ordering::Release);
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(notice_seq)
+        .await;
+    client
+        .group_metadata_inflight
+        .finish_groups_dirty(notice_seq);
+
+    // No proof was recorded for the unstored refresh, so the drain drops
+    // both the cache entry and the older persisted blob it left behind.
+    assert_group_gone(&client, &group).await;
+}
+
+/// Two notices land before a valid full refresh begins. Both drain turns
+/// must spare the snapshot it publishes, in whichever order the turns run,
+/// and a third notice recorded after the query still invalidates it.
+async fn refresh_after_two_notices_survives_both_drains(reverse: bool) {
+    let (client, transport) = create_iq_test_client().await;
+    let group: Jid = GROUP.parse().unwrap();
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
+
+    let first = client.note_groups_dirty();
+    let second = client.note_groups_dirty();
+
+    let query = spawn_refresh(&client, &group);
+    let id = pending_query_id(&transport, 0).await;
+    crate::test_utils::answer_iq(
+        &client,
+        &id,
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
+    )
+    .await;
+    let published = query.await.unwrap().unwrap();
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
+
+    let (earlier_turn, later_turn) = if reverse {
+        (second, first)
+    } else {
+        (first, second)
+    };
+    for turn in [earlier_turn, later_turn] {
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(turn)
+            .await;
+        assert!(
+            client.get_group_cache().get(&group).await.is_some(),
+            "both drains must spare a refresh that began after both notices"
+        );
+        client.group_metadata_inflight.finish_groups_dirty(turn);
+    }
+
+    let third = client.note_groups_dirty();
+    client
+        .lock_group_metadata(&group)
+        .await
+        .invalidate_for_groups_dirty(third)
+        .await;
+    client.group_metadata_inflight.finish_groups_dirty(third);
+    assert_group_gone(&client, &group).await;
+}
+
+#[tokio::test]
+async fn a_refresh_after_two_notices_survives_drains_in_notice_order() {
+    refresh_after_two_notices_survives_both_drains(false).await;
+}
+
+#[tokio::test]
+async fn a_refresh_after_two_notices_survives_drains_in_reverse_order() {
+    refresh_after_two_notices_survives_both_drains(true).await;
+}
+
 #[tokio::test]
 async fn test_add_and_remove_patch_inplace_on_cold_cache() {
     check_cold_participant_patch("add").await;

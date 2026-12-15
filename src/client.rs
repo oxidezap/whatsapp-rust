@@ -24,6 +24,7 @@ mod context_impl;
 pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
+pub(crate) use device_registry::{merge_cleanup_devices, same_device_record, union_cleanup_record};
 pub(crate) mod device_topology;
 mod durability_probe_id;
 #[cfg(feature = "client-lifecycle")]
@@ -33,6 +34,7 @@ mod group_notifications;
 pub mod interceptor;
 mod iq_ops;
 mod lid_pn;
+pub(crate) use lid_pn::ScopedLearnError;
 pub use lid_pn::{MappingLearningError, MappingStoreError};
 mod lifecycle;
 pub(crate) mod member_index;

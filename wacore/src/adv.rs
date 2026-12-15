@@ -207,15 +207,42 @@ pub fn decode_key_index_list(signed_bytes: &[u8]) -> Option<DecodedKeyIndex> {
     })
 }
 
-/// Authenticate the device list against the trusted primary identity before decoding.
-/// WA Web `WAWebAdvKeyIndexSignatureVerify` signs `[6, 2] || details`.
-/// Ordinary lists ignore the envelope key; only the supplied trusted key can
-/// authenticate them. Hosted callers explicitly select the envelope key instead.
-pub fn verify_key_index_list(
+/// A verified key-index list plus the signed `accountType` from its
+/// authenticated details. `account_type` is `None` when the signed
+/// field is absent or carries an unknown number the codec drops. Use
+/// [`effective_adv_account_type`] for the value Web predicates see.
+/// The fields are private so downstream code cannot construct a
+/// trust claim. The diagnostic [`decode_key_index_list`] deliberately
+/// carries no account type, since nothing it returns is authenticated.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct VerifiedKeyIndexList {
+    decoded: DecodedKeyIndex,
+    account_type: Option<ADVEncryptionType>,
+}
+
+impl VerifiedKeyIndexList {
+    pub fn decoded(&self) -> &DecodedKeyIndex {
+        &self.decoded
+    }
+
+    pub fn account_type(&self) -> Option<ADVEncryptionType> {
+        self.account_type
+    }
+}
+
+fn verify_key_index_list_inner(
     signed_bytes: &[u8],
     account_identity: &[u8; 32],
-) -> Option<DecodedKeyIndex> {
+) -> Option<VerifiedKeyIndexList> {
     let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
+    verify_key_index_list_from_view(&signed, account_identity)
+}
+
+fn verify_key_index_list_from_view(
+    signed: &waproto::whatsapp::ADVSignedKeyIndexListView<'_>,
+    account_identity: &[u8; 32],
+) -> Option<VerifiedKeyIndexList> {
     let details = signed.details?;
     let signature: &[u8; 64] = signed.account_signature?.try_into().ok()?;
     let public = PublicKey::from_djb_public_key_bytes(account_identity).ok()?;
@@ -225,7 +252,45 @@ pub fn verify_key_index_list(
     if !public.verify_signature(&message, signature) {
         return None;
     }
-    decode_key_index_list(signed_bytes)
+    let list = waproto::codec::adv_key_index_list_decode(details).ok()?;
+    Some(VerifiedKeyIndexList {
+        decoded: DecodedKeyIndex {
+            raw_id: list.raw_id?,
+            timestamp: list.timestamp?,
+            current_index: list.current_index.unwrap_or(0),
+            valid_indexes: list.valid_indexes,
+        },
+        account_type: list.account_type,
+    })
+}
+
+/// Authenticate the device list against the trusted primary identity before decoding.
+/// WA Web `WAWebAdvKeyIndexSignatureVerify` signs `[6, 2] || details`.
+/// Ordinary lists ignore the envelope key; only the supplied trusted key can
+/// authenticate them. Hosted callers explicitly select the envelope key instead.
+pub fn verify_key_index_list(
+    signed_bytes: &[u8],
+    account_identity: &[u8; 32],
+) -> Option<DecodedKeyIndex> {
+    verify_key_index_list_inner(signed_bytes, account_identity).map(|verified| verified.decoded)
+}
+
+/// Authenticate an ordinary list and return its signed account type
+/// from the same authenticated parse.
+pub fn verify_key_index_list_typed(
+    signed_bytes: &[u8],
+    account_identity: &[u8; 32],
+) -> Option<VerifiedKeyIndexList> {
+    verify_key_index_list_inner(signed_bytes, account_identity)
+}
+
+fn verify_hosted_key_index_list_inner(
+    signed_bytes: &[u8],
+) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+    let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
+    let identity: [u8; 32] = signed.account_signature_key?.try_into().ok()?;
+    let verified = verify_key_index_list_from_view(&signed, &identity)?;
+    Some((verified, identity))
 }
 
 /// Verify the hosted USync branch with the envelope's account signature key.
@@ -234,10 +299,16 @@ pub fn verify_key_index_list(
 /// when the returned device list contains `isHosted`. A valid result authorizes
 /// saving this account identity. Never use it as fallback for an ordinary list.
 pub fn verify_hosted_key_index_list(signed_bytes: &[u8]) -> Option<(DecodedKeyIndex, [u8; 32])> {
-    let signed = waproto::whatsapp::ADVSignedKeyIndexListView::decode_view(signed_bytes).ok()?;
-    let identity: [u8; 32] = signed.account_signature_key?.try_into().ok()?;
-    let decoded = verify_key_index_list(signed_bytes, &identity)?;
-    Some((decoded, identity))
+    verify_hosted_key_index_list_inner(signed_bytes)
+        .map(|(verified, identity)| (verified.decoded, identity))
+}
+
+/// Authenticate a hosted list through its envelope key and return its
+/// signed account type from the same authenticated parse.
+pub fn verify_hosted_key_index_list_typed(
+    signed_bytes: &[u8],
+) -> Option<(VerifiedKeyIndexList, [u8; 32])> {
+    verify_hosted_key_index_list_inner(signed_bytes)
 }
 
 /// Filter a device list using `valid_indexes` and `current_index` from an
@@ -280,6 +351,42 @@ pub fn is_key_index_valid(key_index: Option<u32>, decoded: &DecodedKeyIndex) -> 
         Some(ki) => decoded.valid_indexes.contains(&ki) || ki > decoded.current_index,
         None => false,
     }
+}
+
+/// Account type Web predicates compare against.
+///
+/// Web's protobuf spec defaults `accountType` to E2EE and discards enum
+/// assignments that fail the enum cast, so an absent field and an unknown
+/// number both arrive as E2EE. This codec maps both to `None`, so the
+/// effective value matches once `None` becomes E2EE here.
+pub fn effective_adv_account_type(wire: Option<ADVEncryptionType>) -> ADVEncryptionType {
+    wire.unwrap_or(ADVEncryptionType::E2EE)
+}
+
+/// Whether a device-add notification must clear the stored record for an
+/// account-type change. `stored` is the type last observed for the
+/// account, or `None` when no type was ever stored (a legacy record).
+/// Web `WAWebHandleAdvDeviceNotificationApi.handleDeviceAddNotification`
+/// clears only when a stored type exists and differs from the incoming
+/// effective type, so a missing stored type never clears on this path.
+pub fn notification_adv_account_type_changed(
+    stored: Option<ADVEncryptionType>,
+    incoming_wire: Option<ADVEncryptionType>,
+) -> bool {
+    stored.is_some_and(|stored| stored != effective_adv_account_type(incoming_wire))
+}
+
+/// Whether a USync result must clear the stored record for an
+/// account-type change. Web `WAWebHandleAdvKeyIndexResultApi` adds one
+/// clause the notification path lacks. An incoming HOSTED also clears
+/// against a missing stored type.
+pub fn usync_adv_account_type_changed(
+    stored: Option<ADVEncryptionType>,
+    incoming_wire: Option<ADVEncryptionType>,
+) -> bool {
+    let incoming = effective_adv_account_type(incoming_wire);
+    stored.is_some_and(|stored| stored != incoming)
+        || (incoming == ADVEncryptionType::HOSTED && stored != Some(ADVEncryptionType::HOSTED))
 }
 
 #[cfg(test)]
@@ -689,6 +796,150 @@ mod tests {
         assert_eq!(decoded.timestamp, 1000);
         assert_eq!(decoded.current_index, 5);
         assert_eq!(decoded.valid_indexes, vec![3, 5, 7]);
+    }
+
+    #[test]
+    fn verified_key_index_list_preserves_signed_account_type() {
+        use waproto::protobuf::Message;
+
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let account = KeyPair::generate(&mut rng);
+        let sign = |details: &[u8]| {
+            let signature = account
+                .private_key
+                .calculate_signature(
+                    &[&[6, 2], details].concat(),
+                    &mut rand::make_rng::<rand::rngs::StdRng>(),
+                )
+                .unwrap()
+                .to_vec();
+            let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+            signed.details = Some(details.to_vec());
+            signed.account_signature = Some(signature);
+            signed.encode_to_vec()
+        };
+        for wire_type in [
+            None,
+            Some(ADVEncryptionType::E2EE),
+            Some(ADVEncryptionType::HOSTED),
+            Some(ADVEncryptionType::NON_E2EE),
+        ] {
+            let mut list = waproto::whatsapp::ADVKeyIndexList::default();
+            list.raw_id = Some(7);
+            list.timestamp = Some(42);
+            list.current_index = Some(1);
+            list.valid_indexes = vec![1];
+            list.account_type = wire_type;
+            let bytes = sign(&list.encode_to_vec());
+            let verified = verify_key_index_list_typed(&bytes, &id32(&account)).unwrap();
+            assert_eq!(verified.decoded().raw_id, 7);
+            assert_eq!(verified.account_type(), wire_type, "wire={wire_type:?}");
+            assert_eq!(
+                effective_adv_account_type(verified.account_type()),
+                wire_type.unwrap_or(ADVEncryptionType::E2EE),
+                "effective for wire={wire_type:?}"
+            );
+            // The same account type from a foreign signer never verifies.
+            let foreign = KeyPair::generate(&mut rng);
+            assert!(verify_key_index_list_typed(&bytes, &id32(&foreign)).is_none());
+        }
+        // Rewriting the signed type after signing breaks authentication.
+        let mut list = waproto::whatsapp::ADVKeyIndexList::default();
+        list.raw_id = Some(7);
+        list.timestamp = Some(42);
+        list.account_type = Some(ADVEncryptionType::E2EE);
+        let mut tampered =
+            waproto::codec::adv_signed_key_index_list_decode(&sign(&list.encode_to_vec())).unwrap();
+        list.account_type = Some(ADVEncryptionType::HOSTED);
+        tampered.details = Some(list.encode_to_vec());
+        assert!(
+            verify_key_index_list_typed(&tampered.encode_to_vec(), &id32(&account)).is_none(),
+            "an unsigned account-type rewrite must not verify"
+        );
+        // The hosted envelope path carries the same authenticated type.
+        let mut hosted_signed =
+            waproto::codec::adv_signed_key_index_list_decode(&sign(&list.encode_to_vec())).unwrap();
+        hosted_signed.account_signature_key = Some(account.public_key.public_key_bytes().to_vec());
+        let (hosted, key) =
+            verify_hosted_key_index_list_typed(&hosted_signed.encode_to_vec()).unwrap();
+        assert_eq!(key, id32(&account));
+        assert_eq!(hosted.account_type(), Some(ADVEncryptionType::HOSTED));
+    }
+
+    #[test]
+    fn verified_key_index_list_unknown_account_type_uses_the_absent_wire_value() {
+        use waproto::protobuf::Message;
+
+        let mut rng = rand::make_rng::<rand::rngs::StdRng>();
+        let account = KeyPair::generate(&mut rng);
+        let mut list = waproto::whatsapp::ADVKeyIndexList::default();
+        list.raw_id = Some(7);
+        list.timestamp = Some(42);
+        list.current_index = Some(1);
+        list.valid_indexes = vec![1];
+        let mut details = list.encode_to_vec();
+        details.extend_from_slice(&[0x28, 99]);
+        let signature = account
+            .private_key
+            .calculate_signature(&[&[6, 2], details.as_slice()].concat(), &mut rng)
+            .unwrap()
+            .to_vec();
+        let mut signed = waproto::whatsapp::ADVSignedKeyIndexList::default();
+        signed.details = Some(details);
+        signed.account_signature = Some(signature);
+        let verified =
+            verify_key_index_list_typed(&signed.encode_to_vec(), &id32(&account)).unwrap();
+        assert_eq!(verified.account_type(), None);
+        assert_eq!(
+            effective_adv_account_type(verified.account_type()),
+            ADVEncryptionType::E2EE
+        );
+    }
+
+    #[test]
+    fn account_type_change_predicates_match_web_notification_and_usync() {
+        use ADVEncryptionType as Type;
+        let incoming = [
+            None,
+            Some(Type::E2EE),
+            Some(Type::HOSTED),
+            Some(Type::NON_E2EE),
+        ];
+        // Rows are stored types in [missing, E2EE, HOSTED, NON_E2EE] order.
+        // Columns are incoming wire values in the order above. The missing
+        // row is the one place the paths differ, on incoming HOSTED only.
+        let notification = [
+            [false, false, false, false],
+            [false, false, true, true],
+            [true, true, false, true],
+            [true, true, true, false],
+        ];
+        let usync = [
+            [false, false, true, false],
+            [false, false, true, true],
+            [true, true, false, true],
+            [true, true, true, false],
+        ];
+        let stored_values = [
+            None,
+            Some(Type::E2EE),
+            Some(Type::HOSTED),
+            Some(Type::NON_E2EE),
+        ];
+        for (row, stored) in stored_values.iter().enumerate() {
+            for (column, wire) in incoming.iter().enumerate() {
+                assert_eq!(
+                    notification_adv_account_type_changed(*stored, *wire),
+                    notification[row][column],
+                    "notification stored={stored:?} incoming={wire:?}"
+                );
+                assert_eq!(
+                    usync_adv_account_type_changed(*stored, *wire),
+                    usync[row][column],
+                    "usync stored={stored:?} incoming={wire:?}"
+                );
+            }
+        }
     }
 
     use crate::libsignal::protocol::KeyPair;

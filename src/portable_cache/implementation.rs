@@ -10,6 +10,7 @@
 
 use async_lock::{Mutex as AsyncMutex, RwLock};
 use hashbrown::HashTable;
+use hashbrown::hash_table::OccupiedEntry;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash, RandomState};
@@ -73,6 +74,30 @@ struct Slot<K, V> {
     referenced: portable_atomic::AtomicBool,
     key: K,
     hash: u64,
+}
+
+// Sharing the generated lookup code across the write paths keeps the
+// release binary smaller than inlining it into each caller.
+#[inline(never)]
+fn entry_by_hash<'a, K, V, Q>(
+    table: &'a mut HashTable<Slot<K, V>>,
+    hash: u64,
+    key: &Q,
+) -> Option<OccupiedEntry<'a, Slot<K, V>>>
+where
+    K: Borrow<Q>,
+    Q: Eq + ?Sized,
+{
+    table.find_entry(hash, |slot| slot.key.borrow() == key).ok()
+}
+
+fn remove_occupied<K, V>(
+    entry: OccupiedEntry<'_, Slot<K, V>>,
+    order: &mut BTreeMap<u64, u64>,
+) -> Slot<K, V> {
+    let (slot, _) = entry.remove();
+    order.remove(&slot.seq);
+    slot
 }
 
 /// An unbounded cache needs neither eviction metadata nor stored hashes.
@@ -450,8 +475,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
                 if ttl.is_some_and(|ttl| {
                     now.saturating_duration_since(entry.get().inserted_at) >= ttl
                 }) {
-                    let (slot, _) = entry.remove();
-                    order.remove(&slot.seq);
+                    remove_occupied(entry, order);
                     None
                 } else {
                     let slot = entry.into_mut();
@@ -685,8 +709,23 @@ where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        let hash = self.hash_of(key);
+        self.get_by_hash(self.hash_of(key), key)
+    }
+
+    fn get_by_hash<Q>(&self, hash: u64, key: &Q) -> Option<&Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
         self.table.find(hash, |slot| slot.key.borrow() == key)
+    }
+
+    fn get_mut_by_hash<Q>(&mut self, hash: u64, key: &Q) -> Option<&mut Slot<K, V>>
+    where
+        K: Borrow<Q>,
+        Q: Eq + ?Sized,
+    {
+        self.table.find_mut(hash, |slot| slot.key.borrow() == key)
     }
 
     fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut Slot<K, V>>
@@ -710,8 +749,7 @@ where
         Q: Hash + Eq + ?Sized,
     {
         let hash = self.hash_of(key);
-        let slot = self.table.find_mut(hash, |slot| slot.key.borrow() == key);
-        (hash, slot)
+        (hash, self.get_mut_by_hash(hash, key))
     }
 
     fn iter(&self) -> impl Iterator<Item = (&K, &Slot<K, V>)> {
@@ -768,15 +806,10 @@ where
     fn remove_key_with_hash<Q>(&mut self, key: &Q, hash: u64) -> Option<Slot<K, V>>
     where
         K: Borrow<Q>,
-        Q: Hash + Eq + ?Sized,
+        Q: Eq + ?Sized,
     {
-        let (slot, _) = self
-            .table
-            .find_entry(hash, |slot| slot.key.borrow() == key)
-            .ok()?
-            .remove();
-        self.order.remove(&slot.seq);
-        Some(slot)
+        let entry = entry_by_hash(&mut self.table, hash, key)?;
+        Some(remove_occupied(entry, &mut self.order))
     }
 
     /// Remove the slot the FIFO side named by `(hash, seq)`.
@@ -1429,7 +1462,17 @@ where
         })
     }
 
-    pub async fn get<Q>(&self, key: &Q) -> Option<V>
+    pub fn get<Q>(&self, key: &Q) -> impl Future<Output = Option<V>>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get_inner(key, None)
+    }
+
+    // Only single-flight callers carry a hash across awaits. Ordinary reads
+    // return this future directly so they never copy an extra future or result.
+    async fn get_inner<Q>(&self, key: &Q, probe: Option<&mut Option<u64>>) -> Option<V>
     where
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
@@ -1439,7 +1482,7 @@ where
             Renew,
         }
 
-        let (value, update) = {
+        let (hash, value, update) = {
             let guard = match self.inner.try_read() {
                 Some(guard) => guard,
                 None => self.inner.read().await,
@@ -1448,10 +1491,15 @@ where
                 Storage::Plain(inner) => return inner.get(key).cloned(),
                 Storage::Managed(inner) => inner,
             };
-            let entry = inner.get(key)?;
+            let hash = match probe {
+                Some(saved) => *saved.get_or_insert_with(|| inner.hash_of(key)),
+                None => inner.hash_of(key),
+            };
+            let entry = inner.get_by_hash(hash, key)?;
             let now = self.entry_time();
             if self.is_expired(entry, now) {
                 (
+                    hash,
                     None,
                     Some((
                         now,
@@ -1468,6 +1516,7 @@ where
                         .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 (
+                    hash,
                     Some(entry.value.clone()),
                     self.needs_tti_renewal(entry, now)
                         .then_some((now, Update::Renew)),
@@ -1480,20 +1529,22 @@ where
             let Storage::Managed(managed) = &mut *guard else {
                 return value;
             };
+            // The hash survives the lock handoff, but another writer can
+            // replace or remove the slot before we acquire the write lock.
+            let Some(mut occupied) = entry_by_hash(&mut managed.table, hash, key) else {
+                return value;
+            };
+            let entry = occupied.get_mut();
             match update {
                 Update::Expire { seq, inserted_at } => {
-                    // A replacement may have arrived while the read lock was down.
-                    if let Some(entry) = managed.get(key)
-                        && (entry.seq, entry.inserted_at) == (seq, inserted_at)
+                    if (entry.seq, entry.inserted_at) == (seq, inserted_at)
                         && self.is_expired(entry, now)
                     {
-                        managed.remove_key(key);
+                        remove_occupied(occupied, &mut managed.order);
                     }
                 }
                 Update::Renew => {
-                    if let Some(entry) = managed.get_mut(key)
-                        && self.needs_tti_renewal(entry, now)
-                    {
+                    if self.needs_tti_renewal(entry, now) {
                         entry.last_accessed_at = now;
                         #[cfg(test)]
                         self.tti_renewals
@@ -1610,8 +1661,11 @@ where
         }
     }
 
-    /// Insert and return a clone of the value in one write lock.
-    async fn insert_and_return(&self, key: K, value: V) -> V {
+    /// Insert and return a clone of the value in one write lock. A caller
+    /// that already probed this key passes that hash, so the Managed path
+    /// neither rehashes to probe nor to place. Plain storage ignores the
+    /// hash and hashes inside its own table.
+    async fn insert_and_return_with_hash(&self, key: K, value: V, hash: Option<u64>) -> V {
         if self.capacity_limit() == Some(0) {
             return value;
         }
@@ -1624,8 +1678,8 @@ where
                 ret
             }
             Storage::Managed(inner) => {
-                let (hash, entry) = inner.get_mut_with_hash(&key);
-                if let Some(entry) = entry {
+                let hash = hash.unwrap_or_else(|| inner.hash_of(&key));
+                if let Some(entry) = inner.get_mut_by_hash(hash, &key) {
                     let ret = value.clone();
                     entry.value = value;
                     entry.inserted_at = now;
@@ -1676,16 +1730,15 @@ where
                 }
             }
             Storage::Managed(inner) => {
-                let entry = inner.get(key)?;
-                let now = self.entry_time();
-                if self.is_expired(entry, now) {
-                    inner.remove_key(key);
-                    None
-                } else if matches(&entry.value) {
-                    inner.remove_key(key).map(|entry| entry.value)
-                } else {
-                    None
+                let hash = inner.hash_of(key);
+                let occupied = entry_by_hash(&mut inner.table, hash, key)?;
+                let entry = occupied.get();
+                let expired = self.is_expired(entry, self.entry_time());
+                if !expired && !matches(&entry.value) {
+                    return None;
                 }
+                let slot = remove_occupied(occupied, &mut inner.order);
+                (!expired).then_some(slot.value)
             }
         }
     }
@@ -1887,10 +1940,11 @@ where
     where
         F: Future<Output = V> + MaybeSend,
     {
-        if let Some(v) = self.get(&key).await {
+        let mut hash = None;
+        if let Some(v) = self.get_inner(&key, Some(&mut hash)).await {
             return v;
         }
-        self.get_with_slow(key, Box::pin(init)).await
+        self.get_with_slow(key, Box::pin(init), hash).await
     }
 
     /// Get or insert (single-flight). Takes key by reference — only allocates
@@ -1902,17 +1956,24 @@ where
         Q: ToOwned<Owned = K> + Hash + Eq + ?Sized,
         F: Future<Output = V> + MaybeSend,
     {
-        if let Some(v) = self.get(key).await {
+        let mut hash = None;
+        if let Some(v) = self.get_inner(key, Some(&mut hash)).await {
             return v;
         }
-        self.get_with_slow(key.to_owned(), Box::pin(init)).await
+        self.get_with_slow(key.to_owned(), Box::pin(init), hash)
+            .await
     }
 
     /// Miss path shared by [`get_with`](Self::get_with) and
     /// [`get_with_by_ref`](Self::get_with_by_ref): single-flight init under the
     /// per-key lock, with a double-checked `get` so a collided or racing key
     /// still resolves to the first inserted value.
-    async fn get_with_slow(&self, key: K, init: BoxFuture<'_, V>) -> V {
+    async fn get_with_slow(
+        &self,
+        key: K,
+        init: BoxFuture<'_, V>,
+        mut probe_hash: Option<u64>,
+    ) -> V {
         let registry = self.init_locks();
         let hash = registry.hash_of(&key);
         // The cleanup guard holds the sole long-lived Arc so its Drop sees an
@@ -1930,12 +1991,14 @@ where
                 .expect("init-lock cleanup still armed")
                 .lock()
                 .await;
-            // Double-check after acquiring the per-key lock.
-            if let Some(v) = self.get(&key).await {
+            // Double-check after acquiring the per-key lock, by the probe
+            // hash the fast path already computed for this key.
+            if let Some(v) = self.get_inner(&key, Some(&mut probe_hash)).await {
                 v
             } else {
                 let value = init.await;
-                self.insert_and_return(key, value).await
+                self.insert_and_return_with_hash(key, value, probe_hash)
+                    .await
             }
         };
 
@@ -4013,6 +4076,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expiry_removes_only_the_matching_key_on_a_hash_collision() {
+        let cache = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        let (a, b) = (CollidingKey("a"), CollidingKey("b"));
+        cache.insert(a.clone(), 1).await;
+        cache.insert(b.clone(), 2).await;
+
+        // Both entries have expired. Check which slots remain without expiring a on read.
+        let original = cache.debug_seq(&a).await.expect("first slot is resident");
+        assert_eq!(cache.get(&b).await, None);
+        assert_eq!(cache.debug_seq(&a).await, Some(original));
+        assert_eq!(cache.debug_seq(&b).await, None);
+        assert_eq!(cache.debug_order_len().await, 1);
+    }
+
+    #[tokio::test]
     async fn upsert_uses_equality_for_colliding_keys() {
         for cache in [
             PortableCache::builder().build(),
@@ -4323,7 +4403,9 @@ mod managed_hash_budget {
         let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
         assert_eq!(
-            cache.insert_and_return(counting_key(1, &hashes), 7).await,
+            cache
+                .insert_and_return_with_hash(counting_key(1, &hashes), 7, None)
+                .await,
             7
         );
         assert_eq!(
@@ -4333,7 +4415,9 @@ mod managed_hash_budget {
         );
         reset_hashes(&hashes);
         assert_eq!(
-            cache.insert_and_return(counting_key(1, &hashes), 8).await,
+            cache
+                .insert_and_return_with_hash(counting_key(1, &hashes), 8, None)
+                .await,
             8
         );
         assert_eq!(hash_count(&hashes), 1, "insert_and_return hit hashes once");
@@ -4385,6 +4469,124 @@ mod managed_hash_budget {
             Storage::Plain(_) => None,
         };
         assert_eq!(stored, Some(9), "replacement entry is stored");
+    }
+
+    #[tokio::test]
+    async fn warm_get_hashes_once_without_allocating_on_hit_or_miss() {
+        use futures::FutureExt as _;
+
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        cache.insert(counting_key(1, &hashes), 7).await;
+        // The first read guard to drop initializes async-lock's no_readers event.
+        drop(cache.inner.read().await);
+
+        let get = PortableCache::get;
+        for (value, expected) in [(1, Some(7)), (2, None)] {
+            let key = counting_key(value, &hashes);
+            reset_hashes(&hashes);
+            let (heap, result) = crate::test_alloc::heap_sample(|| {
+                let lookup = get(&cache, &key);
+                assert_eq!(hash_count(&hashes), 0, "unpolled read hashed the key");
+                lookup.now_or_never()
+            });
+            assert_eq!(result, Some(expected));
+            assert_eq!(hash_count(&hashes), 1);
+            assert_eq!(heap.allocations, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_removal_hashes_once_and_unlinks_only_removed_entries() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let cache = PortableCache::builder().max_capacity(4).build();
+        cache.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+        assert_eq!(cache.remove_if(&key, &|_| false).await, None);
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.debug_order_len().await, 1);
+
+        reset_hashes(&hashes);
+        assert_eq!(cache.remove(&key).await, Some(7));
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.debug_order_len().await, 0);
+
+        let expired = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        expired.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+        assert_eq!(
+            expired.remove_if(&key, &|_| panic!("expired value")).await,
+            None
+        );
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(expired.entry_count_async().await, 0);
+        assert_eq!(expired.debug_order_len().await, 0);
+    }
+
+    #[tokio::test]
+    async fn managed_get_reuses_the_hash_when_expiring_an_entry() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let cache = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        cache.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+
+        assert_eq!(cache.get(&key).await, None);
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.entry_count_async().await, 0);
+        assert_eq!(cache.debug_order_len().await, 0);
+    }
+
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn managed_get_reuses_the_hash_when_renewing_an_entry() {
+        let clock = Arc::new(wacore::time::VirtualClock::new(0, Instant::ZERO).unwrap());
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let tti = Duration::from_secs(16);
+        let cache = PortableCache::builder()
+            .time_to_idle(tti)
+            .build()
+            .with_clock(Some(clock.clone()));
+        cache.insert(key.clone(), 7).await;
+        clock.advance(tti / TTI_RENEWAL_DIVISOR).unwrap();
+        reset_hashes(&hashes);
+
+        assert_eq!(cache.get(&key).await, Some(7));
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.tti_renewals(), 1);
+    }
+
+    #[tokio::test]
+    async fn managed_get_with_reuses_the_fast_probe_hash() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cache: PortableCache<Key, u32> = PortableCache::builder().max_capacity(4).build();
+        let value = cache.get_with(counting_key(1, &hashes), async { 7 }).await;
+        assert_eq!(value, 7);
+        assert_eq!(
+            hash_count(&hashes),
+            2,
+            "fast probe hash reused for double-check and placement, plus the init-lock registry hash"
+        );
+        reset_hashes(&hashes);
+        let value = cache.get_with(counting_key(1, &hashes), async { 99 }).await;
+        assert_eq!(value, 7, "hit returns the stored value");
+        assert_eq!(hash_count(&hashes), 1, "get_with hit hashes once");
+        reset_hashes(&hashes);
+        let value = cache
+            .get_with_by_ref(&counting_key(2, &hashes), async { 8 })
+            .await;
+        assert_eq!(value, 8);
+        assert_eq!(
+            hash_count(&hashes),
+            2,
+            "borrowed miss reuses the probe hash the same way"
+        );
     }
 }
 

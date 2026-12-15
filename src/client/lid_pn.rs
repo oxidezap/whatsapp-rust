@@ -36,6 +36,22 @@ pub enum MappingLearningError {
     StoreBatch(#[source] MappingStoreError),
 }
 
+/// A scoped learn stopped at mutation admission because its scope moved
+/// or retired before any side effect. Split from `Learn` so the scoped
+/// caller (the cold DM lookup) can stop its send stale instead of
+/// falling back on a verdict learned under a successor account.
+#[derive(Debug)]
+pub(crate) enum ScopedLearnError {
+    Stale,
+    Learn(MappingLearningError),
+}
+
+impl From<MappingLearningError> for ScopedLearnError {
+    fn from(error: MappingLearningError) -> Self {
+        ScopedLearnError::Learn(error)
+    }
+}
+
 /// Storage failure while persisting a LID-to-phone-number mapping.
 #[derive(Debug)]
 pub struct MappingStoreError(Box<wacore::store::error::StoreError>);
@@ -145,29 +161,37 @@ enum RecordOutcome {
     /// Already durable in both directions; nothing to do.
     Skipped,
     /// Written to (or re-affirmed in) the cache; the caller should persist it.
-    /// `needs_migration` preserves the PN→LID device/session migration until
-    /// the mapping is durably persisted.
+    /// `work` preserves the PN→LID migration until the mapping and
+    /// its registry move are both durable.
     Written {
         entry: LidPnEntry,
-        needs_migration: bool,
+        work: MigrationWork,
     },
     /// An observational source conflicted with a known LID; the phone should be
     /// re-resolved via a live LID query rather than trusting this pair.
     NeedsUsync,
 }
 
+/// Migration still owed for one recorded pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MigrationWork {
+    None,
+    RegistryOnly,
+    Full,
+}
+
 /// Outcome of recording a batch: entries to persist (with their migration
-/// flags) plus phones that need a live LID re-query.
+/// work) plus phones that need a live LID re-query.
 struct BatchRecordOutcome {
     entries: Vec<LidPnEntry>,
-    migration_flags: Vec<bool>,
+    migration_work: Vec<MigrationWork>,
     usync_phones: Vec<String>,
 }
 
 #[derive(Default)]
 struct PersistedMappingBatch {
     storage: Vec<LidPnMappingEntry>,
-    migration_flags: Vec<bool>,
+    migration_work: Vec<MigrationWork>,
     count: usize,
 }
 
@@ -176,6 +200,53 @@ struct MappingLearningMode {
     single: bool,
     migrate_in_worker: bool,
     repair_existing_tokens: bool,
+    /// Captured at spawn: the detached worker loses the inbound
+    /// durability hook's poll-scoped context.
+    in_hook: bool,
+    /// Resume-only repair of a cached pair: admission is
+    /// nonblocking and the pair must still be current and
+    /// reciprocal under the mutation guard, so a cached alias is
+    /// never replayed as a new observation over a newer mapping.
+    resume_only: bool,
+}
+
+/// How one address-family sweep ended. `Finished` reached the last
+/// device. `Incomplete` stopped early on a transient failure or a
+/// refused admission, so unvisited slots may still hold source state.
+/// `Superseded` stopped because the captured pair no longer owns the
+/// namespaces. Moving its remaining slots would touch a successor.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MigrationSweepEnd {
+    Finished,
+    Incomplete,
+    Superseded,
+}
+
+/// One family's public counts plus its sweep termination, kept apart so
+/// completion is never inferred from the counts alone. An early stop
+/// can leave every count at zero with work unvisited.
+struct MigrationSweep {
+    outcome: crate::features::SignalSessionMigration,
+    end: MigrationSweepEnd,
+}
+
+impl MigrationSweep {
+    /// Whether the sweep leaves nothing pending for this pair. It ran
+    /// to the end or was superseded, and no lookup was skipped.
+    fn pending_complete(self) -> bool {
+        self.end != MigrationSweepEnd::Incomplete
+            && self.outcome.skipped == 0
+            && self.outcome.skipped_identities == 0
+    }
+}
+
+/// Outcome of one migration iteration's identity-key step.
+enum IdentityMigrationStep {
+    Migrated,
+    Discarded,
+    Skipped,
+    Absent,
+    NotApplied,
 }
 
 impl Client {
@@ -201,9 +272,129 @@ impl Client {
             return Ok(());
         }
 
+        // Reconcile durable registry evidence before the warm-up
+        // installs persisted markers, in bounded borrowed chunks. A
+        // failed read leaves every restored pair registry-pending
+        // rather than falsely complete, so a later learn retries.
+        let mut unmoved: std::collections::HashSet<Arc<str>> = std::collections::HashSet::new();
+        let mut read_failed = false;
+        for chunk in entries.chunks(256) {
+            let pn_keys: Vec<&str> = chunk
+                .iter()
+                .map(|entry| entry.phone_number.as_str())
+                .collect();
+            match backend.get_devices_batch(&pn_keys).await {
+                Ok(rows) => {
+                    for row in rows {
+                        unmoved.insert(row.user.clone());
+                    }
+                }
+                Err(error) => {
+                    log::warn!(
+                        "warm-up registry reconciliation read failed: {}",
+                        crate::client::device_registry::store_error_classification(&error)
+                    );
+                    read_failed = true;
+                    break;
+                }
+            }
+        }
+
+        let pending = if read_failed {
+            crate::lid_pn_cache::WarmPending::All
+        } else if unmoved.is_empty() {
+            crate::lid_pn_cache::WarmPending::Empty
+        } else {
+            crate::lid_pn_cache::WarmPending::Phones(&unmoved)
+        };
+        let count = entries.len();
+        let pairs: Vec<(String, String)> = entries
+            .iter()
+            .map(|entry| (entry.phone_number.clone(), entry.lid.clone()))
+            .collect();
+        let start = self.runtime.monotonic_time();
         self.lid_pn_cache
-            .warm_up(entries.into_iter().map(mapping_to_entry))
+            .warm_up_impl(entries.into_iter().map(mapping_to_entry), pending)
             .await;
+        // The evidence above predates the install, whose custom-cache
+        // writes can park while a concurrent writer recreates a PN
+        // roster. Re-read under Mapping, ordered after pending
+        // registry writes: a writer that resolved its key before the
+        // install holds Registry through its durable write, so the
+        // re-read either sees that PN row or the writer resolves
+        // after the install and lands under LID. Registry is only
+        // try-locked — waiting under Mapping could deadlock against
+        // a writer paused in a host cache callback that reenters a
+        // mapping learn — and contention demotes every pair to
+        // registry-pending instead of leaving a false Persisted
+        // marker behind.
+        if !read_failed {
+            let guard = self.lid_pn_cache.lock_mutation().await;
+            let Some(_registry_guard) = self.device_topology.try_lock_registry() else {
+                for (phone, lid) in &pairs {
+                    self.lid_pn_cache
+                        .transition_persisted_pair_state_guarded(
+                            &guard,
+                            phone,
+                            lid,
+                            crate::lid_pn_cache::PersistedPairState::Persisted,
+                            crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                        )
+                        .await;
+                }
+                debug!(
+                    "LID-PN cache warmed up with {} entries in {:?}",
+                    count,
+                    self.runtime.monotonic_time() - start
+                );
+                return Ok(());
+            };
+            for chunk in pairs.chunks(256) {
+                let phones: Vec<&str> = chunk.iter().map(|(phone, _)| phone.as_str()).collect();
+                let present: std::collections::HashSet<Arc<str>> =
+                    match backend.get_devices_batch(&phones).await {
+                        Ok(rows) => rows.into_iter().map(|row| row.user).collect(),
+                        Err(error) => {
+                            log::warn!(
+                                "warm-up registry revalidation read failed: {}",
+                                crate::client::device_registry::store_error_classification(&error)
+                            );
+                            // Unknown evidence demotes the whole chunk:
+                            // pending is retryable, falsely complete is not.
+                            for (phone, lid) in chunk {
+                                self.lid_pn_cache
+                                    .transition_persisted_pair_state_guarded(
+                                        &guard,
+                                        phone,
+                                        lid,
+                                        crate::lid_pn_cache::PersistedPairState::Persisted,
+                                        crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                                    )
+                                    .await;
+                            }
+                            continue;
+                        }
+                    };
+                for (phone, lid) in chunk {
+                    if present.contains(phone.as_str()) {
+                        self.lid_pn_cache
+                            .transition_persisted_pair_state_guarded(
+                                &guard,
+                                phone,
+                                lid,
+                                crate::lid_pn_cache::PersistedPairState::Persisted,
+                                crate::lid_pn_cache::PersistedPairState::RegistryPending,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+        debug!(
+            "LID-PN cache warmed up with {} entries in {:?}",
+            count,
+            self.runtime.monotonic_time() - start
+        );
         Ok(())
     }
 
@@ -291,6 +482,8 @@ impl Client {
         is_offline: bool,
     ) {
         if is_offline {
+            // Warm-up only; migration stays pending for the next
+            // live learn or send to resume.
             if matches!(
                 self.record_lid_pn_in_memory(lid, phone_number, source)
                     .await,
@@ -312,8 +505,11 @@ impl Client {
                 single: true,
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
+                in_hook: false,
+                resume_only: false,
             },
             Some(recorded),
+            None,
         ));
         let _ = visible.await;
     }
@@ -356,8 +552,11 @@ impl Client {
                 single: false,
                 migrate_in_worker: true,
                 repair_existing_tokens: false,
+                in_hook: false,
+                resume_only: false,
             },
             Some(recorded),
+            None,
         ));
         let _ = visible.await;
     }
@@ -374,7 +573,7 @@ impl Client {
             .await;
         let BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         } = outcome;
 
@@ -388,13 +587,20 @@ impl Client {
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
-        let storage = self
-            .persist_lid_pn_batch_guarded(entries, false, guard)
-            .await?;
+        let storage = match self
+            .persist_lid_pn_batch_guarded(entries.clone(), false, guard)
+            .await
+        {
+            Ok(storage) => storage,
+            Err(error) => return Err(error),
+        };
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
-                client.migrate_lid_pn_batch(storage, migration_flags).await;
+                let completed = client
+                    .migrate_lid_pn_batch(storage, migration_work, false, None)
+                    .await;
+                client.clear_migration_pending(&entries, &completed).await;
             }))
             .detach();
         Ok(())
@@ -468,6 +674,20 @@ impl Client {
             .await
     }
 
+    /// Clear migration-pending marks for flagged entries whose
+    /// migration completed. Callers pass only completed work:
+    /// skipped, interrupted, or failed migration stays pending so
+    /// a later send or re-learn resumes it.
+    async fn clear_migration_pending(&self, entries: &[LidPnEntry], completed: &[bool]) {
+        for (entry, completed) in entries.iter().zip(completed.iter()) {
+            if *completed {
+                self.lid_pn_cache
+                    .set_migration_pending(&entry.phone_number, &entry.lid, false)
+                    .await;
+            }
+        }
+    }
+
     async fn record_lid_pn_batch_in_memory_guarded(
         &self,
         mappings: Vec<(String, String)>,
@@ -486,7 +706,7 @@ impl Client {
         deduped.sort_unstable_by_key(|(_, (position, _))| *position);
 
         let mut entries: Vec<LidPnEntry> = Vec::with_capacity(deduped.len());
-        let mut migration_flags: Vec<bool> = Vec::with_capacity(deduped.len());
+        let mut migration_work: Vec<MigrationWork> = Vec::with_capacity(deduped.len());
         let mut usync_phones: Vec<String> = Vec::new();
         for (phone_number, (_, lid)) in deduped {
             match self
@@ -494,19 +714,16 @@ impl Client {
                 .await
             {
                 RecordOutcome::Skipped => {}
-                RecordOutcome::Written {
-                    entry,
-                    needs_migration,
-                } => {
+                RecordOutcome::Written { entry, work } => {
                     entries.push(entry);
-                    migration_flags.push(needs_migration);
+                    migration_work.push(work);
                 }
                 RecordOutcome::NeedsUsync => usync_phones.push(phone_number),
             }
         }
         BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         }
     }
@@ -561,7 +778,28 @@ impl Client {
         if exact || same_pair_forward_evicted {
             // The pair may only be cached because a prior batch write failed.
             // Preserve its discovery migration until persistence succeeds.
-            let needs_migration = !self.lid_pn_cache.is_persisted(phone_number, lid).await;
+            let work = match self
+                .lid_pn_cache
+                .persisted_pair_state(phone_number, lid)
+                .await
+            {
+                crate::lid_pn_cache::PersistedPairState::Unpersisted => MigrationWork::Full,
+                crate::lid_pn_cache::PersistedPairState::RegistryPending => {
+                    MigrationWork::RegistryOnly
+                }
+                crate::lid_pn_cache::PersistedPairState::Persisted => {
+                    if self
+                        .lid_pn_cache
+                        .get_current_lid_and_persisted(phone_number)
+                        .await
+                        .is_some_and(|(current, _, pending)| current == lid && pending)
+                    {
+                        MigrationWork::Full
+                    } else {
+                        MigrationWork::None
+                    }
+                }
+            };
             let existing = match self.lid_pn_cache.get_entry_by_phone(phone_number).await {
                 Some(entry) => Some(entry),
                 None => self.lid_pn_cache.get_entry_by_lid(lid).await,
@@ -569,10 +807,12 @@ impl Client {
             return match existing {
                 Some(entry) => {
                     self.lid_pn_cache.add_guarded(&entry, guard).await;
-                    RecordOutcome::Written {
-                        entry,
-                        needs_migration,
+                    if work != MigrationWork::None {
+                        self.lid_pn_cache
+                            .set_migration_pending(phone_number, lid, true)
+                            .await;
                     }
+                    RecordOutcome::Written { entry, work }
                 }
                 None => RecordOutcome::Skipped,
             };
@@ -590,9 +830,18 @@ impl Client {
             };
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             self.lid_pn_cache.add_guarded(&entry, guard).await;
+            if current_lid.is_none() {
+                self.lid_pn_cache
+                    .set_migration_pending(phone_number, lid, true)
+                    .await;
+            }
             return RecordOutcome::Written {
                 entry,
-                needs_migration: current_lid.is_none(),
+                work: if current_lid.is_none() {
+                    MigrationWork::Full
+                } else {
+                    MigrationWork::None
+                },
             };
         }
 
@@ -618,7 +867,7 @@ impl Client {
             .get()
             .and_then(|weak| weak.upgrade())
             .ok_or(MappingLearningError::ClientUnavailable)?;
-        client
+        match client
             .spawn_owned_lid_pn_learning(
                 mappings,
                 source,
@@ -626,11 +875,96 @@ impl Client {
                     single,
                     migrate_in_worker,
                     repair_existing_tokens: migrate_in_worker,
+                    in_hook: false,
+                    resume_only: false,
                 },
+                None,
                 None,
             )
             .await
-            .map_err(|_| MappingLearningError::WorkerStopped)?
+        {
+            Ok(Ok(batch)) => Ok(batch),
+            Ok(Err(ScopedLearnError::Learn(error))) => Err(error),
+            // Unscoped learns carry no scope to go stale under.
+            Ok(Err(ScopedLearnError::Stale)) | Err(_) => Err(MappingLearningError::WorkerStopped),
+        }
+    }
+
+    /// Scoped durable single learn for the cold DM lookup. The worker
+    /// validates scope at mutation admission and before migrations.
+    /// Once admitted, the write completes coherently even if the
+    /// caller is cancelled. Unrelated paths pass no scope.
+    pub(crate) async fn add_lid_pn_mapping_scoped(
+        &self,
+        lid: &str,
+        phone_number: &str,
+        source: LearningSource,
+        scope: crate::send::ColdLidScope,
+    ) -> Result<(), ScopedLearnError> {
+        let client =
+            self.self_weak
+                .get()
+                .and_then(|weak| weak.upgrade())
+                .ok_or(ScopedLearnError::Learn(
+                    MappingLearningError::ClientUnavailable,
+                ))?;
+        client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                source,
+                MappingLearningMode {
+                    single: true,
+                    migrate_in_worker: true,
+                    repair_existing_tokens: true,
+                    in_hook: false,
+                    resume_only: false,
+                },
+                None,
+                Some(scope),
+            )
+            .await
+            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
+            .map(|_| ())
+    }
+
+    /// Resume-only repair for a cached pair whose migration is
+    /// pending or whose mapping is not yet durable. Admission is
+    /// nonblocking: if another learn holds the mutation lock or
+    /// device ownership, the pair stays pending and the caller
+    /// proceeds on the cached mapping. The worker revalidates that
+    /// the captured pair is still current and reciprocal before
+    /// recording anything, so it never replays a stale alias over
+    /// a newer mapping.
+    pub(crate) async fn resume_lid_pn_migration_scoped(
+        &self,
+        lid: &str,
+        phone_number: &str,
+        scope: crate::send::ColdLidScope,
+    ) -> Result<(), ScopedLearnError> {
+        let client =
+            self.self_weak
+                .get()
+                .and_then(|weak| weak.upgrade())
+                .ok_or(ScopedLearnError::Learn(
+                    MappingLearningError::ClientUnavailable,
+                ))?;
+        client
+            .spawn_owned_lid_pn_learning(
+                vec![(lid.to_owned(), phone_number.to_owned())],
+                LearningSource::Usync,
+                MappingLearningMode {
+                    single: true,
+                    migrate_in_worker: true,
+                    repair_existing_tokens: true,
+                    in_hook: false,
+                    resume_only: true,
+                },
+                None,
+                Some(scope),
+            )
+            .await
+            .map_err(|_| ScopedLearnError::Learn(MappingLearningError::WorkerStopped))?
+            .map(|_| ())
     }
 
     /// Receive raw observations, not entries that were registered before the
@@ -641,19 +975,81 @@ impl Client {
         source: LearningSource,
         mode: MappingLearningMode,
         recorded: Option<futures::channel::oneshot::Sender<()>>,
-    ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch, MappingLearningError>>
-    {
+        scope: Option<crate::send::ColdLidScope>,
+    ) -> futures::channel::oneshot::Receiver<Result<PersistedMappingBatch, ScopedLearnError>> {
+        let mut mode = mode;
+        mode.in_hook = matches!(
+            self.ensure_signal_maintenance_context(),
+            Err(crate::client::SignalMaintenanceError::InInboundDurabilityHook)
+        );
         let client = Arc::clone(self);
         let (finished, completion) = futures::channel::oneshot::channel();
         self.runtime.spawn_detached(Box::pin(async move {
             let result = client
-                .learn_lid_pn_mappings_owned_inner(mappings, source, mode, recorded)
+                .learn_lid_pn_mappings_owned_inner(mappings, source, mode, recorded, scope)
                 .await;
             if let Err(Err(error)) = finished.send(result) {
-                log::warn!("Background LID-PN learning failed: {error:#}");
+                log::warn!("Background LID-PN learning failed: {error:?}");
             }
         }));
         completion
+    }
+
+    /// Admission for one owned learn: mutation guard first, then —
+    /// when scoped — device ownership under it, revalidating the
+    /// scope with both held before any record or persist effect.
+    /// Paired-identity commands serialize on device ownership, so it
+    /// is held across record+persist. Follow the usync pattern:
+    /// try-lock ownership under the mapping guard, and on busy
+    /// release the mapping guard, touch-wait ownership holding
+    /// nothing, then re-admit and revalidate. `None` is resume-only
+    /// admission finding the locks busy: the pair stays pending for
+    /// a later send instead of queueing.
+    #[inline(never)]
+    async fn admit_owned_learning(
+        &self,
+        mode: MappingLearningMode,
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> Result<
+        Option<(
+            crate::lid_pn_cache::LidPnMutationGuard<'_>,
+            Option<crate::store::persistence_manager::DeviceOwnershipGuard<'_>>,
+        )>,
+        ScopedLearnError,
+    > {
+        let mut guard = if mode.resume_only {
+            match self.lid_pn_cache.try_lock_mutation() {
+                Some(guard) => guard,
+                None => return Ok(None),
+            }
+        } else {
+            self.lid_pn_cache.lock_mutation().await
+        };
+        let mut ownership = None;
+        if let Some(scope) = scope {
+            loop {
+                self.ensure_cold_lid_scope_current(scope)
+                    .map_err(|_| ScopedLearnError::Stale)?;
+                match self.persistence_manager.try_lock_device_ownership() {
+                    Some(own) => {
+                        // Recheck with both guards held: a paired command
+                        // may have completed between the check above and
+                        // this try-lock.
+                        self.ensure_cold_lid_scope_current(scope)
+                            .map_err(|_| ScopedLearnError::Stale)?;
+                        ownership = Some(own);
+                        break;
+                    }
+                    None if mode.resume_only => return Ok(None),
+                    None => {
+                        drop(guard);
+                        drop(self.persistence_manager.lock_device_ownership().await);
+                        guard = self.lid_pn_cache.lock_mutation().await;
+                    }
+                }
+            }
+        }
+        Ok(Some((guard, ownership)))
     }
 
     async fn learn_lid_pn_mappings_owned_inner(
@@ -662,21 +1058,44 @@ impl Client {
         source: LearningSource,
         mode: MappingLearningMode,
         recorded: Option<futures::channel::oneshot::Sender<()>>,
-    ) -> Result<PersistedMappingBatch, MappingLearningError> {
-        let guard = self.lid_pn_cache.lock_mutation().await;
+        scope: Option<crate::send::ColdLidScope>,
+    ) -> Result<PersistedMappingBatch, ScopedLearnError> {
+        let Some((guard, ownership)) = self.admit_owned_learning(mode, scope.as_ref()).await?
+        else {
+            return Ok(PersistedMappingBatch::default());
+        };
+        if mode.resume_only {
+            // Repair only the still-current reciprocal pair; a
+            // newer mapping owns the phone number now and the send
+            // resolves it normally.
+            let [(lid, phone)] = mappings.as_slice() else {
+                return Ok(PersistedMappingBatch::default());
+            };
+            if self.lid_pn_cache.get_current_lid(phone).await.as_deref() != Some(lid.as_str())
+                || self.lid_pn_cache.get_phone_number(lid).await.as_deref() != Some(phone.as_str())
+            {
+                return Ok(PersistedMappingBatch::default());
+            }
+        }
         let mut token_repairs = Vec::new();
         // Explicit durable re-learns repair legacy token rows. Background
         // observations retain their no-I/O skip for already-persisted pairs.
         if mode.repair_existing_tokens {
             for (lid, phone) in &mappings {
-                if self.lid_pn_cache.can_skip_relearn(phone, lid).await {
+                // A registry-pending pair is not skippable, but its
+                // explicit relearn still owes token repair alongside
+                // the registry-only retry.
+                let repair = self.lid_pn_cache.can_skip_relearn(phone, lid).await
+                    || self.lid_pn_cache.persisted_pair_state(phone, lid).await
+                        == crate::lid_pn_cache::PersistedPairState::RegistryPending;
+                if repair {
                     token_repairs.push((phone.clone(), lid.clone()));
                 }
             }
         }
         let BatchRecordOutcome {
             entries,
-            migration_flags,
+            migration_work,
             usync_phones,
         } = self
             .record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
@@ -686,24 +1105,84 @@ impl Client {
         if let Some(recorded) = recorded {
             let _ = recorded.send(());
         }
-        let storage = self
-            .persist_lid_pn_batch_guarded(entries, mode.single, &guard)
-            .await?;
-        // Release mapping before acquiring registry/session migration locks.
+        let storage = match self
+            .persist_lid_pn_batch_guarded(entries.clone(), mode.single, &guard)
+            .await
+        {
+            Ok(storage) => storage,
+            // Pending migration survives a failed persist: the
+            // pair is neither durable nor migrated yet.
+            Err(error) => return Err(error.into()),
+        };
+        let mut token_complete = vec![true; storage.len()];
+        if let Some(scope) = &scope {
+            // Complete admitted pairs' token repair inside the ownership
+            // reservation: paired identity cannot change under it, so a
+            // retirement during persistence cannot strand the token on
+            // the PN key for the next connection to miss. Storage rows
+            // cover newly written pairs and token_repairs the already
+            // persisted ones, disjoint by construction.
+            for (index, entry) in storage.iter().enumerate() {
+                token_complete[index] = self
+                    .migrate_tc_token_guarded(&entry.phone_number, &entry.lid, Some(scope), &guard)
+                    .await;
+            }
+            for (phone, lid) in &token_repairs {
+                self.migrate_tc_token_guarded(phone, lid, Some(scope), &guard)
+                    .await;
+            }
+        }
+        // Release ownership and mapping before acquiring registry or
+        // session migration locks, so neither is held across those waits.
+        drop(ownership);
         drop(guard);
         if mode.migrate_in_worker {
-            self.migrate_lid_pn_batch(storage, migration_flags).await;
-            for (phone, lid) in token_repairs {
-                self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
+            // Delayed migrations run after admission and after the
+            // mapping guard is dropped. A scoped learn whose account or
+            // connection moved in the meantime keeps its admitted write
+            // but must not migrate sessions or registry records under
+            // the successor scope.
+            // Migration-pending is cleared only for work that
+            // completed. A retired scope, a transient registry or
+            // Signal failure, or a failed token move leaves the
+            // pair pending — visible to the next send immediately,
+            // without waiting for this worker to return — while
+            // the mapping's durability marker stays untouched.
+            let completed = if self.cold_lid_scope_valid(scope.as_ref()) {
+                self.migrate_lid_pn_batch(
+                    storage.clone(),
+                    migration_work.clone(),
+                    mode.in_hook,
+                    scope.as_ref(),
+                )
+                .await
+            } else {
+                vec![false; storage.len()]
+            };
+            // Scoped pairs were already repaired inline, exactly once.
+            // Only unscoped late repairs remain for this loop.
+            if scope.is_none() {
+                for (phone, lid) in token_repairs {
+                    self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
+                }
             }
+            let completed: Vec<bool> = completed
+                .iter()
+                .zip(token_complete.iter())
+                .map(|(migration, token)| *migration && *token)
+                .collect();
+            self.clear_migration_pending(&entries, &completed).await;
             return Ok(PersistedMappingBatch {
                 count,
                 ..Default::default()
             });
         }
+        // The caller runs the migration from the returned batch and
+        // clears pending for the entries it completes.
+        let _ = token_complete;
         Ok(PersistedMappingBatch {
             storage,
-            migration_flags,
+            migration_work,
             count,
         })
     }
@@ -765,21 +1244,53 @@ impl Client {
     /// the persist so callers on the message pipeline can await durability but
     /// defer this part — each new mapping walks up to MIGRATION_DEVICE_RANGE
     /// per-address locks, which must not stall the global processing permit.
+    /// Returns per-entry completion: registry, Signal, and (for
+    /// unscoped batches) token migration all finished or had
+    /// nothing to do. Incomplete entries stay migration-pending.
     async fn migrate_lid_pn_batch(
         &self,
         storage: Vec<LidPnMappingEntry>,
-        migration_flags: Vec<bool>,
-    ) {
-        for (entry, needs_migration) in storage.iter().zip(migration_flags.iter()) {
-            if *needs_migration {
-                self.migrate_device_registry_on_lid_discovery(&entry.phone_number, &entry.lid)
-                    .await;
-                self.migrate_signal_sessions_on_lid_discovery(&entry.phone_number, &entry.lid)
-                    .await;
-                self.migrate_tc_token_on_lid_discovery(&entry.phone_number, &entry.lid)
-                    .await;
+        migration_work: Vec<MigrationWork>,
+        in_hook: bool,
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> Vec<bool> {
+        let mut completed = Vec::with_capacity(storage.len());
+        for (entry, work) in storage.iter().zip(migration_work.iter()) {
+            if *work == MigrationWork::None {
+                completed.push(false);
+                continue;
             }
+            let registry = self
+                .migrate_device_registry_on_lid_discovery_in_hook_scoped(
+                    &entry.phone_number,
+                    &entry.lid,
+                    in_hook,
+                    scope,
+                )
+                .await;
+            let signal = if registry {
+                self.migrate_signal_sessions_on_lid_discovery_scoped(
+                    &entry.phone_number,
+                    &entry.lid,
+                    scope,
+                )
+                .await
+                .0
+            } else {
+                false
+            };
+            // Scoped learns already repaired this pair inline under
+            // ownership; only unscoped batch migrations run the
+            // late token move here.
+            let token = if scope.is_none() {
+                self.migrate_tc_token_on_lid_discovery(&entry.phone_number, &entry.lid)
+                    .await
+            } else {
+                true
+            };
+            completed.push(registry && signal && token);
         }
+        completed
     }
 
     /// Move a received tc token from the PN key to the LID key.
@@ -793,24 +1304,40 @@ impl Client {
     ///
     /// Carry the original sender timestamp too, preserving the issuance bucket.
     /// A sender-only placeholder must never overwrite received token bytes.
-    async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) {
+    async fn migrate_tc_token_on_lid_discovery(&self, pn: &str, lid: &str) -> bool {
+        let guard = self.lid_pn_cache.lock_mutation().await;
+        self.migrate_tc_token_guarded(pn, lid, None, &guard).await
+    }
+
+    /// Token move under an already-held mapping guard. The cold route
+    /// calls this inline under device ownership, where admission plus
+    /// ownership serialization is the protection and a retirement
+    /// during persistence must not strand the admitted pair's token.
+    /// The sender-timestamp touch completes with the token bytes as
+    /// part of that admitted pair. Scope is still checked, together
+    /// with a full re-read, before the PN delete.
+    /// Whether the token move completed or had nothing to do.
+    async fn migrate_tc_token_guarded(
+        &self,
+        pn: &str,
+        lid: &str,
+        scope: Option<&crate::send::ColdLidScope>,
+        _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+    ) -> bool {
         use log::warn;
 
-        // The worker may have waited behind another mapping after its ACK.
-        // Keep current ownership stable through the token move's own ACK.
-        let _mapping = self.lid_pn_cache.lock_mutation().await;
         if self.lid_pn_cache.get_current_lid(pn).await.as_deref() != Some(lid)
             || self.lid_pn_cache.get_phone_number(lid).await.as_deref() != Some(pn)
         {
-            return;
+            return true;
         }
         let backend = self.persistence_manager.backend();
         let entry = match backend.get_tc_token(pn).await {
             Ok(Some(entry)) => entry,
-            Ok(None) => return,
+            Ok(None) => return true,
             Err(e) => {
                 warn!("tc token migration: reading PN-keyed token failed: {e}");
-                return;
+                return false;
             }
         };
 
@@ -822,7 +1349,7 @@ impl Client {
                 .await
         {
             warn!("tc token migration: writing LID-keyed token failed: {e}");
-            return;
+            return false;
         }
         if let Some(timestamp) = entry.sender_timestamp
             && let Err(e) = backend
@@ -830,13 +1357,30 @@ impl Client {
                 .await
         {
             warn!("tc token migration: writing LID sender timestamp failed: {e}");
-            return;
+            return false;
         }
         // Only after the write succeeded: a failure here leaves a stale but
         // unreachable row, while deleting first could lose the token outright.
+        // Final read, then recheck scope and full token identity right
+        // before the delete: a replacement filed while the writes above
+        // were in flight (including sender-timestamp-only changes) must
+        // survive. This is not a storage CAS, so it only narrows the
+        // window to writes landing after this read.
+        match backend.get_tc_token(pn).await {
+            Ok(Some(current))
+                if current.token == entry.token
+                    && current.token_timestamp == entry.token_timestamp
+                    && current.sender_timestamp == entry.sender_timestamp => {}
+            _ => return true,
+        }
+        if !self.cold_lid_scope_valid(scope) {
+            return false;
+        }
         if let Err(e) = backend.delete_tc_token(pn).await {
             warn!("tc token migration: dropping PN-keyed token failed: {e}");
+            return false;
         }
+        true
     }
 
     /// Ensure phone-to-LID mappings are resolved for the given JIDs.
@@ -1012,7 +1556,7 @@ impl Client {
         {
             Ok(PersistedMappingBatch {
                 storage,
-                migration_flags,
+                migration_work,
                 ..
             }) => {
                 // A shutdown can drop this task with the migrations unrun;
@@ -1024,7 +1568,20 @@ impl Client {
                     let client = Arc::clone(self);
                     self.runtime
                         .spawn(Box::pin(async move {
-                            client.migrate_lid_pn_batch(storage, migration_flags).await;
+                            let entries: Vec<LidPnEntry> = storage
+                                .iter()
+                                .map(|entry| {
+                                    LidPnEntry::new(
+                                        entry.lid.clone(),
+                                        entry.phone_number.clone(),
+                                        LearningSource::MigrationSyncLatest,
+                                    )
+                                })
+                                .collect();
+                            let completed = client
+                                .migrate_lid_pn_batch(storage, migration_work, false, None)
+                                .await;
+                            client.clear_migration_pending(&entries, &completed).await;
                         }))
                         .detach();
                 }
@@ -1096,8 +1653,22 @@ impl Client {
         lid: &str,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> wacore::store::error::Result<bool> {
-        self.mapping_pair_is_current_guarded(pn, lid, false, guard)
+        self.mapping_pair_is_current(pn, lid, false, Some(guard))
             .await
+    }
+
+    /// Unguarded currency check for callers that must resolve before
+    /// acquiring Mapping: the lookups below await a custom mapping
+    /// cache, and a host callback reentering a mapping learn would
+    /// stall on the guard those callers are about to take. Callers
+    /// revalidate with the device topology after acquiring it, as
+    /// the registry migration does.
+    pub(super) async fn discovery_pair_is_current(
+        &self,
+        pn: &str,
+        lid: &str,
+    ) -> wacore::store::error::Result<bool> {
+        self.mapping_pair_is_current(pn, lid, false, None).await
     }
 
     #[inline(never)]
@@ -1106,7 +1677,19 @@ impl Client {
         pn: &str,
         lid: &str,
         check_durable_pn_for_warm_pair: bool,
-        _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+    ) -> wacore::store::error::Result<bool> {
+        self.mapping_pair_is_current(pn, lid, check_durable_pn_for_warm_pair, Some(guard))
+            .await
+    }
+
+    #[inline(never)]
+    async fn mapping_pair_is_current(
+        &self,
+        pn: &str,
+        lid: &str,
+        check_durable_pn_for_warm_pair: bool,
+        _guard: Option<&crate::lid_pn_cache::LidPnMutationGuard<'_>>,
     ) -> wacore::store::error::Result<bool> {
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
         let reverse = self.lid_pn_cache.get_phone_number(lid).await;
@@ -1162,6 +1745,20 @@ impl Client {
     /// Returns whether anything moved into a LID slot. When `false`, decrypt
     /// state is unchanged, so a failed decrypt retried after this call is
     /// guaranteed to fail identically and callers can skip the retry.
+    pub(crate) async fn migrate_signal_sessions_on_lid_discovery(
+        &self,
+        pn: &str,
+        lid: &str,
+    ) -> bool {
+        self.migrate_signal_sessions_on_lid_discovery_scoped(pn, lid, None)
+            .await
+            .1
+    }
+
+    /// Scoped variant: `scope` is rechecked at each iteration's mutation
+    /// points (after session and mapping guards are held, before any
+    /// session or identity write) and before the final flush. The
+    /// account can change while this waits on session guards.
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -1170,11 +1767,14 @@ impl Client {
             skip_all
         )
     )]
-    pub(crate) async fn migrate_signal_sessions_on_lid_discovery(
+    /// Returns `(complete, moved)`: completion gates clearing
+    /// migration-pending, `moved` is the decrypt-retry signal.
+    pub(crate) async fn migrate_signal_sessions_on_lid_discovery_scoped(
         &self,
         pn: &str,
         lid: &str,
-    ) -> bool {
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> (bool, bool) {
         use log::warn;
 
         let backend = self.persistence_manager.backend();
@@ -1183,7 +1783,7 @@ impl Client {
             .has_state_for_user(pn, backend.as_ref())
             .await
         {
-            return false;
+            return (true, false);
         }
 
         let standard = self
@@ -1192,6 +1792,7 @@ impl Client {
                 &Jid::lid(lid),
                 backend.as_ref(),
                 true,
+                scope,
             )
             .await;
         let hosted = self
@@ -1200,20 +1801,34 @@ impl Client {
                 &Jid::new(lid, wacore_binary::Server::HostedLid),
                 backend.as_ref(),
                 true,
+                scope,
             )
             .await;
-        let migrated_sessions = standard.migrated != 0 || hosted.migrated != 0;
-        if (standard.has_state_changes()
-            || hosted.has_state_changes()
+        let needs_flush = standard.outcome.has_state_changes()
+            || hosted.outcome.has_state_changes()
             || self
                 .signal_cache
                 .has_pending_pairwise_writes_for_user(pn)
-                .await)
-            && let Err(error) = self.signal_cache.flush(backend.as_ref()).await
-        {
-            warn!("Failed to flush signal cache after migration: {error:?}");
+                .await;
+        let moved = standard.outcome.migrated != 0 || hosted.outcome.migrated != 0;
+        // Retirement during the scan leaves sessions unmoved with
+        // zero skipped counts; that is not completion.
+        if !self.cold_lid_scope_valid(scope) {
+            return (false, moved);
         }
-        migrated_sessions
+        if needs_flush {
+            if !self.cold_lid_scope_valid(scope) {
+                return (false, moved);
+            }
+            if let Err(error) = self.signal_cache.flush(backend.as_ref()).await {
+                warn!("Failed to flush signal cache after migration: {error:?}");
+                return (false, moved);
+            }
+        }
+        (
+            standard.pending_complete() && hosted.pending_complete(),
+            moved,
+        )
     }
 
     pub(crate) async fn migrate_signal_sessions(
@@ -1249,8 +1864,129 @@ impl Client {
         to: &Jid,
         backend: &dyn SignalStore,
     ) -> crate::features::SignalSessionMigration {
-        self.migrate_signal_sessions_with_backend_inner(from, to, backend, false)
+        self.migrate_signal_sessions_with_backend_inner(from, to, backend, false, None)
             .await
+            .outcome
+    }
+
+    /// One migration iteration's identity-key step, outlined from the
+    /// scan loop. `NotApplied` means scope admission refused under
+    /// the identities lock (retirement during the lock wait writes
+    /// neither side); the caller stops the scan there.
+    #[inline(never)]
+    async fn migrate_identity_key_step(
+        &self,
+        (pn_proto, lid_proto): (
+            &wacore::libsignal::protocol::ProtocolAddress,
+            &wacore::libsignal::protocol::ProtocolAddress,
+        ),
+        (pn_jid, lid_jid): (&Jid, &Jid),
+        backend: &dyn SignalStore,
+        known_primary_alias: bool,
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> IdentityMigrationStep {
+        use log::{info, warn};
+        match self.signal_cache.get_identity(pn_proto, backend).await {
+            Ok(Some(identity_data)) => {
+                match self.signal_cache.get_identity(lid_proto, backend).await {
+                    Ok(destination) => {
+                        use wacore::store::signal_cache::GuardedIdentityMove;
+                        // Both moves admit under the identities lock,
+                        // after the reads above, and hold the snapshot
+                        // guard through both entry changes, so a
+                        // retirement during the lock wait writes
+                        // neither side and a paired publication
+                        // cannot land between check and mutation.
+                        let expected: Option<&[u8; 32]> = identity_data.as_ref().try_into().ok();
+                        enum Disposition {
+                            Migrated,
+                            Discarded,
+                        }
+                        // The known-alias branch keeps counting from the
+                        // destination read. The fallback counts from the
+                        // helper outcome, so a destination that appeared
+                        // after the read counts as discarded.
+                        let disposition = if known_primary_alias
+                            && destination
+                                .as_deref()
+                                .is_none_or(|key| key == identity_data.as_ref())
+                            && let Some(expected) = expected
+                        {
+                            match self
+                                .signal_cache
+                                .move_identity_to_known_alias_guarded(
+                                    pn_proto,
+                                    lid_proto,
+                                    expected,
+                                    || self.cold_lid_scope_admission(scope),
+                                )
+                                .await
+                            {
+                                GuardedIdentityMove::Moved => {
+                                    if destination.is_none() {
+                                        Disposition::Migrated
+                                    } else {
+                                        Disposition::Discarded
+                                    }
+                                }
+                                GuardedIdentityMove::NotApplied => {
+                                    return IdentityMigrationStep::NotApplied;
+                                }
+                                _ => {
+                                    return IdentityMigrationStep::Skipped;
+                                }
+                            }
+                        } else {
+                            match self
+                                .signal_cache
+                                .move_identity_guarded(
+                                    pn_proto,
+                                    lid_proto,
+                                    &identity_data,
+                                    destination.as_deref(),
+                                    || self.cold_lid_scope_admission(scope),
+                                )
+                                .await
+                            {
+                                GuardedIdentityMove::Moved => Disposition::Migrated,
+                                GuardedIdentityMove::Discarded => Disposition::Discarded,
+                                _ => {
+                                    return IdentityMigrationStep::NotApplied;
+                                }
+                            }
+                        };
+                        match disposition {
+                            Disposition::Migrated => {
+                                info!(
+                                    "Migrated identity {} -> {}",
+                                    pn_jid.observe(),
+                                    lid_jid.observe()
+                                );
+                                IdentityMigrationStep::Migrated
+                            }
+                            Disposition::Discarded => IdentityMigrationStep::Discarded,
+                        }
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Skipping identity migration {} -> {}: \
+                         failed to read LID identity: {e:?}",
+                            pn_jid.observe(),
+                            lid_jid.observe()
+                        );
+                        IdentityMigrationStep::Skipped
+                    }
+                }
+            }
+            Ok(None) => IdentityMigrationStep::Absent,
+            Err(error) => {
+                warn!(
+                    "Skipping identity migration for {}: {error:?}",
+                    pn_jid.observe()
+                );
+                IdentityMigrationStep::Skipped
+            }
+        }
     }
 
     /// Explicit migrations retain their caller-supplied target contract.
@@ -1262,7 +1998,8 @@ impl Client {
         to: &Jid,
         backend: &dyn SignalStore,
         discovery: bool,
-    ) -> crate::features::SignalSessionMigration {
+        scope: Option<&crate::send::ColdLidScope>,
+    ) -> MigrationSweep {
         use log::{info, warn};
         use wacore::types::jid::JidExt;
 
@@ -1339,30 +2076,67 @@ impl Client {
                     continue;
                 }
                 let Some(mapping_guard) = mapping_guard.as_ref() else {
-                    return outcome;
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
                 };
                 let current = self
                     .discovery_pair_is_current_guarded(&from.user, &to.user, mapping_guard)
                     .await;
                 match current {
                     Ok(true) => {}
-                    Ok(false) => return outcome,
+                    Ok(false) => {
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Superseded,
+                        };
+                    }
                     Err(error) => {
                         warn!(
                             "Skipping discovery migration after ownership lookup failure: {error:#}"
                         );
-                        return outcome;
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Incomplete,
+                        };
                     }
+                }
+                if !self.cold_lid_scope_valid(scope) {
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
                 }
             }
 
             // PN wins on conflict — mirrors whatsmeow's `MigratePNToLID`
             // (`ON CONFLICT DO UPDATE SET session=excluded.session`).
-            match self.signal_cache.get_session(&pn_proto, backend).await {
-                Ok(Some(session)) => {
+            match self.signal_cache.checkout_session(&pn_proto, backend).await {
+                Ok((Some(session), checkout)) => {
+                    // One sessions-lock acquisition moves the session.
+                    // Admission runs inside that lock and its snapshot
+                    // guard is held through the move, so retirement
+                    // during the wait restores the donor checkout
+                    // untouched and a paired publication cannot land
+                    // between the scope check and the mutation.
+                    let applied = self
+                        .signal_cache
+                        .move_checked_out_session_guarded(
+                            &pn_proto,
+                            &lid_proto,
+                            session,
+                            checkout,
+                            || self.cold_lid_scope_admission(scope),
+                        )
+                        .await;
+                    if !applied {
+                        return MigrationSweep {
+                            outcome,
+                            end: MigrationSweepEnd::Incomplete,
+                        };
+                    }
                     outcome.total += 1;
-                    self.signal_cache.put_session(&lid_proto, session).await;
-                    self.signal_cache.delete_session(&pn_proto).await;
                     outcome.migrated += 1;
                     info!(
                         "Migrated session {} -> {} (PN wins on conflict)",
@@ -1370,7 +2144,10 @@ impl Client {
                         lid_jid.observe()
                     );
                 }
-                Ok(None) => {}
+                Ok((None, checkout)) => {
+                    self.signal_cache
+                        .cancel_session_checkout(&pn_proto, checkout);
+                }
                 Err(error) => {
                     outcome.total += 1;
                     outcome.skipped += 1;
@@ -1409,69 +2186,33 @@ impl Client {
             // Match the LID lookup result explicitly so a transient read
             // failure isn't collapsed with `Ok(None)` and used as license
             // to overwrite a potentially-valid LID identity.
-            match self.signal_cache.get_identity(&pn_proto, backend).await {
-                Ok(Some(identity_data)) => {
-                    match self.signal_cache.get_identity(&lid_proto, backend).await {
-                        Ok(destination) => {
-                            let expected: Option<&[u8; 32]> =
-                                identity_data.as_ref().try_into().ok();
-                            if known_primary_alias
-                                && destination
-                                    .as_deref()
-                                    .is_none_or(|key| key == identity_data.as_ref())
-                                && let Some(expected) = expected
-                            {
-                                if !self
-                                    .signal_cache
-                                    .move_identity_to_known_alias(&pn_proto, &lid_proto, expected)
-                                    .await
-                                {
-                                    outcome.skipped_identities += 1;
-                                    continue;
-                                }
-                            } else {
-                                if destination.is_none() {
-                                    self.signal_cache
-                                        .put_identity(&lid_proto, &identity_data)
-                                        .await;
-                                }
-                                // Divergent or unproven aliases retain primary retirement.
-                                self.signal_cache.delete_identity(&pn_proto).await;
-                            }
-                            if destination.is_none() {
-                                outcome.migrated_identities += 1;
-                                info!(
-                                    "Migrated identity {} -> {}",
-                                    pn_jid.observe(),
-                                    lid_jid.observe()
-                                );
-                            } else {
-                                outcome.discarded_identities += 1;
-                            }
-                        }
-                        Err(e) => {
-                            outcome.skipped_identities += 1;
-                            warn!(
-                                "Skipping identity migration {} -> {}: \
-                             failed to read LID identity: {e:?}",
-                                pn_jid.observe(),
-                                lid_jid.observe()
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    outcome.skipped_identities += 1;
-                    warn!(
-                        "Skipping identity migration for {}: {error:?}",
-                        pn_jid.observe()
-                    );
+            match self
+                .migrate_identity_key_step(
+                    (&pn_proto, &lid_proto),
+                    (&pn_jid, &lid_jid),
+                    backend,
+                    known_primary_alias,
+                    scope,
+                )
+                .await
+            {
+                IdentityMigrationStep::Migrated => outcome.migrated_identities += 1,
+                IdentityMigrationStep::Discarded => outcome.discarded_identities += 1,
+                IdentityMigrationStep::Skipped => outcome.skipped_identities += 1,
+                IdentityMigrationStep::Absent => {}
+                IdentityMigrationStep::NotApplied => {
+                    return MigrationSweep {
+                        outcome,
+                        end: MigrationSweepEnd::Incomplete,
+                    };
                 }
             }
         }
 
-        outcome
+        MigrationSweep {
+            outcome,
+            end: MigrationSweepEnd::Finished,
+        }
     }
 
     /// Look up the LID↔phone mapping for a JID. Cache-aside: falls back to
@@ -2406,7 +3147,7 @@ mod tests {
         assert!(matches!(
             outcome,
             RecordOutcome::Written {
-                needs_migration: false,
+                work: MigrationWork::None,
                 ..
             }
         ));
@@ -2504,7 +3245,7 @@ mod tests {
             matches!(
                 outcome,
                 RecordOutcome::Written {
-                    needs_migration: true,
+                    work: MigrationWork::Full,
                     ..
                 }
             ),
@@ -2529,13 +3270,13 @@ mod tests {
         let first = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert_eq!(first.migration_flags, vec![true]);
+        assert_eq!(first.migration_work, vec![MigrationWork::Full]);
 
         // Do not persist `first`: this models the failed batch write.
         let retry = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert_eq!(retry.migration_flags, vec![true]);
+        assert_eq!(retry.migration_work, vec![MigrationWork::Full]);
 
         client
             .lid_pn_cache
@@ -2544,8 +3285,666 @@ mod tests {
         let durable = client
             .record_lid_pn_batch_in_memory(mapping(), LearningSource::Other)
             .await;
-        assert!(durable.entries.is_empty());
-        assert!(durable.migration_flags.is_empty());
+        assert_eq!(durable.entries.len(), 1);
+        assert_eq!(durable.migration_work, vec![MigrationWork::Full]);
+    }
+
+    /// A transient type-read failure during registry migration must
+    /// keep the pair retryable after the mapping itself persisted.
+    #[tokio::test]
+    async fn test_registry_migration_retries_after_type_read_failure() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_device_account_type", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000080";
+        let lid = "200000000000080";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+
+        let pn_session =
+            wacore::types::jid::JidExt::to_protocol_address(&Jid::pn(phone).with_device(7));
+        let lid_session =
+            wacore::types::jid::JidExt::to_protocol_address(&Jid::lid(lid).with_device(7));
+        client
+            .signal_cache
+            .put_session(
+                &pn_session,
+                wacore::libsignal::protocol::SessionRecord::new_fresh(),
+            )
+            .await;
+        client.flush_signal_cache_batch_safe().await.unwrap();
+        backend
+            .store_received_tc_token(phone, b"test-token", 100)
+            .await
+            .unwrap();
+
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_some(),
+            "the failed type read leaves the PN row in place"
+        );
+        assert!(backend.get_devices(lid).await.unwrap().is_none());
+        assert_eq!(
+            backend
+                .get_tc_token(lid)
+                .await
+                .unwrap()
+                .expect("token must move despite the registry failure")
+                .token,
+            b"test-token"
+        );
+        assert!(
+            client
+                .signal_cache
+                .has_session(&pn_session, backend.as_ref())
+                .await
+                .unwrap()
+        );
+        assert!(
+            !client
+                .signal_cache
+                .has_session(&lid_session, backend.as_ref())
+                .await
+                .unwrap(),
+            "a failed registry move must not migrate Signal sessions"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(lid).await.unwrap().is_some(),
+            "a same-pair observation after the failure must retry the registry move"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        client.signal_shutdown_sync();
+    }
+
+    /// Pending status is pair-scoped: re-persisting keeps it until
+    /// confirmation, and a stale completion for a superseded LID
+    /// cannot clear the current pair's pending status.
+    #[tokio::test]
+    async fn test_registry_pending_status_is_pair_scoped() {
+        use crate::lid_pn_cache::PersistedPairState;
+
+        let client = create_test_client().await;
+        let phone = "5511900000082";
+        let lid_a = "200000000000082";
+        let lid_b = "200000000000083";
+        let _ = client
+            .record_lid_pn_in_memory(lid_a, phone, LearningSource::Other)
+            .await;
+        let cache = &client.lid_pn_cache;
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_a))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::Persisted
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_a,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::RegistryPending
+        );
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_a))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::RegistryPending,
+            "re-persisting keeps pending status until confirmed"
+        );
+
+        let entry_b = LidPnEntry::new(lid_b.to_string(), phone.to_string(), LearningSource::Usync);
+        cache.add(&entry_b).await;
+        cache
+            .mark_persisted(&Arc::from(phone), &Arc::from(lid_b))
+            .await;
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_a).await,
+            PersistedPairState::Unpersisted
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_b,
+                    PersistedPairState::Persisted,
+                    PersistedPairState::RegistryPending,
+                )
+                .await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_a,
+                    PersistedPairState::RegistryPending,
+                    PersistedPairState::Persisted,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_b).await,
+            PersistedPairState::RegistryPending,
+            "a stale completion must not clear the current pair"
+        );
+        {
+            let _guard = cache.lock_mutation().await;
+            cache
+                .transition_persisted_pair_state_guarded(
+                    &_guard,
+                    phone,
+                    lid_b,
+                    PersistedPairState::RegistryPending,
+                    PersistedPairState::Persisted,
+                )
+                .await;
+        }
+        assert_eq!(
+            cache.persisted_pair_state(phone, lid_b).await,
+            PersistedPairState::Persisted
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// A failed PN delete after the canonical write still leaves the
+    /// registry move unfinished, so the pair stays retryable.
+    #[tokio::test]
+    async fn test_registry_migration_retries_after_pn_delete_failure() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("delete_devices", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000081";
+        let lid = "200000000000081";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(lid).await.unwrap().is_some(),
+            "the canonical write landed before the failed delete"
+        );
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_some(),
+            "the failed delete leaves the PN row behind"
+        );
+
+        failing.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend.get_devices(phone).await.unwrap().is_none(),
+            "a same-pair observation must retry the unfinished delete"
+        );
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// An explicit same-pair relearn after simultaneous registry and
+    /// token failures finishes both moves without repeating the
+    /// completed session migration.
+    #[tokio::test]
+    async fn test_explicit_relearn_repairs_token_when_registry_pending() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing_registry = Arc::new(AtomicBool::new(true));
+        let failing_token = Arc::new(AtomicBool::new(false));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.fail_before_method = Some(("get_device_account_type", failing_registry.clone()));
+        probe.fail_before_method_2 = Some(("store_received_tc_token", failing_token.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000090";
+        let lid = "200000000000090";
+        let backend = client.persistence_manager.backend();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        backend
+            .store_received_tc_token(phone, b"tok-secret", 100)
+            .await
+            .unwrap();
+
+        failing_token.store(true, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_some());
+        assert!(backend.get_tc_token(lid).await.unwrap().is_none());
+
+        failing_registry.store(false, Ordering::SeqCst);
+        failing_token.store(false, Ordering::SeqCst);
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        let token = backend
+            .get_tc_token(lid)
+            .await
+            .unwrap()
+            .expect("the explicit relearn must repair the token");
+        assert_eq!(token.token, b"tok-secret");
+        client.signal_shutdown_sync();
+    }
+
+    /// After restart, a persisted mapping beside an unmoved PN roster
+    /// reconciles to registry-pending instead of complete.
+    #[tokio::test]
+    async fn test_warm_up_reconciles_unmoved_pn_roster() {
+        use crate::lid_pn_cache::PersistedPairState;
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::AtomicBool;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let raw_backend = probe.backend.clone();
+        probe.fail_before_method = Some(("get_device_account_type", failing.clone()));
+        let (client1, _transport1) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000091";
+        let lid = "200000000000091";
+        let backend1 = client1.persistence_manager.backend();
+        backend1
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        client1
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        client1.signal_shutdown_sync();
+
+        let (client2, _transport2) =
+            crate::test_utils::create_iq_test_client_with_backend(raw_backend.clone()).await;
+        // Startup warming runs detached; drive it to completion here
+        // so the restarted state is deterministic.
+        client2.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "warm-up must reconcile the unmoved PN roster as pending"
+        );
+        client2
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        let backend2 = client2.persistence_manager.backend();
+        assert!(backend2.get_devices(lid).await.unwrap().is_some());
+        assert!(backend2.get_devices(phone).await.unwrap().is_none());
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        client2.signal_shutdown_sync();
+
+        // Clean control: a fully moved pair warms as complete.
+        let (client3, _transport3) =
+            crate::test_utils::create_iq_test_client_with_backend(raw_backend.clone()).await;
+        client3.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client3.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        assert!(client3.lid_pn_cache.can_skip_relearn(phone, lid).await);
+        client3.signal_shutdown_sync();
+    }
+
+    /// A transient roster-read failure during warm-up must not
+    /// recreate false completion: the pair stays retryable and a
+    /// same-pair learn after recovery finishes the move.
+    #[tokio::test]
+    async fn test_warm_up_read_failure_keeps_pair_retryable() {
+        use crate::lid_pn_cache::PersistedPairState;
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let (probe, _dropped) = ProbeBackend::new();
+        let raw_backend = probe.backend.clone();
+        let (client1, _transport1) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let phone = "5511900000092";
+        let lid = "200000000000092";
+        let backend1 = client1.persistence_manager.backend();
+        backend1
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                wacore::store::traits::DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        // Persist the mapping row directly, leaving the PN roster
+        // unmoved: a client learn would await the registry move here
+        // and the retry below would prove nothing.
+        backend1
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: phone.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        client1.signal_shutdown_sync();
+
+        let failing = Arc::new(AtomicBool::new(true));
+        let (mut probe2, _dropped2) = ProbeBackend::new();
+        probe2.backend = raw_backend.clone();
+        probe2.fail_before_method = Some(("get_devices_batch", failing.clone()));
+        let (client2, _transport2) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe2)).await;
+        client2.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "a failed reconciliation read must not look complete"
+        );
+        let backend2 = client2.persistence_manager.backend();
+        assert!(
+            backend2.get_devices(phone).await.unwrap().is_some(),
+            "setup: the roster must start unmoved under PN"
+        );
+        assert!(
+            backend2.get_devices(lid).await.unwrap().is_none(),
+            "setup: no LID row may exist before the retry"
+        );
+        failing.store(false, Ordering::SeqCst);
+        client2
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(
+            backend2.get_devices(phone).await.unwrap().is_none(),
+            "the retry must move the roster off PN"
+        );
+        assert_eq!(
+            backend2.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED),
+            "the retry must land the roster at LID with its original type"
+        );
+        assert_eq!(
+            client2.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted,
+            "the retry must complete the persisted marker"
+        );
+        client2.signal_shutdown_sync();
+    }
+
+    /// Cache store that parks the first armed `set`, so warm-up's
+    /// install can be interleaved with a concurrent roster write.
+    struct ParkFirstSetCache {
+        rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+        armed: std::sync::atomic::AtomicBool,
+        taken: std::sync::atomic::AtomicBool,
+        entered: async_channel::Sender<()>,
+        release: async_channel::Receiver<()>,
+    }
+
+    #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+    #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+    impl wacore::store::CacheStore for ParkFirstSetCache {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+            Ok(self
+                .rows
+                .lock()
+                .unwrap()
+                .get(&(namespace.into(), key.into()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> crate::cache_store::CacheResult<()> {
+            use std::sync::atomic::Ordering;
+            if self.armed.load(Ordering::Acquire) && !self.taken.swap(true, Ordering::AcqRel) {
+                self.entered.send(()).await.unwrap();
+                self.release.recv().await.unwrap();
+            }
+            self.rows
+                .lock()
+                .unwrap()
+                .insert((namespace.into(), key.into()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .remove(&(namespace.into(), key.into()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+            self.rows
+                .lock()
+                .unwrap()
+                .retain(|(stored, _), _| stored != namespace);
+            Ok(())
+        }
+    }
+
+    /// Roster evidence read before warm-up's install goes stale when a
+    /// concurrent writer recreates the PN roster while a custom-cache
+    /// set is parked mid-install. Post-install revalidation must demote
+    /// the pair back to registry-pending rather than leaving the
+    /// falsely complete marker the stale evidence produced.
+    #[tokio::test]
+    async fn test_warm_up_revalidates_roster_evidence_after_install() {
+        use crate::cache_config::{CacheConfig, CacheStores};
+        use crate::lid_pn_cache::PersistedPairState;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+        use wacore::store::traits::{DeviceAccountTypeUpdate, DeviceInfo, DeviceListRecord};
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let backend = crate::test_utils::create_test_backend().await;
+        let phone = "5511900000093";
+        let lid = "200000000000093";
+        let (entered_tx, entered_rx) = async_channel::unbounded();
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let store = Arc::new(ParkFirstSetCache {
+            rows: std::sync::Mutex::new(Default::default()),
+            armed: AtomicBool::new(false),
+            taken: AtomicBool::new(false),
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let config = CacheConfig::default().with_cache_stores(CacheStores {
+            lid_pn_cache: Some(store.clone()),
+            ..Default::default()
+        });
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                backend.clone(),
+                Arc::new(crate::runtime_impl::TokioRuntime),
+                config,
+            )
+            .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.lid_pn_cache.startup_finished_for_tests() {
+                tokio::task::yield_now().await;
+            }
+            drop(client.lid_pn_cache.lock_mutation().await);
+        })
+        .await
+        .unwrap();
+        backend
+            .put_lid_mapping(&LidPnMappingEntry {
+                lid: lid.to_string(),
+                phone_number: phone.to_string(),
+                created_at: 100,
+                updated_at: 100,
+                learning_source: "usync".to_string(),
+            })
+            .await
+            .unwrap();
+        client.warm_up_lid_pn_cache().await.unwrap();
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted,
+            "setup: with no PN roster the pair warms complete"
+        );
+
+        store.armed.store(true, Ordering::Release);
+        let warm = {
+            let client = client.clone();
+            tokio::spawn(async move { client.warm_up_lid_pn_cache().await })
+        };
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("warm-up install must park in the armed cache set")
+            .unwrap();
+        backend
+            .update_device_list_with_account_type(
+                DeviceListRecord {
+                    user: phone.into(),
+                    devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+                    timestamp: 100,
+                    phash: None,
+                    raw_id: Some(1),
+                },
+                DeviceAccountTypeUpdate::Store(Type::HOSTED),
+            )
+            .await
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), warm)
+            .await
+            .expect("warm-up must finish after release")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::RegistryPending,
+            "roster evidence recreated during install must revalidate to pending"
+        );
+        client
+            .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+            .await
+            .unwrap();
+        assert!(backend.get_devices(phone).await.unwrap().is_none());
+        assert_eq!(
+            backend.get_device_account_type(lid).await.unwrap(),
+            Some(Type::HOSTED),
+            "the pending retry must land the roster at LID with its type"
+        );
+        assert_eq!(
+            client.lid_pn_cache.persisted_pair_state(phone, lid).await,
+            PersistedPairState::Persisted
+        );
+        client.signal_shutdown_sync();
     }
 
     /// A stale source (`MigrationSyncOld`) writes, but with `created_at = 0`,
@@ -2597,7 +3996,7 @@ mod tests {
         assert!(matches!(
             outcome,
             RecordOutcome::Written {
-                needs_migration: true,
+                work: MigrationWork::Full,
                 ..
             }
         ));
@@ -3745,6 +5144,205 @@ mod tests {
                 raw.get_lid_mapping(&lid.user).await.unwrap().is_some(),
                 case == "foreign"
             );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// A failed ownership read is transient, not a superseded pair. The
+    /// sweep stops before moving anything either way, but only the
+    /// foreign owner may report completion. A read error proves nothing
+    /// about ownership and must leave the pair pending for a retry.
+    #[tokio::test]
+    async fn discovery_completion_distinguishes_ownership_error_from_foreign_owner() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::libsignal::protocol::SessionRecord;
+        use wacore::types::jid::JidExt as _;
+
+        for case in ["warm_only", "foreign", "read_error"] {
+            let (mut probe, _) = ProbeBackend::new();
+            let raw = probe.backend.clone();
+            let fail = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("get_lid_mapping", fail.clone()));
+            let (client, _) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !client.lid_pn_cache.startup_finished_for_tests() {
+                    tokio::task::yield_now().await;
+                }
+                drop(client.lid_pn_cache.lock_mutation().await);
+            })
+            .await
+            .unwrap();
+            let phone = Jid::pn("12025550201");
+            let other = Jid::pn("12025550202");
+            let lid = Jid::lid("100000000000201");
+            // Offline warm pair: reciprocal in cache, nothing durable yet.
+            client
+                .learn_lid_pn_mapping_fast(
+                    &lid.user,
+                    &phone.user,
+                    LearningSource::PeerLidMessage,
+                    true,
+                )
+                .await;
+            let source = phone.to_protocol_address();
+            let target = lid.to_protocol_address();
+            for (address, registration) in [(&source, 101), (&target, 201)] {
+                client
+                    .signal_cache
+                    .put_session(
+                        address,
+                        SessionRecord::deserialize(&tagged_session_blob(registration)).unwrap(),
+                    )
+                    .await;
+            }
+            let backend = client.persistence_manager.backend();
+            client.signal_cache.flush(backend.as_ref()).await.unwrap();
+            if case == "foreign" {
+                raw.put_lid_mapping(&LidPnMappingEntry {
+                    lid: lid.user.to_string(),
+                    phone_number: other.user.to_string(),
+                    created_at: client.runtime.wall_time_secs(),
+                    updated_at: client.runtime.wall_time_secs(),
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+            }
+            fail.store(case == "read_error", Ordering::Release);
+            let (complete, moved) = client
+                .migrate_signal_sessions_on_lid_discovery_scoped(&phone.user, &lid.user, None)
+                .await;
+            assert_eq!(
+                (complete, moved),
+                match case {
+                    "warm_only" => (true, true),
+                    "foreign" => (true, false),
+                    _ => (false, false),
+                },
+                "case {case}"
+            );
+            assert_eq!(
+                client
+                    .signal_cache
+                    .peek_session(&target, backend.as_ref())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .remote_registration_id()
+                    .unwrap(),
+                if case == "warm_only" { 101 } else { 201 },
+                "case {case} must not move the session"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// A real `load_identity` failure during discovery migration keeps
+    /// the pair migration-pending when it is the only family with work,
+    /// in both the standard and the hosted namespace. The next learn of
+    /// the cached pair completes the identity move and clears pending.
+    #[tokio::test]
+    async fn identity_load_failure_keeps_pending_until_the_next_learn() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::types::jid::JidExt as _;
+
+        for (pn_server, lid_server, phone, lid) in [
+            (Server::Pn, Server::Lid, "12025550211", "100000000000211"),
+            (
+                Server::Hosted,
+                Server::HostedLid,
+                "12025550212",
+                "100000000000212",
+            ),
+        ] {
+            let (mut probe, _) = ProbeBackend::new();
+            let raw = probe.backend.clone();
+            let fail = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("load_identity", fail.clone()));
+            let (client, _) =
+                crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+            crate::test_utils::wait_for_lid_pn_startup(&client).await;
+            let backend = client.persistence_manager.backend();
+            let source = Jid::new(phone, pn_server)
+                .with_device(0)
+                .to_protocol_address();
+            let destination = Jid::new(lid, lid_server)
+                .with_device(0)
+                .to_protocol_address();
+            // Durable only: the migration must reach the backend read.
+            raw.put_identity(source.as_str(), [7; 32]).await.unwrap();
+            // Warm the other family's absent slots while reads succeed,
+            // so the armed failure is the only skip in the failing
+            // family and cannot hide behind the other family's counts.
+            let clean_server = if pn_server == Server::Hosted {
+                Server::Pn
+            } else {
+                Server::Hosted
+            };
+            for device_id in 0..MIGRATION_DEVICE_RANGE {
+                let clean = Jid::new(phone, clean_server)
+                    .with_device(device_id)
+                    .to_protocol_address();
+                assert_eq!(
+                    client
+                        .signal_cache
+                        .get_identity(&clean, backend.as_ref())
+                        .await
+                        .unwrap(),
+                    None
+                );
+                if let Some(status) = wacore::types::jid::status_session_address(&clean) {
+                    assert_eq!(
+                        client
+                            .signal_cache
+                            .get_identity(&status, backend.as_ref())
+                            .await
+                            .unwrap(),
+                        None
+                    );
+                }
+            }
+
+            fail.store(true, Ordering::Release);
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(
+                raw.load_identity(source.as_str()).await.unwrap(),
+                Some([7; 32]),
+                "the PN identity must stay put"
+            );
+            assert_eq!(raw.load_identity(destination.as_str()).await.unwrap(), None);
+            let (current, persisted, pending) = client
+                .lid_pn_cache
+                .get_current_lid_and_persisted(phone)
+                .await
+                .expect("the pair is cached");
+            assert_eq!(current.as_str(), lid);
+            assert!(persisted, "the mapping itself is durable");
+            assert!(pending, "the failed identity migration stays pending");
+
+            fail.store(false, Ordering::Release);
+            client
+                .add_lid_pn_mapping(lid, phone, LearningSource::Usync)
+                .await
+                .unwrap();
+            assert_eq!(
+                raw.load_identity(destination.as_str()).await.unwrap(),
+                Some([7; 32]),
+                "the retry moves the identity"
+            );
+            assert_eq!(raw.load_identity(source.as_str()).await.unwrap(), None);
+            let (_, _, pending) = client
+                .lid_pn_cache
+                .get_current_lid_and_persisted(phone)
+                .await
+                .expect("the pair is cached");
+            assert!(!pending, "the completed retry clears pending");
             client.signal_shutdown_sync();
         }
     }

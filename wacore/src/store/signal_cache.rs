@@ -24,6 +24,19 @@ pub enum SessionCheckoutError {
     Store(#[from] crate::store::error::StoreError),
 }
 
+/// Outcome of a guarded identity move. `NotApplied` means the validity
+/// check under the identities lock refused, so neither entry changed.
+/// `ProofFailed` means the live cached anchors did not prove the move.
+#[doc(hidden)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardedIdentityMove {
+    NotApplied,
+    Moved,
+    Discarded,
+    ProofFailed,
+}
+
 #[derive(thiserror::Error)]
 #[non_exhaustive]
 pub enum SenderKeyCacheError {
@@ -1289,6 +1302,27 @@ struct PendingSessionRestore {
     consumed_kyber: Option<u32>,
 }
 
+/// Returns a checked-out session to its donor entry if the guarded move
+/// future is dropped before the move lands. While the move waits on the
+/// sessions lock the restore queues itself, so cancellation cannot strand
+/// the CheckedOut marker.
+struct CheckedOutSessionRestore<'a> {
+    cache: &'a SignalStoreCache,
+    address: &'a ProtocolAddress,
+    record: Option<SessionRecord>,
+    checkout: SessionCheckoutKey,
+}
+
+impl Drop for CheckedOutSessionRestore<'_> {
+    fn drop(&mut self) {
+        if let Some(record) = self.record.take() {
+            let _ =
+                self.cache
+                    .restore_session_from_checkout(self.address, record, self.checkout, true);
+        }
+    }
+}
+
 // === Sender key object cache (same pattern as sessions) ===
 
 struct SenderKeyStoreState {
@@ -2213,6 +2247,91 @@ impl SignalStoreCache {
     pub async fn delete_session(&self, address: &ProtocolAddress) {
         let mut state = self.lock_sessions().await;
         state.delete(address.as_str());
+    }
+
+    /// Move a checked-out session to another address under one sessions-lock
+    /// acquisition, destination put and donor delete together. `admit`
+    /// runs synchronously after that lock is held; the guard it returns
+    /// is held until the mutation lands, so admission and mutation
+    /// cannot straddle whatever the guard fences (a paired-identity
+    /// publication, for the cold-LID caller). A caller that retired
+    /// while waiting for the lock changes nothing and the donor
+    /// checkout is restored in place. Dropping the future before the
+    /// move lands restores the checkout the same way.
+    /// Synchronous constructor: the restore guard is built before
+    /// the future exists, so dropping the future before its first
+    /// poll restores the checkout exactly like dropping it mid-wait.
+    #[doc(hidden)]
+    pub fn move_checked_out_session_guarded<'a, G>(
+        &'a self,
+        from: &'a ProtocolAddress,
+        to: &'a ProtocolAddress,
+        record: SessionRecord,
+        checkout: SessionCheckoutKey,
+        admit: impl FnOnce() -> Option<G> + 'a,
+    ) -> impl Future<Output = bool> + 'a {
+        let mut held = CheckedOutSessionRestore {
+            cache: self,
+            address: from,
+            record: Some(record),
+            checkout,
+        };
+        async move {
+            let mut state = self.lock_sessions().await;
+            let ownership_current = checkout.generation()
+                == self.session_recovery_generation.load(Ordering::Acquire)
+                && checkout.generation() == state.checkout_generation
+                && matches!(
+                    state.cache.get(from.as_str()),
+                    Some(SessionEntry::CheckedOut {
+                        had_session: true,
+                        token,
+                        ..
+                    }) if *token == checkout.token()
+                );
+            if !ownership_current {
+                drop(held.record.take());
+                return false;
+            }
+            let admission = admit();
+            let valid = admission.is_some();
+            if !valid || from == to {
+                let record = held
+                    .record
+                    .take()
+                    .expect("guarded move holds the record until it lands or restores");
+                let donor_key = state
+                    .cache
+                    .get_key_value(from.as_str())
+                    .map(|(key, _)| key.clone());
+                match donor_key {
+                    Some(key) => state.put_with_key(key, record),
+                    None => drop(record),
+                }
+                state.evict_if_needed(self.max_entries);
+                return valid && from == to;
+            }
+            let record = held
+                .record
+                .take()
+                .expect("guarded move holds the record until it lands");
+            // A pending counter reservation is keyed by address, not
+            // carried on the record after its first put. Transfer
+            // the marker to the destination under this same lock so
+            // a send to the new address still flushes synchronously
+            // until the destination write is durable; the donor
+            // marker stays until its tombstone lands.
+            let reservation_pending = state.reservation_pending.contains(from.as_str());
+            state.put(to.as_str(), record);
+            if reservation_pending {
+                let destination = state.key_for(to.as_str());
+                state.reservation_pending.insert(destination);
+            }
+            state.delete(from.as_str());
+            state.evict_if_needed(self.max_entries);
+            drop(admission);
+            true
+        }
     }
 
     /// Non-destructive existence check; an empty checkout remains absent.
@@ -3386,7 +3505,30 @@ impl SignalStoreCache {
         to: &ProtocolAddress,
         expected: &[u8; 32],
     ) -> bool {
+        matches!(
+            self.move_identity_to_known_alias_guarded(from, to, expected, || Some(()))
+                .await,
+            GuardedIdentityMove::Moved
+        )
+    }
+
+    /// Guarded form of [`Self::move_identity_to_known_alias`]: `admit`
+    /// runs synchronously after the identities lock is held and the
+    /// guard it returns is held until both entry changes land, so
+    /// admission and mutation cannot straddle whatever the guard
+    /// fences (a paired-identity publication, for the cold-LID caller).
+    #[doc(hidden)]
+    pub async fn move_identity_to_known_alias_guarded<G>(
+        &self,
+        from: &ProtocolAddress,
+        to: &ProtocolAddress,
+        expected: &[u8; 32],
+        admit: impl FnOnce() -> Option<G>,
+    ) -> GuardedIdentityMove {
         let mut state = self.identities.lock().await;
+        let Some(admission) = admit() else {
+            return GuardedIdentityMove::NotApplied;
+        };
         if from == to
             || state.cache.get(from.as_str()).and_then(Option::as_deref)
                 != Some(expected.as_slice())
@@ -3397,7 +3539,7 @@ impl SignalStoreCache {
                 .and_then(Option::as_deref)
                 .is_some_and(|key| key != expected)
         {
-            return false;
+            return GuardedIdentityMove::ProofFailed;
         }
         let _change = self.identity_continuity.changing([
             user_of_protocol_address(from.name()),
@@ -3406,7 +3548,56 @@ impl SignalStoreCache {
         state.put_dedup(to.as_str(), expected);
         state.delete(from.as_str());
         state.evict_if_needed(self.max_entries);
-        true
+        drop(admission);
+        GuardedIdentityMove::Moved
+    }
+
+    /// Fallback identity move under one identities-lock acquisition:
+    /// destination put (only when `destination` was absent at the caller's
+    /// read and no conflicting entry is cached now) and donor delete land
+    /// together, after `admit` passes under the lock; its guard is held
+    /// until both changes land, so admission and mutation cannot
+    /// straddle whatever the guard fences. A destination the caller
+    /// already saw, or a conflicting entry cached by now, wins and only
+    /// the donor is deleted.
+    #[doc(hidden)]
+    pub async fn move_identity_guarded<G>(
+        &self,
+        from: &ProtocolAddress,
+        to: &ProtocolAddress,
+        data: &[u8],
+        destination: Option<&[u8]>,
+        admit: impl FnOnce() -> Option<G>,
+    ) -> GuardedIdentityMove {
+        let mut state = self.identities.lock().await;
+        let Some(admission) = admit() else {
+            return GuardedIdentityMove::NotApplied;
+        };
+        if from == to {
+            return GuardedIdentityMove::Discarded;
+        }
+        let destination_conflicts = match destination {
+            Some(_) => true,
+            None => matches!(
+                state.cache.get(to.as_str()),
+                Some(Some(existing)) if existing.as_ref() != data
+            ),
+        };
+        let _put_change = (!destination_conflicts)
+            .then(|| self.identity_write_change(&state, to, data))
+            .flatten();
+        let _delete_change = self.identity_address_change(from);
+        if !destination_conflicts {
+            state.put_dedup(to.as_str(), data);
+        }
+        state.delete(from.as_str());
+        state.evict_if_needed(self.max_entries);
+        drop(admission);
+        if destination_conflicts {
+            GuardedIdentityMove::Discarded
+        } else {
+            GuardedIdentityMove::Moved
+        }
     }
 
     fn identity_write_change(
@@ -12357,6 +12548,245 @@ mod identity_continuity_tests {
                         .unchanged_for(epoch, ["12025550171", "100000000000271"])
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_identity_moves_recheck_validity_after_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        for retire_in_lock_wait in [true, false] {
+            // Fallback move: destination absent at the caller's read.
+            let cache = SignalStoreCache::new();
+            let from = ProtocolAddress::new("12025550172@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000272@lid", 0.into());
+            cache.put_identity(&from, &[1; 32]).await;
+            let epoch = cache.identity_continuity.snapshot();
+            let held = cache.identities.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper =
+                Box::pin(
+                    cache.move_identity_guarded(&from, &to, &[1; 32], None, move || {
+                        valid_in_helper.load(Ordering::SeqCst).then_some(())
+                    }),
+                );
+            assert!(
+                futures::poll!(helper.as_mut()).is_pending(),
+                "helper must wait on the held identities lock"
+            );
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let outcome = helper.await;
+            if retire_in_lock_wait {
+                assert_eq!(outcome, GuardedIdentityMove::NotApplied);
+                assert_eq!(
+                    cache.try_get_identity(&from).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert_eq!(cache.try_get_identity(&to), None);
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_for(epoch, ["12025550172", "100000000000272"])
+                );
+            } else {
+                assert_eq!(outcome, GuardedIdentityMove::Moved);
+                assert_eq!(cache.try_get_identity(&from), Some(None));
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    !cache
+                        .identity_continuity
+                        .unchanged_primary_for(epoch, ["12025550172", "100000000000272"])
+                );
+            }
+
+            // Known-alias move: reciprocal proof, destination equal.
+            let cache = SignalStoreCache::new();
+            let from = ProtocolAddress::new("12025550173@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000273@lid", 0.into());
+            cache.put_identity(&from, &[1; 32]).await;
+            cache.put_identity(&to, &[1; 32]).await;
+            let epoch = cache.identity_continuity.snapshot();
+            let held = cache.identities.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper = Box::pin(cache.move_identity_to_known_alias_guarded(
+                &from,
+                &to,
+                &[1; 32],
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
+            ));
+            assert!(futures::poll!(helper.as_mut()).is_pending());
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let outcome = helper.await;
+            if retire_in_lock_wait {
+                assert_eq!(outcome, GuardedIdentityMove::NotApplied);
+                assert_eq!(
+                    cache.try_get_identity(&from).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_for(epoch, ["12025550173", "100000000000273"])
+                );
+            } else {
+                assert_eq!(outcome, GuardedIdentityMove::Moved);
+                assert_eq!(cache.try_get_identity(&from), Some(None));
+                assert_eq!(
+                    cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+                    &[1; 32]
+                );
+                assert!(
+                    cache
+                        .identity_continuity
+                        .unchanged_primary_for(epoch, ["12025550173", "100000000000273"])
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_fallback_identity_move_discards_on_conflicting_current_destination() {
+        let cache = SignalStoreCache::new();
+        let from = ProtocolAddress::new("12025550176@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000276@lid", 0.into());
+        cache.put_identity(&from, &[1; 32]).await;
+        cache.put_identity(&to, &[2; 32]).await;
+        // The caller read no destination, but the live cached destination
+        // conflicts now. The helper must discard, not migrate over it.
+        let outcome = cache
+            .move_identity_guarded(&from, &to, &[1; 32], None, || Some(()))
+            .await;
+        assert_eq!(outcome, GuardedIdentityMove::Discarded);
+        assert_eq!(
+            cache.try_get_identity(&to).unwrap().unwrap().as_ref(),
+            &[2; 32]
+        );
+        assert_eq!(cache.try_get_identity(&from), Some(None));
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_rechecks_validity_after_lock_wait() {
+        use std::sync::atomic::AtomicBool;
+        for retire_in_lock_wait in [true, false] {
+            let cache = SignalStoreCache::new();
+            let backend = crate::store::in_memory::InMemoryBackend::new();
+            let from = ProtocolAddress::new("12025550174@s.whatsapp.net", 0.into());
+            let to = ProtocolAddress::new("100000000000274@lid", 0.into());
+            cache.put_session(&from, SessionRecord::new_fresh()).await;
+            let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+            let record = record.expect("seeded donor session");
+            let held = cache.sessions.lock().await;
+            let valid = Arc::new(AtomicBool::new(true));
+            let valid_in_helper = valid.clone();
+            let mut helper = Box::pin(cache.move_checked_out_session_guarded(
+                &from,
+                &to,
+                record,
+                checkout,
+                move || valid_in_helper.load(Ordering::SeqCst).then_some(()),
+            ));
+            assert!(
+                futures::poll!(helper.as_mut()).is_pending(),
+                "helper must wait on the held sessions lock"
+            );
+            if retire_in_lock_wait {
+                valid.store(false, Ordering::SeqCst);
+            }
+            drop(held);
+            let applied = helper.await;
+            if retire_in_lock_wait {
+                assert!(!applied);
+                let (donor, donor_checkout) =
+                    cache.checkout_session(&from, &backend).await.unwrap();
+                assert!(donor.is_some(), "donor checkout restored for later use");
+                let (destination, destination_checkout) =
+                    cache.checkout_session(&to, &backend).await.unwrap();
+                assert!(destination.is_none(), "no destination session written");
+                cache.cancel_session_checkout(&to, destination_checkout);
+                if let Some(donor) = donor {
+                    cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
+                }
+            } else {
+                assert!(applied);
+                let (destination, destination_checkout) =
+                    cache.checkout_session(&to, &backend).await.unwrap();
+                assert!(destination.is_some(), "session moved to destination");
+                cache.cancel_session_checkout(&to, destination_checkout);
+                let (donor, donor_checkout) =
+                    cache.checkout_session(&from, &backend).await.unwrap();
+                assert!(donor.is_none(), "donor session moved away");
+                cache.cancel_session_checkout(&from, donor_checkout);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_restores_checkout_when_future_dropped_in_lock_wait() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let from = ProtocolAddress::new("12025550175@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000275@lid", 0.into());
+        cache.put_session(&from, SessionRecord::new_fresh()).await;
+        let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        let record = record.expect("seeded donor session");
+        let held = cache.sessions.lock().await;
+        let mut helper =
+            Box::pin(
+                cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())),
+            );
+        assert!(futures::poll!(helper.as_mut()).is_pending());
+        drop(helper);
+        drop(held);
+        let (donor, donor_checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        assert!(
+            donor.is_some(),
+            "dropped helper must restore the donor checkout, not strand it"
+        );
+        let (destination, destination_checkout) =
+            cache.checkout_session(&to, &backend).await.unwrap();
+        assert!(destination.is_none());
+        cache.cancel_session_checkout(&to, destination_checkout);
+        if let Some(donor) = donor {
+            cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_session_move_restores_checkout_when_future_dropped_unpolled() {
+        let cache = SignalStoreCache::new();
+        let backend = crate::store::in_memory::InMemoryBackend::new();
+        let from = ProtocolAddress::new("12025550177@s.whatsapp.net", 0.into());
+        let to = ProtocolAddress::new("100000000000277@lid", 0.into());
+        cache.put_session(&from, SessionRecord::new_fresh()).await;
+        let (record, checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        let record = record.expect("seeded donor session");
+        // Never polled: the restore guard must already own the record.
+        drop(cache.move_checked_out_session_guarded(&from, &to, record, checkout, || Some(())));
+        let (donor, donor_checkout) = cache.checkout_session(&from, &backend).await.unwrap();
+        assert!(
+            donor.is_some(),
+            "unpolled drop must restore the donor checkout, not strand it"
+        );
+        let (destination, destination_checkout) =
+            cache.checkout_session(&to, &backend).await.unwrap();
+        assert!(destination.is_none());
+        cache.cancel_session_checkout(&to, destination_checkout);
+        if let Some(donor) = donor {
+            cache.restore_session_from_checkout(&from, donor, donor_checkout, true);
         }
     }
 

@@ -284,9 +284,28 @@ pub(crate) struct AdvBootstrapRegistry {
     /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
     group_misses: std::sync::OnceLock<Box<GroupIdentityMisses>>,
+    /// Cold PN-to-LID lookups in flight from the DM send path, keyed by
+    /// (connection generation, own PN, own LID, bare peer PN). An entry
+    /// exists only while its leader fetches; the lease removes it on
+    /// completion or drop, so nothing is remembered past the live
+    /// query. The flight type lives with the lookup it shares in
+    /// `send/mod.rs`.
+    pub(crate) lid_flights:
+        std::sync::Mutex<std::collections::HashMap<LidFlightKey, Arc<crate::send::LidQueryFlight>>>,
 }
 
 type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentityMiss>;
+
+/// Scope of one cold LID lookup flight: the connection generation and
+/// own account identity it started under, plus the peer it asks about.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LidFlightKey {
+    pub(crate) generation: u64,
+    pub(crate) account_revision: u64,
+    pub(crate) account_pn: Option<Jid>,
+    pub(crate) account_lid: Option<Jid>,
+    pub(crate) peer: Jid,
+}
 
 #[derive(Clone, Copy)]
 struct GroupIdentityMiss {
@@ -316,6 +335,7 @@ impl Default for AdvBootstrapRegistry {
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
             parked: Default::default(),
             group_misses: Default::default(),
+            lid_flights: Default::default(),
         }
     }
 }
@@ -427,6 +447,7 @@ impl AdvBootstrapRegistry {
         use wacore::stats::HeapSize;
         let flights = self.flights.lock().unwrap_or_else(|p| p.into_inner());
         let parked = self.parked.lock().unwrap_or_else(|p| p.into_inner());
+        let lid_flights = self.lid_flights.lock().unwrap_or_else(|p| p.into_inner());
         size_of::<Self>()
             + 2 * size_of::<usize>()
             + self.group_misses.get().map_or(0, |misses| {
@@ -441,6 +462,21 @@ impl AdvBootstrapRegistry {
                 parked.capacity(),
                 size_of::<(Jid, ParkedIdentityKey)>(),
             )
+            + wacore::stats::hash_table_bytes(
+                lid_flights.capacity(),
+                size_of::<(LidFlightKey, Arc<crate::send::LidQueryFlight>)>(),
+            )
+            + lid_flights
+                .keys()
+                .map(|key| {
+                    // The map and leader lease each own the key.
+                    2 * (key.account_pn.as_ref().map_or(0, HeapSize::heap_bytes)
+                        + key.account_lid.as_ref().map_or(0, HeapSize::heap_bytes)
+                        + key.peer.heap_bytes())
+                        + size_of::<crate::send::LidQueryFlight>()
+                        + 2 * size_of::<usize>()
+                })
+                .sum::<usize>()
             + parked
                 .keys()
                 .map(|primary| primary.heap_bytes())
@@ -873,7 +909,7 @@ enum ClassicPreKeyUpload {
 
 impl Client {
     /// Allocate flight coordination only when an account needs cold ADV discovery.
-    fn adv_bootstrap(&self) -> &Arc<AdvBootstrapRegistry> {
+    pub(crate) fn adv_bootstrap(&self) -> &Arc<AdvBootstrapRegistry> {
         self.inbound_queues().adv_bootstrap()
     }
 

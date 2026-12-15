@@ -1374,6 +1374,7 @@ pub(crate) struct GroupMetadataRegistry {
 struct RegistryInner {
     flights: HashMap<Jid, Arc<MetadataFlight>>,
     bulk: Option<Box<BulkState>>,
+    groups_dirty: Option<Box<GroupsDirtyTracker>>,
 }
 
 /// Serialized bulk refresh state. One refresh runs at a time behind
@@ -1419,6 +1420,254 @@ impl Drop for BulkRefreshGuard {
             }
         }
         GroupMetadataRegistry::reclaim_idle(&mut inner);
+    }
+}
+
+/// Outstanding `groups_dirty` notices and the full refreshes that answered
+/// them. A proof pairs the capture sequence of one publish with a weak
+/// pointer to the exact snapshot Arc that publish cached and the
+/// publication identity that snapshot carries. The identity is what a
+/// custom cache reread still matches after the published Arc itself is
+/// gone. A counter alone would not be enough, because another process
+/// sharing the cache mints the same small counters.
+#[derive(Default)]
+struct GroupsDirtyTracker {
+    outstanding: std::collections::BTreeSet<u64>,
+    refreshed: HashMap<Jid, GroupServerRefreshProof>,
+}
+
+struct GroupServerRefreshProof {
+    capture_seq: u64,
+    snapshot: std::sync::Weak<GroupRoutingInfo>,
+    publication_identity: (u64, u64),
+}
+
+/// Notice sequence, process-wide so it never resets when a client's
+/// tracker drops between notices. `portable_atomic` follows the repository
+/// precedent for targets without a native atomic u64.
+static GROUPS_DIRTY_SEQ: portable_atomic::AtomicU64 = portable_atomic::AtomicU64::new(0);
+
+/// Most groups one client can hold proofs for while notices are
+/// outstanding. A stalled drain must not let unrelated refreshes grow this
+/// map without bound. Past the limit a new group simply records no proof
+/// and its drain invalidates conservatively. Replacing a tracked group
+/// always works.
+const MAX_GROUP_SERVER_REFRESH_PROOFS: usize = 64;
+
+impl GroupMetadataRegistry {
+    /// Record a notice at receipt and return its sequence. One entry,
+    /// whatever the notice named.
+    pub(crate) fn note_groups_dirty(&self) -> u64 {
+        // Registration lock held across the sequence bump and the
+        // insert: a capture observing the new sequence blocks in
+        // proof recording until the tracker entry exists.
+        let mut inner = self.lock_inner();
+        let seq = loop {
+            let seq = GROUPS_DIRTY_SEQ
+                .fetch_add(1, portable_atomic::Ordering::AcqRel)
+                .wrapping_add(1);
+            if seq != 0 {
+                break seq;
+            }
+        };
+        inner
+            .get_or_insert_default()
+            .groups_dirty
+            .get_or_insert_with(Box::default)
+            .outstanding
+            .insert(seq);
+        seq
+    }
+
+    /// Whether this client has a notice whose drain could still use a
+    /// proof. Gates the durable readback so finished notices add no
+    /// reads to ordinary publishes.
+    pub(crate) fn has_outstanding_groups_dirty(&self) -> bool {
+        let inner = self.lock_inner();
+        inner
+            .as_ref()
+            .and_then(|inner| inner.groups_dirty.as_ref())
+            .is_some_and(|tracker| !tracker.outstanding.is_empty())
+    }
+
+    /// Drop any proof for `jid`: a later publish replaced the snapshot
+    /// it named, identical content or not. The proven publish itself
+    /// records after publishing, so it re-adds its own proof.
+    pub(crate) fn drop_group_server_refresh(&self, jid: &Jid) {
+        let mut inner = self.lock_inner();
+        if let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) {
+            tracker.refreshed.remove(jid);
+        }
+    }
+
+    pub(crate) fn groups_dirty_seq(&self) -> u64 {
+        GROUPS_DIRTY_SEQ.load(portable_atomic::Ordering::Acquire)
+    }
+
+    /// Record a successfully stored full publish. The capture, the weak
+    /// pointer and the publication identity come from the same publish.
+    /// Nothing is recorded unless a drain at or below the capture is
+    /// outstanding.
+    pub(crate) fn record_group_server_refresh(
+        &self,
+        jid: &Jid,
+        capture_seq: u64,
+        snapshot: std::sync::Weak<GroupRoutingInfo>,
+    ) {
+        if capture_seq == 0 {
+            return;
+        }
+        // The identity read needs no lock and no I/O. It is taken before
+        // the lock so the critical section stays a map update. A dead
+        // weak pointer records no identity and can never confirm.
+        let Some(publication_identity) = snapshot.upgrade().map(|live| live.publication_identity())
+        else {
+            return;
+        };
+        let mut inner = self.lock_inner();
+        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
+            return;
+        };
+        if tracker
+            .outstanding
+            .first()
+            .is_some_and(|oldest| *oldest <= capture_seq)
+        {
+            let proof = GroupServerRefreshProof {
+                capture_seq,
+                snapshot,
+                publication_identity,
+            };
+            let tracked = tracker.refreshed.len();
+            match tracker.refreshed.entry(jid.clone()) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.insert(proof);
+                }
+                std::collections::hash_map::Entry::Vacant(entry)
+                    if tracked < MAX_GROUP_SERVER_REFRESH_PROOFS =>
+                {
+                    entry.insert(proof);
+                }
+                std::collections::hash_map::Entry::Vacant(_) => {}
+            }
+        }
+    }
+
+    /// The proof snapshot for a drain turn, when one covers this notice.
+    /// A proof older than the notice is dropped here. A covering proof is
+    /// left in place for duplicate turns and for other outstanding notices
+    /// until [`Self::finish_groups_dirty`] releases it.
+    pub(crate) fn peek_group_server_refresh(
+        &self,
+        jid: &Jid,
+        notice_seq: u64,
+    ) -> Option<std::sync::Weak<GroupRoutingInfo>> {
+        let mut inner = self.lock_inner();
+        let tracker = inner
+            .as_mut()
+            .and_then(|inner| inner.groups_dirty.as_mut())?;
+        let proof = tracker.refreshed.get(jid)?;
+        if proof.capture_seq < notice_seq {
+            tracker.refreshed.remove(jid);
+            return None;
+        }
+        Some(proof.snapshot.clone())
+    }
+
+    /// Whether `current` is still the publication the peeked proof
+    /// names. A mismatch drops the proof, since a later publish
+    /// replaced it.
+    pub(crate) fn confirm_group_server_refresh(
+        &self,
+        jid: &Jid,
+        snapshot: &std::sync::Weak<GroupRoutingInfo>,
+        current: &Arc<GroupRoutingInfo>,
+    ) -> bool {
+        let recorded_identity = {
+            let inner = self.lock_inner();
+            let matched = inner
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .and_then(|tracker| tracker.refreshed.get(jid))
+                .filter(|proof| std::ptr::eq(proof.snapshot.as_ptr(), snapshot.as_ptr()))
+                .map(|proof| proof.publication_identity);
+            let Some(identity) = matched else {
+                return false;
+            };
+            identity
+        };
+        // Pointer and roster checks run outside the registry lock. A
+        // custom cache deserializes a fresh value per read, so the
+        // published Arc rarely comes back by pointer there. The
+        // publication identity is what survives that reread, including
+        // after the published Arc itself is gone. A distinct
+        // publication with identical roster content carries a different
+        // identity and does not confirm. Without a live snapshot there
+        // is no roster to compare against, so only a namespaced identity
+        // confirms there. A legacy counter repeats in every process, so
+        // the same counter from another cache writer would pass a
+        // counter-only check. With the snapshot alive the roster check
+        // covers the legacy case. A replacement publish drops the proof
+        // under the lock, so recheck it still stands before answering.
+        let live = snapshot.upgrade();
+        let same_allocation = live.as_ref().is_some_and(|live| Arc::ptr_eq(live, current));
+        // The roster scan walks both snapshots, so it stays behind the
+        // pointer and identity checks that can decide without it. A dead
+        // snapshot has no roster to scan, so there a namespaced identity
+        // alone confirms.
+        let same = same_allocation
+            || (recorded_identity != (0, 0)
+                && recorded_identity == current.publication_identity()
+                && match live.as_ref() {
+                    Some(live) => live.same_roster(current),
+                    None => recorded_identity.0 != 0,
+                });
+        let mut inner = self.lock_inner();
+        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
+            return false;
+        };
+        let still_recorded = matches!(
+            tracker.refreshed.get(jid),
+            Some(proof) if std::ptr::eq(proof.snapshot.as_ptr(), snapshot.as_ptr())
+        );
+        if !same || !still_recorded {
+            if still_recorded {
+                tracker.refreshed.remove(jid);
+            }
+            return false;
+        }
+        true
+    }
+
+    /// Finish one notice. The tracker box drops when its last notice
+    /// finishes, and the inner state is reclaimed only once flights and
+    /// bulk refreshes have also retired.
+    pub(crate) fn finish_groups_dirty(&self, notice_seq: u64) {
+        let mut inner = self.lock_inner();
+        if let Some(inner) = inner.as_mut()
+            && let Some(tracker) = inner.groups_dirty.as_mut()
+            && tracker.outstanding.remove(&notice_seq)
+            && tracker.outstanding.is_empty()
+        {
+            inner.groups_dirty = None;
+        }
+        Self::reclaim_idle(&mut inner);
+    }
+}
+
+impl Client {
+    /// Record a `groups_dirty` notice at receipt and return its sequence.
+    /// The handler calls this before spawning the detached drain, so the
+    /// sequence exists even while the drain is still queued behind other
+    /// groups or behind this group's lane.
+    pub(crate) fn note_groups_dirty(&self) -> u64 {
+        self.group_metadata_inflight.note_groups_dirty()
+    }
+
+    /// The most recent `groups_dirty` notice sequence recorded in this
+    /// process, or zero before the first one.
+    pub(crate) fn groups_dirty_notice_seq(&self) -> u64 {
+        self.group_metadata_inflight.groups_dirty_seq()
     }
 }
 
@@ -1662,12 +1911,12 @@ impl GroupMetadataRegistry {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    /// Free the inner state once neither flights nor bulk refreshes remain.
+    /// Free the inner state once no flights, bulk refreshes, or dirty
+    /// notices remain.
     fn reclaim_idle(inner: &mut Option<Box<RegistryInner>>) {
-        if inner
-            .as_ref()
-            .is_some_and(|inner| inner.flights.is_empty() && inner.bulk.is_none())
-        {
+        if inner.as_ref().is_some_and(|inner| {
+            inner.flights.is_empty() && inner.bulk.is_none() && inner.groups_dirty.is_none()
+        }) {
             *inner = None;
         }
     }
@@ -1828,7 +2077,11 @@ impl LoadedGroupMetadata {
         let info = match self {
             LoadedGroupMetadata::Warm(info) | LoadedGroupMetadata::DiskOnly(info) => info,
         };
-        Arc::make_mut(info)
+        let info = Arc::make_mut(info);
+        // Every patch through here publishes as its own publication,
+        // so it must not keep the token of the snapshot it edits.
+        info.refresh_publication_token();
+        info
     }
 }
 
@@ -1864,6 +2117,58 @@ pub(crate) enum PatchableSnapshot {
     /// failure, so the forced retirement reuses it instead of recording a
     /// second intent.
     RecoveryFailed { token: Option<[u8; 16]> },
+}
+
+impl GroupMetadataGuard<'_> {
+    /// The `groups_dirty` drain turn for one group. Invalidates unless the
+    /// registry holds proof that a full server answer for this group
+    /// published from a query that began after the notice with sequence
+    /// `notice_seq`. The probe runs under this lane, so no publish can land
+    /// between it and the invalidation it decides on, and groups without a
+    /// proof pay no snapshot lookup. Every snapshot without that proof,
+    /// including one published after the notice by an older query or a
+    /// local patch, is dropped.
+    pub(crate) async fn invalidate_for_groups_dirty(&self, notice_seq: u64) {
+        if let Some(snapshot) = self
+            .client
+            .group_metadata_inflight
+            .peek_group_server_refresh(self.jid, notice_seq)
+            && let Some(current) = self.current().await
+            && self
+                .client
+                .group_metadata_inflight
+                .confirm_group_server_refresh(self.jid, &snapshot, &current)
+        {
+            log::debug!(
+                "groups_dirty: keeping metadata for {} refreshed after the notice",
+                self.jid.observe()
+            );
+            return;
+        }
+        self.invalidate().await;
+    }
+
+    /// Publish on a best-effort basis, logging one redacted warning on
+    /// failure. Returns the bytes written when the durable publish
+    /// succeeded, so proof admission can gate on the same single attempt
+    /// and warning and reuse those bytes for its readback instead of
+    /// serializing the snapshot again.
+    pub(crate) async fn publish_best_effort_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+    ) -> Option<Vec<u8>> {
+        match self.publish_scoped_with_blob(info, None).await {
+            Ok(blob) => Some(blob),
+            Err(error) => {
+                log::warn!(
+                    "Failed to publish group metadata for {}: {}",
+                    self.jid.observe(),
+                    publish_failure_reason(&error)
+                );
+                None
+            }
+        }
+    }
 }
 
 impl GroupMetadataGuard<'_> {
@@ -1947,6 +2252,9 @@ impl GroupMetadataGuard<'_> {
 
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
         self.note_membership_mutation(None);
+        self.client
+            .group_metadata_inflight
+            .drop_group_server_refresh(self.jid);
         // Only a confirmed replacement clears the warm-rejected mark: a
         // durable blob write does not prove this install landed in a custom
         // cache, and a failed install must keep serving nothing from the
@@ -1980,7 +2288,49 @@ impl GroupMetadataGuard<'_> {
             .await
     }
 
-    pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) {
+    /// Whether the durable blob holds exactly this snapshot. A backend
+    /// inheriting the trait-default put returns Ok without storing, so
+    /// proof admission needs this readback, not the put's word. Test-only
+    /// since proof admission reuses the written bytes through
+    /// [`Self::written_blob_matches`] instead of serializing again.
+    #[cfg(test)]
+    pub(crate) async fn durable_matches(&self, info: &GroupRoutingInfo) -> bool {
+        let Ok(expected) = Self::serialize(info, self.jid) else {
+            return false;
+        };
+        self.written_blob_matches(&expected).await
+    }
+
+    /// Whether the durable blob holds exactly `expected`. Callers that
+    /// just wrote a blob pass the bytes they wrote, so the readback
+    /// compares against them instead of serializing the snapshot a
+    /// second time. The readback itself stays mandatory. A backend
+    /// whose put can succeed without storing would otherwise admit a
+    /// proof for bytes nobody retained.
+    pub(crate) async fn written_blob_matches(&self, expected: &[u8]) -> bool {
+        matches!(
+            self.client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&self.jid.to_string())
+                .await,
+            Ok(Some(bytes)) if bytes.as_slice() == expected
+        )
+    }
+
+    pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) -> bool {
+        self.publish_with_written_blob(info).await.is_some()
+    }
+
+    /// Publish after the retirement preservation check and return the
+    /// written blob on durable success. `None` means no blob was written,
+    /// either because preservation refused the replacement or because
+    /// the best-effort write failed and was logged. A caller that needs
+    /// a durability readback reuses the returned bytes for it.
+    pub(crate) async fn publish_with_written_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+    ) -> Option<Vec<u8>> {
         if !self
             .preserve_retirement_on_replacement(info.addressing_mode)
             .await
@@ -1997,11 +2347,9 @@ impl GroupMetadataGuard<'_> {
             // the mark.
             self.reject_marks();
             self.evict_current().await;
-            return;
+            return None;
         }
-        if let Err(error) = self.publish_scoped(info, None).await {
-            log::warn!("Failed to publish group metadata for {}: {error}", self.jid);
-        }
+        self.publish_best_effort_blob(info).await
     }
 
     /// A refresh replacing a rejected blob must not erase the evidence of
@@ -2155,6 +2503,17 @@ impl GroupMetadataGuard<'_> {
         info: Arc<GroupRoutingInfo>,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) -> Result<(), GroupMetadataStoreError> {
+        self.publish_scoped_with_blob(info, scope).await.map(|_| ())
+    }
+
+    /// Publish and return the blob that was written. The blob comes back
+    /// only when the durable put reported success. The cache install runs
+    /// either way once storage starts, as it did before this split.
+    pub(crate) async fn publish_scoped_with_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+        scope: Option<crate::client::NotificationScope<'_>>,
+    ) -> Result<Vec<u8>, GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
         }
@@ -2165,7 +2524,7 @@ impl GroupMetadataGuard<'_> {
         // Retirement cannot undo a storage commit.
         self.cache(info).await;
 
-        res
+        res.map(|()| blob)
     }
 
     fn jid_mode_family(jid: &Jid) -> Option<AddressingMode> {
@@ -3078,6 +3437,23 @@ impl<'a> Groups<'a> {
                 let phash = cached.as_deref().or(persisted.as_ref()).and_then(|info| {
                     wacore::messages::MessageUtils::participant_list_hash(&info.participants).ok()
                 });
+                // Captured after cold preparation, immediately before
+                // the IQ is sent, on every iteration: a notice landing
+                // during the persisted read is included, one landing
+                // while the IQ is in flight is not.
+                let query_notice_seq = self.client.groups_dirty_notice_seq();
+                // The sequence is process-wide. Only a pending notice on this
+                // client needs a connection snapshot for the later readback.
+                let registry = &self.client.group_metadata_inflight;
+                let attempt_scope =
+                    (query_notice_seq != 0 && registry.has_outstanding_groups_dirty()).then(|| {
+                        (
+                            self.client
+                                .connection_generation
+                                .load(std::sync::atomic::Ordering::Acquire),
+                            self.client.connection_shutdown_signal(),
+                        )
+                    });
 
                 let group = match self
                     .client
@@ -3093,6 +3469,10 @@ impl<'a> Groups<'a> {
                                 )
                             })?;
                             self.fill_group_info_pns(&mut info).await;
+                            // Promotion publishes the decoded blob as a
+                            // new cache entry, so it mints its own token
+                            // instead of keeping the blob writer's.
+                            info.refresh_publication_token();
                             let info = Arc::new(info);
                             metadata.cache(Arc::clone(&info)).await;
                             return Ok(info);
@@ -3129,6 +3509,9 @@ impl<'a> Groups<'a> {
                                 // rewrites the durable blob, which a plain
                                 // warm hit must not pay for.
                                 if learned {
+                                    // The enriched copy publishes over
+                                    // the warm entry as a replacement.
+                                    enriched.refresh_publication_token();
                                     let enriched = Arc::new(enriched);
                                     metadata.publish(Arc::clone(&enriched)).await;
                                     return Ok(enriched);
@@ -3173,7 +3556,26 @@ impl<'a> Groups<'a> {
                     }
                 };
 
-                metadata.publish(Arc::clone(&info)).await;
+                // Finish an admitted write even on shutdown. Only the optional
+                // readback is cancellable, using the connection from before the IQ.
+                if let Some(blob) = metadata.publish_with_written_blob(Arc::clone(&info)).await
+                    && let Some((generation, shutdown)) = attempt_scope
+                    && registry.has_outstanding_groups_dirty()
+                {
+                    let scope = crate::client::NotificationScope::new(generation, &shutdown);
+                    if scope
+                        .run(self.client, metadata.written_blob_matches(&blob))
+                        .await
+                        == Some(true)
+                        && scope.is_current(self.client)
+                    {
+                        registry.record_group_server_refresh(
+                            jid,
+                            query_notice_seq,
+                            Arc::downgrade(&info),
+                        );
+                    }
+                }
                 return Ok(info);
             }
         }
@@ -3406,6 +3808,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         }
         let checkpoint = registry.bulk_checkpoint();
+        let dirty_capture = self.client.groups_dirty_notice_seq();
         let entries = self
             .execute_bound_iq(GroupParticipatingRefreshIq::new(), &bound, scope, nscope)
             .await?;
@@ -3445,8 +3848,15 @@ impl<'a> Groups<'a> {
         for entry in entries {
             match entry {
                 RawBatchResult::Full(info) => {
-                    self.publish_refreshed_group(*info, checkpoint, scope, nscope, &mut published)
-                        .await?;
+                    self.publish_refreshed_group(
+                        *info,
+                        checkpoint,
+                        dirty_capture,
+                        scope,
+                        nscope,
+                        &mut published,
+                    )
+                    .await?;
                 }
                 RawBatchResult::Truncated { id, size } => {
                     truncated.push((id, size));
@@ -3479,6 +3889,7 @@ impl<'a> Groups<'a> {
         &self,
         group: GroupMetadataResponse,
         checkpoint: u64,
+        dirty_capture: u64,
         scope: wacore::sync_engine::app_state::SyncScope,
         nscope: crate::client::NotificationScope<'_>,
         published: &mut Vec<(Jid, Arc<GroupRoutingInfo>)>,
@@ -3502,6 +3913,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         };
         let info = Arc::new(info);
+        let proof = (dirty_capture != 0).then(|| (dirty_capture, Arc::downgrade(&info)));
 
         // The lane wait is idle time: retirement cancels it promptly. Once
         // the lane is held, learning runs to completion (already started);
@@ -3564,26 +3976,46 @@ impl<'a> Groups<'a> {
         // mutation or retirement landing across it must still stop the
         // stale answer before its storage commit starts.
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
-        metadata.publish_scoped(Arc::clone(&info), None).await?;
-        self.verify_retention(&metadata, &info, nscope).await?;
+        let written_blob = metadata
+            .publish_scoped_with_blob(Arc::clone(&info), None)
+            .await?;
+        self.verify_retention(&metadata, &info, &written_blob, nscope)
+            .await?;
         published.push((jid.clone(), Arc::clone(&info)));
+        if let Some((seq, snapshot)) = proof
+            && self
+                .client
+                .group_metadata_inflight
+                .has_outstanding_groups_dirty()
+            && nscope
+                .run(self.client, metadata.written_blob_matches(&written_blob))
+                .await
+                .unwrap_or(false)
+        {
+            self.client
+                .group_metadata_inflight
+                .record_group_server_refresh(&jid, seq, snapshot);
+        }
         Ok(())
     }
 
     /// Prove the exact published snapshot is retained somewhere before the
     /// caller may clean. The common local-cache path matches by pointer and
-    /// reads nothing else. Otherwise the complete serialized snapshot must
-    /// match either the durable blob or the cached value (a custom store
-    /// decodes a fresh Arc on every get, so pointer equality never holds
-    /// there). A mismatching cached entry shadows the correct copy, so it
-    /// is evicted under the lane; failure to evict withholds the clean. The
-    /// reads here are cancellable on retirement; an eviction once started
-    /// runs to completion.
+    /// reads nothing else. A custom store decodes a fresh Arc on every get,
+    /// so pointer equality never holds there. Its copy matches by
+    /// publication identity and roster instead of by serializing both
+    /// snapshots again. The identity covers the token fields and the roster
+    /// covers every other serialized field, so the pair says what byte
+    /// equality said. A mismatching cached entry shadows the correct copy,
+    /// so it is evicted under the lane; failure to evict withholds the
+    /// clean. The reads here are cancellable on retirement; an eviction
+    /// once started runs to completion.
     #[inline(never)]
     async fn verify_retention(
         &self,
         metadata: &GroupMetadataGuard<'_>,
         info: &Arc<GroupRoutingInfo>,
+        written_blob: &[u8],
         nscope: crate::client::NotificationScope<'_>,
     ) -> Result<(), GroupRefreshError> {
         let jid = metadata.jid;
@@ -3596,14 +4028,11 @@ impl<'a> Groups<'a> {
         {
             return Ok(());
         }
-        let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
         // A matching deserialized custom-cache copy is retention by itself:
         // no backend read is needed, whatever durable storage holds.
         if cached.as_ref().is_some_and(|current| {
-            GroupMetadataGuard::serialize(current.as_ref(), jid)
-                .ok()
-                .as_deref()
-                == Some(expected.as_slice())
+            current.publication_identity() == info.publication_identity()
+                && current.same_roster(info)
         }) {
             return Ok(());
         }
@@ -3615,7 +4044,7 @@ impl<'a> Groups<'a> {
         let verification = async {
             let blob_matches = matches!(
                 backend.get_group_metadata(&jid_string).await,
-                Ok(Some(bytes)) if bytes == expected
+                Ok(Some(bytes)) if bytes.as_slice() == written_blob
             );
             // Only an explicit Ok(false) from a cache that read as empty
             // confirms absence. An errored custom get stays unconfirmed,
@@ -3672,22 +4101,24 @@ impl<'a> Groups<'a> {
             let Some(cached) = nscope.run(self.client, metadata.current()).await else {
                 return Err(GroupRefreshError::StaleScope);
             };
-            let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
-            let cache_matches = cached.as_ref().is_some_and(|current| {
-                Arc::ptr_eq(current, info)
-                    || GroupMetadataGuard::serialize(current.as_ref(), jid)
-                        .ok()
-                        .as_deref()
-                        == Some(expected.as_slice())
-            });
-            if cache_matches {
+            // Pointer and roster matching below needs no serialization.
+            // The snapshot is serialized only on the path that falls back
+            // to comparing the durable blob.
+            let matching_current = cached
+                .as_ref()
+                .filter(|current| Arc::ptr_eq(current, info) || current.same_roster(info));
+            if let Some(current) = matching_current {
                 // Reinstall under the lane so a cache-only roster's
                 // TTL runs from this completion pass, not from its
-                // earlier publish.
+                // earlier publish. The entry reinstalled is the one
+                // the cache holds now. Reinstalling the earlier
+                // publication would resurrect its identity after a
+                // cache-only promotion replaced it with the same
+                // roster under a new publication.
                 if self
                     .client
                     .get_group_cache()
-                    .try_insert(jid.clone(), Arc::clone(info))
+                    .try_insert(jid.clone(), Arc::clone(current))
                     .await
                     .is_err()
                 {
@@ -3711,6 +4142,7 @@ impl<'a> Groups<'a> {
             // get hiding a newer snapshot: only confirmed absence lets
             // the durable blob count, and a blob an invalidation marked
             // rejected is not retained however well its bytes match.
+            let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
             let cache = self.client.get_group_cache().clone();
             let backend = self.client.persistence_manager.backend();
             let jid_string = jid.to_string();
@@ -3822,6 +4254,7 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         }
         let checkpoint = self.client.group_metadata_inflight.bulk_checkpoint();
+        let dirty_capture = self.client.groups_dirty_notice_seq();
         let results = self
             .execute_bound_iq(BatchGetGroupInfoIq::new(&batch), bound, scope, nscope)
             .await?;
@@ -3872,8 +4305,15 @@ impl<'a> Groups<'a> {
                             "batch refetch carried a group with no participants",
                         ));
                     }
-                    self.publish_refreshed_group(*info, checkpoint, scope, nscope, published)
-                        .await?;
+                    self.publish_refreshed_group(
+                        *info,
+                        checkpoint,
+                        dirty_capture,
+                        scope,
+                        nscope,
+                        published,
+                    )
+                    .await?;
                 }
                 Some(RawBatchResult::Truncated { .. }) => {
                     return Err(GroupRefreshError::Incomplete(
@@ -7960,6 +8400,371 @@ mod tests {
         assert!(!recovery_state::blob_contains(&client, &group));
     }
 
+    #[test]
+    fn groups_dirty_proofs_never_reuse_a_sequence_and_name_the_snapshot() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+        let snapshot = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let other = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550102")],
+            AddressingMode::Pn,
+        ));
+
+        // A proof for one snapshot allocation cannot spare another one, and
+        // the failed confirm consumes it.
+        let first = registry.note_groups_dirty();
+        registry.record_group_server_refresh(&group, first, Arc::downgrade(&snapshot));
+        let peeked = registry
+            .peek_group_server_refresh(&group, first)
+            .expect("the recorded proof covers its notice");
+        assert!(!registry.confirm_group_server_refresh(&group, &peeked, &other));
+        assert!(registry.peek_group_server_refresh(&group, first).is_none());
+        registry.finish_groups_dirty(first);
+        assert!(
+            registry.lock_inner().is_none(),
+            "the inner state is released with the last notice"
+        );
+
+        // A query that captured the finished notice publishes after a later
+        // notice starts. Its capture must not register against the later
+        // notice, whose sequence is higher even though the tracker dropped.
+        let second = registry.note_groups_dirty();
+        assert!(second > first, "sequences never reset with the tracker");
+        registry.record_group_server_refresh(&group, first, Arc::downgrade(&snapshot));
+        assert!(registry.peek_group_server_refresh(&group, second).is_none());
+        registry.finish_groups_dirty(second);
+        assert!(registry.lock_inner().is_none());
+
+        // The same allocation with a capture at the notice confirms twice,
+        // for duplicate drain turns of one notice, until finish releases it.
+        let third = registry.note_groups_dirty();
+        registry.record_group_server_refresh(&group, third, Arc::downgrade(&snapshot));
+        for _ in 0..2 {
+            let peeked = registry
+                .peek_group_server_refresh(&group, third)
+                .expect("the proof stays valid until the notice finishes");
+            assert!(registry.confirm_group_server_refresh(&group, &peeked, &snapshot));
+        }
+        registry.finish_groups_dirty(third);
+        assert!(registry.lock_inner().is_none());
+    }
+
+    #[test]
+    fn groups_dirty_sequence_waits_for_registration_lock() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+        let snapshot = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let locked = registry.lock_inner();
+        assert!(
+            locked
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .is_none(),
+            "a fresh registry holds no notice yet"
+        );
+        // The note thread signals before it calls in. Registration then
+        // cannot land in this registry while the guard above is held, on
+        // any schedule, so this registry tracker is the observable to
+        // watch. The process-wide sequence is not an observable here.
+        // Independent clients advance it in parallel. Watching it made
+        // the outcome depend on their timing, and waiting fixed
+        // durations for the note thread to run made it depend on the
+        // scheduler as well.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let note_registry = Arc::clone(&registry);
+        let note = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            note_registry.note_groups_dirty()
+        });
+        started_rx.recv().expect("the note thread starts");
+        assert!(
+            locked
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .is_none(),
+            "registration waits for the registry lock this test holds"
+        );
+        drop(locked);
+        let seq = note.join().unwrap();
+        assert_ne!(seq, 0, "registration issues a real sequence");
+        // Registration completed before the call returned its sequence.
+        // A capture that learned this sequence while registration was
+        // pending records through the same lock, so it finds the
+        // tracker when it records its proof.
+        registry.record_group_server_refresh(&group, seq, Arc::downgrade(&snapshot));
+        let peeked = registry
+            .peek_group_server_refresh(&group, seq)
+            .expect("a capture of the new sequence records its proof after registration");
+        assert!(registry.confirm_group_server_refresh(&group, &peeked, &snapshot));
+        registry.finish_groups_dirty(seq);
+    }
+
+    #[test]
+    fn groups_dirty_proof_confirms_reread_of_same_publication_only() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000981@g.us".parse().unwrap();
+        let members = vec![Jid::pn("15555550101")];
+        let snapshot = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+
+        let notice = registry.note_groups_dirty();
+        registry.record_group_server_refresh(&group, notice, Arc::downgrade(&snapshot));
+
+        // A custom cache deserializes a fresh value on every read. That
+        // reread still carries the publication, so the proof confirms it.
+        let reread_bytes = serde_json::to_vec(&*snapshot).unwrap();
+        let reread: GroupRoutingInfo = serde_json::from_slice(&reread_bytes).unwrap();
+        let reread = Arc::new(reread);
+        let peeked = registry
+            .peek_group_server_refresh(&group, notice)
+            .expect("the recorded proof covers its notice");
+        assert!(
+            registry.confirm_group_server_refresh(&group, &peeked, &reread),
+            "a serialized reread of the same publication must confirm"
+        );
+
+        // The original Arc leaving scope must not take the proof with it.
+        // A custom cache holds only bytes, so confirmation cannot depend
+        // on upgrading the published Arc.
+        drop(snapshot);
+        let peeked = registry
+            .peek_group_server_refresh(&group, notice)
+            .expect("the confirmed proof stays for duplicate drain turns");
+        assert!(
+            registry.confirm_group_server_refresh(&group, &peeked, &reread),
+            "a serialized reread must confirm after the original Arc is gone"
+        );
+
+        // A distinct publication with identical roster content is a local
+        // replacement, not the publication the proof recorded.
+        let replacement = Arc::new(GroupRoutingInfo::new(members, AddressingMode::Pn));
+        let peeked = registry
+            .peek_group_server_refresh(&group, notice)
+            .expect("the confirmed proof stays for duplicate drain turns");
+        assert!(
+            !registry.confirm_group_server_refresh(&group, &peeked, &replacement),
+            "identical content from a new publication must not confirm"
+        );
+        assert!(registry.peek_group_server_refresh(&group, notice).is_none());
+        registry.finish_groups_dirty(notice);
+    }
+
+    /// Two processes sharing one cache each mint small counters, so the
+    /// counter alone cannot name a publication across processes. A proof
+    /// whose original Arc is gone must reject a reread from another
+    /// namespace, and must reject a legacy counter-only reread, while a
+    /// reread carrying the same namespace and counter still confirms.
+    #[test]
+    fn groups_dirty_proof_rejects_counter_collision_without_live_snapshot() {
+        fn crafted(user: &str, namespace: u64, counter: u64) -> Arc<GroupRoutingInfo> {
+            let base = GroupRoutingInfo::new(vec![Jid::pn(user)], AddressingMode::Pn);
+            let mut value: serde_json::Value = serde_json::to_value(&base).unwrap();
+            value["publication_token"] = serde_json::json!(counter);
+            value["publication_namespace"] = serde_json::json!(namespace);
+            let bytes = serde_json::to_string(&value).unwrap();
+            Arc::new(serde_json::from_str::<GroupRoutingInfo>(&bytes).unwrap())
+        }
+
+        let run_case = |proof_namespace: u64, other_namespace: u64, other_user: &str| -> bool {
+            let registry = Arc::new(GroupMetadataRegistry::default());
+            let group: Jid = "120363000000000981@g.us".parse().unwrap();
+            let notice = registry.note_groups_dirty();
+            let proof_snapshot = crafted("15555550101", proof_namespace, 77);
+            registry.record_group_server_refresh(&group, notice, Arc::downgrade(&proof_snapshot));
+            // The published Arc is gone, as with a bytes-only custom cache.
+            drop(proof_snapshot);
+            let peeked = registry
+                .peek_group_server_refresh(&group, notice)
+                .expect("the recorded proof covers its notice");
+            assert!(
+                peeked.upgrade().is_none(),
+                "the scenario needs the live snapshot gone"
+            );
+            let other = crafted(other_user, other_namespace, 77);
+            let confirmed = registry.confirm_group_server_refresh(&group, &peeked, &other);
+            registry.finish_groups_dirty(notice);
+            confirmed
+        };
+
+        assert!(
+            run_case(111, 111, "15555550101"),
+            "a reread of the same namespace and counter must confirm"
+        );
+        assert!(
+            !run_case(111, 222, "15555550102"),
+            "the same counter from another process namespace must not confirm"
+        );
+        assert!(
+            !run_case(0, 0, "15555550102"),
+            "a legacy counter-only reread must not confirm without the live snapshot"
+        );
+    }
+
+    #[test]
+    fn publish_failure_reason_keeps_categories_without_raw_text() {
+        use wacore::store::error::StoreError;
+
+        let jid: Jid = "15550009999@s.whatsapp.net".parse().unwrap();
+        let validation = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Validation("synthetic backend secret 15550009999".into()),
+        };
+        let reason = publish_failure_reason(&validation);
+        assert_eq!(reason, "validation");
+        assert!(!reason.contains("15550009999"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let io = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "synthetic backend secret",
+            )),
+        };
+        let reason = publish_failure_reason(&io);
+        assert!(reason.contains("PermissionDenied"), "{reason}");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let database = GroupMetadataStoreError::Persist {
+            jid: jid.clone(),
+            source: StoreError::Database(Box::new(std::io::Error::other(
+                "synthetic backend secret",
+            ))),
+        };
+        let reason = publish_failure_reason(&database);
+        assert_eq!(reason, "database");
+        assert!(!reason.contains("synthetic backend secret"), "{reason}");
+
+        let serialize_source =
+            serde_json::from_slice::<serde_json::Value>(b"not json").unwrap_err();
+        let serialize = GroupMetadataStoreError::Serialize {
+            jid: jid.clone(),
+            source: serialize_source,
+        };
+        let reason = publish_failure_reason(&serialize);
+        assert_eq!(reason, "serialization");
+        assert!(!reason.contains("15550009999"), "{reason}");
+    }
+
+    #[test]
+    fn groups_dirty_proofs_are_bounded_while_a_notice_is_outstanding() {
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let snapshot = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550101")],
+            AddressingMode::Pn,
+        ));
+        let notice = registry.note_groups_dirty();
+
+        // A drain held open by one group must not let refreshes for many
+        // unrelated groups grow the proof map without bound.
+        for i in 0..96 {
+            let jid: Jid = format!("120363000000002{i:03}@g.us").parse().unwrap();
+            registry.record_group_server_refresh(&jid, notice, Arc::downgrade(&snapshot));
+        }
+        let tracked = {
+            let inner = registry.lock_inner();
+            inner
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .expect("the outstanding notice keeps its tracker")
+                .refreshed
+                .len()
+        };
+        assert!(tracked <= 64, "proofs must stay bounded, grew to {tracked}");
+
+        // Replacement of a tracked key still works at the bound, and an
+        // untracked group has no proof to spare it.
+        let first: Jid = "120363000000002000@g.us".parse().unwrap();
+        let replacement = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("15555550102")],
+            AddressingMode::Pn,
+        ));
+        registry.record_group_server_refresh(&first, notice, Arc::downgrade(&replacement));
+        let peeked = registry
+            .peek_group_server_refresh(&first, notice)
+            .expect("a tracked key can still replace its proof");
+        assert!(
+            peeked
+                .upgrade()
+                .is_some_and(|live| Arc::ptr_eq(&live, &replacement))
+        );
+        let untracked: Jid = "120363000000002095@g.us".parse().unwrap();
+        assert!(
+            registry
+                .peek_group_server_refresh(&untracked, notice)
+                .is_none()
+        );
+
+        registry.finish_groups_dirty(notice);
+        assert!(registry.lock_inner().is_none());
+    }
+
+    #[test]
+    fn registry_inner_releases_only_when_flights_bulk_and_notices_retire() {
+        assert!(
+            size_of::<GroupMetadataRegistry>()
+                <= size_of::<std::sync::Mutex<HashMap<Jid, Arc<MetadataFlight>>>>(),
+            "the lazy registry must not exceed the original inline layout"
+        );
+        let registry = Arc::new(GroupMetadataRegistry::default());
+        let group: Jid = "120363000000000982@g.us".parse().unwrap();
+        assert_eq!(registry.len(), 0);
+        assert!(registry.peek_group_server_refresh(&group, 1).is_none());
+        assert!(
+            registry.lock_inner().is_none(),
+            "read-only probes must not allocate the inner state"
+        );
+
+        // Flights retire first, the bulk tenant second, the notice last.
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("the first caller leads");
+        };
+        let bulk = registry.begin_bulk_refresh();
+        let notice = registry.note_groups_dirty();
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_some(),
+            "bulk and notice tenancy keep the inner state"
+        );
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the outstanding notice keeps the inner state"
+        );
+        registry.finish_groups_dirty(notice);
+        assert!(
+            registry.lock_inner().is_none(),
+            "all retired, state released"
+        );
+
+        // The notice retires first, the bulk tenant second, the flight last.
+        let MetadataClaim::Leader(lease) = registry.claim(&group) else {
+            panic!("the first caller leads again");
+        };
+        let bulk = registry.begin_bulk_refresh();
+        let notice = registry.note_groups_dirty();
+        registry.finish_groups_dirty(notice);
+        assert!(
+            registry.lock_inner().is_some(),
+            "flight and bulk tenancy keep the inner state"
+        );
+        drop(bulk);
+        assert!(
+            registry.lock_inner().is_some(),
+            "the in-flight claim keeps the inner state"
+        );
+        drop(lease);
+        assert!(
+            registry.lock_inner().is_none(),
+            "all retired, state released"
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_invalidation_delete_is_remembered_until_one_succeeds() {
         use crate::store::release::tests::ProbeBackend;
@@ -9679,6 +10484,124 @@ mod tests {
             .build()
     }
 
+    fn routing_full_result(
+        request_id: &str,
+        group: &Jid,
+        participants: &[Jid],
+    ) -> wacore_binary::Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", request_id)
+            .attr("from", group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Test Group")
+                .attr("addressing_mode", "pn")
+                .children(
+                    participants
+                        .iter()
+                        .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
+                )
+                .build()])
+            .build()
+    }
+
+    /// In-memory custom cache store. Every read returns stored bytes, so
+    /// every get deserializes a fresh value, as a remote cache would.
+    struct CountingMapCacheStore {
+        entries: std::sync::Mutex<HashMap<(String, String), Vec<u8>>>,
+        sets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingMapCacheStore {
+        fn new() -> Self {
+            Self {
+                entries: std::sync::Mutex::new(HashMap::new()),
+                sets: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn set_count(&self) -> usize {
+            self.sets.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl wacore::store::cache::CacheStore for CountingMapCacheStore {
+        async fn get(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> wacore::store::cache::CacheResult<Option<Vec<u8>>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(namespace.to_string(), key.to_string()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _ttl: Option<std::time::Duration>,
+        ) -> wacore::store::cache::CacheResult<()> {
+            self.sets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((namespace.to_string(), key.to_string()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(
+            &self,
+            namespace: &str,
+            key: &str,
+        ) -> wacore::store::cache::CacheResult<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(namespace.to_string(), key.to_string()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> wacore::store::cache::CacheResult<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .retain(|(ns, _), _| ns != namespace);
+            Ok(())
+        }
+    }
+
+    async fn iq_client_with_group_store(
+        store: Arc<CountingMapCacheStore>,
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let config = crate::cache_config::CacheConfig::default().with_cache_stores(
+            crate::cache_config::CacheStores {
+                group_cache: Some(store),
+                ..Default::default()
+            },
+        );
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        (client, transport)
+    }
+
     fn spawn_bulk_refresh(
         client: &Arc<Client>,
     ) -> tokio::task::JoinHandle<Result<(), GroupRefreshError>> {
@@ -9798,6 +10721,1191 @@ mod tests {
             "the truncated group publishes from the batch answer, never as an empty roster"
         );
         assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    async fn bulk_persisted_participants(client: &Arc<Client>, group: &Jid) -> Option<Vec<Jid>> {
+        let blob = client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()?;
+        let info: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        Some(info.participants)
+    }
+
+    #[tokio::test]
+    async fn bulk_full_refresh_survives_an_older_groups_dirty_drain() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000214@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000274"), Jid::pn("1555000275")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone())
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone()),
+            "the bulk publish answered a query begun after the notice"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_covers_a_notice_recorded_after_the_bulk_answer() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let full_group: Jid = "120363000000000215@g.us".parse().unwrap();
+        let truncated_group: Jid = "120363000000000216@g.us".parse().unwrap();
+        let full_members = vec![Jid::pn("1555000276")];
+        let truncated_members = vec![Jid::pn("1555000277"), Jid::pn("1555000278")];
+
+        // Holding the full group's lane keeps its publish, and therefore
+        // the refetch capture, from starting until the second notice lands.
+        let lane_guard = client.lock_group_metadata(&full_group).await;
+        let first = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&full_group, &full_members),
+                    NodeBuilder::new("group")
+                        .attr("id", truncated_group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let second = client.note_groups_dirty();
+        drop(lane_guard);
+
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        let third = client.note_groups_dirty();
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&truncated_group, &truncated_members)],
+            ),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &full_group).await,
+            Some(full_members.clone())
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members.clone())
+        );
+
+        for (group, notice) in [
+            (&full_group, first),
+            (&full_group, second),
+            (&truncated_group, first),
+            (&truncated_group, second),
+        ] {
+            client
+                .lock_group_metadata(group)
+                .await
+                .invalidate_for_groups_dirty(notice)
+                .await;
+        }
+        assert_eq!(
+            bulk_cached_participants(&client, &full_group).await,
+            None,
+            "the bulk answer predates the second notice"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members.clone()),
+            "the refetch query began after both notices"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &truncated_group).await,
+            Some(truncated_members)
+        );
+
+        client
+            .lock_group_metadata(&truncated_group)
+            .await
+            .invalidate_for_groups_dirty(third)
+            .await;
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            None,
+            "the third notice landed during the refetch flight"
+        );
+        for notice in [first, second, third] {
+            client.group_metadata_inflight.finish_groups_dirty(notice);
+        }
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn routing_refresh_survives_groups_dirty_through_custom_cache() {
+        let (client, transport) =
+            iq_client_with_group_store(Arc::new(CountingMapCacheStore::new())).await;
+        let group: Jid = "120363000000000238@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000574"), Jid::pn("1555000575")];
+
+        let notice = client.note_groups_dirty();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, members);
+        drop(info);
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone()),
+            "a custom cache reread of the published roster must survive the drain"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_survives_groups_dirty_through_custom_cache() {
+        let (client, transport) =
+            iq_client_with_group_store(Arc::new(CountingMapCacheStore::new())).await;
+        let group: Jid = "120363000000000239@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000576")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone()),
+            "the bulk publish must survive through a custom cache reread"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_survives_groups_dirty_through_custom_cache() {
+        use wacore_binary::builder::NodeBuilder;
+
+        let (client, transport) =
+            iq_client_with_group_store(Arc::new(CountingMapCacheStore::new())).await;
+        let full_group: Jid = "120363000000000240@g.us".parse().unwrap();
+        let truncated_group: Jid = "120363000000000241@g.us".parse().unwrap();
+        let truncated_members = vec![Jid::pn("1555000577"), Jid::pn("1555000578")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&full_group, &[Jid::pn("1555000579")]),
+                    NodeBuilder::new("group")
+                        .attr("id", truncated_group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "2")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&truncated_group, &truncated_members)],
+            ),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+
+        client
+            .lock_group_metadata(&truncated_group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members.clone()),
+            "the refetch publish must survive through a custom cache reread"
+        );
+        assert_eq!(
+            bulk_persisted_participants(&client, &truncated_group).await,
+            Some(truncated_members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn routing_capture_includes_notice_during_persisted_read() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000242@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000580")];
+
+        // The cold query parks on its persisted read, holding the lane.
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the persisted read parks the cold query")
+            .unwrap();
+        let notice = client.note_groups_dirty();
+        release_tx.send(()).await.unwrap();
+
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, members);
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members.clone()),
+            "the IQ started after the notice, so its answer covers the notice"
+        );
+
+        // A notice that lands while the IQ itself is in flight still
+        // predates no capture and must invalidate the answer.
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                    .await
+            })
+        };
+        let id = pending_group_query(&transport, 1).await;
+        let notice = client.note_groups_dirty();
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        query.await.unwrap().unwrap();
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "the notice landed during the IQ flight, after the capture"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn routing_refresh_without_durable_blob_records_no_groups_dirty_proof() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        probe.noop_group_metadata_put = true;
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000243@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000581")];
+
+        let notice = client.note_groups_dirty();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, members);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members),
+            "cache-only publication still serves the routing caller"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "a noop durable put leaves no blob, so no proof may protect the copy"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refresh_without_durable_blob_records_no_groups_dirty_proof() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        probe.noop_group_metadata_put = true;
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000244@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000582")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members),
+            "cache-only retention still lets the refresh complete"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "a noop durable put leaves no blob, so no proof may protect the copy"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_refetch_without_durable_blob_records_no_groups_dirty_proof() {
+        use crate::store::release::tests::ProbeBackend;
+        use wacore_binary::builder::NodeBuilder;
+
+        let (mut probe, _) = ProbeBackend::new();
+        probe.noop_group_metadata_put = true;
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let full_group: Jid = "120363000000000245@g.us".parse().unwrap();
+        let truncated_group: Jid = "120363000000000246@g.us".parse().unwrap();
+        let truncated_members = vec![Jid::pn("1555000583")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(
+                &id,
+                vec![
+                    bulk_full_group_node(&full_group, &[Jid::pn("1555000584")]),
+                    NodeBuilder::new("group")
+                        .attr("id", truncated_group.to_string())
+                        .attr("truncated", "true")
+                        .attr("size", "1")
+                        .build(),
+                ],
+            ),
+        )
+        .await;
+        let (batch_id, _batch_frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &batch_id,
+            &bulk_groups_result(
+                &batch_id,
+                vec![bulk_full_group_node(&truncated_group, &truncated_members)],
+            ),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            Some(truncated_members),
+            "cache-only retention still lets the refresh complete"
+        );
+
+        client
+            .lock_group_metadata(&truncated_group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &truncated_group).await,
+            None,
+            "a noop durable put leaves no blob, so no proof may protect the copy"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn final_retention_does_not_resurrect_promoted_roster_for_groups_dirty() {
+        let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let group: Jid = "120363000000000247@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000585")];
+
+        let notice = client.note_groups_dirty();
+        let published = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+        {
+            let metadata = client.lock_group_metadata(&group).await;
+            assert!(metadata.publish(Arc::clone(&published)).await);
+        }
+        client.group_metadata_inflight.record_group_server_refresh(
+            &group,
+            notice,
+            Arc::downgrade(&published),
+        );
+
+        // A cache-only promotion lands the same roster as a new entry.
+        let promoted = Arc::new(GroupRoutingInfo::new(members, AddressingMode::Pn));
+        {
+            let metadata = client.lock_group_metadata(&group).await;
+            metadata.cache(Arc::clone(&promoted)).await;
+        }
+
+        let scope = client.sync_scope(None);
+        let shutdown = client.connection_shutdown_signal();
+        client
+            .groups()
+            .verify_final_retention(&[(group.clone(), Arc::clone(&published))], scope, &shutdown)
+            .await
+            .unwrap();
+        let current = client
+            .get_group_cache()
+            .get(&group)
+            .await
+            .expect("final retention keeps the promoted entry cached");
+        assert!(
+            Arc::ptr_eq(&current, &promoted),
+            "final retention must reinsert the current entry, not the earlier publication"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "the promoted entry must not regain the earlier publication proof"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn final_retention_renews_current_custom_entry_and_keeps_proof() {
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, _transport) = iq_client_with_group_store(Arc::clone(&store)).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
+        let group: Jid = "120363000000000248@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000586")];
+
+        let notice = client.note_groups_dirty();
+        let published = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+        {
+            let metadata = client.lock_group_metadata(&group).await;
+            assert!(metadata.publish(Arc::clone(&published)).await);
+        }
+        client.group_metadata_inflight.record_group_server_refresh(
+            &group,
+            notice,
+            Arc::downgrade(&published),
+        );
+
+        let scope = client.sync_scope(None);
+        let shutdown = client.connection_shutdown_signal();
+        let sets_before = store.set_count();
+        client
+            .groups()
+            .verify_final_retention(&[(group.clone(), Arc::clone(&published))], scope, &shutdown)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.set_count(),
+            sets_before + 1,
+            "final retention reinserts the current entry so its TTL restarts"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members),
+            "the unchanged current entry keeps its proof"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn durable_readback_skips_when_this_client_has_no_outstanding_notice() {
+        use crate::store::release::tests::ProbeBackend;
+
+        // Another registry bumps the process-wide sequence. This client
+        // has no outstanding notice of its own, so a proof can never be
+        // recorded here and no readback may run.
+        GroupMetadataRegistry::default().note_groups_dirty();
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        // The persisted read and the retirement-preservation read pass.
+        // A durable readback would be the third read and would park.
+        probe.gate_skip = 2;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000249@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000587")];
+
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+            .await
+            .expect("no readback may park a client without an outstanding notice")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.participants, members);
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "the durable readback gate was never entered"
+        );
+        let _ = release_tx;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn durable_readback_holds_no_registry_lock() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        // The retirement-preservation read passes. The durable readback
+        // after the publish is the read that parks.
+        probe.gate_skip = 1;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000250@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000588")];
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000589")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let notice = client.note_groups_dirty();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                    .await
+            })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the durable readback parks on the gated backend")
+            .unwrap();
+
+        // Registration needs the registry lock. It must not wait behind
+        // readback I/O parked here.
+        let note_client = client.clone();
+        let note = tokio::spawn(async move { note_client.note_groups_dirty() });
+        let later = tokio::time::timeout(std::time::Duration::from_secs(2), note)
+            .await
+            .expect("notice registration must not block behind the parked readback")
+            .unwrap();
+        release_tx.send(()).await.unwrap();
+        let info = query.await.unwrap().unwrap();
+        assert_eq!(info.participants, members);
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members),
+            "the first notice is covered by the durable readback"
+        );
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(later)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        client.group_metadata_inflight.finish_groups_dirty(later);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "the later notice predates no capture and invalidates"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn bulk_durable_readback_cancels_on_retirement() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        // The retirement-preservation read passes. Retention is proven
+        // by the warm entry, so the durable readback is the parked read.
+        probe.gate_skip = 1;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000251@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000590")];
+
+        let notice = client.note_groups_dirty();
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the durable readback parks on the gated backend")
+            .unwrap();
+
+        client.signal_shutdown_sync();
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), refresh)
+            .await
+            .expect("retirement cancels the readback without releasing the gate")
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            matches!(error, GroupRefreshError::StaleScope),
+            "retired readback must report a stale scope: {error}"
+        );
+        let _ = release_tx.send(()).await;
+        let _ = notice;
+    }
+
+    #[tokio::test]
+    async fn routing_durable_readback_cancels_on_retirement() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        // The retirement-preservation read passes. The durable readback
+        // after the publish is the read that parks.
+        probe.gate_skip = 1;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000254@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000595")];
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000596")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let notice = client.note_groups_dirty();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                    .await
+            })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the routing readback parks on the gated backend")
+            .unwrap();
+
+        client.notify_connection_shutdown();
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+            .await
+            .expect("retirement cancels the routing readback without releasing the gate")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            info.participants, members,
+            "the finished publish still answers its caller"
+        );
+
+        // The lane is free while the gated backend read never returned.
+        let successor_guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.lock_group_metadata(&group),
+        )
+        .await
+        .expect("retirement releases the group lane without opening the gate");
+        drop(successor_guard);
+        assert!(
+            client
+                .group_metadata_inflight
+                .peek_group_server_refresh(&group, notice)
+                .is_none(),
+            "a cancelled readback records no proof"
+        );
+
+        // The successor connection captures a fresh signal and proves.
+        client.reset_connection_shutdown();
+        let successor = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                    .await
+            })
+        };
+        let successor_id = pending_group_query(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &successor_id,
+            &routing_full_result(&successor_id, &group, &members),
+        )
+        .await;
+        let _ = release_tx.send(()).await;
+        assert_eq!(
+            successor.await.unwrap().unwrap().participants,
+            members,
+            "the successor query advances past the retired attempt"
+        );
+        assert!(
+            client
+                .group_metadata_inflight
+                .peek_group_server_refresh(&group, notice)
+                .is_some(),
+            "the successor readback records the proof the retired attempt could not"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members)
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn routing_proof_skipped_when_connection_replaced_during_publish() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "put_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000255@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000597")];
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000598")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+
+        let notice = client.note_groups_dirty();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move {
+                client
+                    .groups()
+                    .routing_info_with_freshness(&group, crate::cache::Freshness::Refresh)
+                    .await
+            })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the publish parks inside its durable put")
+            .unwrap();
+
+        // Retirement and its successor cross the commit. The started put
+        // still finishes, but no proof may ride the successor connection.
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+        release_tx.send(()).await.unwrap();
+
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+            .await
+            .expect("the started publish finishes after retirement")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.participants, members);
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members.clone()),
+            "the durable commit landed"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members)
+        );
+        assert!(
+            client
+                .group_metadata_inflight
+                .peek_group_server_refresh(&group, notice)
+                .is_none(),
+            "no proof is published for the retired attempt"
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            None,
+            "without a proof the drain invalidates the snapshot"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn durable_readback_skips_after_notice_finished() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate_skip = 2;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            crate::cache_config::CacheConfig::default(),
+        )
+        .await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000252@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000591")];
+
+        // The notice finished before this query begins. Its sequence
+        // stays visible process-wide, but no drain here can use a
+        // proof, so no readback may run.
+        let notice = client.note_groups_dirty();
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().routing_info(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        let info = tokio::time::timeout(std::time::Duration::from_secs(5), query)
+            .await
+            .expect("a finished notice must not gate an ordinary publish behind a readback")
+            .unwrap()
+            .unwrap();
+        assert_eq!(info.participants, members);
+        assert!(
+            entered_rx.try_recv().is_err(),
+            "the durable readback gate was never entered"
+        );
+        let _ = release_tx;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn durable_matches_rejects_absent_mismatched_and_unreadable_blobs() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (mut probe, _) = ProbeBackend::new();
+        let failing = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("get_group_metadata", failing.clone()));
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000253@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000592")];
+        let info = Arc::new(GroupRoutingInfo::new(members.clone(), AddressingMode::Pn));
+        let backend = client.persistence_manager.backend();
+        let guard = client.lock_group_metadata(&group).await;
+
+        assert!(
+            !guard.durable_matches(&info).await,
+            "an absent blob gives no proof"
+        );
+        backend
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&*info).unwrap())
+            .await
+            .unwrap();
+        assert!(
+            guard.durable_matches(&info).await,
+            "the matching blob confirms"
+        );
+        let other = Arc::new(GroupRoutingInfo::new(members, AddressingMode::Pn));
+        assert!(
+            !guard.durable_matches(&other).await,
+            "the blob of another publication does not confirm this one"
+        );
+        failing.store(true, Ordering::SeqCst);
+        assert!(
+            !guard.durable_matches(&info).await,
+            "an unreadable blob gives no proof"
+        );
+        drop(guard);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn a_newer_groups_dirty_during_the_bulk_flight_still_invalidates() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000217@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000279")];
+
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        let notice = client.note_groups_dirty();
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members)
+        );
+
+        client
+            .lock_group_metadata(&group)
+            .await
+            .invalidate_for_groups_dirty(notice)
+            .await;
+        client.group_metadata_inflight.finish_groups_dirty(notice);
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert_eq!(bulk_persisted_participants(&client, &group).await, None);
         client.signal_shutdown_sync();
     }
 
