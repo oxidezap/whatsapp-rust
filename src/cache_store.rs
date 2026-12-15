@@ -204,7 +204,7 @@ pub(crate) fn suppression_watermark() -> u64 {
 
 fn suppressed_clear(
     store: &Arc<dyn CacheStore>,
-    namespace: &str,
+    namespace: &'static str,
     key: Option<&str>,
     watermark: u64,
 ) {
@@ -214,27 +214,38 @@ fn suppressed_clear(
     let weak = Arc::downgrade(store);
     let addr = suppressed_store_addr(store);
     suppressed_with(|state| {
-        if let Some(state) = state.as_mut() {
-            state.entries.retain(|entry, (entry_store, generation)| {
-                !(*generation <= watermark
-                    && entry.store == addr
-                    && entry.namespace == namespace
-                    && key.is_none_or(|key| entry.key == key)
-                    && entry_store.ptr_eq(&weak))
-            });
-            if key.is_none() {
-                // Only a confirmed namespace clear proves the host no
-                // longer holds unconfirmed bytes for the namespace, so
-                // only it may retire a collapsed sentinel. A per-key
-                // confirmation leaves the sentinel in place: every
-                // collapsed key keeps missing instead of resurrecting.
-                state.namespaces.retain(|ns, (entry_store, generation)| {
-                    !(*generation <= watermark
-                        && ns.store == addr
-                        && ns.namespace == namespace
-                        && entry_store.ptr_eq(&weak))
-                });
+        let Some(state) = state.as_mut() else {
+            return;
+        };
+        if let Some(key) = key {
+            let entry = SuppressedKey {
+                store: addr,
+                namespace,
+                key: key.to_owned(),
+            };
+            if let std::collections::hash_map::Entry::Occupied(slot) = state.entries.entry(entry)
+                && slot.get().1 <= watermark
+                && slot.get().0.ptr_eq(&weak)
+            {
+                slot.remove();
             }
+            return;
+        }
+        state.entries.retain(|entry, (entry_store, generation)| {
+            !(*generation <= watermark
+                && entry.store == addr
+                && entry.namespace == namespace
+                && entry_store.ptr_eq(&weak))
+        });
+        let ns = SuppressedNamespace {
+            store: addr,
+            namespace,
+        };
+        if let std::collections::hash_map::Entry::Occupied(slot) = state.namespaces.entry(ns)
+            && slot.get().1 <= watermark
+            && slot.get().0.ptr_eq(&weak)
+        {
+            slot.remove();
         }
     });
 }
@@ -242,13 +253,15 @@ fn suppressed_clear(
 // Share JSON decoding independently of the cache's key and borrowed-key types.
 #[inline(never)]
 fn decode_cached_value<V: DeserializeOwned>(namespace: &str, key: &str, bytes: &[u8]) -> Option<V> {
-    // Keys are identifiers and host error text is arbitrary: log the
-    // observed key only, never the raw key or the error payload.
+    // A deserializer can quote the offending input in its error message.
     serde_json::from_slice(bytes)
-        .inspect_err(|_| {
+        .inspect_err(|error| {
             log::warn!(
-                "TypedCache[{namespace}]: deserialise failed for {}",
-                wacore_binary::jid::ObservedJid::from(key)
+                "TypedCache[{namespace}] failed to decode {} ({:?} at line {}, column {})",
+                wacore_binary::jid::ObservedJid::from(key),
+                error.classify(),
+                error.line(),
+                error.column(),
             );
         })
         .ok()
@@ -663,7 +676,7 @@ mod tests {
         }
     }
 
-    /// Ed-lA. A persistent host failure suppressing more keys than
+    /// A persistent host failure suppressing more keys than
     /// the per-key cap collapses the namespace to its sentinel: the
     /// registry stays bounded, no collapsed key resurrects, and only
     /// a namespace clear sampled after the collapse retires it.

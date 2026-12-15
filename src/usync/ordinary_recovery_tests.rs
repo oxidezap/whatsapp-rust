@@ -973,11 +973,6 @@ async fn remove_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mo
     client.signal_shutdown_sync();
 }
 
-/// EeQCU reproduction, Add path. Resolving aliases for the guarded
-/// load awaits the custom mapping cache while the Add holds Mapping,
-/// Registry and, in drain mode, every message-processing permit. A
-/// host `get` that learns a new pair needs all three, so the Add must
-/// resolve aliases before taking maintenance or either guard.
 #[tokio::test]
 async fn add_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
     let backend = crate::test_utils::create_test_backend().await;
@@ -1031,10 +1026,6 @@ async fn add_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mod
     client.signal_shutdown_sync();
 }
 
-/// EeQCU reproduction, Update path. Update resolves aliases inside
-/// the guarded load while holding Mapping and Registry, so a host
-/// mapping `get` that relearns the same pair waits on the guard its
-/// caller holds.
 #[tokio::test]
 async fn update_mapping_get_reentrant_same_pair_relearn_does_not_deadlock() {
     let backend = crate::test_utils::create_test_backend().await;
@@ -1095,11 +1086,6 @@ async fn update_mapping_get_reentrant_same_pair_relearn_does_not_deadlock() {
     client.signal_shutdown_sync();
 }
 
-/// EeQCU reproduction, Remove path. Remove already resolves before
-/// Mapping and Registry, but after acquiring maintenance. In drain
-/// mode a host mapping `get` that learns a new pair needs the permits
-/// Remove holds for its migration, so resolution must precede
-/// maintenance as well.
 #[tokio::test]
 async fn remove_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
     let backend = crate::test_utils::create_test_backend().await;
@@ -1167,9 +1153,6 @@ async fn remove_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_
     client.signal_shutdown_sync();
 }
 
-/// EeQCU reproduction, migration path. The currency check awaits the
-/// custom mapping cache while holding Mapping, so a host `get` that
-/// relearns the pair waits on the guard the check itself holds.
 #[tokio::test]
 async fn migration_currency_mapping_get_reentrant_relearn_does_not_deadlock() {
     let backend = crate::test_utils::create_test_backend().await;
@@ -1216,12 +1199,6 @@ async fn migration_currency_mapping_get_reentrant_relearn_does_not_deadlock() {
     client.signal_shutdown_sync();
 }
 
-/// EeQCl reproduction. A connection change while migration waits for
-/// drain permits refuses maintenance before any registry work. The
-/// pair was already marked Persisted, so without pending work
-/// preserved ahead of maintenance the move would never retry. The
-/// retry must move the roster once maintenance is available again,
-/// and a superseded pair must not regain pending status.
 #[tokio::test]
 async fn migration_maintenance_refusal_keeps_pair_pending_until_retry_moves_it() {
     use crate::lid_pn_cache::PersistedPairState;
