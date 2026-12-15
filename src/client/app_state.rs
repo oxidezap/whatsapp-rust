@@ -12979,6 +12979,15 @@ mod global_iq_tests {
             Arc::ptr_eq(&high_shared, &owner_before),
             "the late duplicates never spawned a second owner"
         );
+        // The next round is expected to fetch the late duplicate, so its
+        // short floor must have expired first. Wait on the deadline itself
+        // instead of assuming the intervening steps outlasted it.
+        crate::test_utils::poll_until("the late duplicate floor to expire", || {
+            owner_before
+                .not_before_for(WAPatchName::RegularHigh)
+                .is_none_or(|deadline| deadline <= client.runtime.monotonic_time())
+        })
+        .await;
 
         runtime.release(1);
         await_frames(&transport, 2).await;
