@@ -3823,7 +3823,10 @@ impl Client {
             .iter()
             .map(|user_list| &user_list.user)
             .collect();
-        let mut existing_records: Vec<Option<wacore::store::traits::DeviceListRecord>> = self
+        let (mut existing_records, batch_canonical_keys): (
+            Vec<Option<wacore::store::traits::DeviceListRecord>>,
+            Vec<wacore_binary::CompactString>,
+        ) = self
             .load_device_records_batch_checked(&users, guard)
             .await?;
         let type_backend = self.persistence_manager.backend();
@@ -3900,9 +3903,11 @@ impl Client {
             >,
         > = None;
         // Signed bounds and accepted users from earlier rows of this
-        // response, keyed by the bare user the reply names. Duplicate
-        // rows for one account must order against what this batch
-        // already accepted, not only against the pre-response row.
+        // response, keyed by the canonical account the batch load
+        // already resolved for each row. Duplicate rows for one
+        // account under either valid alias must order against what
+        // this batch already accepted, not only against the
+        // pre-response row.
         let track_batch_bounds = response.device_lists.len() > 1;
         let mut batch_signed_bounds: std::collections::HashMap<
             wacore_binary::CompactString,
@@ -4045,13 +4050,10 @@ impl Client {
             // already accepted for the same user and any bound staging
             // recorded on the proof, so a stale duplicate cannot win
             // the ordered write over an earlier accepted row.
-            let batch_bound = if track_batch_bounds {
-                batch_signed_bounds
-                    .get(&user_list.user.user)
-                    .map(|(ts, _)| *ts)
-            } else {
-                None
-            };
+            let batch_key = track_batch_bounds.then(|| &batch_canonical_keys[position]);
+            let batch_bound = batch_key
+                .and_then(|key| batch_signed_bounds.get(key))
+                .map(|(ts, _)| *ts);
             let effective_bound = [prior_signed_bound, proof_signed_bound, batch_bound]
                 .into_iter()
                 .flatten()
@@ -4059,7 +4061,7 @@ impl Client {
             if let (Some(signed), Some(bound)) = (signed_ts, effective_bound)
                 && signed < bound
             {
-                if track_batch_bounds && batch_accepted_users.contains(&user_list.user.user) {
+                if batch_key.is_some_and(|key| batch_accepted_users.contains(key)) {
                     // An earlier row for this account already won the
                     // batch. Skip the stale duplicate entirely: no
                     // second write, no fallback devices appended after
@@ -4213,7 +4215,7 @@ impl Client {
                 .as_ref()
                 .map(|verified| verified.account_type());
             let canonical_key = if needs_running && incoming_wire.is_none() {
-                Some(self.canonical_device_record_key(&user_list.user.user).await)
+                Some(batch_canonical_keys[position].clone())
             } else {
                 None
             };
@@ -4479,11 +4481,9 @@ impl Client {
             // row (see `running_types` below); it must also carry the
             // signed row's timestamp and raw_id, or the final record
             // silently drops the signed ordering bound.
-            let running_signed = if track_batch_bounds {
-                batch_signed_bounds.get(&user_list.user.user).copied()
-            } else {
-                None
-            };
+            let running_signed = batch_key
+                .and_then(|key| batch_signed_bounds.get(key))
+                .copied();
             let final_raw_id = if signed_ts.is_some() {
                 raw_id
             } else {
@@ -4514,10 +4514,10 @@ impl Client {
                 },
                 raw_id: final_raw_id,
             });
-            if track_batch_bounds {
-                batch_accepted_users.insert(user_list.user.user.clone());
+            if let Some(key) = batch_key {
+                batch_accepted_users.insert(key.clone());
                 if let Some(signed) = signed_ts {
-                    batch_signed_bounds.insert(user_list.user.user.clone(), (signed, raw_id));
+                    batch_signed_bounds.insert(key.clone(), (signed, raw_id));
                 }
             }
             account_type_updates.push(account_type_update);
@@ -4533,7 +4533,7 @@ impl Client {
                 if let Some(effective) = effective_to_record {
                     let key = match canonical_key {
                         Some(key) => key,
-                        None => self.canonical_device_record_key(&user_list.user.user).await,
+                        None => batch_canonical_keys[position].clone(),
                     };
                     running_types.get_or_insert_default().insert(key, effective);
                 }
@@ -6617,6 +6617,213 @@ mod tests {
                     .iter()
                     .any(|(jid, has_key)| jid == &companion && *has_key),
                 "omitted last row must retire sender marks: {rows:?}"
+            );
+            client.signal_shutdown_sync();
+        }
+    }
+
+    /// Signed evidence from an earlier alias row bounds later rows
+    /// for the same canonical account in one response, whichever
+    /// alias each row names. An unsigned alias row inherits the
+    /// signed timestamp, marker and raw_id, a delayed older Add
+    /// stays stale, and an older signed duplicate cannot win.
+    #[tokio::test]
+    async fn alias_signed_bound_survives_unsigned_and_stale_duplicate_rows() {
+        use waproto::whatsapp::ADVEncryptionType as Type;
+
+        let signed_row =
+            |user: &Jid, device: u16, key_index: u32, ts: u64, raw_id: u32, ty: Type| {
+                let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+                details.raw_id = Some(raw_id);
+                details.timestamp = Some(ts);
+                details.current_index = Some(1);
+                details.valid_indexes = vec![key_index];
+                details.account_type = Some(ty);
+                wacore::usync::UserDeviceList {
+                    user: user.clone(),
+                    devices: vec![
+                        wacore::usync::UsyncDevice::new(0, None),
+                        wacore::usync::UsyncDevice::new(device, Some(key_index)),
+                    ],
+                    phash: None,
+                    key_index_bytes: Some(crate::test_utils::sign_adv_key_index(
+                        waproto::codec::adv_key_index_list_to_vec(&details),
+                    )),
+                }
+            };
+        let unsigned_row = |user: &Jid| wacore::usync::UserDeviceList {
+            user: user.clone(),
+            devices: vec![wacore::usync::UsyncDevice::new(0, None)],
+            phash: None,
+            key_index_bytes: None,
+        };
+        async fn alias_client(pn: &Jid, lid: &Jid) -> std::sync::Arc<Client> {
+            let client = create_test_client().await;
+            client
+                .add_lid_pn_mapping(
+                    &lid.user,
+                    &pn.user,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                )
+                .await
+                .unwrap();
+            crate::test_utils::seed_adv_primary(&client, pn).await;
+            crate::test_utils::seed_adv_primary(&client, lid).await;
+            client
+        }
+
+        // PN signed at 300, then LID unsigned. The unsigned row wins
+        // the write but must carry the signed bound, and a delayed
+        // Add at 150 must stay stale afterwards.
+        {
+            let pn = Jid::pn("12025550161");
+            let lid = Jid::lid("100000000000161");
+            let client = alias_client(&pn, &lid).await;
+            let response = DeviceListResponse {
+                device_lists: vec![
+                    signed_row(&pn, 7, 1, 300, 42, Type::HOSTED),
+                    unsigned_row(&lid),
+                ],
+                lid_mappings: Vec::new(),
+            };
+            client
+                .process_device_list_response(&response, Freshness::Refresh)
+                .await
+                .unwrap();
+            let backend = client.persistence_manager.backend();
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(
+                record.timestamp, 300,
+                "the unsigned LID row must inherit the signed PN timestamp"
+            );
+            assert_eq!(record.raw_id, Some(42));
+            assert_eq!(
+                signed_timestamp_bound(&record),
+                Some(300),
+                "the unsigned LID row must keep the signed marker"
+            );
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0]
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::E2EE),
+                "the unsigned row still flips the running HOSTED type"
+            );
+
+            let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+            details.raw_id = Some(42);
+            details.timestamp = Some(150);
+            details.current_index = Some(9);
+            details.valid_indexes = vec![9];
+            details.account_type = Some(Type::E2EE);
+            let info = wacore::stanza::devices::KeyIndexInfo {
+                timestamp: 150,
+                signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+                    waproto::codec::adv_key_index_list_to_vec(&details),
+                )),
+            };
+            let elem = wacore::stanza::devices::DeviceElement {
+                jid: pn.with_device(9),
+                key_index: Some(9),
+                lid: None,
+            };
+            assert!(
+                client.patch_device_add(&pn.user, &elem, Some(&info)).await,
+                "the delayed Add is acknowledged without applying"
+            );
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(record.timestamp, 300);
+            assert_eq!(
+                record
+                    .devices
+                    .iter()
+                    .map(|device| device.device_id())
+                    .collect::<Vec<_>>()
+                    .as_slice(),
+                [0],
+                "the delayed Add at 150 must not change the roster"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::E2EE)
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // Reverse order: LID unsigned first, then PN signed at 300.
+        // The signed row wins with its own timestamp, raw_id and type.
+        {
+            let pn = Jid::pn("12025550162");
+            let lid = Jid::lid("100000000000162");
+            let client = alias_client(&pn, &lid).await;
+            let response = DeviceListResponse {
+                device_lists: vec![
+                    unsigned_row(&lid),
+                    signed_row(&pn, 7, 1, 300, 42, Type::HOSTED),
+                ],
+                lid_mappings: Vec::new(),
+            };
+            client
+                .process_device_list_response(&response, Freshness::Refresh)
+                .await
+                .unwrap();
+            let backend = client.persistence_manager.backend();
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(record.timestamp, 300);
+            assert_eq!(record.raw_id, Some(42));
+            assert_eq!(signed_timestamp_bound(&record), Some(300));
+            assert!(
+                record.devices.iter().any(|device| device.device_id() == 7),
+                "the signed PN roster must win"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED)
+            );
+            client.signal_shutdown_sync();
+        }
+
+        // An older signed duplicate under the other alias cannot win
+        // over the signed row this batch already accepted.
+        {
+            let pn = Jid::pn("12025550163");
+            let lid = Jid::lid("100000000000163");
+            let client = alias_client(&pn, &lid).await;
+            let response = DeviceListResponse {
+                device_lists: vec![
+                    signed_row(&pn, 7, 1, 300, 42, Type::HOSTED),
+                    signed_row(&lid, 8, 2, 150, 43, Type::E2EE),
+                ],
+                lid_mappings: Vec::new(),
+            };
+            client
+                .process_device_list_response(&response, Freshness::Refresh)
+                .await
+                .unwrap();
+            let backend = client.persistence_manager.backend();
+            let record = backend.get_devices(&lid.user).await.unwrap().unwrap();
+            assert_eq!(record.timestamp, 300);
+            assert_eq!(record.raw_id, Some(42));
+            assert_eq!(signed_timestamp_bound(&record), Some(300));
+            assert!(
+                record.devices.iter().any(|device| device.device_id() == 7),
+                "the accepted signed roster must stay"
+            );
+            assert!(
+                !record.devices.iter().any(|device| device.device_id() == 8),
+                "the older signed duplicate must not replace the roster"
+            );
+            assert_eq!(
+                backend.get_device_account_type(&lid.user).await.unwrap(),
+                Some(Type::HOSTED),
+                "the older signed duplicate must not change the type"
             );
             client.signal_shutdown_sync();
         }

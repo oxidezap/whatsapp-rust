@@ -1977,12 +1977,29 @@ impl Client {
             // The failed proposal is deliberately not cached: guarded
             // retries skip the custom cache get and re-derive from the
             // durable row, so storing it could only become a stale
-            // roster hit after a newer writer confirmed. Record the
-            // touch so memos recompute, then withhold acknowledgement.
+            // roster hit after a newer writer confirmed. The write
+            // outcome is still uncertain, though. A flip may have
+            // committed the canonical row before the stale alias
+            // delete failed, so the topology touch alone cannot be
+            // trusted to hide the old cached rows under either alias.
+            // Evict every involved alias outside both guards, where
+            // host callbacks may reenter mapping and registry work.
+            // A failed host delete suppresses the key inside
+            // `invalidate_published` until the retry lands a
+            // confirmed replacement. Record the touch so memos
+            // recompute, then withhold acknowledgement.
             drop(mapping_guard);
             drop(guard);
             self.device_topology
                 .record(alias_keys.iter().map(String::as_str));
+            for key in &alias_keys {
+                self.device_registry_cache.invalidate_published(key).await;
+            }
+            if let Some(key) = &stale_alias_key
+                && !alias_keys.iter().any(|seen| seen == key.as_ref())
+            {
+                self.device_registry_cache.invalidate_published(key).await;
+            }
             return false;
         }
         let mut stale_deleted = true;
@@ -3004,8 +3021,8 @@ impl Client {
         users: &[&Jid],
         proposed: &HashMap<Jid, Jid>,
     ) -> Vec<Option<wacore::store::traits::DeviceListRecord>> {
-        let (records, status) = self
-            .load_device_records_projected_inner(users, proposed, None)
+        let (records, _canonicals, status) = self
+            .load_device_records_projected_inner(users, proposed, None, false)
             .await;
         if let Err(e) = status {
             warn!("device registry: projected DB lookup failed: {e}");
@@ -3023,24 +3040,34 @@ impl Client {
         Vec<Option<wacore::store::traits::DeviceListRecord>>,
         wacore::store::error::StoreError,
     > {
-        let (records, status) = self
-            .load_device_records_projected_inner(users, proposed, Some(publication))
+        let (records, _canonicals, status) = self
+            .load_device_records_projected_inner(users, proposed, Some(publication), false)
             .await;
         status?;
         Ok(records)
     }
 
     /// Load positional records under an existing publication guard and preserve backend errors.
+    /// Also returns each position's canonical account key from the
+    /// lookup the batch already resolved, so batch planning can key
+    /// per-account evidence by canonical account without resolving
+    /// aliases a second time.
     pub(crate) async fn load_device_records_batch_checked(
         &self,
         users: &[&Jid],
         publication: &DeviceRegistryMutationGuard<'_>,
     ) -> Result<
-        Vec<Option<wacore::store::traits::DeviceListRecord>>,
+        (
+            Vec<Option<wacore::store::traits::DeviceListRecord>>,
+            Vec<wacore_binary::CompactString>,
+        ),
         wacore::store::error::StoreError,
     > {
-        self.load_device_records_batch_projected_checked(users, &HashMap::new(), publication)
-            .await
+        let (records, canonicals, status) = self
+            .load_device_records_projected_inner(users, &HashMap::new(), Some(publication), true)
+            .await;
+        status?;
+        Ok((records, canonicals))
     }
 
     /// Resolve prospective aliases without publishing them, retaining per-user cache preference and batch errors.
@@ -3049,12 +3076,16 @@ impl Client {
         users: &[&Jid],
         proposed: &HashMap<Jid, Jid>,
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
+        want_canonicals: bool,
     ) -> (
         Vec<Option<wacore::store::traits::DeviceListRecord>>,
+        Vec<wacore_binary::CompactString>,
         Result<(), wacore::store::error::StoreError>,
     ) {
         let mut out: Vec<Option<wacore::store::traits::DeviceListRecord>> =
             Vec::with_capacity(users.len());
+        let mut canonicals: Vec<wacore_binary::CompactString> =
+            Vec::with_capacity(if want_canonicals { users.len() } else { 0 });
         let mut pending: Vec<(usize, UserLookupKeys)> = Vec::new();
         for (index, jid) in users.iter().enumerate() {
             let lookup = match proposed.get(&jid.with_device(0)) {
@@ -3068,6 +3099,9 @@ impl Client {
                 },
                 _ => self.resolve_lookup_keys_for_jid(jid).await,
             };
+            if want_canonicals {
+                canonicals.push(lookup.canonical_key().into());
+            }
             let mut cached = None;
             for key in lookup.all_keys() {
                 if let Some(record) = self.device_registry_cache.get(key).await {
@@ -3082,7 +3116,7 @@ impl Client {
             out.push(cached);
         }
         if pending.is_empty() {
-            return (out, Ok(()));
+            return (out, canonicals, Ok(()));
         }
         let keys: Vec<&str> = pending
             .iter()
@@ -3090,14 +3124,14 @@ impl Client {
             .collect();
         let rows = match self.fetch_registry_rows_checked(&keys, publication).await {
             Ok(rows) => rows,
-            Err(e) => return (out, Err(e)),
+            Err(e) => return (out, canonicals, Err(e)),
         };
         for (index, lookup) in &pending {
             if let Some(record) = lookup.all_keys().find_map(|key| rows.get(key)) {
                 out[*index] = Some((**record).clone());
             }
         }
-        (out, Ok(()))
+        (out, canonicals, Ok(()))
     }
 
     /// Registry devices for many users at once: the cache is probed per
@@ -4794,6 +4828,113 @@ mod tests {
             Some(5)
         );
         client.signal_shutdown_sync();
+    }
+
+    /// A flip that commits at LID but fails deleting the PN row must
+    /// not leave either old cached alias row readable after the
+    /// error. Normal lookups fall back to the committed row, and the
+    /// retry converges once the backend and host failures clear.
+    #[tokio::test]
+    async fn failed_flip_delete_evicts_old_alias_caches_until_retry() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        for fail_cache_delete in [false, true] {
+            let failing = Arc::new(AtomicBool::new(false));
+            let (mut probe, _dropped) = ProbeBackend::new();
+            probe.fail_before_method = Some(("delete_devices", failing.clone()));
+            let (store, _entered, _release) = parkable_store();
+            let client = custom_cache_client(Arc::new(probe), store.clone()).await;
+            let pn = "15551234569";
+            let lid = "100000000000169";
+            setup_lid_pn(&client, lid, pn).await;
+            let backend = client.persistence_manager.backend();
+            let old_record = |user: &str| DeviceListRecord {
+                user: user.into(),
+                devices: [DeviceInfo::new(0, None), DeviceInfo::new(3, Some(1))].into(),
+                timestamp: 1000,
+                phash: None,
+                raw_id: None,
+            };
+            backend.update_device_list(old_record(pn)).await.unwrap();
+            for user in [pn, lid] {
+                client
+                    .device_registry_cache
+                    .raw_insert_for_tests(user.into(), Arc::new(old_record(user)))
+                    .await;
+            }
+            assert!(
+                client.device_registry_cache.get(pn).await.is_some(),
+                "setup: the old PN roster is cached"
+            );
+            assert!(
+                client.device_registry_cache.get(lid).await.is_some(),
+                "setup: the old LID roster is cached"
+            );
+
+            failing.store(true, Ordering::SeqCst);
+            if fail_cache_delete {
+                store.fail_delete.store(true, Ordering::Release);
+            }
+            let elem = make_device_element(3, Some(5));
+            assert!(
+                !client.patch_device_update(pn, &elem).await,
+                "the failed flip delete must withhold acknowledgement (fail_cache_delete={fail_cache_delete})"
+            );
+            assert!(
+                backend.get_devices(lid).await.unwrap().is_some(),
+                "setup: the flip commits at LID before the delete fails"
+            );
+            assert!(
+                backend.get_devices(pn).await.unwrap().is_some(),
+                "setup: the stale PN row survives the failed delete"
+            );
+            assert!(
+                client.device_registry_cache.get(pn).await.is_none(),
+                "no old PN cache row may be served after the uncertain write (fail_cache_delete={fail_cache_delete})"
+            );
+            assert!(
+                client.device_registry_cache.get(lid).await.is_none(),
+                "no old LID cache row may be served after the uncertain write (fail_cache_delete={fail_cache_delete})"
+            );
+            for jid in [Jid::pn(pn), Jid::lid(lid)] {
+                let loaded = client.load_device_record_for_jid(&jid).await.unwrap();
+                assert_eq!(
+                    loaded
+                        .devices
+                        .iter()
+                        .find(|device| device.device_id() == 3)
+                        .unwrap()
+                        .key_index(),
+                    Some(5),
+                    "normal lookup for {jid} must fall back to the committed LID row (fail_cache_delete={fail_cache_delete})"
+                );
+            }
+
+            failing.store(false, Ordering::SeqCst);
+            store.fail_delete.store(false, Ordering::Release);
+            assert!(
+                client.patch_device_update(pn, &elem).await,
+                "the retry must converge once both failures clear (fail_cache_delete={fail_cache_delete})"
+            );
+            assert!(
+                backend.get_devices(pn).await.unwrap().is_none(),
+                "the retry must finish the owed PN deletion"
+            );
+            let cached = client.device_registry_cache.get(lid).await.unwrap();
+            assert_eq!(
+                cached
+                    .devices
+                    .iter()
+                    .find(|device| device.device_id() == 3)
+                    .unwrap()
+                    .key_index(),
+                Some(5),
+                "the confirmed retry row is served from cache again"
+            );
+            client.signal_shutdown_sync();
+        }
     }
 
     /// When a notification's cache set and the fallback eviction both
