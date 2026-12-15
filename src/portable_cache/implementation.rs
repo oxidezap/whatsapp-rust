@@ -779,8 +779,8 @@ where
         self.remove_key_with_hash(key, self.hash_of(key))
     }
 
-    // Share the write-side probe between invalidation and revalidation
-    // after a read drops its lock.
+    // Inlining duplicates the table probe across removal and revalidation.
+    // A read that needs no write lock bypasses this helper.
     #[inline(never)]
     fn entry_by_hash<Q>(
         &mut self,
@@ -4467,10 +4467,15 @@ mod managed_hash_budget {
 
     #[test]
     fn ordinary_reads_do_not_wrap_the_lookup_future() {
-        let cache: PortableCache<String, u32> = PortableCache::builder().build();
+        use std::any::TypeId;
+
+        fn future_type<F: 'static>(_: fn(&'static PortableCache<String, u32>) -> F) -> TypeId {
+            TypeId::of::<F>()
+        }
+
         assert_eq!(
-            size_of_val(&cache.get("key")),
-            size_of_val(&cache.get_inner("key", None))
+            future_type(|cache| cache.get("key")),
+            future_type(|cache| cache.get_inner("key", None))
         );
     }
 
