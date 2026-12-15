@@ -1707,8 +1707,33 @@ async fn pending_query_id(
     // Notification processing can put an ACK frame ahead of the query, so
     // scan frames in wire order for the first group query at or after the
     // caller's index instead of assuming the query owns a fixed slot.
-    for frame_index in (index..).take(64) {
-        let sent = crate::test_utils::decode_sent_iq(transport, frame_index).await;
+    // Frames decode in that same order, starting at `index`. The scan is
+    // bounded by one total deadline, not by a frame count. A fixed count
+    // either stops before a query that arrives after many frames or
+    // waits through frames that will never be sent.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut frame_index = index;
+    let mut received = 0usize;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            panic!(
+                "no w:g2 query at or after index {index} within the deadline \
+                 after {received} frame(s) received"
+            );
+        }
+        let sent = tokio::time::timeout(
+            remaining,
+            crate::test_utils::decode_sent_iq(transport, frame_index),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "no w:g2 query at or after index {index} within the deadline \
+                 after {received} frame(s) received"
+            )
+        });
+        received += 1;
         let node = sent.get();
         if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
             return node
@@ -1717,8 +1742,8 @@ async fn pending_query_id(
                 .expect("an IQ carries an id")
                 .to_string();
         }
+        frame_index += 1;
     }
-    panic!("no w:g2 query within 64 frames of index {index}");
 }
 
 async fn seed_warm_snapshot(client: &crate::Client, group: &Jid, participants: Vec<Jid>) {

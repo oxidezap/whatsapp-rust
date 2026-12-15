@@ -1426,8 +1426,10 @@ impl Drop for BulkRefreshGuard {
 /// Outstanding `groups_dirty` notices and the full refreshes that answered
 /// them. A proof pairs the capture sequence of one publish with a weak
 /// pointer to the exact snapshot Arc that publish cached and the
-/// publication token that snapshot carries. The token is what a custom
-/// cache reread still matches after the published Arc itself is gone.
+/// publication identity that snapshot carries. The identity is what a
+/// custom cache reread still matches after the published Arc itself is
+/// gone. A counter alone would not be enough, because another process
+/// sharing the cache mints the same small counters.
 #[derive(Default)]
 struct GroupsDirtyTracker {
     outstanding: std::collections::BTreeSet<u64>,
@@ -1437,7 +1439,7 @@ struct GroupsDirtyTracker {
 struct GroupServerRefreshProof {
     capture_seq: u64,
     snapshot: std::sync::Weak<GroupRoutingInfo>,
-    publication_token: u64,
+    publication_identity: (u64, u64),
 }
 
 /// Notice sequence, process-wide so it never resets when a client's
@@ -1504,7 +1506,7 @@ impl GroupMetadataRegistry {
     }
 
     /// Record a successfully stored full publish. The capture, the weak
-    /// pointer and the publication token come from the same publish.
+    /// pointer and the publication identity come from the same publish.
     /// Nothing is recorded unless a drain at or below the capture is
     /// outstanding.
     pub(crate) fn record_group_server_refresh(
@@ -1516,12 +1518,13 @@ impl GroupMetadataRegistry {
         if capture_seq == 0 {
             return;
         }
-        // The token read needs no lock and no I/O. It is taken before
-        // the lock so the critical section stays a map update.
-        let publication_token = snapshot
+        // The identity read needs no lock and no I/O. It is taken before
+        // the lock so the critical section stays a map update. A dead
+        // weak pointer records no identity and can never confirm.
+        let publication_identity = snapshot
             .upgrade()
-            .map(|live| live.publication_token())
-            .unwrap_or(0);
+            .map(|live| live.publication_identity())
+            .unwrap_or((0, 0));
         let mut inner = self.lock_inner();
         let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
             return;
@@ -1534,7 +1537,7 @@ impl GroupMetadataRegistry {
             let proof = GroupServerRefreshProof {
                 capture_seq,
                 snapshot,
-                publication_token,
+                publication_identity,
             };
             let tracked = tracker.refreshed.len();
             match tracker.refreshed.entry(jid.clone()) {
@@ -1581,35 +1584,39 @@ impl GroupMetadataRegistry {
         snapshot: &std::sync::Weak<GroupRoutingInfo>,
         current: &Arc<GroupRoutingInfo>,
     ) -> bool {
-        let recorded_token = {
+        let recorded_identity = {
             let inner = self.lock_inner();
             let matched = inner
                 .as_ref()
                 .and_then(|inner| inner.groups_dirty.as_ref())
                 .and_then(|tracker| tracker.refreshed.get(jid))
                 .filter(|proof| std::ptr::eq(proof.snapshot.as_ptr(), snapshot.as_ptr()))
-                .map(|proof| proof.publication_token);
-            let Some(token) = matched else {
+                .map(|proof| proof.publication_identity);
+            let Some(identity) = matched else {
                 return false;
             };
-            token
+            identity
         };
         // Pointer and roster checks run outside the registry lock. A
         // custom cache deserializes a fresh value per read, so the
         // published Arc rarely comes back by pointer there. The
-        // publication token is the identity that survives that
-        // reread, including after the published Arc itself is gone.
-        // A distinct publication with identical roster content
-        // carries a different token and does not confirm. A
-        // replacement publish drops the proof under the lock, so
-        // recheck it still stands before answering.
+        // publication identity is what survives that reread, including
+        // after the published Arc itself is gone. A distinct
+        // publication with identical roster content carries a different
+        // identity and does not confirm. Without a live snapshot there
+        // is no roster to compare against, so only a namespaced identity
+        // confirms there. A legacy counter repeats in every process, so
+        // the same counter from another cache writer would pass a
+        // counter-only check. With the snapshot alive the roster check
+        // covers the legacy case. A replacement publish drops the proof
+        // under the lock, so recheck it still stands before answering.
         let live = snapshot.upgrade();
         let same_allocation = live.as_ref().is_some_and(|live| Arc::ptr_eq(live, current));
         let same_roster = live.as_ref().is_some_and(|live| live.same_roster(current));
         let same = same_allocation
-            || (recorded_token != 0
-                && recorded_token == current.publication_token()
-                && (live.is_none() || same_roster));
+            || (recorded_identity != (0, 0)
+                && recorded_identity == current.publication_identity()
+                && (same_roster || (live.is_none() && recorded_identity.0 != 0)));
         let mut inner = self.lock_inner();
         let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
             return false;
@@ -2137,18 +2144,23 @@ impl GroupMetadataGuard<'_> {
     }
 
     /// Publish on a best-effort basis, logging one redacted warning on
-    /// failure. Returns whether the durable publish succeeded, so proof
-    /// admission can gate on the same single attempt and warning.
-    pub(crate) async fn publish_best_effort(&self, info: Arc<GroupRoutingInfo>) -> bool {
-        match self.publish_scoped(info, None).await {
-            Ok(()) => true,
+    /// failure. Returns the bytes written when the durable publish
+    /// succeeded, so proof admission can gate on the same single attempt
+    /// and warning and reuse those bytes for its readback instead of
+    /// serializing the snapshot again.
+    pub(crate) async fn publish_best_effort_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+    ) -> Option<Vec<u8>> {
+        match self.publish_scoped_with_blob(info, None).await {
+            Ok(blob) => Some(blob),
             Err(error) => {
                 log::warn!(
                     "Failed to publish group metadata for {}: {}",
                     self.jid.observe(),
                     publish_failure_reason(&error)
                 );
-                false
+                None
             }
         }
     }
@@ -2273,22 +2285,47 @@ impl GroupMetadataGuard<'_> {
 
     /// Whether the durable blob holds exactly this snapshot. A backend
     /// inheriting the trait-default put returns Ok without storing, so
-    /// proof admission needs this readback, not the put's word.
+    /// proof admission needs this readback, not the put's word. Test-only
+    /// since proof admission reuses the written bytes through
+    /// [`Self::written_blob_matches`] instead of serializing again.
+    #[cfg(test)]
     pub(crate) async fn durable_matches(&self, info: &GroupRoutingInfo) -> bool {
         let Ok(expected) = Self::serialize(info, self.jid) else {
             return false;
         };
+        self.written_blob_matches(&expected).await
+    }
+
+    /// Whether the durable blob holds exactly `expected`. Callers that
+    /// just wrote a blob pass the bytes they wrote, so the readback
+    /// compares against them instead of serializing the snapshot a
+    /// second time. The readback itself stays mandatory. A backend
+    /// whose put can succeed without storing would otherwise admit a
+    /// proof for bytes nobody retained.
+    pub(crate) async fn written_blob_matches(&self, expected: &[u8]) -> bool {
         matches!(
             self.client
                 .persistence_manager
                 .backend()
                 .get_group_metadata(&self.jid.to_string())
                 .await,
-            Ok(Some(bytes)) if bytes == expected
+            Ok(Some(bytes)) if bytes.as_slice() == expected
         )
     }
 
     pub(crate) async fn publish(&self, info: Arc<GroupRoutingInfo>) -> bool {
+        self.publish_with_written_blob(info).await.is_some()
+    }
+
+    /// Publish after the retirement preservation check and return the
+    /// written blob on durable success. `None` means no blob was written,
+    /// either because preservation refused the replacement or because
+    /// the best-effort write failed and was logged. A caller that needs
+    /// a durability readback reuses the returned bytes for it.
+    pub(crate) async fn publish_with_written_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+    ) -> Option<Vec<u8>> {
         if !self
             .preserve_retirement_on_replacement(info.addressing_mode)
             .await
@@ -2305,9 +2342,9 @@ impl GroupMetadataGuard<'_> {
             // the mark.
             self.reject_marks();
             self.evict_current().await;
-            return false;
+            return None;
         }
-        self.publish_best_effort(info).await
+        self.publish_best_effort_blob(info).await
     }
 
     /// A refresh replacing a rejected blob must not erase the evidence of
@@ -2461,6 +2498,17 @@ impl GroupMetadataGuard<'_> {
         info: Arc<GroupRoutingInfo>,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) -> Result<(), GroupMetadataStoreError> {
+        self.publish_scoped_with_blob(info, scope).await.map(|_| ())
+    }
+
+    /// Publish and return the blob that was written. The blob comes back
+    /// only when the durable put reported success. The cache install runs
+    /// either way once storage starts, as it did before this split.
+    pub(crate) async fn publish_scoped_with_blob(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+        scope: Option<crate::client::NotificationScope<'_>>,
+    ) -> Result<Vec<u8>, GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
         }
@@ -2471,7 +2519,7 @@ impl GroupMetadataGuard<'_> {
         // Retirement cannot undo a storage commit.
         self.cache(info).await;
 
-        res
+        res.map(|()| blob)
     }
 
     fn jid_mode_family(jid: &Jid) -> Option<AddressingMode> {
@@ -3499,12 +3547,13 @@ impl<'a> Groups<'a> {
                     (query_notice_seq != 0).then(|| (query_notice_seq, Arc::downgrade(&info)));
                 match proof {
                     Some((seq, snapshot)) => {
-                        if metadata.publish(Arc::clone(&info)).await
+                        if let Some(written_blob) =
+                            metadata.publish_with_written_blob(Arc::clone(&info)).await
                             && self
                                 .client
                                 .group_metadata_inflight
                                 .has_outstanding_groups_dirty()
-                            && metadata.durable_matches(&info).await
+                            && metadata.written_blob_matches(&written_blob).await
                         {
                             self.client
                                 .group_metadata_inflight
@@ -3915,8 +3964,11 @@ impl<'a> Groups<'a> {
         // mutation or retirement landing across it must still stop the
         // stale answer before its storage commit starts.
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
-        metadata.publish_scoped(Arc::clone(&info), None).await?;
-        self.verify_retention(&metadata, &info, nscope).await?;
+        let written_blob = metadata
+            .publish_scoped_with_blob(Arc::clone(&info), None)
+            .await?;
+        self.verify_retention(&metadata, &info, &written_blob, nscope)
+            .await?;
         published.push((jid.clone(), Arc::clone(&info)));
         if let Some((seq, snapshot)) = proof
             && self
@@ -3924,7 +3976,7 @@ impl<'a> Groups<'a> {
                 .group_metadata_inflight
                 .has_outstanding_groups_dirty()
             && nscope
-                .run(self.client, metadata.durable_matches(&info))
+                .run(self.client, metadata.written_blob_matches(&written_blob))
                 .await
                 .unwrap_or(false)
         {
@@ -3937,18 +3989,21 @@ impl<'a> Groups<'a> {
 
     /// Prove the exact published snapshot is retained somewhere before the
     /// caller may clean. The common local-cache path matches by pointer and
-    /// reads nothing else. Otherwise the complete serialized snapshot must
-    /// match either the durable blob or the cached value (a custom store
-    /// decodes a fresh Arc on every get, so pointer equality never holds
-    /// there). A mismatching cached entry shadows the correct copy, so it
-    /// is evicted under the lane; failure to evict withholds the clean. The
-    /// reads here are cancellable on retirement; an eviction once started
-    /// runs to completion.
+    /// reads nothing else. A custom store decodes a fresh Arc on every get,
+    /// so pointer equality never holds there. Its copy matches by
+    /// publication identity and roster instead of by serializing both
+    /// snapshots again. The identity covers the token fields and the roster
+    /// covers every other serialized field, so the pair says what byte
+    /// equality said. A mismatching cached entry shadows the correct copy,
+    /// so it is evicted under the lane; failure to evict withholds the
+    /// clean. The reads here are cancellable on retirement; an eviction
+    /// once started runs to completion.
     #[inline(never)]
     async fn verify_retention(
         &self,
         metadata: &GroupMetadataGuard<'_>,
         info: &Arc<GroupRoutingInfo>,
+        written_blob: &[u8],
         nscope: crate::client::NotificationScope<'_>,
     ) -> Result<(), GroupRefreshError> {
         let jid = metadata.jid;
@@ -3961,14 +4016,11 @@ impl<'a> Groups<'a> {
         {
             return Ok(());
         }
-        let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
         // A matching deserialized custom-cache copy is retention by itself:
         // no backend read is needed, whatever durable storage holds.
         if cached.as_ref().is_some_and(|current| {
-            GroupMetadataGuard::serialize(current.as_ref(), jid)
-                .ok()
-                .as_deref()
-                == Some(expected.as_slice())
+            current.publication_identity() == info.publication_identity()
+                && current.same_roster(info)
         }) {
             return Ok(());
         }
@@ -3980,7 +4032,7 @@ impl<'a> Groups<'a> {
         let verification = async {
             let blob_matches = matches!(
                 backend.get_group_metadata(&jid_string).await,
-                Ok(Some(bytes)) if bytes == expected
+                Ok(Some(bytes)) if bytes.as_slice() == written_blob
             );
             // Only an explicit Ok(false) from a cache that read as empty
             // confirms absence. An errored custom get stays unconfirmed,
@@ -4037,7 +4089,9 @@ impl<'a> Groups<'a> {
             let Some(cached) = nscope.run(self.client, metadata.current()).await else {
                 return Err(GroupRefreshError::StaleScope);
             };
-            let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
+            // Pointer and roster matching below needs no serialization.
+            // The snapshot is serialized only on the path that falls back
+            // to comparing the durable blob.
             let matching_current = cached
                 .as_ref()
                 .filter(|current| Arc::ptr_eq(current, info) || current.same_roster(info));
@@ -4076,6 +4130,7 @@ impl<'a> Groups<'a> {
             // get hiding a newer snapshot: only confirmed absence lets
             // the durable blob count, and a blob an invalidation marked
             // rejected is not retained however well its bytes match.
+            let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
             let cache = self.client.get_group_cache().clone();
             let backend = self.client.persistence_manager.backend();
             let jid_string = jid.to_string();
@@ -8393,22 +8448,43 @@ mod tests {
             vec![Jid::pn("15555550101")],
             AddressingMode::Pn,
         ));
-        let before = registry.groups_dirty_seq();
         let locked = registry.lock_inner();
+        assert!(
+            locked
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .is_none(),
+            "a fresh registry holds no notice yet"
+        );
+        // The note thread signals before it calls in. Registration then
+        // cannot land in this registry while the guard above is held, on
+        // any schedule, so this registry tracker is the observable to
+        // watch. The process-wide sequence is not an observable here.
+        // Independent clients advance it in parallel. Watching it made
+        // the outcome depend on their timing, and waiting fixed
+        // durations for the note thread to run made it depend on the
+        // scheduler as well.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
         let note_registry = Arc::clone(&registry);
-        let note = std::thread::spawn(move || note_registry.note_groups_dirty());
-        let deadline = wacore::time::Instant::now() + std::time::Duration::from_millis(200);
-        while wacore::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-        let observed = registry.groups_dirty_seq();
+        let note = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            note_registry.note_groups_dirty()
+        });
+        started_rx.recv().expect("the note thread starts");
+        assert!(
+            locked
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .is_none(),
+            "registration waits for the registry lock this test holds"
+        );
         drop(locked);
         let seq = note.join().unwrap();
-        assert_eq!(
-            observed, before,
-            "the sequence must stay hidden until the notice registration completes"
-        );
-        assert!(seq > before);
+        assert_ne!(seq, 0, "registration issues a real sequence");
+        // Registration completed before the call returned its sequence.
+        // A capture that learned this sequence while registration was
+        // pending records through the same lock, so it finds the
+        // tracker when it records its proof.
         registry.record_group_server_refresh(&group, seq, Arc::downgrade(&snapshot));
         let peeked = registry
             .peek_group_server_refresh(&group, seq)
@@ -8464,6 +8540,57 @@ mod tests {
         );
         assert!(registry.peek_group_server_refresh(&group, notice).is_none());
         registry.finish_groups_dirty(notice);
+    }
+
+    /// Two processes sharing one cache each mint small counters, so the
+    /// counter alone cannot name a publication across processes. A proof
+    /// whose original Arc is gone must reject a reread from another
+    /// namespace, and must reject a legacy counter-only reread, while a
+    /// reread carrying the same namespace and counter still confirms.
+    #[test]
+    fn groups_dirty_proof_rejects_counter_collision_without_live_snapshot() {
+        fn crafted(user: &str, namespace: u64, counter: u64) -> Arc<GroupRoutingInfo> {
+            let base = GroupRoutingInfo::new(vec![Jid::pn(user)], AddressingMode::Pn);
+            let mut value: serde_json::Value = serde_json::to_value(&base).unwrap();
+            value["publication_token"] = serde_json::json!(counter);
+            value["publication_namespace"] = serde_json::json!(namespace);
+            let bytes = serde_json::to_string(&value).unwrap();
+            Arc::new(serde_json::from_str::<GroupRoutingInfo>(&bytes).unwrap())
+        }
+
+        let run_case = |proof_namespace: u64, other_namespace: u64, other_user: &str| -> bool {
+            let registry = Arc::new(GroupMetadataRegistry::default());
+            let group: Jid = "120363000000000981@g.us".parse().unwrap();
+            let notice = registry.note_groups_dirty();
+            let proof_snapshot = crafted("15555550101", proof_namespace, 77);
+            registry.record_group_server_refresh(&group, notice, Arc::downgrade(&proof_snapshot));
+            // The published Arc is gone, as with a bytes-only custom cache.
+            drop(proof_snapshot);
+            let peeked = registry
+                .peek_group_server_refresh(&group, notice)
+                .expect("the recorded proof covers its notice");
+            assert!(
+                peeked.upgrade().is_none(),
+                "the scenario needs the live snapshot gone"
+            );
+            let other = crafted(other_user, other_namespace, 77);
+            let confirmed = registry.confirm_group_server_refresh(&group, &peeked, &other);
+            registry.finish_groups_dirty(notice);
+            confirmed
+        };
+
+        assert!(
+            run_case(111, 111, "15555550101"),
+            "a reread of the same namespace and counter must confirm"
+        );
+        assert!(
+            !run_case(111, 222, "15555550102"),
+            "the same counter from another process namespace must not confirm"
+        );
+        assert!(
+            !run_case(0, 0, "15555550102"),
+            "a legacy counter-only reread must not confirm without the live snapshot"
+        );
     }
 
     #[test]
