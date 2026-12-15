@@ -1560,21 +1560,28 @@ impl GroupMetadataRegistry {
         snapshot: &std::sync::Weak<GroupRoutingInfo>,
         current: &Arc<GroupRoutingInfo>,
     ) -> bool {
-        let mut inner = self.lock_inner();
-        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
-            return false;
-        };
-        let matched = matches!(
-            tracker.refreshed.get(jid),
-            Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
-        );
-        if !matched {
-            return false;
+        {
+            let inner = self.lock_inner();
+            let matched = inner
+                .as_ref()
+                .and_then(|inner| inner.groups_dirty.as_ref())
+                .is_some_and(|tracker| {
+                    matches!(
+                        tracker.refreshed.get(jid),
+                        Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
+                    )
+                });
+            if !matched {
+                return false;
+            }
         }
-        // A custom cache deserializes a fresh value per read, so the
-        // published Arc never comes back by pointer there. Identical
-        // serialized content is the same roster the proof names;
-        // keeping it is the outcome the proof exists to allow.
+        // Serialization runs outside the registry lock. A custom cache
+        // deserializes a fresh value per read, so the published Arc
+        // never comes back by pointer there. Identical serialized
+        // content is the same roster the proof names; keeping it is
+        // the outcome the proof exists to allow. A replacement publish
+        // drops the proof under the lock, so recheck it still stands
+        // before answering.
         let same = snapshot.upgrade().is_some_and(|live| {
             Arc::ptr_eq(&live, current)
                 || matches!(
@@ -1585,10 +1592,21 @@ impl GroupMetadataRegistry {
                     (Ok(recorded), Ok(current)) if recorded == current
                 )
         });
-        if !same {
-            tracker.refreshed.remove(jid);
+        let mut inner = self.lock_inner();
+        let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) else {
+            return false;
+        };
+        let still_recorded = matches!(
+            tracker.refreshed.get(jid),
+            Some((_, recorded)) if std::ptr::eq(recorded.as_ptr(), snapshot.as_ptr())
+        );
+        if !same || !still_recorded {
+            if still_recorded {
+                tracker.refreshed.remove(jid);
+            }
+            return false;
         }
-        same
+        true
     }
 
     /// Finish one notice. The tracker box drops when its last notice

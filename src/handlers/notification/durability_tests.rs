@@ -1670,11 +1670,11 @@ async fn test_group_settings_notifications_do_not_invalidate_cache() {
     }
 }
 
-fn p1() -> Jid {
+fn participant_1() -> Jid {
     "12025550101@s.whatsapp.net".parse().unwrap()
 }
 
-fn p2() -> Jid {
+fn participant_2() -> Jid {
     "12025550102@s.whatsapp.net".parse().unwrap()
 }
 
@@ -1708,7 +1708,7 @@ async fn pending_query_id(
     // scan frames in wire order for the first group query at or after the
     // caller's index instead of assuming the query owns a fixed slot.
     let mut frame_index = index;
-    loop {
+    for _ in 0..64 {
         let sent = crate::test_utils::decode_sent_iq(transport, frame_index).await;
         let node = sent.get();
         if node.attrs().optional_string("xmlns").as_deref() == Some("w:g2") {
@@ -1720,6 +1720,7 @@ async fn pending_query_id(
         }
         frame_index += 1;
     }
+    panic!("no w:g2 query within 64 frames of index {index}");
 }
 
 async fn seed_warm_snapshot(client: &crate::Client, group: &Jid, participants: Vec<Jid>) {
@@ -1774,7 +1775,7 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
 
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     // The checkpoint the handler records at notice receipt, before the
     // detached drain starts. The query below begins after it.
@@ -1785,11 +1786,11 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let fresh = query.await.unwrap().unwrap();
-    assert_eq!(fresh.participants, [p1(), p2()]);
+    assert_eq!(fresh.participants, [participant_1(), participant_2()]);
     assert!(client.get_group_cache().get(&group).await.is_some());
 
     // The group's drain turn, awaited directly after the publish it races.
@@ -1807,7 +1808,7 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
         .get(&group)
         .await
         .expect("a refresh begun after the notice must survive that notice's drain");
-    assert_eq!(cached.participants, [p1(), p2()]);
+    assert_eq!(cached.participants, [participant_1(), participant_2()]);
     let blob = client
         .persistence_manager
         .backend()
@@ -1816,7 +1817,7 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
         .unwrap()
         .expect("the persisted refresh must survive the drain");
     let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
-    assert_eq!(persisted.participants, [p1(), p2()]);
+    assert_eq!(persisted.participants, [participant_1(), participant_2()]);
 
     let sent_before = transport.sent().len();
     let again = client.groups().routing_info(&group).await.unwrap();
@@ -1832,7 +1833,7 @@ async fn a_refresh_begun_after_groups_dirty_survives_the_drain() {
 async fn a_refresh_begun_before_groups_dirty_is_invalidated_by_the_drain() {
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     // The query is on the wire before the notice checkpoint is recorded.
     // Its answer lands after the checkpoint and publishes before the drain.
@@ -1843,11 +1844,11 @@ async fn a_refresh_begun_before_groups_dirty_is_invalidated_by_the_drain() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
     assert!(client.get_group_cache().get(&group).await.is_some());
 
     client
@@ -1865,7 +1866,7 @@ async fn a_refresh_begun_before_groups_dirty_is_invalidated_by_the_drain() {
 async fn a_second_groups_dirty_invalidates_a_refresh_from_between_notices() {
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     let first_notice = client.note_groups_dirty();
 
@@ -1874,11 +1875,11 @@ async fn a_second_groups_dirty_invalidates_a_refresh_from_between_notices() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
 
     // The first notice's drain spares the refresh that answered it. A second
     // notice, recorded after that query began, invalidates it.
@@ -1908,7 +1909,7 @@ async fn a_second_groups_dirty_invalidates_a_refresh_from_between_notices() {
 async fn a_local_patch_after_groups_dirty_does_not_protect_the_snapshot() {
     let (client, _) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     let notice_seq = client.note_groups_dirty();
 
@@ -1923,7 +1924,7 @@ async fn a_local_patch_after_groups_dirty_does_not_protect_the_snapshot() {
         .get(&group)
         .await
         .expect("the participant patch must publish before the drain runs");
-    assert_eq!(patched.participants, [p1(), p2()]);
+    assert_eq!(patched.participants, [participant_1(), participant_2()]);
 
     client
         .lock_group_metadata(&group)
@@ -1940,7 +1941,7 @@ async fn a_local_patch_after_groups_dirty_does_not_protect_the_snapshot() {
 async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     let notice_seq = client.note_groups_dirty();
 
@@ -1949,11 +1950,11 @@ async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
 
     // The patch publishes a new snapshot allocation for the same roster.
     // The proof recorded for the refresh allocation must not spare it.
@@ -1969,7 +1970,7 @@ async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
         .await
         .expect("the participant patch must publish before the drain runs");
     assert!(!Arc::ptr_eq(&patched, &published));
-    assert_eq!(patched.participants, [p1(), p2()]);
+    assert_eq!(patched.participants, [participant_1(), participant_2()]);
 
     client
         .lock_group_metadata(&group)
@@ -1986,7 +1987,7 @@ async fn a_patch_after_a_proven_refresh_does_not_keep_the_proof() {
 async fn a_duplicate_drain_turn_for_one_notice_spares_the_same_refresh() {
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     let notice_seq = client.note_groups_dirty();
 
@@ -1995,11 +1996,11 @@ async fn a_duplicate_drain_turn_for_one_notice_spares_the_same_refresh() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
 
     // A notice that names the group twice drains it twice. Both turns see
     // the same proof, which lives until the notice finishes.
@@ -2034,8 +2035,11 @@ async fn a_failed_put_records_no_proof_and_the_drain_drops_the_stale_blob() {
     let group: Jid = GROUP.parse().unwrap();
 
     // An older valid blob is already persisted when the notice lands.
-    let old_blob =
-        serde_json::to_vec(&GroupRoutingInfo::new(vec![p1()], AddressingMode::Pn)).unwrap();
+    let old_blob = serde_json::to_vec(&GroupRoutingInfo::new(
+        vec![participant_1()],
+        AddressingMode::Pn,
+    ))
+    .unwrap();
     client
         .persistence_manager
         .backend()
@@ -2051,12 +2055,12 @@ async fn a_failed_put_records_no_proof_and_the_drain_drops_the_stale_blob() {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     // Best-effort publication still serves the fresh snapshot in memory.
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
     assert!(client.get_group_cache().get(&group).await.is_some());
 
     failing.store(false, Ordering::Release);
@@ -2080,7 +2084,7 @@ async fn a_failed_put_records_no_proof_and_the_drain_drops_the_stale_blob() {
 async fn refresh_after_two_notices_survives_both_drains(reverse: bool) {
     let (client, transport) = create_iq_test_client().await;
     let group: Jid = GROUP.parse().unwrap();
-    seed_warm_snapshot(&client, &group, vec![p1()]).await;
+    seed_warm_snapshot(&client, &group, vec![participant_1()]).await;
 
     let first = client.note_groups_dirty();
     let second = client.note_groups_dirty();
@@ -2090,11 +2094,11 @@ async fn refresh_after_two_notices_survives_both_drains(reverse: bool) {
     crate::test_utils::answer_iq(
         &client,
         &id,
-        &group_query_full_result(&id, &group, &[p1(), p2()]),
+        &group_query_full_result(&id, &group, &[participant_1(), participant_2()]),
     )
     .await;
     let published = query.await.unwrap().unwrap();
-    assert_eq!(published.participants, [p1(), p2()]);
+    assert_eq!(published.participants, [participant_1(), participant_2()]);
 
     let (earlier_turn, later_turn) = if reverse {
         (second, first)
