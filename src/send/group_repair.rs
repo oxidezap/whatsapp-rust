@@ -430,7 +430,7 @@ impl Client {
         let fresh = self
             .resolve_group_devices_uncached(&old_group, own, Freshness::CachePreferred)
             .await?;
-        let delta = group_delta(addressed.devices(), &fresh);
+        let delta = group_delta(addressed.devices(), fresh.devices());
         if delta.is_empty() {
             return Ok(());
         }

@@ -255,14 +255,14 @@ impl Client {
         if !self.device_memos_enabled {
             self.device_memo_counters
                 .record_group_devices(Outcome::Bypassed);
-            return Ok(Arc::new(wacore::send::ResolvedGroupDevices::new(
+            return Ok(Arc::new(
                 self.resolve_group_devices_uncached(
                     group_info,
                     own_sending_jid,
                     crate::cache::Freshness::CachePreferred,
                 )
                 .await?,
-            )));
+            ));
         }
         // Sample after waiting for the memo and before any registry reads.
         let generation;
@@ -315,7 +315,7 @@ impl Client {
             )
             .await?;
         if !complete {
-            return Ok(Arc::new(wacore::send::ResolvedGroupDevices::new(devices)));
+            return Ok(Arc::new(devices));
         }
 
         // Member identifiers in both namespaces, so the scoped-invalidation
@@ -325,7 +325,7 @@ impl Client {
         // user + mapped counterpart) plus the namespace the resolved device
         // JIDs ended up in.
         let mut members =
-            MemberIndex::builder(group_info.participants.len() * 2 + devices.len() + 2);
+            MemberIndex::builder(group_info.participants.len() * 2 + devices.devices().len() + 2);
         for participant in &group_info.participants {
             members.insert(&participant.user);
             if participant.is_lid()
@@ -337,18 +337,21 @@ impl Client {
             }
         }
         members.insert(&own_sending_jid.user);
-        if devices.len() / 2 >= group_info.participants.len().max(1) {
-            for devices_for_user in devices.chunk_by(|left, right| left.user == right.user) {
+        if devices.devices().len() / 2 >= group_info.participants.len().max(1) {
+            for devices_for_user in devices
+                .devices()
+                .chunk_by(|left, right| left.user == right.user)
+            {
                 members.insert(&devices_for_user[0].user);
             }
         } else {
-            for device in &devices {
+            for device in devices.devices() {
                 members.insert(&device.user);
             }
         }
         let members = members.build();
 
-        let devices = Arc::new(wacore::send::ResolvedGroupDevices::new(devices));
+        let devices = Arc::new(devices);
         self.group_devices_memo
             .insert(
                 group.clone(),
@@ -372,7 +375,7 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<Vec<Jid>, crate::usync::DeviceSyncError> {
+    ) -> Result<wacore::send::ResolvedGroupDevices, crate::usync::DeviceSyncError> {
         self.resolve_group_devices_checked(group_info, own_sending_jid, freshness)
             .await
             .map(|(devices, _)| devices)
@@ -387,7 +390,7 @@ impl Client {
         group_info: &wacore::client::context::GroupRoutingInfo,
         own_sending_jid: &Jid,
         freshness: crate::cache::Freshness,
-    ) -> Result<(Vec<Jid>, bool), crate::usync::DeviceSyncError> {
+    ) -> Result<(wacore::send::ResolvedGroupDevices, bool), crate::usync::DeviceSyncError> {
         let is_lid_mode = group_info.addressing_mode == wacore::types::message::AddressingMode::Lid;
         let mut jids_to_resolve: Vec<Jid> = group_info
             .participants
@@ -452,45 +455,60 @@ impl Client {
     /// again on every resend. The group-map conversion above handles pairs
     /// the group query itself carried; this pass covers the rest through
     /// the global LID↔PN cache, then drops what remains unconvertible.
+    ///
+    /// A converted member also records its verified roster address as a
+    /// frozen Signal address (the LID behind a PN wire device): carrying it
+    /// on the resolved set keeps a mapping remap that lands between this
+    /// verification and session planning from rebinding the member to a
+    /// newer account; the wire device is unchanged. Devices that already
+    /// match the mode carry no entry and keep planning's per-device lookup,
+    /// so the common path allocates no frozen slice at all.
     async fn normalize_group_devices_for_addressing_mode(
         &self,
         devices: Vec<Jid>,
         is_lid_mode: bool,
-    ) -> Vec<Jid> {
+    ) -> wacore::send::ResolvedGroupDevices {
         let mut normalized = Vec::with_capacity(devices.len());
+        let mut frozen: Vec<(Jid, Jid)> = Vec::new();
         let mut dropped = 0usize;
         for device in devices {
-            let device = match (is_lid_mode, device.server) {
+            // `Some(wire)` survives, `None` drops. Only the PN-mode LID
+            // conversion differs from its wire form, so only it records a
+            // frozen pair. The LID-mode PN conversion lands on its own
+            // Signal address, and an already-matching device is its own.
+            let wire = match (is_lid_mode, device.server) {
                 (true, server) if server.is_pn_family() => {
                     match self.lid_pn_cache.get_current_lid(&device.user).await {
-                        Some(lid) => {
-                            Jid::lid(lid).with_device_hosting(device.device, device.is_hosted())
-                        }
-                        None => device,
+                        Some(lid) => Some(
+                            Jid::lid(lid).with_device_hosting(device.device, device.is_hosted()),
+                        ),
+                        None => None,
                     }
                 }
                 (false, server) if server.is_lid_family() => {
                     // A stale reverse row would convert this LID to a phone
                     // number whose current LID is a different account. Only a
-                    // reciprocal pair converges, so the device stays unchanged
-                    // for the filter below to drop.
+                    // reciprocal pair converges, so anything else drops.
                     match self
                         .lid_pn_cache
                         .reciprocal_phone_number(&device.user)
                         .await
                     {
                         Some(pn) => {
-                            Jid::pn(pn).with_device_hosting(device.device, device.is_hosted())
+                            let converted =
+                                Jid::pn(pn).with_device_hosting(device.device, device.is_hosted());
+                            frozen.push((converted.clone(), device));
+                            Some(converted)
                         }
-                        None => device,
+                        None => None,
                     }
                 }
-                _ => device,
+                _ if device.server.is_lid_family() == is_lid_mode => Some(device),
+                _ => None,
             };
-            if device.server.is_lid_family() == is_lid_mode {
-                normalized.push(device);
-            } else {
-                dropped += 1;
+            match wire {
+                Some(wire) => normalized.push(wire),
+                None => dropped += 1,
             }
         }
         if dropped > 0 {
@@ -499,8 +517,9 @@ impl Client {
                 if is_lid_mode { "lid" } else { "pn" }
             );
         }
-        wacore::types::jid::sort_dedup_by_device(&mut normalized);
-        normalized
+        // The constructor sorts and deduplicates under the canonical device
+        // key and prunes the frozen pairs to surviving wire devices.
+        wacore::send::ResolvedGroupDevices::with_frozen_signal_addresses(normalized, frozen)
     }
 
     /// Resolve the DM fan-out (recipient devices + our own companions),
@@ -2330,7 +2349,9 @@ mod tests {
                 crate::cache::Freshness::CachePreferred,
             )
             .await
-            .expect("resolve should succeed");
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
 
         assert!(
             devices.iter().all(|d| d.server.is_lid_family()),
@@ -2375,7 +2396,9 @@ mod tests {
                 crate::cache::Freshness::CachePreferred,
             )
             .await
-            .expect("resolve should succeed");
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
 
         assert!(
             devices.iter().all(|d| d.server.is_lid_family()),
@@ -2410,7 +2433,9 @@ mod tests {
         let devices = client
             .resolve_group_devices_uncached(&info, &own_pn, crate::cache::Freshness::CachePreferred)
             .await
-            .expect("resolve should succeed");
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
 
         assert!(
             devices.iter().all(|d| !d.server.is_lid_family()),
@@ -2454,7 +2479,9 @@ mod tests {
         let devices = client
             .resolve_group_devices_uncached(&info, &own_pn, crate::cache::Freshness::CachePreferred)
             .await
-            .expect("resolve should succeed");
+            .expect("resolve should succeed")
+            .devices()
+            .to_vec();
 
         assert!(
             devices.iter().all(|d| !d.server.is_lid_family()),

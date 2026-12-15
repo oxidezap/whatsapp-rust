@@ -5065,7 +5065,7 @@ mod tests {
                 .build()])
             .build();
         crate::test_utils::answer_iq(&client, &request_id, &response).await;
-        let mut devices = devices.await.unwrap().unwrap();
+        let mut devices = devices.await.unwrap().unwrap().devices().to_vec();
         devices.sort_by(|a, b| a.user.cmp(&b.user));
         let mut expected_devices = participants.clone();
         expected_devices.sort_by(|a, b| a.user.cmp(&b.user));

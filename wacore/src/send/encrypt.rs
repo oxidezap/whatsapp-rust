@@ -693,7 +693,10 @@ pub async fn encrypt_for_devices_into(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
         pq_fanout,
     )
@@ -922,6 +925,24 @@ pub async fn ensure_sessions_for_devices(
     ensure_sessions_for_devices_resolved(runtime, stores, resolver, devices, None).await
 }
 
+/// How session planning obtains each device's Signal address.
+///
+/// - `Lookup`: resolve per device, as before.
+/// - `Parallel`: the caller resolved every device (`slice[i]` is what
+///   `devices[i]` encrypts under, itself when no upgrade applies), so no
+///   mapping is looked up. A slice not parallel to `devices` degrades to
+///   `Lookup` inside planning, where resolving per device is always correct.
+/// - `Frozen`: sparse `(wire device, frozen Signal address)` overrides,
+///   sorted by the canonical device key of the wire device. A listed device
+///   encrypts under its frozen address with no lookup; every other device
+///   resolves per device exactly as `Lookup` does, so one device without a
+///   frozen entry never discards another device's.
+pub(crate) enum SessionSignalAddressing<'a> {
+    Lookup,
+    Parallel(&'a [Jid]),
+    Frozen(&'a [(Jid, Jid)]),
+}
+
 /// [`ensure_sessions_for_devices`] for a caller that already resolved each
 /// device's Signal address: `signal_addresses[i]` is what `devices[i]`
 /// encrypts under (the device itself when no LID upgrade applies), so no
@@ -938,7 +959,10 @@ pub async fn ensure_sessions_for_devices_resolved(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        match signal_addresses {
+            Some(addresses) => SessionSignalAddressing::Parallel(addresses),
+            None => SessionSignalAddressing::Lookup,
+        },
         crate::client::context::SessionLockGuard::none(),
     )
     .await
@@ -950,7 +974,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
 ) -> Result<SessionPlan, SessionSetupError> {
     ensure_sessions_for_devices_scoped(
@@ -958,7 +982,7 @@ pub(crate) async fn ensure_sessions_for_devices_guarded(
         stores,
         resolver,
         devices,
-        signal_addresses,
+        signal_addressing,
         session_guard,
         false,
     )
@@ -975,15 +999,21 @@ async fn ensure_sessions_for_devices_scoped(
     stores: &mut SignalStores<'_>,
     resolver: &dyn SendContextResolver,
     devices: &[Jid],
-    signal_addresses: Option<&[Jid]>,
+    signal_addressing: SessionSignalAddressing<'_>,
     session_guard: crate::client::context::SessionLockGuard,
     pq_fanout: bool,
 ) -> Result<SessionPlan, SessionSetupError> {
-    // A list that is not parallel to `devices` cannot be indexed by device;
-    // resolving per device is always correct, so that is the fallback in
-    // every build rather than a debug-only assertion that would make a
+    // A parallel list that is not parallel to `devices` cannot be indexed by
+    // device; resolving per device is always correct, so that is the fallback
+    // in every build rather than a debug-only assertion that would make a
     // malformed caller panic in tests and silently degrade in release.
-    let signal_addresses = signal_addresses.filter(|addrs| addrs.len() == devices.len());
+    let signal_addressing = match signal_addressing {
+        SessionSignalAddressing::Parallel(addresses) if addresses.len() == devices.len() => {
+            SessionSignalAddressing::Parallel(addresses)
+        }
+        SessionSignalAddressing::Frozen(pairs) => SessionSignalAddressing::Frozen(pairs),
+        _ => SessionSignalAddressing::Lookup,
+    };
     // Per-device LID upgrade map: encryption_overrides[i] mirrors devices[i].
     // None = use devices[i] as-is; Some(jid) = use this LID-upgraded version.
     // The Vec replaces a HashMap<&Jid, Jid> that paid hash + alloc per insert
@@ -1007,16 +1037,31 @@ async fn ensure_sessions_for_devices_scoped(
     // upgrade", the same answer the lookup gives.
     let mut lid_upgrades = SmallVec::<[Option<Cow<'_, Jid>>; 1]>::with_capacity(devices.len());
     for (idx, device_jid) in devices.iter().enumerate() {
-        lid_upgrades.push(match signal_addresses {
-            Some(addrs) => {
-                let addr = &addrs[idx];
-                (addr != device_jid).then_some(Cow::Borrowed(addr))
+        // A frozen entry wins with no lookup. Every other device, frozen
+        // slice or not, keeps the per-device lookup: in `Parallel` mode the
+        // caller already resolved it (itself means no upgrade), and in
+        // `Lookup` and uncovered `Frozen` cases a PN device upgrades through
+        // the current mapping.
+        let frozen = match signal_addressing {
+            SessionSignalAddressing::Frozen(pairs) => {
+                resolved_devices::frozen_signal_for_pairs(pairs, device_jid)
             }
-            None if device_jid.is_pn() => resolver
-                .get_lid_for_phone(&device_jid.user)
-                .await
-                .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
-            None => None,
+            _ => None,
+        };
+        lid_upgrades.push(if let Some(addr) = frozen {
+            Some(Cow::Borrowed(addr))
+        } else {
+            match signal_addressing {
+                SessionSignalAddressing::Parallel(addrs) => {
+                    let addr = &addrs[idx];
+                    (addr != device_jid).then_some(Cow::Borrowed(addr))
+                }
+                _ if device_jid.is_pn() => resolver
+                    .get_lid_for_phone(&device_jid.user)
+                    .await
+                    .map(|lid_user| Cow::Owned(Jid::lid_device(lid_user, device_jid.device))),
+                _ => None,
+            }
         });
     }
 
