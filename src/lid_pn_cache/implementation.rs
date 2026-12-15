@@ -459,7 +459,20 @@ impl LidPnCache {
         // the whole process lifetime, which is why they are reported at all.
         let contact_hash = self.contact_hash_to_lid.structural_stats().await;
         let persisted = match &self.persisted {
-            Some(cache) => cache.structural_stats().await,
+            // Persisted markers share the entry's strings, but
+            // migration-pending markers allocate their own prefixed
+            // key and LID value; charge those payloads here.
+            Some(cache) => {
+                cache
+                    .memory_stats(|key, value| {
+                        if key.starts_with("pending:") {
+                            key.len() + value.len()
+                        } else {
+                            0
+                        }
+                    })
+                    .await
+            }
             None => wacore::stats::CollectionStats::new(inline_persisted, 0),
         };
         LidPnMemory {
