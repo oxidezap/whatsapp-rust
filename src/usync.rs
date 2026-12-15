@@ -9986,7 +9986,7 @@ mod tests {
     #[tokio::test]
     async fn pending_device_sync_alias_pair_collapses_to_final_roster() {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::atomic::AtomicUsize;
         use wacore_binary::builder::NodeBuilder;
 
         fn alias_pair_wire_response(lid: &Jid, pn: &Jid) -> wacore_binary::Node {
