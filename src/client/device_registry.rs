@@ -931,35 +931,22 @@ impl Client {
         // A response may teach a mapping after the caller's initial cache read.
         // Resolve each fetched identity once against one published mapping view.
         let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        // Namespace-qualified: a PN and an unrelated LID can share
-        // digits, and only a proven alias pair crosses namespaces.
-        let mut refreshed = HashSet::<(wacore_binary::CompactString, Server)>::new();
+        // Hosted devices belong to the same account as their ordinary
+        // peers. Only a known mapping connects a PN to a LID.
+        let mut refreshed = HashSet::new();
         for device in fetched {
-            if refreshed.contains(&(device.user.as_str().into(), device.server)) {
+            let account = device.to_user_jid();
+            if refreshed.contains(&account) {
                 continue;
             }
-            let lookup = self.resolve_lookup_keys_for_jid(device).await;
-            match &lookup {
-                UserLookupKeys::LidWithPn { lid, pn } | UserLookupKeys::PnWithLid { lid, pn } => {
-                    refreshed.insert((pn.as_str().into(), Server::Pn));
-                    refreshed.insert((pn.as_str().into(), Server::Hosted));
-                    refreshed.insert((lid.as_str().into(), Server::Lid));
-                    refreshed.insert((lid.as_str().into(), Server::HostedLid));
-                }
-                UserLookupKeys::Unknown { user } => {
-                    refreshed.insert((user.as_str().into(), device.server));
-                    let hosted = match device.server {
-                        Server::Pn => Some(Server::Hosted),
-                        Server::Lid => Some(Server::HostedLid),
-                        _ => None,
-                    };
-                    if let Some(hosted) = hosted {
-                        refreshed.insert((user.as_str().into(), hosted));
-                    }
-                }
+            if matches!(account.server, Server::Pn | Server::Lid)
+                && let Some(alias) = self.device_list_identity_alias(&account).await
+            {
+                refreshed.insert(alias);
             }
+            refreshed.insert(account);
         }
-        cached.retain(|device| !refreshed.contains(&(device.user.as_str().into(), device.server)));
+        cached.retain(|device| !refreshed.contains(&device.to_user_jid()));
     }
 
     /// Owned-key variant of `resolve_lookup_keys`. Test-only: production callers

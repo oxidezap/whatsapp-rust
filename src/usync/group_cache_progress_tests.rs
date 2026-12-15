@@ -897,6 +897,39 @@ async fn seed_reciprocal_alias(client: &Arc<Client>, pn: &Jid, lid: &Jid) {
         .await;
 }
 
+#[tokio::test]
+async fn supersession_matches_hosted_accounts_and_only_their_known_aliases() {
+    let (client, _) = create_iq_test_client().await;
+    let pn = Jid::pn("12025550127");
+    let alias = Jid::lid("100000000000127");
+    let unrelated = Jid::lid(pn.user.as_str());
+    seed_reciprocal_alias(&client, &pn, &alias).await;
+
+    let mapped = [pn.with_device(1), alias.with_device_hosting(2, true)];
+    let independent = [
+        unrelated.with_device(3),
+        unrelated.with_device_hosting(4, true),
+    ];
+    for account in [&pn, &alias, &unrelated] {
+        for hosted in [false, true] {
+            let mut cached = [mapped.as_slice(), independent.as_slice()].concat();
+            client
+                .remove_superseded_cached_devices(
+                    &mut cached,
+                    &[account.with_device_hosting(5, hosted)],
+                )
+                .await;
+            let expected = if account == &unrelated {
+                &mapped
+            } else {
+                &independent
+            };
+            assert_eq!(cached.as_slice(), expected, "{account}, hosted={hosted}");
+        }
+    }
+    client.signal_shutdown_sync();
+}
+
 /// A first identity installed only under the known LID alias ends the
 /// skip: the fallback reads both namespaces, so skipping on the phone
 /// namespace alone would silently drop the member.
