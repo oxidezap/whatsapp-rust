@@ -627,10 +627,10 @@ async fn run_server_sync_collections(
         // per name, instead of cloning the whole outcome. A classified
         // global outcome decides by bucket like a clean one. Only an
         // unclassified failure falls back to handing every name over.
-        let failed = error
+        let unclassified = error
             .as_ref()
             .is_some_and(|error| global_iq_outcome(error).is_none());
-        let decisions: Vec<(WAPatchName, RecheckDecision)> = if failed {
+        let decisions: Vec<(WAPatchName, RecheckDecision)> = if unclassified {
             Vec::new()
         } else {
             recheck_decisions(owed_saved, &outcome)
@@ -641,7 +641,7 @@ async fn run_server_sync_collections(
                     "app state sync from server_sync",
                     report_scope,
                     crate::client::SyncSettles::JustTheCollections,
-                    if failed { owed_saved } else { &[] },
+                    if unclassified { owed_saved } else { &[] },
                     (outcome, error),
                 ),
                 false,
@@ -659,7 +659,7 @@ async fn run_server_sync_collections(
             None => (false, false),
         };
 
-        if failed {
+        if unclassified {
             if !registered {
                 return;
             }

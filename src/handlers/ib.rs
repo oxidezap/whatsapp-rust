@@ -495,14 +495,11 @@ async fn run_dirty_batch(
         // dirty bit as clean, so the owed sync is retained quietly for
         // the replacement now instead of being dropped with the attempt.
         // A terminal client stops here, as everywhere below.
-        if !client_clone.is_terminal()
-            && (attempt_signal.is_fired() || client_clone.is_shutting_down())
-        {
-            let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
-            retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
-            return;
-        }
-        if client_clone.is_shutting_down() {
+        if attempt_signal.is_fired() || client_clone.is_shutting_down() {
+            if !client_clone.is_terminal() {
+                let owed = crate::client::BatchedSyncOutcome::all_retryable(&requested);
+                retain_dirty_work_quietly(&client_clone, scope, &requested, &owed, &None).await;
+            }
             return;
         }
         let (outcome, error) = client_clone
