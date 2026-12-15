@@ -910,7 +910,7 @@ mod tests {
                 None
             };
             let repair =
-                client.repair_group_message(&group, "CONTINUITY", sent, None, generation, None);
+                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

@@ -2493,6 +2493,58 @@ impl Client {
         message_id: String,
         pre_encoded: Option<&[u8]>,
     ) -> Result<(), SendError> {
+        // The receipt handler does not reschedule a failed retry, so
+        // a lane timeout here must not drop it: the caller wait stays
+        // bounded, and a detached continuation takes the lane when it
+        // frees and runs the same retransmission.
+        match self.group_distribution_lock_bounded(&chat).await {
+            Ok(guard) => {
+                self.retransmit_status_message_locked(
+                    chat,
+                    requester,
+                    message,
+                    message_id,
+                    pre_encoded,
+                    guard,
+                )
+                .await
+            }
+            Err(error) => {
+                let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+                    return Err(error);
+                };
+                let pre_encoded = pre_encoded.map(<[u8]>::to_vec);
+                let runtime = Arc::clone(&self.runtime);
+                runtime.spawn_detached(Box::pin(async move {
+                    let guard = client.group_distribution_lock(&chat).await;
+                    if let Err(error) = client
+                        .retransmit_status_message_locked(
+                            chat,
+                            requester,
+                            message,
+                            message_id,
+                            pre_encoded.as_deref(),
+                            guard,
+                        )
+                        .await
+                    {
+                        log::warn!("deferred status retry retransmission failed: {error}");
+                    }
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    async fn retransmit_status_message_locked(
+        &self,
+        chat: Jid,
+        requester: Jid,
+        message: wa::Message,
+        message_id: String,
+        pre_encoded: Option<&[u8]>,
+        distribution_guard: async_lock::MutexGuardArc<()>,
+    ) -> Result<(), SendError> {
         let snapshot = self.persistence_manager.get_device_snapshot();
         let own_pn = snapshot
             .pn
@@ -2510,7 +2562,6 @@ impl Client {
         }
 
         let chat_key = chat.to_string();
-        let distribution_guard = self.group_distribution_lock_bounded(&chat).await?;
         // A targeted retry may create the chain for the requester alone, so
         // only after tracking is cleared: warm rows left by a retired chain
         // would otherwise validate against the new one on the next send.

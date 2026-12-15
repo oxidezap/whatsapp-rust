@@ -432,7 +432,13 @@ impl PendingColdState {
         entry
             .waiters
             .retain(|waiter| waiter.counter.load(Ordering::Acquire) == waiter.generation);
-        if let Some(notify) = notify {
+        // A reconnect may have retired this generation after the
+        // caller checked it and before this lock: registering the
+        // sender then would strand the settler on a channel no
+        // retirement scan will revisit. The debt itself is kept.
+        if let Some(notify) = notify
+            && counter.load(Ordering::Acquire) == generation
+        {
             entry.waiters.push(PendingWaiter {
                 generation,
                 counter,

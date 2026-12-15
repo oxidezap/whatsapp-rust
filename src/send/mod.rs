@@ -3185,7 +3185,7 @@ impl Client {
             // check and the guard. Phase 3 re-decides after the write, so
             // no registry guard is held across the backend write and a
             // marking parked there cannot stall other groups' sends.
-            let pre_candidates = if self.device_topology.current() != topology_generation {
+            let mut pre_candidates = if self.device_topology.current() != topology_generation {
                 Some(
                     self.marking_candidates(devices, group_info.as_deref())
                         .await,
@@ -3193,9 +3193,21 @@ impl Client {
             } else {
                 None
             };
-            let (devices_to_mark, snapshot_generation): (std::borrow::Cow<'_, [Jid]>, u64) = {
+            // Alias resolution can reach a host cache whose reads are
+            // unbounded, so it never runs under the registry guard: if
+            // the generation moved after the precheck, drop the guard,
+            // build the candidates, and revalidate under a fresh one.
+            let (devices_to_mark, snapshot_generation): (std::borrow::Cow<'_, [Jid]>, u64) = loop {
                 let _registry = self.device_topology.lock_registry().await;
                 let snapshot_generation = self.device_topology.current();
+                if snapshot_generation != topology_generation && pre_candidates.is_none() {
+                    drop(_registry);
+                    pre_candidates = Some(
+                        self.marking_candidates(devices, group_info.as_deref())
+                            .await,
+                    );
+                    continue;
+                }
                 let picked: std::borrow::Cow<'_, [Jid]> = if snapshot_generation
                     != topology_generation
                 {
@@ -3207,16 +3219,9 @@ impl Client {
                     // their marks, so one busy member no longer discards a whole
                     // group's distribution record. An unprovable touched set (log
                     // overflow) still skips marking entirely.
-                    let built;
-                    let (candidates, device_candidates) = match &pre_candidates {
-                        Some(pair) => pair,
-                        None => {
-                            built = self
-                                .marking_candidates(devices, group_info.as_deref())
-                                .await;
-                            &built
-                        }
-                    };
+                    let (candidates, device_candidates) = pre_candidates
+                        .as_ref()
+                        .expect("candidates built before registry revalidation");
                     let Some(touched) = self
                         .device_topology
                         .touched_since(topology_generation, candidates)
@@ -3243,7 +3248,7 @@ impl Client {
                 } else {
                     std::borrow::Cow::Borrowed(devices)
                 };
-                (picked, snapshot_generation)
+                break (picked, snapshot_generation);
             };
 
             // The chain this pass marks for, read under the caller's
@@ -3362,11 +3367,17 @@ impl Client {
         group_jid: &str,
         candidates: &[Jid],
     ) -> Option<Vec<Jid>> {
-        let rows = self
-            .persistence_manager
-            .get_sender_key_devices(group_jid)
-            .await
-            .ok()?;
+        // Bounded: callers hold the group lane across this read, so a
+        // stalled backend must not park the lane (and every rollback
+        // queued behind it) indefinitely. Expiry reads as unknown.
+        let rows = wacore::runtime::timeout(
+            &*self.runtime,
+            OWNED_MARKING_WAIT,
+            self.persistence_manager.get_sender_key_devices(group_jid),
+        )
+        .await
+        .ok()?
+        .ok()?;
         let map = crate::sender_key_device_cache::SenderKeyDeviceMap::from_db_rows(&rows);
         Some(
             candidates
@@ -3498,7 +3509,7 @@ impl Client {
                 },
                 None => None,
             };
-            let (retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
+            let (mut retry, superseded): (Vec<Jid>, Vec<Jid>) = owed.into_iter().fold(
                 (Vec::new(), Vec::new()),
                 |(mut retry, mut superseded), (device, chain)| {
                     if chain.is_none() || chain == current {
@@ -3509,8 +3520,28 @@ impl Client {
                     (retry, superseded)
                 },
             );
-            if !superseded.is_empty() {
+            if !superseded.is_empty() && current.is_some() {
+                // A successor chain exists: rotation cleared the old
+                // marks before creating it, so the debt is moot.
                 self.confirm_sender_key_cold(group_str, &superseded);
+            } else if !superseded.is_empty() {
+                // No current chain is not proof the marks were
+                // cleared: a failed durable delete leaves a cache
+                // tombstone over warm rows. Only devices whose rows
+                // already read cold are settled; warm ones retry the
+                // targeted cold write, and an unreadable store keeps
+                // the debt owed.
+                if let Some(warm) = self.warm_marked_candidates(group_str, &superseded).await {
+                    let settled: Vec<Jid> = superseded
+                        .iter()
+                        .filter(|device| !warm.contains(device))
+                        .cloned()
+                        .collect();
+                    if !settled.is_empty() {
+                        self.confirm_sender_key_cold(group_str, &settled);
+                    }
+                    retry.extend(warm);
+                }
             }
             retry
         })
