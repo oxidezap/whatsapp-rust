@@ -4642,6 +4642,7 @@ impl Client {
     /// unchanged, identity fields unchanged against the live snapshot,
     /// and the captured connection signal not fired. Reads the live
     /// published snapshot once.
+    #[inline(never)]
     fn cold_lid_scope_is_current(
         &self,
         generation: u64,
@@ -4731,6 +4732,7 @@ impl Client {
     /// shutdown are point checks: a same-account reconnect landing
     /// during the synchronous mutation does not change which account
     /// the entries belong to.
+    #[inline(never)]
     pub(crate) fn cold_lid_scope_admission<'a>(
         &'a self,
         scope: Option<&ColdLidScope>,
@@ -4761,6 +4763,7 @@ impl Client {
 
     /// Validity predicate for migration mutation points. An absent
     /// scope (unrelated learning callers) is always valid.
+    #[inline(never)]
     pub(crate) fn cold_lid_scope_valid(&self, scope: Option<&ColdLidScope>) -> bool {
         match scope {
             None => true,
@@ -4815,6 +4818,86 @@ impl Client {
                 _ = changed.fuse() => {}
             }
         }
+    }
+
+    /// PN-to-LID resolution for one DM send. Outlined from
+    /// `send_dm_branch` so the cold path's locals do not live across
+    /// the whole send state machine.
+    #[inline(never)]
+    async fn resolve_cold_lid_for_dm_send(
+        &self,
+        to: &Jid,
+        device_snapshot: &crate::store::Device,
+        account_revision: u64,
+    ) -> Result<Option<ColdLidOutcome>, SendError> {
+        use futures::FutureExt as _;
+        // The scope is bound to the snapshot the send branch already
+        // read, before the cache await, and revalidated after it: a
+        // stale cache hit must not proceed with this sender after a
+        // move.
+        let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
+        // Race the cache read against retirement like the cold
+        // query: a host-supplied remote cache can stall, and a
+        // retired scope must not wait on it. The post-read
+        // check still runs on both hits and misses.
+        let read = self
+            .lid_pn_cache
+            .get_current_lid_and_persisted(&to.user)
+            .fuse();
+        futures::pin_mut!(read);
+        let cached = futures::select_biased! {
+            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                return Err(error);
+            }
+            cached = read.as_mut() => cached,
+        };
+        self.ensure_cold_lid_scope_ref_current(&scope)?;
+        match cached {
+            None => {
+                return Ok(Some(
+                    Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?,
+                ));
+            }
+            Some((lid, persisted, migration_pending)) if !persisted || migration_pending => {
+                // Mapping landed but its discovery migration
+                // is still pending (skipped or interrupted
+                // under a retired scope, or failed
+                // transiently), or the mapping itself is not
+                // durable yet. Resume under this send's scope
+                // instead of treating the hit as fully
+                // learned. Admission is nonblocking and the
+                // worker revalidates that the pair is still
+                // current and reciprocal, so a send never
+                // queues behind another learn and a stale
+                // alias is never replayed over a newer
+                // mapping; unfinished work stays pending for
+                // the next send. The wait races retirement
+                // like the cold query; the detached worker
+                // keeps running.
+                let resume = self
+                    .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
+                    .fuse();
+                futures::pin_mut!(resume);
+                let outcome = futures::select_biased! {
+                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
+                        return Err(error);
+                    }
+                    outcome = resume.as_mut() => outcome,
+                };
+                match outcome {
+                    Ok(()) => {}
+                    Err(crate::client::ScopedLearnError::Stale) => {
+                        return Err(ClientError::StaleConnectionGeneration.into());
+                    }
+                    Err(crate::client::ScopedLearnError::Learn(e)) => {
+                        log::warn!("Failed to resume LID migration for {}: {e:?}", to.observe());
+                    }
+                }
+                self.ensure_cold_lid_scope_ref_current(&scope)?;
+            }
+            Some(_) => {}
+        }
+        Ok(None)
     }
 
     /// Cold PN-to-LID lookup with live sharing: concurrent sends to the
@@ -5046,80 +5129,12 @@ impl Client {
                 });
             }
 
-            // PN→LID mapping (WA Web: ManagePhoneNumberMappingJob). The
-            // scope is bound to the snapshot this branch already read,
-            // before the cache await, and revalidated after it: a stale
-            // cache hit must not proceed with this sender after a move.
-            let mut cold_lid_outcome = None;
-            if to.is_pn() {
-                use futures::FutureExt as _;
-                let scope = self.cold_lid_scope_from_snapshot(device_snapshot, account_revision);
-                // Race the cache read against retirement like the cold
-                // query: a host-supplied remote cache can stall, and a
-                // retired scope must not wait on it. The post-read
-                // check still runs on both hits and misses.
-                let read = self
-                    .lid_pn_cache
-                    .get_current_lid_and_persisted(&to.user)
-                    .fuse();
-                futures::pin_mut!(read);
-                let cached = futures::select_biased! {
-                    error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                        return Err(error);
-                    }
-                    cached = read.as_mut() => cached,
-                };
-                self.ensure_cold_lid_scope_ref_current(&scope)?;
-                match cached {
-                    None => {
-                        cold_lid_outcome =
-                            Some(Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?);
-                    }
-                    Some((lid, persisted, migration_pending))
-                        if !persisted || migration_pending =>
-                    {
-                        // Mapping landed but its discovery migration
-                        // is still pending (skipped or interrupted
-                        // under a retired scope, or failed
-                        // transiently), or the mapping itself is not
-                        // durable yet. Resume under this send's scope
-                        // instead of treating the hit as fully
-                        // learned. Admission is nonblocking and the
-                        // worker revalidates that the pair is still
-                        // current and reciprocal, so a send never
-                        // queues behind another learn and a stale
-                        // alias is never replayed over a newer
-                        // mapping; unfinished work stays pending for
-                        // the next send. The wait races retirement
-                        // like the cold query; the detached worker
-                        // keeps running.
-                        let resume = self
-                            .resume_lid_pn_migration_scoped(&lid, &to.user, scope.to_owned())
-                            .fuse();
-                        futures::pin_mut!(resume);
-                        let outcome = futures::select_biased! {
-                            error = self.wait_cold_lid_scope_retired(&scope).fuse() => {
-                                return Err(error);
-                            }
-                            outcome = resume.as_mut() => outcome,
-                        };
-                        match outcome {
-                            Ok(()) => {}
-                            Err(crate::client::ScopedLearnError::Stale) => {
-                                return Err(ClientError::StaleConnectionGeneration.into());
-                            }
-                            Err(crate::client::ScopedLearnError::Learn(e)) => {
-                                log::warn!(
-                                    "Failed to resume LID migration for {}: {e:?}",
-                                    to.observe()
-                                );
-                            }
-                        }
-                        self.ensure_cold_lid_scope_ref_current(&scope)?;
-                    }
-                    Some(_) => {}
-                }
-            }
+            let cold_lid_outcome = if to.is_pn() {
+                self.resolve_cold_lid_for_dm_send(to, device_snapshot, account_revision)
+                    .await?
+            } else {
+                None
+            };
 
             // The LID-vs-PN wire namespace is an account-level decision: the
             // server 400-nacks LID-addressed DMs from accounts that are not
