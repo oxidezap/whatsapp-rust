@@ -3492,6 +3492,28 @@ impl<'a> Groups<'a> {
             return Err(GroupRefreshError::StaleScope);
         };
         self.check_publishable(&jid, checkpoint, scope, nscope)?;
+        // The bulk path replaces the stored roster exactly like `publish`
+        // does, so it owes the same retirement preservation first: a
+        // rejected blob (corrupt, or the other addressing mode) can be the
+        // only surviving evidence of an unfinished sender-key retirement
+        // after a restart, and overwriting it without recording the intent
+        // would let a redelivered Remove skip the required key reset.
+        // Failing here leaves the groups dirty marker pending, so the
+        // refresh is retried instead of cleaning over the evidence.
+        if !metadata
+            .preserve_retirement_on_replacement(info.addressing_mode)
+            .await
+        {
+            metadata.reject_marks();
+            metadata.evict_current().await;
+            return Err(GroupRefreshError::Incomplete(
+                "retirement intent could not be recorded before roster replacement",
+            ));
+        }
+        // The preservation read/write above is an await under the lane: a
+        // mutation or retirement landing across it must still stop the
+        // stale answer before its storage commit starts.
+        self.check_publishable(&jid, checkpoint, scope, nscope)?;
         metadata.publish_scoped(Arc::clone(&info), None).await?;
         self.verify_retention(&metadata, &info, nscope).await?;
         published.push((jid.clone(), Arc::clone(&info)));
@@ -9692,6 +9714,94 @@ mod tests {
             "the truncated group publishes from the batch answer, never as an empty roster"
         );
         assert_eq!(transport.sent_count(), 2);
+        client.signal_shutdown_sync();
+    }
+
+    /// The bulk refresh replaces the stored roster, so it owes the same
+    /// retirement preservation as a single-group publish: a rejected blob
+    /// left by an unfinished Remove (other addressing mode, no durable
+    /// intent) must have its intent recorded before the refresh overwrites
+    /// it, and while the intent write keeps failing the refresh must fail
+    /// — leaving the groups dirty marker pending — with the evidence blob
+    /// intact instead of cleaning over it.
+    #[tokio::test]
+    async fn bulk_refresh_preserves_retirement_evidence_before_replacing_roster() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use wacore::types::message::AddressingMode;
+
+        let (mut probe, _) = ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let intent_failing = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("put_group_retirement_intent", intent_failing.clone()));
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        client.enter_live_mode_for_tests();
+        let group: Jid = "120363000000000214@g.us".parse().unwrap();
+        let departed = Jid::lid("100000000000214");
+        let rejected = GroupRoutingInfo::new(vec![departed.clone()], AddressingMode::Lid);
+        raw.put_group_metadata(&group.to_string(), &serde_json::to_vec(&rejected).unwrap())
+            .await
+            .unwrap();
+        let fresh_members = vec![Jid::pn("1555000291")];
+
+        // Intent writes failing: the refresh must not overwrite the
+        // evidence blob, and its error is what leaves the dirty marker
+        // pending for a later retry.
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 0).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &fresh_members)]),
+        )
+        .await;
+        let error = refresh.await.unwrap().unwrap_err();
+        assert!(matches!(error, GroupRefreshError::Incomplete(_)), "{error}");
+        let blob = raw
+            .get_group_metadata(&group.to_string())
+            .await
+            .unwrap()
+            .expect("the evidence blob survives");
+        let persisted: GroupRoutingInfo = serde_json::from_slice(&blob).unwrap();
+        assert_eq!(
+            persisted.participants,
+            vec![departed],
+            "the rejected roster is not overwritten while its intent cannot record"
+        );
+        assert!(
+            raw.group_retirement_intent(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "no intent could record yet"
+        );
+
+        // Intent writes recovered: the same refresh now records the intent
+        // first, then replaces the roster, so a redelivered Remove still
+        // retires the old sender key.
+        intent_failing.store(false, Ordering::Relaxed);
+        let refresh = spawn_bulk_refresh(&client);
+        let (id, _frame) = bulk_sent_frame(&transport, 1).await;
+        crate::test_utils::answer_iq(
+            &client,
+            &id,
+            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &fresh_members)]),
+        )
+        .await;
+        refresh.await.unwrap().unwrap();
+        assert!(
+            raw.group_retirement_intent(&group.to_string())
+                .await
+                .unwrap()
+                .is_some(),
+            "the bulk refresh records the retirement intent before replacing the roster"
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(fresh_members),
+            "the refreshed roster publishes once the intent is durable"
+        );
         client.signal_shutdown_sync();
     }
 
