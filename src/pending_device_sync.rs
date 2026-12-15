@@ -345,20 +345,34 @@ impl PendingDeviceSync {
     /// binding, so a retiring flush can tell requeued work (which a
     /// replacement connection still owes a drain) from dropped work.
     #[inline(never)]
-    pub(crate) fn requeue_offline(&self, jids: &[Jid], epoch: u64, revision: u64) -> bool {
+    pub(crate) fn requeue_offline(
+        &self,
+        jids: &[Jid],
+        epoch: u64,
+        revision: u64,
+        current_identity: impl FnOnce() -> (Option<Jid>, u64),
+    ) -> bool {
         let mut guard = self.lock();
         if self.is_sealed() {
             return false;
         }
-        if let Some(state) = guard.as_mut()
-            && state.epoch == epoch
-            && state.account_revision == revision
-        {
-            state.offline.extend(jids.iter().cloned());
-            true
-        } else {
-            false
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        if state.epoch != epoch || state.account_revision != revision {
+            return false;
         }
+        // The cached binding alone is not proof the account still
+        // stands: a paired-identity change during the flush advances
+        // no queue state until the next bind. Validate the live
+        // identity like admission does, so a retiring flush cannot
+        // report work requeued under a dead binding.
+        let (current, current_revision) = current_identity();
+        if state.account != current || current_revision != revision {
+            return false;
+        }
+        state.offline.extend(jids.iter().cloned());
+        true
     }
 
     /// Retain unfinished post-commit cleanup under its originating
@@ -467,9 +481,10 @@ impl PendingDeviceSync {
         {
             return Vec::new();
         }
+        let wanted: HashSet<Jid> = users.iter().cloned().collect();
         let mut taken = Vec::new();
         for entry in &mut state.cleanup {
-            if !entry.in_flight && users.contains(&entry.user) {
+            if !entry.in_flight && wanted.contains(&entry.user) {
                 entry.in_flight = true;
                 taken.push(entry.clone());
             }
@@ -503,9 +518,10 @@ impl PendingDeviceSync {
         {
             return;
         }
+        let wanted: HashSet<Jid> = users.iter().cloned().collect();
         state
             .cleanup
-            .retain(|entry| !(entry.in_flight && users.contains(&entry.user)));
+            .retain(|entry| !(entry.in_flight && wanted.contains(&entry.user)));
         if self.is_sealed() {
             return;
         }
@@ -708,7 +724,9 @@ mod tests {
                 ))
                 .is_none()
         );
-        pending.requeue_offline(std::slice::from_ref(&user), 0, 0);
+        pending.requeue_offline(std::slice::from_ref(&user), 0, 0, || {
+            (Some(account.clone()), 0)
+        });
         assert_eq!(pending.len(), 0);
         assert!(
             !pending.has_allocated_state(),
@@ -887,7 +905,9 @@ mod tests {
         );
 
         // A requeue carrying the old epoch and revision is rejected.
-        pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a);
+        pending.requeue_offline(std::slice::from_ref(&user), epoch_a, revision_a, || {
+            (Some(account_a.clone()), 2)
+        });
         assert_eq!(pending.len(), 0);
 
         // A producer that originated under the first binding is

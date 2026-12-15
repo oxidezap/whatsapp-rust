@@ -311,6 +311,9 @@ macro_rules! forward_domains {
                         .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
                         .or(self.fail_device_lists_after);
                     if let Some(after) = after {
+                        // Same call markers as the direct branch so
+                        // probe synchronization sees one call shape.
+                        self.before_call("update_device_lists").await;
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
                                 return Err(wacore::store::error::StoreError::Io(
@@ -319,6 +322,7 @@ macro_rules! forward_domains {
                             }
                             self.backend.update_device_list(record).await?;
                         }
+                        self.before_call("after:update_device_lists").await;
                         return Ok(());
                     }
                     self.before_call("update_device_lists").await;

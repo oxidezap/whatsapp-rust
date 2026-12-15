@@ -185,7 +185,7 @@ async fn handle_ib_impl(client: Arc<Client>, node: &wacore_binary::NodeRef<'_>) 
                         // WA Web: OFFLINE_DEVICE_SYNC_DELAY = 2000ms
                         futures::select! {
                             _ = client_clone.runtime.sleep(std::time::Duration::from_secs(2)).fuse() => {
-                                Box::pin(client_clone.flush_pending_device_sync()).await;
+                                client_clone.flush_pending_device_sync().await;
                             }
                             _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => {}
                         }

@@ -5521,7 +5521,9 @@ impl Client {
                 if !committed
                     && client
                         .pending_device_sync
-                        .requeue_offline(&pending, epoch, revision)
+                        .requeue_offline(&pending, epoch, revision, || {
+                            client.device_sync_account_and_revision()
+                        })
                     && client
                         .connection_generation
                         .load(std::sync::atomic::Ordering::SeqCst)

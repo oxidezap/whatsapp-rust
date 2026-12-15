@@ -1491,7 +1491,7 @@ impl Client {
         observed: wacore_binary::jid::ObservedJid<'_>,
         error: crate::cache_store::CacheError,
     ) {
-        warn!("Failed to invalidate device registry cache for {observed}");
+        warn!("Failed to invalidate device registry cache for {observed}: {error}");
         failure.get_or_insert_with(|| {
             wacore::store::error::StoreError::Io(std::io::Error::other(error))
         });
