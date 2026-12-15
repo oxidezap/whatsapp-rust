@@ -307,12 +307,21 @@ impl Client {
         is_offline: bool,
     ) {
         if is_offline {
-            if matches!(
-                self.record_lid_pn_in_memory(lid, phone_number, source)
-                    .await,
-                RecordOutcome::NeedsUsync
-            ) {
-                self.spawn_lid_usync_reconcile(vec![phone_number.to_owned()]);
+            match self
+                .record_lid_pn_in_memory(lid, phone_number, source)
+                .await
+            {
+                RecordOutcome::NeedsUsync => {
+                    self.spawn_lid_usync_reconcile(vec![phone_number.to_owned()]);
+                }
+                RecordOutcome::Written {
+                    entry,
+                    needs_migration,
+                } => {
+                    // Warm-up only; no worker owns the pair.
+                    self.clear_learn_active(&[entry], &[needs_migration]).await;
+                }
+                RecordOutcome::Skipped => {}
             }
             return;
         }
@@ -402,19 +411,28 @@ impl Client {
         self.spawn_lid_usync_reconcile(usync_phones);
 
         if is_offline || entries.is_empty() {
+            self.clear_learn_active(&entries, &migration_flags).await;
             return Ok(());
         }
         // The response owner retains this borrowed guard through the ACK.
         // Never queue already-recorded entries for a later detached write.
-        let storage = self
-            .persist_lid_pn_batch_guarded(entries, false, guard)
-            .await?;
+        let storage = match self
+            .persist_lid_pn_batch_guarded(entries.clone(), false, guard)
+            .await
+        {
+            Ok(storage) => storage,
+            Err(error) => {
+                self.clear_learn_active(&entries, &migration_flags).await;
+                return Err(error);
+            }
+        };
         let client = Arc::clone(self);
         self.runtime
             .spawn(Box::pin(async move {
                 client
-                    .migrate_lid_pn_batch(storage, migration_flags, None)
+                    .migrate_lid_pn_batch(storage, migration_flags.clone(), None)
                     .await;
+                client.clear_learn_active(&entries, &migration_flags).await;
             }))
             .detach();
         Ok(())
@@ -484,8 +502,28 @@ impl Client {
         source: LearningSource,
     ) -> BatchRecordOutcome {
         let guard = self.lid_pn_cache.lock_mutation().await;
-        self.record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
-            .await
+        let outcome = self
+            .record_lid_pn_batch_in_memory_guarded(mappings, source, &guard)
+            .await;
+        // Offline warm-up only: no worker owns these pairs, so the
+        // active marks the record step set must not outlive it.
+        self.clear_learn_active(&outcome.entries, &outcome.migration_flags)
+            .await;
+        outcome
+    }
+
+    /// Release the per-pair learn-active marks for flagged entries.
+    /// Every path that records a flagged pair either runs its
+    /// migration or clears the mark, so an unmarked pair with no
+    /// active mark is genuinely abandoned work a send may resume.
+    async fn clear_learn_active(&self, entries: &[LidPnEntry], migration_flags: &[bool]) {
+        for (entry, needs_migration) in entries.iter().zip(migration_flags.iter()) {
+            if *needs_migration {
+                self.lid_pn_cache
+                    .set_learn_active(&entry.phone_number, &entry.lid, false)
+                    .await;
+            }
+        }
     }
 
     async fn record_lid_pn_batch_in_memory_guarded(
@@ -589,6 +627,11 @@ impl Client {
             return match existing {
                 Some(entry) => {
                     self.lid_pn_cache.add_guarded(&entry, guard).await;
+                    if needs_migration {
+                        self.lid_pn_cache
+                            .set_learn_active(phone_number, lid, true)
+                            .await;
+                    }
                     RecordOutcome::Written {
                         entry,
                         needs_migration,
@@ -610,6 +653,11 @@ impl Client {
             };
             let entry = LidPnEntry::with_timestamp(lid, phone_number, created_at, source);
             self.lid_pn_cache.add_guarded(&entry, guard).await;
+            if current_lid.is_none() {
+                self.lid_pn_cache
+                    .set_learn_active(phone_number, lid, true)
+                    .await;
+            }
             return RecordOutcome::Written {
                 entry,
                 needs_migration: current_lid.is_none(),
@@ -777,9 +825,16 @@ impl Client {
         if let Some(recorded) = recorded {
             let _ = recorded.send(());
         }
-        let storage = self
-            .persist_lid_pn_batch_guarded(entries, mode.single, &guard)
-            .await?;
+        let storage = match self
+            .persist_lid_pn_batch_guarded(entries.clone(), mode.single, &guard)
+            .await
+        {
+            Ok(storage) => storage,
+            Err(error) => {
+                self.clear_learn_active(&entries, &migration_flags).await;
+                return Err(error.into());
+            }
+        };
         if let Some(scope) = &scope {
             // Complete admitted pairs' token repair inside the ownership
             // reservation: paired identity cannot change under it, so a
@@ -832,11 +887,15 @@ impl Client {
                     self.migrate_tc_token_on_lid_discovery(&phone, &lid).await;
                 }
             }
+            self.clear_learn_active(&entries, &migration_flags).await;
             return Ok(PersistedMappingBatch {
                 count,
                 ..Default::default()
             });
         }
+        // The caller runs the migration inline from the returned
+        // batch; the active marks end with this worker either way.
+        self.clear_learn_active(&entries, &migration_flags).await;
         Ok(PersistedMappingBatch {
             storage,
             migration_flags,

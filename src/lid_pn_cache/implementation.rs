@@ -54,6 +54,13 @@ struct CachedMapping {
     learning_source: LearningSource,
     #[serde(skip)]
     persisted: AtomicBool,
+    /// A learn worker owns this pair's persist/migration right now.
+    /// Distinguishes an unmarked pair whose repair is in flight
+    /// from one abandoned by scope retirement, per pair rather
+    /// than by the global mutation lock. Lives in the entry's
+    /// existing padding; the layout test pins the size.
+    #[serde(skip)]
+    learn_active: AtomicBool,
     #[cfg(target_pointer_width = "64")]
     #[serde(skip)]
     lid_hash: [u8; 3],
@@ -72,6 +79,7 @@ impl From<LidPnEntry> for CachedMapping {
                 created_at: entry.created_at,
                 learning_source: entry.learning_source,
                 persisted: AtomicBool::new(false),
+                learn_active: AtomicBool::new(false),
                 lid_hash: [0; 3],
                 phone_hash: [0; 3],
             }
@@ -114,6 +122,7 @@ impl CachedMapping {
             created_at: entry.created_at,
             learning_source: entry.learning_source,
             persisted: AtomicBool::new(persisted),
+            learn_active: AtomicBool::new(false),
         }
     }
 
@@ -499,7 +508,7 @@ impl LidPnCache {
     pub(crate) async fn get_current_lid_and_persisted(
         &self,
         phone: &str,
-    ) -> Option<(CompactString, bool)> {
+    ) -> Option<(CompactString, bool, bool)> {
         let entry = self.pn_to_entry.get(phone).await?;
         let persisted = match &self.persisted {
             Some(cache) => cache
@@ -508,7 +517,21 @@ impl LidPnCache {
                 .is_some_and(|stored| stored.as_ref() == &*entry.lid),
             None => entry.persisted.load(Ordering::Acquire),
         };
-        Some((CompactString::from(&*entry.lid), persisted))
+        Some((
+            CompactString::from(&*entry.lid),
+            persisted,
+            entry.learn_active.load(Ordering::Acquire),
+        ))
+    }
+
+    /// Mark whether a learn worker currently owns `phone -> lid`'s
+    /// persist/migration. No-op when the cached pair has moved on.
+    pub(crate) async fn set_learn_active(&self, phone: &str, lid: &str, active: bool) {
+        if let Some(entry) = self.pn_to_entry.get(phone).await
+            && &*entry.lid == lid
+        {
+            entry.learn_active.store(active, Ordering::Release);
+        }
     }
 
     /// Unmark a persisted pair whose discovery migration did not run

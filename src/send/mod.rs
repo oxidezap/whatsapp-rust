@@ -5075,21 +5075,22 @@ impl Client {
                         cold_lid_outcome =
                             Some(Box::pin(self.cold_query_lid_for_pn(to, &scope)).await?);
                     }
-                    Some((lid, false)) => {
+                    Some((lid, false, learn_active)) => {
                         // Mapping landed but its discovery migration
                         // was skipped or interrupted under a retired
                         // scope. Resume it under this send's scope
                         // instead of treating the hit as fully
                         // learned; the worker revalidates admission
                         // before mutating anything. An unmarked pair
-                        // whose first learn is still running is not
-                        // abandoned work: that worker holds the
-                        // mutation lock through persist and repair, so
-                        // a failed try-lock means the repair is owned
-                        // and this send must not queue behind it. The
+                        // whose own learn is still running is not
+                        // abandoned work: that worker owns the repair
+                        // and this send must not queue behind it. An
+                        // unrelated peer's learn holding the mutation
+                        // lock does not own this pair, so the resume
+                        // still runs (queued behind that write). The
                         // resume wait races retirement like the cold
                         // query; the detached worker keeps running.
-                        if self.lid_pn_cache.try_lock_mutation().is_some() {
+                        if !learn_active {
                             let resume = self
                                 .add_lid_pn_mapping_scoped(
                                     &lid,
@@ -5120,7 +5121,7 @@ impl Client {
                         }
                         self.ensure_cold_lid_scope_ref_current(&scope)?;
                     }
-                    Some((_, true)) => {}
+                    Some((_, true, _)) => {}
                 }
             }
 
