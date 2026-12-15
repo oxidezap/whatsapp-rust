@@ -1264,12 +1264,17 @@ impl ScheduledAckHandoff {
         }
     }
 
-    /// Observer drop before sending. One exchange from the phase this
-    /// job actually held, so a sending job is left alone.
+    /// Observer drop before sending. Exchanges from whichever
+    /// unresolved phase the job actually holds, so a sending job is
+    /// left alone; loops because the claim can land between the
+    /// read and the exchange.
     fn discard_if_unresolved(&self) {
-        let current = self.phase();
-        if matches!(current, HANDOFF_CALLER | HANDOFF_COMMITTED)
-            && self
+        loop {
+            let current = self.phase();
+            if !matches!(current, HANDOFF_CALLER | HANDOFF_COMMITTED) {
+                return;
+            }
+            if self
                 .phase
                 .compare_exchange(
                     current,
@@ -1278,18 +1283,32 @@ impl ScheduledAckHandoff {
                     Ordering::Acquire,
                 )
                 .is_ok()
-        {
-            self.wake();
+            {
+                self.wake();
+                return;
+            }
         }
     }
 
     /// Only for a caller that already received the terminal error for a
     /// claimed job that never reached sending. The worker has finished
     /// with the job at that point, so recording the discard lets the
-    /// normal context drop restore locally.
+    /// normal context drop restore locally. The exchange refuses to
+    /// clobber a racing SENDING transition: that job may have begun
+    /// writing, so its discard is not proven.
     fn force_discard(&self) {
-        self.phase.store(HANDOFF_DISCARDED, Ordering::Release);
-        self.wake();
+        if self
+            .phase
+            .compare_exchange(
+                HANDOFF_COMMITTED,
+                HANDOFF_DISCARDED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.wake();
+        }
     }
 
     /// True when the claim resolved as a proven discard instead of a send.
