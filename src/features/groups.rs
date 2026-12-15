@@ -1470,6 +1470,27 @@ impl GroupMetadataRegistry {
         seq
     }
 
+    /// Whether this client has a notice whose drain could still use a
+    /// proof. Gates the durable readback so finished notices add no
+    /// reads to ordinary publishes.
+    pub(crate) fn has_outstanding_groups_dirty(&self) -> bool {
+        let inner = self.lock_inner();
+        inner
+            .as_ref()
+            .and_then(|inner| inner.groups_dirty.as_ref())
+            .is_some_and(|tracker| !tracker.outstanding.is_empty())
+    }
+
+    /// Drop any proof for `jid`: a later publish replaced the snapshot
+    /// it named, identical content or not. The proven publish itself
+    /// records after publishing, so it re-adds its own proof.
+    pub(crate) fn drop_group_server_refresh(&self, jid: &Jid) {
+        let mut inner = self.lock_inner();
+        if let Some(tracker) = inner.as_mut().and_then(|inner| inner.groups_dirty.as_mut()) {
+            tracker.refreshed.remove(jid);
+        }
+    }
+
     pub(crate) fn groups_dirty_seq(&self) -> u64 {
         GROUPS_DIRTY_SEQ.load(portable_atomic::Ordering::Acquire)
     }
@@ -2174,6 +2195,9 @@ impl GroupMetadataGuard<'_> {
 
     async fn cache(&self, info: Arc<GroupRoutingInfo>) {
         self.note_membership_mutation(None);
+        self.client
+            .group_metadata_inflight
+            .drop_group_server_refresh(self.jid);
         // Only a confirmed replacement clears the warm-rejected mark: a
         // durable blob write does not prove this install landed in a custom
         // cache, and a failed install must keep serving nothing from the
@@ -3429,6 +3453,10 @@ impl<'a> Groups<'a> {
                 match proof {
                     Some((seq, snapshot)) => {
                         if metadata.publish(Arc::clone(&info)).await
+                            && self
+                                .client
+                                .group_metadata_inflight
+                                .has_outstanding_groups_dirty()
                             && metadata.durable_matches(&info).await
                         {
                             self.client
@@ -3844,7 +3872,14 @@ impl<'a> Groups<'a> {
         self.verify_retention(&metadata, &info, nscope).await?;
         published.push((jid.clone(), Arc::clone(&info)));
         if let Some((seq, snapshot)) = proof
-            && metadata.durable_matches(&info).await
+            && self
+                .client
+                .group_metadata_inflight
+                .has_outstanding_groups_dirty()
+            && nscope
+                .run(self.client, metadata.durable_matches(&info))
+                .await
+                .unwrap_or(false)
         {
             self.client
                 .group_metadata_inflight
