@@ -770,6 +770,21 @@ pub(crate) struct RecoveredVideoPacket {
     pub payload_bytes: usize,
 }
 
+/// Record one rebuilt packet for reception stats. Inbound FEC calls this at reconstruction
+/// time, before ordered release places the packet, so a packet still held behind a gap counts.
+fn push_recovered_video_packet(recovered: &mut Vec<RecoveredVideoPacket>, packet: &[u8]) {
+    if let Some(header) = parse_rtp_header(packet)
+        && let Some(header_len) = rtp_header_byte_length(packet)
+    {
+        recovered.push(RecoveredVideoPacket {
+            ssrc: header.ssrc,
+            sequence_number: header.sequence_number,
+            timestamp: header.timestamp,
+            payload_bytes: super::rtp::received_payload_len(packet, &packet[header_len..]),
+        });
+    }
+}
+
 /// What inbound reassembly did with authenticated video packets since the last
 /// [`VideoPipeline::take_reassembly_stats`]: the depacketizer's own counters plus the stream
 /// changes that happen before a packet reaches it. Counts only.
@@ -840,7 +855,8 @@ pub struct VideoPipeline {
     inbound_fec: InboundFec,
     /// Audio piggybacked on packets rebuilt from repair packets, not yet taken.
     recovered_audio: Vec<Vec<u8>>,
-    /// Rebuilt video packets handed to reassembly since the previous call, for reception stats.
+    /// Video packets rebuilt since the previous call, for reception stats. Recorded at
+    /// reconstruction time, so a packet still held for ordered release already counts.
     recovered_video_packets: Vec<RecoveredVideoPacket>,
     pkt_scratch: PacketizedAu,
     srtcp: SrtcpSender,
@@ -1428,7 +1444,11 @@ impl VideoPipeline {
         let Some(ssrc) = self.depacketizer_ssrc else {
             return Vec::new();
         };
-        let ready = self.inbound_fec.repair(now_ms, ssrc, payload);
+        let inbound_fec = &mut self.inbound_fec;
+        let recovered_packets = &mut self.recovered_video_packets;
+        let ready = inbound_fec.repair_with(now_ms, ssrc, payload, &mut |packet: &[u8]| {
+            push_recovered_video_packet(recovered_packets, packet);
+        });
         self.reassemble(ready)
     }
 
@@ -1450,7 +1470,8 @@ impl VideoPipeline {
         std::mem::take(&mut self.recovered_audio)
     }
 
-    /// Video packets rebuilt from repair packets that reassembly released since the previous call.
+    /// Video packets rebuilt from repair packets since the previous call, including packets
+    /// reassembly has not released yet.
     pub(crate) fn take_recovered_video_packets(&mut self) -> Vec<RecoveredVideoPacket> {
         std::mem::take(&mut self.recovered_video_packets)
     }
@@ -1555,9 +1576,16 @@ impl VideoPipeline {
                 let mut plain = Vec::with_capacity(header_len + payload.len() + 64);
                 plain.extend_from_slice(&packet[..header_len]);
                 plain.extend_from_slice(&payload_with_audio);
-                let ready = self
-                    .inbound_fec
-                    .arrive(now_ms, header.sequence_number, plain);
+                let inbound_fec = &mut self.inbound_fec;
+                let recovered_packets = &mut self.recovered_video_packets;
+                let ready = inbound_fec.arrive_with(
+                    now_ms,
+                    header.sequence_number,
+                    plain,
+                    &mut |packet: &[u8]| {
+                        push_recovered_video_packet(recovered_packets, packet);
+                    },
+                );
                 self.reassemble(ready)
             }
         };
@@ -1577,19 +1605,10 @@ impl VideoPipeline {
             else {
                 continue;
             };
-            let payload_bytes = super::rtp::received_payload_len(&plain, &plain[header_len..]);
             let mut payload = plain[header_len..].to_vec();
             let audio = super::rtp::split_whatsapp_audio_piggyback(&plain, &mut payload);
-            if rebuilt {
-                self.recovered_video_packets.push(RecoveredVideoPacket {
-                    ssrc: header.ssrc,
-                    sequence_number: header.sequence_number,
-                    timestamp: header.timestamp,
-                    payload_bytes,
-                });
-                if let Some(audio) = audio {
-                    self.recovered_audio.push(audio);
-                }
+            if rebuilt && let Some(audio) = audio {
+                self.recovered_audio.push(audio);
             }
             self.depacketize(&plain, &header, &payload, &mut completed);
         }
@@ -2203,6 +2222,129 @@ mod tests {
         let stats = held.take_reassembly_stats().fec;
         assert_eq!(stats.packets_recovered, 1);
         assert_eq!(stats.gaps_skipped, 0);
+    }
+
+    // A packet rebuilt behind a second gap is still held for ordered release, but reception
+    // statistics need its metadata at reconstruction time. Waiting for release makes the next
+    // report count a received packet as lost.
+    #[test]
+    fn recovered_video_metadata_is_available_before_ordered_release() {
+        use crate::voip::fec::encode_fec_payload;
+        use crate::voip::rtp::received_payload_len;
+
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let mut plain_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let packets = tx.protect_video(&video_au(20_000));
+        assert!(packets.len() >= 5, "the AU must span at least five packets");
+        let mut plaintexts = Vec::new();
+        for packet in &packets {
+            let (_, payload) = plain_rx.unprotect_without_picture(packet).unwrap();
+            let header_len = rtp_header_byte_length(packet).unwrap();
+            let mut plain = packet[..header_len].to_vec();
+            plain.extend_from_slice(&payload);
+            plaintexts.push(plain);
+        }
+        let sequence = |index: usize| parse_rtp_header(&packets[index]).unwrap().sequence_number;
+
+        rx.unprotect_video_packet_held(&packets[0], 0).unwrap();
+        // Packets 1 and 2 are missing. Packets 3 and 4 wait behind them.
+        rx.unprotect_video_packet_held(&packets[3], 10).unwrap();
+        rx.unprotect_video_packet_held(&packets[4], 11).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+
+        let repair = encode_fec_payload(&[&plaintexts[2], &plaintexts[3], &plaintexts[4]]).unwrap();
+        let completed = rx.repair_video(&repair, 20);
+        assert!(
+            completed.is_empty(),
+            "packet 2 waits behind missing packet 1"
+        );
+
+        let recovered = rx.take_recovered_video_packets();
+        assert_eq!(recovered.len(), 1, "packet 2 counts when it is rebuilt");
+        assert_eq!(recovered[0].sequence_number, sequence(2));
+        assert_eq!(
+            recovered[0].ssrc,
+            parse_rtp_header(&plaintexts[2]).unwrap().ssrc
+        );
+        let header_len = rtp_header_byte_length(&plaintexts[2]).unwrap();
+        assert_eq!(
+            recovered[0].payload_bytes,
+            received_payload_len(&plaintexts[2], &plaintexts[2][header_len..])
+        );
+
+        // Packet 1 arriving releases packets 1 to 4. Packet 2 must not count again.
+        rx.unprotect_video_packet_held(&packets[1], 30).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+        assert_eq!(rx.take_reassembly_stats().fec.packets_recovered, 1);
+    }
+
+    // A repair short of two packets waits in pending. The late original that completes its group
+    // rebuilds the other missing packet during that arrival, and the rebuilt packet still waits
+    // behind packet 1. Its metadata is taken at that reconstruction, not at release.
+    #[test]
+    fn recovered_video_metadata_is_taken_when_a_late_original_enables_a_pending_repair() {
+        use crate::voip::fec::encode_fec_payload;
+        use crate::voip::rtp::received_payload_len;
+
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let mut plain_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let packets = tx.protect_video(&video_au(30_000));
+        assert!(packets.len() >= 6, "the AU must span at least six packets");
+        let mut plaintexts = Vec::new();
+        for packet in &packets {
+            let (_, payload) = plain_rx.unprotect_without_picture(packet).unwrap();
+            let header_len = rtp_header_byte_length(packet).unwrap();
+            let mut plain = packet[..header_len].to_vec();
+            plain.extend_from_slice(&payload);
+            plaintexts.push(plain);
+        }
+        let sequence = |index: usize| parse_rtp_header(&packets[index]).unwrap().sequence_number;
+
+        rx.unprotect_video_packet_held(&packets[0], 0).unwrap();
+        // Packets 1, 2 and 5 are missing. Packets 3 and 4 wait behind them.
+        rx.unprotect_video_packet_held(&packets[3], 10).unwrap();
+        rx.unprotect_video_packet_held(&packets[4], 11).unwrap();
+
+        let repair = encode_fec_payload(&[
+            &plaintexts[2],
+            &plaintexts[3],
+            &plaintexts[4],
+            &plaintexts[5],
+        ])
+        .unwrap();
+        assert!(rx.repair_video(&repair, 20).is_empty());
+        assert!(rx.take_recovered_video_packets().is_empty());
+
+        // Packet 5 arriving enables the pending repair to rebuild packet 2.
+        rx.unprotect_video_packet_held(&packets[5], 30).unwrap();
+
+        let recovered = rx.take_recovered_video_packets();
+        assert_eq!(recovered.len(), 1, "packet 2 counts when it is rebuilt");
+        assert_eq!(recovered[0].sequence_number, sequence(2));
+        assert_eq!(
+            recovered[0].ssrc,
+            parse_rtp_header(&plaintexts[2]).unwrap().ssrc
+        );
+        let header_len = rtp_header_byte_length(&plaintexts[2]).unwrap();
+        assert_eq!(
+            recovered[0].payload_bytes,
+            received_payload_len(&plaintexts[2], &plaintexts[2][header_len..])
+        );
+
+        // Packet 1 arriving releases packets 1 to 5. Packet 2 must not count again.
+        rx.unprotect_video_packet_held(&packets[1], 40).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+        assert_eq!(rx.take_reassembly_stats().fec.packets_recovered, 1);
     }
 
     // Packets of a multi-slice picture arrive out of order -- its marker before slices sent

@@ -3492,11 +3492,25 @@ impl CallEngine {
                     }
                     Err(error) => Err(error),
                 },
-                // Keep carried audio while picture decoding is inactive.
+                // Keep carried audio while picture decoding is inactive. Reception still
+                // tracks the stream, so its sequence history stays aligned if the peer
+                // wraps the sequence space during the pause.
                 Some(v) => v
                     .pipe
                     .unprotect_without_picture(pkt)
-                    .map(|(_, mut payload)| {
+                    .map(|(header, mut payload)| {
+                        let payload_bytes = super::rtp::received_payload_len(pkt, &payload);
+                        if v.pipe.inbound_ssrc() == Some(header.ssrc)
+                            && v.reception.observe(
+                                header.ssrc,
+                                header.sequence_number,
+                                header.timestamp,
+                                now,
+                                VIDEO_CLOCK_RATE,
+                            )
+                        {
+                            v.reception.count_payload(header.ssrc, payload_bytes);
+                        }
                         piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
                     }),
                 None => m
@@ -13061,6 +13075,47 @@ mod tests {
             "receive rate includes the rebuilt packet"
         );
         assert_ne!(&lossy_plain[72..76], &0u32.to_be_bytes());
+    }
+
+    // Reception history has to keep moving while the picture plane is off. Otherwise a full
+    // sequence rollover during the pause leaves the next cycle's first packets matching the
+    // previous cycle's duplicate history, and their payloads never reach a report.
+    #[test]
+    fn video_reception_stays_aligned_across_a_sequence_rollover_while_disabled() {
+        let mut eng = allocated_video_engine(CallDirection::Incoming);
+        let mut peer = peer_video_pipe();
+        let mut now = 10u64;
+        let send_one = |eng: &mut CallEngine, peer: &mut VideoPipeline, now: u64| {
+            let packet = peer.protect_video(&video_au(100)).pop().unwrap();
+            eng.handle_input(now, Input::RelayPacket(&packet));
+        };
+
+        for _ in 0..3 {
+            send_one(&mut eng, &mut peer, now);
+            now += 1;
+        }
+        eng.disable_video();
+        for _ in 0..65_533 {
+            send_one(&mut eng, &mut peer, now);
+            now += 1;
+        }
+        assert!(eng.enable_video());
+        for _ in 0..4 {
+            send_one(&mut eng, &mut peer, now);
+            now += 1;
+        }
+
+        eng.handle_input(now + RTCP_MS, Input::Timeout);
+        let stats = eng.media_stats();
+        assert_eq!(
+            stats.last_video_report_fraction_lost, 0,
+            "no packet on this stream was lost"
+        );
+        assert_eq!(
+            stats.last_video_report_bytes_received,
+            101 * 65_540,
+            "every packet on the stream counts its payload once"
+        );
     }
 
     /// Ungating an upgrade drops every frame until an IDR arrives, and the
