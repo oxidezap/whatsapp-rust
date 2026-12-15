@@ -243,7 +243,7 @@ struct GroupBatchOutcome {
     skdm_only: bool,
     unanswered_validation_failure: Option<NackReason>,
     retry_reason: Option<RetryReason>,
-    needs_device_sync: bool,
+    device_sync_binding: Option<(Option<Jid>, u64)>,
 }
 
 #[derive(thiserror::Error)]
@@ -1794,8 +1794,9 @@ impl Client {
 
         // Discovery is an independent side effect: a later Signal failure can
         // select another retry reason without cancelling this refresh.
-        if group_outcome.needs_device_sync {
-            self.handle_unknown_device_sync(&info).await;
+        if let Some((account, account_revision)) = group_outcome.device_sync_binding {
+            self.handle_unknown_device_sync_bound(&info, (account, account_revision))
+                .await;
         }
 
         // Bot-secret (msmsg) payloads run inline here so they're serialised
@@ -3134,7 +3135,7 @@ impl Client {
         let mut skdm_only = true;
         let mut plaintext_failed = false;
         let mut pending_retry = None;
-        let mut needs_device_sync = false;
+        let mut device_sync_binding: Option<(Option<Jid>, u64)> = None;
         let mut response_claimed = false;
 
         for payload in payloads {
@@ -3190,13 +3191,15 @@ impl Client {
                     // the message. Signal decryption success already proves the
                     // sender holds the session key — discarding would only add
                     // latency via an unnecessary retry round-trip.
+                    let sync_binding = self.device_sync_account_and_revision();
                     if !self.is_from_known_device(&info.source.sender).await {
                         debug!(
                             "[msg:{}] Unknown device {}, triggering device sync",
                             ObservedId::new(info.id.as_str()),
                             info.source.sender.observe()
                         );
-                        self.handle_unknown_device_sync(info).await;
+                        self.handle_unknown_device_sync_bound(info, sync_binding)
+                            .await;
                     }
 
                     match self
@@ -3278,6 +3281,7 @@ impl Client {
                         EncDecryptFailureReason::NoSenderKey,
                     );
 
+                    let sync_binding = self.device_sync_account_and_revision();
                     let is_unknown_device = !self.is_from_known_device(&info.source.sender).await;
                     let retry_reason = if is_unknown_device {
                         RetryReason::UnknownCompanionNoPrekey
@@ -3293,13 +3297,16 @@ impl Client {
                     );
 
                     if status_context {
-                        needs_device_sync |= is_unknown_device;
+                        if is_unknown_device {
+                            device_sync_binding = Some(sync_binding);
+                        }
                         pending_retry = Some(retry_reason);
                         continue;
                     }
                     response_claimed = true;
                     if is_unknown_device {
-                        self.handle_unknown_device_sync(info).await;
+                        self.handle_unknown_device_sync_bound(info, sync_binding)
+                            .await;
                     }
 
                     self.handle_decrypt_failure(
@@ -3402,15 +3409,24 @@ impl Client {
             // Failed journal scopes suppress successful/duplicate receipts too.
             retry_reason: pending_retry
                 .filter(|_| !response_claimed || self.inbound_journal_enabled()),
-            needs_device_sync,
+            device_sync_binding,
         })
     }
 
     /// WA Web: online → `syncDeviceListJob`, offline → `OfflinePendingDeviceCache`.
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.unknown_device_sync", level = "debug", skip_all, fields(sender = %info.source.sender.observe(), msg_id = %ObservedId::new(info.id.as_str()))))]
-    async fn handle_unknown_device_sync(self: &Arc<Self>, info: &MessageInfo) {
-        self.schedule_unknown_device_sync(info.source.sender.to_non_ad(), info.is_offline)
-            .await;
+    async fn handle_unknown_device_sync_bound(
+        self: &Arc<Self>,
+        info: &MessageInfo,
+        (account, account_revision): (Option<Jid>, u64),
+    ) {
+        self.schedule_unknown_device_sync_bound(
+            info.source.sender.to_non_ad(),
+            info.is_offline,
+            account,
+            account_revision,
+        )
+        .await;
     }
 
     /// Refresh a user's device list after encountering one of their devices that

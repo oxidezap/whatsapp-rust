@@ -1099,13 +1099,40 @@ impl Client {
             // stay in flight here; the publication recheck in the
             // commit below keeps this refresh from succeeding over
             // them.
-            self.run_device_list_cleanup(
-                &mut restore.items,
-                Some(&maintenance),
-                &guard,
-                Some(scope),
-            )
-            .await?;
+            let cleanup_result = self
+                .run_device_list_cleanup(
+                    &mut restore.items,
+                    Some(&maintenance),
+                    &guard,
+                    Some(scope),
+                )
+                .await;
+            drop(restore);
+            if cleanup_result.is_err() {
+                // One user's failed cleanup must not block the chunk:
+                // query only users with no cleanup still owed. The
+                // failed users stay queued — their cleanup was
+                // re-retained by the settle on drop above — for the
+                // next flush.
+                let mut queryable = Vec::with_capacity(users.len());
+                for user in &users {
+                    let expanded = self
+                        .cleanup_users_with_aliases(std::slice::from_ref(user))
+                        .await;
+                    if !self.pending_device_sync.has_cleanup(
+                        &expanded,
+                        scope.account.as_ref(),
+                        scope.epoch,
+                        scope.account_revision,
+                    ) {
+                        queryable.push(user.clone());
+                    }
+                }
+                if queryable.is_empty() {
+                    return Ok(Vec::new());
+                }
+                return self.fetch_user_devices(queryable, Some(scope)).await;
+            }
         }
         self.fetch_user_devices(users, Some(scope)).await
     }
@@ -4518,6 +4545,17 @@ impl Client {
                      dropping the retained cleanup with its binding: {cleanup_error:?}"
                 );
             }
+            // The deferred cache failure still owes its repair
+            // queueing: returning here would skip
+            // finish_device_list_commit, and on the unscoped path
+            // nothing else queues the planned users.
+            if let Some((error, _)) = &deferred_cache_error {
+                let (account, revision) = match context.refresh_scope {
+                    Some(scope) => (scope.account.clone(), scope.account_revision),
+                    None => origin.clone().expect("unscoped commit captured its origin"),
+                };
+                self.requeue_planned_for_cache_repair(&planned_users, &account, revision, error);
+            }
             if let Some(error) = backend_error {
                 warn!(
                     "Device-list cleanup for committed users failed after a backend publish \
@@ -4528,13 +4566,13 @@ impl Client {
             return Err(cleanup_error);
         }
         if let Some(error) = backend_error {
-            if !retain_later.is_empty() {
-                if !self.retain_unfinished_commit_cleanup(retain_later, &context, &origin) {
-                    warn!(
-                        "Device-list cleanup retained after a backend publish failure \
-                         was dropped with its binding after the account moved"
-                    );
-                }
+            if !retain_later.is_empty()
+                && !self.retain_unfinished_commit_cleanup(retain_later, &context, &origin)
+            {
+                warn!(
+                    "Device-list cleanup retained after a backend publish failure \
+                     was dropped with its binding after the account moved"
+                );
             }
             return Err(error.into());
         }
@@ -4871,18 +4909,26 @@ impl Client {
         while !entries.is_empty() {
             let entry = &mut entries[0];
             if entry.in_flight {
-                // Checked read under the caller's registry guard: a
-                // cache-miss loader that reacquires the guard would
-                // deadlock the drain against itself.
-                // A failed read is not a missing roster: deleting
-                // unchecked could remove state the surviving
-                // roster still owns, so the entry stays queued.
-                let current = self
-                    .load_device_records_batch_checked(&[&entry.user], guard)
-                    .await
-                    .map_err(DeviceSyncError::from)?
-                    .pop()
-                    .flatten();
+                // Durable read, not the cache: after a failed backend
+                // write with unconfirmed eviction the cache can hold
+                // the new roster while the durable row still lists
+                // the device — trusting the cache would delete state
+                // the surviving roster owns. The backend read takes
+                // no registry guard, so no reacquire deadlock. A
+                // failed read is not a missing roster: the entry
+                // stays queued and nothing is deleted unchecked.
+                let backend = self.persistence_manager.backend();
+                let mut current = None;
+                for key in self.device_registry_lookup_keys(&entry.user.user).await {
+                    match backend.get_devices(&key).await {
+                        Ok(Some(row)) => {
+                            current = Some(row);
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(error) => return Err(DeviceSyncError::from(error)),
+                    }
+                }
                 // The read awaited; an account change during it
                 // must not let this drain delete current state.
                 if let Some(scope) = scope
@@ -9209,6 +9255,12 @@ mod tests {
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
         let replacement = pds_reconnect(&client).await;
+        // Keep the requeue follow-up parked: the asserts below pin the
+        // retired flush's aftermath, and the tail drives the next live
+        // flush explicitly.
+        client
+            .offline_sync_completed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         drop(_session_guard);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)
@@ -9275,6 +9327,12 @@ mod tests {
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
         let replacement = pds_reconnect(&client).await;
+        // Keep the requeue follow-up parked: the asserts below pin the
+        // retired flush's aftermath, and the tail drives the next live
+        // flush explicitly.
+        client
+            .offline_sync_completed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         drop(registry_guard);
 
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)
@@ -10820,6 +10878,12 @@ mod tests {
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
         let replacement = pds_reconnect(&client).await;
+        // Keep the requeue follow-up parked: the asserts below pin the
+        // retired flush's aftermath, and the tail drives the next live
+        // flush explicitly.
+        client
+            .offline_sync_completed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
 
         // Late success on the original socket must not publish or
         // retire the batch after retirement. It arrives through the
@@ -10949,6 +11013,12 @@ mod tests {
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
         let replacement = pds_reconnect(&client).await;
+        // Keep the requeue follow-up parked: the asserts below pin the
+        // retired flush's aftermath, and the tail drives the next live
+        // flush explicitly.
+        client
+            .offline_sync_completed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         gate_tx.send(()).await.expect("gate receiver lives");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)
@@ -11032,6 +11102,12 @@ mod tests {
         client.advance_generation_for_test(1, std::sync::atomic::Ordering::SeqCst);
         client.notify_connection_shutdown();
         let replacement = pds_reconnect(&client).await;
+        // Keep the requeue follow-up parked: the asserts below pin the
+        // retired flush's aftermath, and the tail drives the next live
+        // flush explicitly.
+        client
+            .offline_sync_completed
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         gate_tx.send(()).await.expect("gate receiver lives");
 
         tokio::time::timeout(std::time::Duration::from_secs(5), flush)
