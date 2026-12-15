@@ -109,6 +109,11 @@ impl ProbeBackend {
     }
 
     pub(crate) async fn before_call(&self, method: &str) {
+        assert!(
+            self.gate.is_none() || self.gate2.is_none() || self.gate_method != self.gate2_method,
+            "probe gates must park distinct methods, both are {}",
+            self.gate_method
+        );
         Self::park_at_gate(
             method,
             self.gate_method,

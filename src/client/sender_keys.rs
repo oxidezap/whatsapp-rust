@@ -285,13 +285,33 @@ impl Client {
                     if let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
                         let group = group.clone();
                         let group_jid = group_jid.to_string();
+                        let shutdown = self.connection_shutdown_signal();
                         let runtime = std::sync::Arc::clone(&self.runtime);
                         runtime.spawn_detached(Box::pin(async move {
                             client
                                 .sender_key_device_cache
                                 .mark_forgotten(&group_jid, owed.iter())
                                 .await;
-                            let _guard = client.group_distribution_lock(&group).await;
+                            // Bounded lane waits, rechecked against
+                            // shutdown and generation: a wedged lane
+                            // must not pin this continuation (and the
+                            // client it holds) past teardown. The
+                            // owed debt itself stays pended, so a
+                            // later send still redistributes.
+                            let _guard = loop {
+                                if shutdown.is_fired()
+                                    || client
+                                        .connection_generation
+                                        .load(std::sync::atomic::Ordering::Acquire)
+                                        != generation
+                                {
+                                    return;
+                                }
+                                match client.group_distribution_lock_bounded(&group).await {
+                                    Ok(guard) => break guard,
+                                    Err(_) => continue,
+                                }
+                            };
                             // A newer send may have redistributed and
                             // settled this debt while the continuation
                             // queued: only devices still owed get the

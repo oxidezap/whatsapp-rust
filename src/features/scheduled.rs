@@ -1906,10 +1906,9 @@ mod tests {
         );
 
         drop(attempt.observer);
-        let result = tokio::time::timeout(Duration::from_secs(120), &mut attempt.result_rx)
-            .await
-            .expect("discard resolution must reach the settler")
-            .expect("settler must report a result");
+        // Paused Tokio time would never elapse a tokio timeout;
+        // poll on the real clock instead.
+        let result = poll_settler_result(&mut attempt.result_rx).await;
         assert_eq!(result, ScheduledAcknowledgement::Indeterminate);
         assert!(
             attempt
