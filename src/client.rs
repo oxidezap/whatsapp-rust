@@ -22,6 +22,7 @@ mod context_impl;
 pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
+pub(crate) use device_registry::DeviceRegistryProbe;
 pub(crate) mod device_topology;
 mod durability_probe_id;
 #[cfg(feature = "client-lifecycle")]

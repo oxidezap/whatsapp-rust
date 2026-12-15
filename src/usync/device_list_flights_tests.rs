@@ -88,6 +88,205 @@ fn assert_devices_for(devices: &[Jid], users: &[&Jid]) {
     }
 }
 
+#[tokio::test]
+async fn warm_registry_hit_adds_no_allocations_to_the_cache_probe() {
+    use futures::FutureExt as _;
+    let (client, transport) = create_iq_test_client().await;
+    let users = vec![Jid::lid("100000000000117")];
+    client
+        .update_device_list(registry_record_with_device(&users[0], 2))
+        .await
+        .unwrap();
+    let expected = client.get_user_devices_owned(users.clone()).await.unwrap();
+    let (probe, result) = crate::test_alloc::heap_sample(|| {
+        client
+            .get_devices_from_registry_batch_ref(&users)
+            .now_or_never()
+    });
+    let (devices, missing) = result.unwrap();
+    assert!(missing.is_empty());
+    assert_eq!(devices, expected);
+    let (lookup, result) =
+        crate::test_alloc::heap_sample(|| client.get_user_devices_owned(users).now_or_never());
+    assert_eq!(result.unwrap().unwrap(), expected);
+    assert_eq!(lookup.allocations, probe.allocations);
+    assert_eq!(transport.sent_count(), 0);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn initial_registry_wait_ends_on_shutdown_with_the_writer_still_held() {
+    let (client, transport) = create_iq_test_client().await;
+    let guard = client.device_topology.lock_registry().await;
+    let read = client.get_user_devices_owned(vec![Jid::pn("12025550117")]);
+    futures::pin_mut!(read);
+    assert!(futures::poll!(&mut read).is_pending());
+    client.notify_connection_shutdown();
+    let error = tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .expect("shutdown must wake the initial registry read")
+        .unwrap_err();
+    assert!(matches!(
+        error.kind(),
+        DeviceSyncErrorKind::Iq(IqError::NotConnected)
+    ));
+    assert_eq!(transport.sent_count(), 0);
+    drop(guard);
+    client.signal_shutdown_sync();
+}
+
+#[tokio::test]
+async fn hosted_and_ordinary_callers_share_one_device_query_and_refusal() {
+    for account in [Jid::pn("12025550118"), Jid::lid("100000000000118")] {
+        for hosted_first in [false, true] {
+            let (client, transport) = create_iq_test_client().await;
+            let first = account.with_device_hosting(0, hosted_first);
+            let second = account.with_device_hosting(0, !hosted_first);
+            let leader = tokio::spawn({
+                let client = client.clone();
+                async move { client.get_user_devices_owned(vec![first]).await }
+            });
+            let iq = decode_sent_iq(&transport, 0).await;
+            let waiter = tokio::spawn({
+                let client = client.clone();
+                async move { client.get_user_devices_owned(vec![second]).await }
+            });
+            let flights = &client.adv_bootstrap().device_list_flights;
+            let generation = client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire);
+            poll_until("second caller to join or send", || {
+                flights.joins(generation, &account) > 0 || transport.sent_count() > 1
+            })
+            .await;
+            assert_eq!(transport.sent_count(), 1);
+            answer_iq_refusal(&client, &iq, "503", "45").await;
+            for task in [leader, waiter] {
+                let error = tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .expect("no follow-up query")
+                    .unwrap()
+                    .unwrap_err();
+                let refusal = server_refusal(&error).unwrap();
+                assert_eq!((refusal.code, refusal.backoff), (503, Some(45)));
+            }
+            assert_eq!(transport.sent_count(), 1);
+            assert_eq!(flights.debug_counts(), (0, 0));
+            client.signal_shutdown_sync();
+        }
+    }
+}
+
+#[tokio::test]
+async fn cold_hosted_group_is_complete_with_ordinary_devices() {
+    for account in [Jid::pn("12025550119"), Jid::lid("100000000000119")] {
+        let (client, transport) = create_iq_test_client().await;
+        seed_adv_primary(&client, &account).await;
+        let hosted = account.with_device_hosting(0, true);
+        let cold = tokio::spawn({
+            let client = client.clone();
+            let user = hosted.clone();
+            async move { client.get_group_user_devices_owned(vec![user]).await }
+        });
+        let iq = decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            answer_usync_request(&client, &iq).await,
+            std::slice::from_ref(&account)
+        );
+        let (devices, complete) = cold.await.unwrap().unwrap();
+        assert_devices_for(&devices, &[&account]);
+        assert!(complete);
+        let warm = client
+            .get_group_user_devices_owned(vec![hosted])
+            .await
+            .unwrap();
+        assert_eq!(warm, (devices, true));
+        assert_eq!(transport.sent_count(), 1);
+        client.signal_shutdown_sync();
+    }
+}
+
+#[tokio::test]
+async fn group_rechecks_a_joined_absence_after_another_members_fallback() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered, blocked) = async_channel::bounded(1);
+    let (release, gate) = async_channel::bounded(1);
+    probe.gate_method = "load_identity";
+    probe.gate_enabled = Some(enabled.clone());
+    probe.gate_once = true;
+    probe.entered = Some(entered);
+    probe.gate = Some(gate);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let joined = Jid::pn("12025550121");
+    let omitted = Jid::pn("12025550122");
+    let mut requests = 0;
+    let (first, _) = drive_refused_group_resolve(
+        &client,
+        &transport,
+        vec![joined.clone()],
+        &mut requests,
+        RefusedIdentityAnswer::Absent,
+    )
+    .await;
+    assert!(!first.unwrap().1);
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    assert!(
+        client
+            .group_identity_missing(&joined, generation, true)
+            .await
+    );
+
+    let flight = client.adv_bootstrap().claim_device_list_flights(
+        generation,
+        vec![joined.clone()],
+        client.device_topology.current(),
+        &client.device_topology,
+    );
+    let group = tokio::spawn({
+        let client = client.clone();
+        let users = vec![omitted.clone(), joined.clone()];
+        async move { client.get_group_user_devices_owned(users).await }
+    });
+    let iq = decode_sent_iq(&transport, requests).await;
+    wait_for_flight_join(&client, &joined).await;
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let empty = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").build()])
+            .build()])
+        .build();
+    // The joined identity is cached. Only the omitted member's fallback needs the backend.
+    enabled.store(true, Ordering::Release);
+    answer_iq(&client, &id, &empty).await;
+    drop(flight);
+    tokio::time::timeout(Duration::from_secs(5), blocked.recv())
+        .await
+        .expect("the omitted member must reach its fallback")
+        .unwrap();
+    client
+        .update_device_list(registry_record_with_device(&joined, 9))
+        .await
+        .unwrap();
+    release.send(()).await.unwrap();
+    let (devices, complete) = tokio::time::timeout(Duration::from_secs(5), group)
+        .await
+        .expect("published devices should need no more queries")
+        .unwrap()
+        .unwrap();
+    assert!(!complete);
+    assert!(devices.contains(&omitted));
+    assert!(devices.contains(&joined.with_device(9)), "{devices:?}");
+    assert_eq!(devices.iter().filter(|d| **d == joined).count(), 1);
+    assert_eq!(transport.sent_count(), requests + 1);
+    client.signal_shutdown_sync();
+}
+
 /// Two simultaneous identical cold group resolves share one USync IQ. The
 /// waiter parks on the leader flight, then serves itself from the registry
 /// the leader published into, so both callers win independently.
@@ -930,6 +1129,37 @@ fn retained_bytes_charge_each_flight_once_regardless_of_batch_size() {
         drop(batches);
         assert_eq!(flights.retained_bytes(), 0);
     }
+}
+
+#[test]
+fn partial_burst_releases_capacity_without_losing_the_surviving_flight() {
+    let registry = Arc::new(crate::prekeys::AdvBootstrapRegistry::default());
+    let topology = crate::client::device_topology::DeviceTopology::new();
+    let flights = &registry.device_list_flights;
+    let claim = |users| registry.claim_device_list_flights(1, users, topology.current(), &topology);
+    let survivor = Jid::pn("12025550120");
+    let live = claim(vec![survivor.clone()]);
+    let burst = claim(
+        (0..1024)
+            .map(|n| Jid::lid(format!("10000000001{n:04}")))
+            .collect(),
+    );
+    let peak = flights.debug_counts().1;
+    drop(burst);
+    let (entries, capacity) = flights.debug_counts();
+    assert_eq!(entries, 1);
+    assert!(
+        capacity < peak / 4,
+        "still retaining {capacity} of {peak} slots"
+    );
+    let joined = claim(vec![survivor.clone()]);
+    assert_eq!(joined.covered, [survivor]);
+    assert!(Arc::ptr_eq(
+        &joined.wait[0],
+        &live.lease.as_ref().unwrap().flight
+    ));
+    drop(live);
+    assert_eq!(flights.debug_counts(), (0, 0));
 }
 
 /// A drained burst leaves no flight state behind. The per-generation table

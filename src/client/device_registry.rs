@@ -153,6 +153,17 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
     }
 }
 
+pub(crate) struct DeviceRegistryProbe {
+    pub(crate) devices: Vec<Jid>,
+    pending: Vec<(Jid, UserLookupKeys)>,
+}
+
+impl DeviceRegistryProbe {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
 /// Result of resolving a user identifier to lookup keys.
 /// This makes the LID/PN relationship explicit instead of using magic indices.
 #[derive(Debug, Clone)]
@@ -2027,6 +2038,12 @@ impl Client {
         jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>) {
+        let probe = self.probe_device_registry_cache(jids).await;
+        self.complete_device_registry_probe(probe, publication)
+            .await
+    }
+
+    pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
         let mut devices = Vec::with_capacity(jids.len() * 2);
         let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
@@ -2064,11 +2081,21 @@ impl Client {
             }
             pending.push((jid.clone(), lookup));
         }
+        DeviceRegistryProbe { devices, pending }
+    }
+
+    pub(crate) async fn complete_device_registry_probe(
+        &self,
+        probe: DeviceRegistryProbe,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (Vec<Jid>, Vec<Jid>) {
+        let DeviceRegistryProbe {
+            mut devices,
+            pending,
+        } = probe;
         if pending.is_empty() {
             return (devices, Vec::new());
         }
-        // Distinct users never share a lookup key, so the list needs no
-        // deduplication.
         let keys: Vec<&str> = pending
             .iter()
             .flat_map(|(_, lookup)| lookup.all_keys())

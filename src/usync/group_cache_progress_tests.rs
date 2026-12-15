@@ -2128,7 +2128,6 @@ async fn reread_preserves_input_subjects_including_hosted() {
     let mut all_devices = vec![hosted.with_device(9)];
     let mut pending = vec![cold.clone()];
     let mut unresolved = Vec::new();
-    let mut confirmed_absent = Vec::new();
     client
         .reread_cold_input(
             &scope,
@@ -2136,7 +2135,6 @@ async fn reread_preserves_input_subjects_including_hosted() {
             &mut all_devices,
             &mut pending,
             &mut unresolved,
-            &mut confirmed_absent,
         )
         .await
         .unwrap();
