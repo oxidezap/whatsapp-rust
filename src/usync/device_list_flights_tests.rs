@@ -379,6 +379,340 @@ async fn inbound_hook_lookup_fetches_a_mixed_claim_without_joining() {
     client.signal_shutdown_sync();
 }
 
+fn usync_response_row(response: &wacore_binary::Node) -> wacore_binary::Node {
+    response
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone()
+}
+
+/// Answer one usync IQ with a hosted row for each user in `hosted_users` and
+/// an ordinary row for every other requested user. Returns the requested
+/// users in wire order.
+async fn answer_usync_request_with_hosted_users(
+    client: &Arc<Client>,
+    iq: &Arc<wacore_binary::OwnedNodeRef>,
+    hosted_users: &[Jid],
+) -> Vec<Jid> {
+    let node = iq.get();
+    let id = node.attrs().optional_string("id").unwrap().into_owned();
+    let requested: Vec<Jid> = node
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()
+        .iter()
+        .map(|user| user.attrs().optional_jid("jid").unwrap())
+        .collect();
+    let rows: Vec<_> = requested
+        .iter()
+        .map(|user| {
+            if hosted_users.contains(user) {
+                usync_response_row(&hosted_wire_response(user))
+            } else {
+                usync_response_row(&adv_wire_response(user, signed_key_index_bytes(vec![1], 1)))
+            }
+        })
+        .collect();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children(rows).build()])
+            .build()])
+        .build();
+    answer_iq(client, &id, &response).await;
+    requested
+}
+
+/// Answer one IQ with a plain server refusal.
+async fn answer_iq_with_server_refusal(
+    client: &Arc<Client>,
+    iq: &Arc<wacore_binary::OwnedNodeRef>,
+) {
+    let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
+    let error = NodeBuilder::new("iq")
+        .attr("id", id.as_str())
+        .attr("type", "error")
+        .attr("from", "s.whatsapp.net")
+        .children([NodeBuilder::new("error")
+            .attr("code", "500")
+            .attr("text", "internal-server-error")
+            .attr("backoff", "30")
+            .build()])
+        .build();
+    answer_iq(client, &id, &error).await;
+}
+
+/// A lookup inside the durability hook finds an outside hosted flight. The
+/// leader needs the processing permit the hook caller holds. The hook sends
+/// and finishes its own metadata IQ instead of waiting on the leader. The
+/// leader publishes only after the hook task has released the permit.
+#[tokio::test]
+async fn inbound_hook_lookup_fetches_covered_user_itself_and_frees_the_hosted_leader() {
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::pn("12025550915");
+    seed_adv_primary(&client, &user).await;
+    client.enter_drain_mode_for_tests();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let hook = tokio::spawn({
+        let running = client.clone();
+        let hook_user = user.clone();
+        async move {
+            let _permit = running.acquire_message_processing_permit().await;
+            crate::message::commit_batch::poll_as_inbound_durability_hook_for_tests(
+                &running,
+                running.get_user_devices_owned(vec![hook_user]),
+            )
+            .await
+        }
+    });
+    wait_for_flight_join(&client, &user).await;
+    // The second IQ is the hook fetch. It leaves while the leader IQ is
+    // still unanswered and the hook task still holds the permit.
+    let second = decode_sent_iq(&transport, 1).await;
+    let requested = answer_usync_request(&client, &second).await;
+    assert_eq!(requested, vec![user.clone()]);
+    assert!(
+        !leader.is_finished(),
+        "the leader cannot finish before its own IQ is answered"
+    );
+    let hook_devices = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must finish its own fetch without the leader")
+        .unwrap()
+        .unwrap();
+    assert_devices_for(&hook_devices, &[&user]);
+    assert_eq!(transport.sent_count(), 2);
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&user)).await;
+    let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must publish after the hook releases the permit")
+        .unwrap()
+        .unwrap();
+    assert!(leader_devices.contains(&user.with_device(0)));
+    assert!(
+        leader_devices
+            .iter()
+            .any(|device| device.user == user.user && device.device == 2 && device.is_hosted())
+    );
+    wait_for_flight_entries(&client, 0).await;
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
+/// A mixed hook claim fetches both users itself. A hosted row in its own
+/// reply makes the whole reply refuse inside the hook. The refusal still
+/// retires the hook lease for the uncovered user. An outside joiner parked
+/// on that flight does not inherit the hook refusal. It leads the user
+/// itself once the lease drops. The covered leader publishes after the
+/// hook task releases the permit.
+#[tokio::test]
+async fn inbound_hook_lookup_mixed_hosted_reply_frees_joiner_to_lead_uncovered_user() {
+    let (client, transport) = create_iq_test_client().await;
+    let covered_user = Jid::pn("12025550919");
+    let uncovered_user = Jid::pn("12025550920");
+    for user in [&covered_user, &uncovered_user] {
+        seed_adv_primary(&client, user).await;
+    }
+    client.enter_drain_mode_for_tests();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![covered_user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let hook = tokio::spawn({
+        let running = client.clone();
+        let users = vec![covered_user.clone(), uncovered_user.clone()];
+        async move {
+            let _permit = running.acquire_message_processing_permit().await;
+            crate::message::commit_batch::poll_as_inbound_durability_hook_for_tests(
+                &running,
+                running.get_user_devices_owned(users),
+            )
+            .await
+        }
+    });
+    wait_for_flight_join(&client, &covered_user).await;
+    let second = decode_sent_iq(&transport, 1).await;
+    let joiner = tokio::spawn({
+        let running = client.clone();
+        let users = vec![uncovered_user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &uncovered_user).await;
+    let requested = answer_usync_request_with_hosted_users(
+        &client,
+        &second,
+        std::slice::from_ref(&covered_user),
+    )
+    .await;
+    assert_eq!(
+        requested,
+        vec![uncovered_user.clone(), covered_user.clone()]
+    );
+    let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must refuse a hosted reply in its mixed fetch")
+        .unwrap();
+    let error = hook_result.unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("cannot run inside an inbound durability hook"),
+        "{error}"
+    );
+    assert!(
+        client
+            .load_device_record_for_jid(&covered_user)
+            .await
+            .is_none(),
+        "the refused mixed reply must not publish the covered user"
+    );
+    assert!(
+        client
+            .load_device_record_for_jid(&uncovered_user)
+            .await
+            .is_none(),
+        "the refused mixed reply must not publish the uncovered user"
+    );
+    let third = decode_sent_iq(&transport, 2).await;
+    let requested = answer_usync_request(&client, &third).await;
+    assert_eq!(requested, vec![uncovered_user.clone()]);
+    let joiner_devices = tokio::time::timeout(Duration::from_secs(5), joiner)
+        .await
+        .expect("joiner must lead the uncovered user after the hook lease drops")
+        .unwrap()
+        .unwrap();
+    assert_devices_for(&joiner_devices, &[&uncovered_user]);
+    assert_eq!(transport.sent_count(), 3);
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&covered_user)).await;
+    let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must publish after the hook releases the permit")
+        .unwrap()
+        .unwrap();
+    assert!(
+        leader_devices
+            .iter()
+            .any(|device| device.user == covered_user.user
+                && device.device == 2
+                && device.is_hosted())
+    );
+    wait_for_flight_entries(&client, 0).await;
+    assert_eq!(transport.sent_count(), 3);
+    client.signal_shutdown_sync();
+}
+
+/// The hook fetch for a covered user gets its own server refusal. That
+/// refusal stays with the hook call. It does not land on the leader flight.
+/// An outside joiner parked on the leader still receives the leader list
+/// once the hook task releases the permit and the leader reply lands.
+#[tokio::test]
+async fn inbound_hook_lookup_own_server_refusal_does_not_reach_leader_joiner() {
+    let (client, transport) = create_iq_test_client().await;
+    let user = Jid::pn("12025550921");
+    seed_adv_primary(&client, &user).await;
+    client.enter_drain_mode_for_tests();
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let joiner = tokio::spawn({
+        let running = client.clone();
+        let users = vec![user.clone()];
+        async move { running.get_user_devices_owned(users).await }
+    });
+    wait_for_flight_join(&client, &user).await;
+    let hook = tokio::spawn({
+        let running = client.clone();
+        let hook_user = user.clone();
+        async move {
+            let _permit = running.acquire_message_processing_permit().await;
+            crate::message::commit_batch::poll_as_inbound_durability_hook_for_tests(
+                &running,
+                running.get_user_devices_owned(vec![hook_user]),
+            )
+            .await
+        }
+    });
+    wait_for_flight_joins(&client, &user, 2).await;
+    let second = decode_sent_iq(&transport, 1).await;
+    answer_iq_with_server_refusal(&client, &second).await;
+    let hook_result = tokio::time::timeout(Duration::from_secs(5), hook)
+        .await
+        .expect("hook lookup must return its own refusal without waiting on the leader")
+        .unwrap();
+    let error = hook_result.unwrap_err();
+    assert!(error.to_string().contains("code=500"), "{error}");
+    assert!(
+        client.load_device_record_for_jid(&user).await.is_none(),
+        "the refused hook fetch must not publish"
+    );
+    assert!(
+        !joiner.is_finished(),
+        "the joiner must still wait on the leader flight"
+    );
+    assert_eq!(transport.sent_count(), 2);
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    answer_iq(&client, &id, &hosted_wire_response(&user)).await;
+    let leader_devices = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must publish after the hook releases the permit")
+        .unwrap()
+        .unwrap();
+    assert!(
+        leader_devices
+            .iter()
+            .any(|device| device.user == user.user && device.device == 2 && device.is_hosted())
+    );
+    let joiner_devices = tokio::time::timeout(Duration::from_secs(5), joiner)
+        .await
+        .expect("joiner must receive the leader list")
+        .unwrap()
+        .unwrap();
+    assert!(joiner_devices.contains(&user.with_device(0)));
+    assert!(
+        joiner_devices
+            .iter()
+            .any(|device| device.user == user.user && device.device == 2 && device.is_hosted()),
+        "joiner receives the hosted leader list: {joiner_devices:?}"
+    );
+    wait_for_flight_entries(&client, 0).await;
+    assert_eq!(transport.sent_count(), 2);
+    client.signal_shutdown_sync();
+}
+
 /// Cancelling the leader releases its joiner to lead the user itself: the
 /// lease drops with the future and records no refusal, the joiner wakes,
 /// and a fresh attempt stays possible instead of inheriting cancellation.

@@ -2340,6 +2340,116 @@ mod tests {
         );
     }
 
+    /// An unmapped PN fetch refreshes only the PN family for its digits. An
+    /// unrelated LID account with the same digits keeps its cached devices.
+    /// The mirror case holds for an unmapped LID fetch.
+    #[tokio::test]
+    async fn remove_superseded_unrelated_pn_and_lid_with_equal_digits_keep_each_other() {
+        let client = create_test_client().await;
+        let digits = "15550109999";
+        let pn_cached = [
+            Jid::pn(digits).with_device(5),
+            Jid::new(digits, Server::Hosted).with_device(6),
+            Jid::lid(digits).with_device(7),
+            Jid::new(digits, Server::HostedLid).with_device(8),
+        ];
+
+        let mut cached = pn_cached.clone().into_iter().collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[Jid::pn(digits).with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn_cached[2].clone(), pn_cached[3].clone()],
+            "a PN fetch removes PN and Hosted rows for its digits only"
+        );
+
+        let mut cached = pn_cached.into_iter().collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[Jid::lid(digits).with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::pn(digits).with_device(5),
+                Jid::new(digits, Server::Hosted).with_device(6),
+            ],
+            "a LID fetch removes LID and HostedLid rows for its digits only"
+        );
+    }
+
+    /// A hosted fetch must not borrow an alias proof from the other family.
+    /// Its digits can equal a known LID or a known PN of an unrelated
+    /// account. Only a mapping in its own family direction crosses over.
+    #[tokio::test]
+    async fn remove_superseded_hosted_does_not_cross_an_unrelated_mapping_on_equal_digits() {
+        let client = create_test_client().await;
+        // The LID digits below belong to an unrelated account mapped to
+        // 15550107777. A Hosted device reads those digits as a phone number.
+        let shared_lid_digits = "100000000000077";
+        let unrelated_pn = "15550107777";
+        setup_lid_pn(&client, shared_lid_digits, unrelated_pn).await;
+        // The PN digits below belong to an unrelated account mapped to
+        // 100000000000066. A HostedLid device reads those digits as a LID.
+        let shared_pn_digits = "15550106666";
+        let unrelated_lid = "100000000000066";
+        setup_lid_pn(&client, unrelated_lid, shared_pn_digits).await;
+
+        let mut cached = [
+            Jid::pn(shared_lid_digits).with_device(5),
+            Jid::new(shared_lid_digits, Server::Hosted).with_device(6),
+            Jid::lid(shared_lid_digits).with_device(7),
+            Jid::new(shared_lid_digits, Server::HostedLid).with_device(8),
+            Jid::pn(unrelated_pn).with_device(9),
+            Jid::new(unrelated_pn, Server::Hosted).with_device(10),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(
+                &mut cached,
+                &[Jid::new(shared_lid_digits, Server::Hosted).with_device(2)],
+            )
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::lid(shared_lid_digits).with_device(7),
+                Jid::new(shared_lid_digits, Server::HostedLid).with_device(8),
+                Jid::pn(unrelated_pn).with_device(9),
+                Jid::new(unrelated_pn, Server::Hosted).with_device(10),
+            ],
+            "a Hosted fetch crosses only a PN to LID proof for its own digits"
+        );
+
+        let mut cached = [
+            Jid::lid(shared_pn_digits).with_device(5),
+            Jid::new(shared_pn_digits, Server::HostedLid).with_device(6),
+            Jid::pn(shared_pn_digits).with_device(7),
+            Jid::new(shared_pn_digits, Server::Hosted).with_device(8),
+            Jid::lid(unrelated_lid).with_device(9),
+            Jid::new(unrelated_lid, Server::HostedLid).with_device(10),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(
+                &mut cached,
+                &[Jid::new(shared_pn_digits, Server::HostedLid).with_device(2)],
+            )
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::pn(shared_pn_digits).with_device(7),
+                Jid::new(shared_pn_digits, Server::Hosted).with_device(8),
+                Jid::lid(unrelated_lid).with_device(9),
+                Jid::new(unrelated_lid, Server::HostedLid).with_device(10),
+            ],
+            "a HostedLid fetch crosses only a LID to PN proof for its own digits"
+        );
+    }
+
     /// Issue #2388: a LID-mode group whose roster still carries a PN-addressed
     /// participant (never migrated, or a stale roster snapshot) resolves that
     /// member's devices in the PN namespace. The group map cannot convert
