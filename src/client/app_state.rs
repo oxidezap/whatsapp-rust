@@ -2767,16 +2767,29 @@ impl Client {
                     .retryable
                     .iter()
                     .partition(|name| outcome.retry_floored.contains(name));
+                // Both groups are one first sync: without a caller
+                // obligation, the floored partition counts a
+                // background slice the ordinary partition then joins,
+                // so neither owner settles the gate alone. The slice
+                // reports once both partitions are attached.
+                let split = join_obligation.is_none()
+                    && settles == SyncSettles::InitialSync
+                    && !floored.is_empty()
+                    && !ordinary.is_empty();
+                let mut join = join_obligation.clone();
                 if !floored.is_empty() {
-                    let _ = self.schedule_app_state_retry_with_floor_and_obligation(
+                    let obligation = self.schedule_app_state_retry_with_floor_and_obligation(
                         floored,
                         scope,
                         settles,
                         recovery.stranded(),
                         floor,
-                        false,
-                        join_obligation.clone(),
+                        split,
+                        join.clone(),
                     );
+                    if split {
+                        join = obligation;
+                    }
                 }
                 if !ordinary.is_empty() {
                     let _ = self.schedule_app_state_retry_with_floor_and_obligation(
@@ -2786,8 +2799,14 @@ impl Client {
                         recovery.stranded(),
                         Duration::ZERO,
                         false,
-                        join_obligation.clone(),
+                        join.clone(),
                     );
+                }
+                if split
+                    && let Some(obligation) = join
+                    && let Some(outstanding) = obligation.report(false, scope.generation())
+                {
+                    self.settle_bootstrap(scope, outstanding);
                 }
             }
             None => {
