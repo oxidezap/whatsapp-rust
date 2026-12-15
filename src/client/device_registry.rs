@@ -1873,17 +1873,6 @@ impl Client {
     /// Canonical preference lets a completed flip win over a stale
     /// warm projection. The owed stale deletion is derived from the
     /// canonical destination, never the destination itself.
-    async fn select_durable_source(
-        &self,
-        record: &mut wacore::store::traits::DeviceListRecord,
-        user: &str,
-        want_cleanup: bool,
-    ) -> Result<DurableSourceSelection, wacore::store::error::StoreError> {
-        let lookup = self.resolve_lookup_keys(user).await;
-        self.select_durable_source_with_lookup(record, &lookup, want_cleanup)
-            .await
-    }
-
     async fn select_durable_source_with_lookup(
         &self,
         record: &mut wacore::store::traits::DeviceListRecord,
@@ -1977,9 +1966,11 @@ impl Client {
     }
 
     /// Phased guarded publication shared by the Add, Remove and Update
-    /// notification paths. The alias pair is resolved under the
-    /// caller's mapping and registry guards and stays stable through
-    /// cleanup. Cache publication then runs with neither guard held,
+    /// notification paths. Callers resolve the alias pair before
+    /// taking maintenance or either guard and revalidate it against
+    /// the topology after acquiring them, so it stays stable through
+    /// cleanup without any host mapping lookup under the guards.
+    /// Cache publication then runs with neither guard held,
     /// because a custom cache host callback may reenter mapping
     /// learns and registry migrations, which take Mapping then
     /// Registry. The caller's maintenance scope is released at the
@@ -2384,19 +2375,44 @@ impl Client {
                 warn!("patch_device_add: client ownership unavailable");
                 return false;
             };
-            let maintenance = match client.begin_signal_maintenance().await {
-                Ok(maintenance) => maintenance,
-                Err(error) => {
-                    warn!("patch_device_add: cannot enter Signal maintenance: {error}");
-                    return false;
+            // Resolve both alias pairs before maintenance and both
+            // guards: resolution awaits a custom mapping cache (host
+            // code), and a callback reentering a mapping learn needs
+            // the drain permits and Mapping this operation then
+            // holds. Maintenance still precedes Mapping, and the
+            // topology check after acquiring them proves no remap
+            // landed between resolution and the guards; on doubt,
+            // drop everything and resolve again. The resolved pairs
+            // stay stable through cleanup and publication, so the
+            // alias cannot change mid-operation.
+            let (lookup, device_lookup, mapping_guard, guard, maintenance) = loop {
+                let generation = self.device_topology.current();
+                let lookup = self.resolve_lookup_keys(user).await;
+                let device_lookup = self.resolve_lookup_keys_for_jid(&device.jid).await;
+                let maintenance = match client.begin_signal_maintenance().await {
+                    Ok(maintenance) => maintenance,
+                    Err(error) => {
+                        warn!("patch_device_add: cannot enter Signal maintenance: {error}");
+                        return false;
+                    }
+                };
+                let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+                let guard = self.device_topology.lock_registry().await;
+                let members = MemberIndex::from_users(
+                    lookup
+                        .all_keys()
+                        .chain(device_lookup.all_keys())
+                        .chain(std::iter::once(user)),
+                );
+                if self.device_topology.unchanged_for(generation, &members) {
+                    break (lookup, device_lookup, mapping_guard, guard, maintenance);
                 }
+                drop(guard);
+                drop(mapping_guard);
+                drop(maintenance);
             };
-            // Mapping before Registry, held through cleanup and
-            // publication so the alias cannot change mid-operation.
-            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
-            let guard = self.device_topology.lock_registry().await;
 
-            let mut record = match self.load_device_record_guarded(user, &guard).await {
+            let mut record = match self.load_device_record_in(&lookup, Some(&guard)).await {
                 Ok(Some(record)) => record,
                 Ok(None) => return true,
                 Err(error) => {
@@ -2453,7 +2469,9 @@ impl Client {
                 let mut cleanup_record: Option<wacore::store::traits::DeviceListRecord> = None;
                 let mut cached_devices: Option<Vec<wacore::store::traits::DeviceInfo>> = None;
                 let ordering_bound: Option<i64> = if supports_types {
-                    let selection = match self.select_durable_source(&mut record, user, true).await
+                    let selection = match self
+                        .select_durable_source_with_lookup(&mut record, &lookup, true)
+                        .await
                     {
                         Ok(selection) => selection,
                         Err(error) => {
@@ -2502,7 +2520,6 @@ impl Client {
                     // the selected durable roster (canonical first,
                     // then alias) so ordering and patching both use
                     // the durable row rather than a warm cache lead.
-                    let lookup = self.resolve_lookup_keys(user).await;
                     let stale = match self.outstanding_alias_key(&lookup).await {
                         Ok(key) => key,
                         Err(error) => {
@@ -2576,7 +2593,10 @@ impl Client {
                 let mut cleanup_owned = cleanup_record;
                 if account_type_changed {
                     let mut base = cleanup_owned.take().unwrap_or_else(|| record.clone());
-                    if let Err(error) = self.merge_cleanup_orphans(&device.jid, &mut base).await {
+                    if let Err(error) = self
+                        .merge_cleanup_orphans_with_lookup(&device.jid, &device_lookup, &mut base)
+                        .await
+                    {
                         warn!(
                             "patch_device_add: cleanup recovery failed for {}: {error:#}",
                             wacore_binary::jid::ObservedJid::from(user)
@@ -2620,7 +2640,7 @@ impl Client {
                     .collect();
                 if !retire_ids.is_empty()
                     && let Err(error) = self
-                        .delete_sender_key_rows_for_devices(user, &retire_ids)
+                        .delete_sender_key_rows_for_device_inner(&lookup, &retire_ids)
                         .await
                 {
                     warn!(
@@ -2641,7 +2661,9 @@ impl Client {
                         wacore_binary::jid::ObservedJid::from(user),
                         decoded.raw_id
                     );
-                    if let Err(error) = maintenance.clear_device_record(user, cleanup_source).await
+                    if let Err(error) = maintenance
+                        .clear_device_record_for_lookup(user, &lookup, cleanup_source)
+                        .await
                     {
                         warn!("patch_device_add: cannot persist session retirement: {error}");
                         return false;
@@ -2649,8 +2671,9 @@ impl Client {
                     record.edit_devices(|devices| devices.retain(|device| device.device_id() == 0));
                 } else {
                     if account_type_changed
-                        && let Err(error) =
-                            maintenance.clear_device_record(user, cleanup_source).await
+                        && let Err(error) = maintenance
+                            .clear_device_record_for_lookup(user, &lookup, cleanup_source)
+                            .await
                     {
                         warn!("patch_device_add: cannot persist session retirement: {error}");
                         return false;
@@ -2704,17 +2727,16 @@ impl Client {
                 warn!("patch_device_add: retired processing scope: {error}");
                 return false;
             }
-            let notification_lookup = self.resolve_lookup_keys(user).await;
             self.publish_record_phased(
                 record,
                 account_type_update,
                 stale_alias_key,
                 user,
-                &notification_lookup,
+                &lookup,
                 base_snapshot,
                 mapping_guard,
                 guard,
-                None,
+                Some(&lookup),
                 Some(maintenance),
             )
             .await
@@ -2833,6 +2855,34 @@ impl Client {
         // empty the tracker often enough to feed the no-distribution path.
     }
 
+    /// Lookup-carrying retirement for guarded callers that resolved
+    /// aliases before taking Mapping, so retirement never resolves
+    /// under the guards.
+    pub(crate) async fn clear_device_record_for_lookup_unflushed(
+        &self,
+        lookup: &UserLookupKeys,
+        record: &wacore::store::traits::DeviceListRecord,
+    ) {
+        let non_primary_ids: Vec<u16> = record
+            .devices
+            .iter()
+            .map(|d| d.device_id())
+            .filter(|id| *id != 0)
+            .collect();
+        info!(
+            "Clearing device record for user {}: removing {} non-primary device(s) due to raw_id change",
+            wacore_binary::jid::ObservedJid::from(record.user.as_ref()),
+            non_primary_ids.len()
+        );
+
+        self.delete_sessions_for_lookup_unflushed(lookup, &non_primary_ids)
+            .await;
+
+        // WA Web's `WAWebUpdateLocalSignalSession` only calls `markForgetSenderKey`
+        // on retry receipts, per-group/per-device. A global SKDM wipe here would
+        // empty the tracker often enough to feed the no-distribution path.
+    }
+
     /// Remove a device from the registry after a device remove notification.
     ///
     /// Matches WA Web's `bulkApplyDeviceUpdate` cleanup for removed devices
@@ -2873,31 +2923,34 @@ impl Client {
                 warn!("patch_device_remove: client ownership unavailable");
                 return false;
             };
-            let maintenance = match client.begin_signal_maintenance().await {
-                Ok(maintenance) => maintenance,
-                Err(error) => {
-                    warn!("patch_device_remove: cannot enter Signal maintenance: {error}");
-                    return false;
-                }
-            };
-            // Resolve the alias pair before taking Mapping and
-            // Registry: resolution awaits a custom mapping cache
+            // Resolve the alias pair before maintenance and both
+            // guards: resolution awaits a custom mapping cache
             // (host code), and a callback reentering a mapping learn
-            // would stall on those same guards. The topology check
-            // after acquiring them proves no remap landed between
-            // resolution and the guards; on doubt, resolve again.
-            let (lookup, mapping_guard, guard) = loop {
+            // needs the drain permits and Mapping this operation
+            // then holds. Maintenance still precedes Mapping, and
+            // the topology check after acquiring them proves no
+            // remap landed between resolution and the guards; on
+            // doubt, drop everything and resolve again.
+            let (lookup, mapping_guard, guard, maintenance) = loop {
                 let generation = self.device_topology.current();
                 let lookup = self.resolve_lookup_keys(user).await;
+                let maintenance = match client.begin_signal_maintenance().await {
+                    Ok(maintenance) => maintenance,
+                    Err(error) => {
+                        warn!("patch_device_remove: cannot enter Signal maintenance: {error}");
+                        return false;
+                    }
+                };
                 let mapping_guard = self.lid_pn_cache.lock_mutation().await;
                 let guard = self.device_topology.lock_registry().await;
                 let members =
                     MemberIndex::from_users(lookup.all_keys().chain(std::iter::once(user)));
                 if self.device_topology.unchanged_for(generation, &members) {
-                    break (lookup, mapping_guard, guard);
+                    break (lookup, mapping_guard, guard, maintenance);
                 }
                 drop(guard);
                 drop(mapping_guard);
+                drop(maintenance);
             };
             let loaded = match self.load_device_record_in(&lookup, Some(&guard)).await {
                 Ok(record) => record,
@@ -3073,24 +3126,6 @@ impl Client {
     /// and the revalidation snapshot phased publication compares
     /// against. Legacy adapters skip durable selection, so their
     /// base is read directly, canonical first.
-    async fn durable_patch_base(
-        &self,
-        record: &mut wacore::store::traits::DeviceListRecord,
-        user: &str,
-        want_cleanup: bool,
-    ) -> Result<
-        (
-            Option<wacore::store::traits::DeviceListRecord>,
-            Option<Arc<str>>,
-            Option<wacore::store::traits::DeviceListRecord>,
-        ),
-        wacore::store::error::StoreError,
-    > {
-        let lookup = self.resolve_lookup_keys(user).await;
-        self.durable_patch_base_with_lookup(record, &lookup, want_cleanup)
-            .await
-    }
-
     async fn durable_patch_base_with_lookup(
         &self,
         record: &mut wacore::store::traits::DeviceListRecord,
@@ -3164,13 +3199,29 @@ impl Client {
         user: &str,
         device: &wacore::stanza::devices::DeviceElement,
     ) -> bool {
-        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        let guard = self.device_topology.lock_registry().await;
         let Ok(device_id) = u16::try_from(device.device_id()) else {
             return true;
         };
+        // Resolve the alias pair before Mapping and Registry for
+        // the same reason as the Add and Remove paths: resolution
+        // awaits a custom mapping cache (host code) whose callback
+        // may reenter a mapping learn that needs Mapping. The
+        // topology check after acquiring the guards proves no
+        // remap landed meanwhile; on doubt, resolve again.
+        let (lookup, mapping_guard, guard) = loop {
+            let generation = self.device_topology.current();
+            let lookup = self.resolve_lookup_keys(user).await;
+            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+            let guard = self.device_topology.lock_registry().await;
+            let members = MemberIndex::from_users(lookup.all_keys().chain(std::iter::once(user)));
+            if self.device_topology.unchanged_for(generation, &members) {
+                break (lookup, mapping_guard, guard);
+            }
+            drop(guard);
+            drop(mapping_guard);
+        };
 
-        let loaded = match self.load_device_record_guarded(user, &guard).await {
+        let loaded = match self.load_device_record_in(&lookup, Some(&guard)).await {
             Ok(record) => record,
             Err(error) => {
                 warn!(
@@ -3186,18 +3237,20 @@ impl Client {
             // mapping, so a replay after a failed flip carries the
             // original row's type and alias cleanup instead of
             // publishing from the warm cache row's key.
-            let (base_snapshot, stale_alias_key, _) =
-                match self.durable_patch_base(&mut record, user, false).await {
-                    Ok(base) => base,
-                    Err(error) => {
-                        warn!(
-                            "patch_device_update: stored record read failed for {}: {}",
-                            wacore_binary::jid::ObservedJid::from(user),
-                            store_error_classification(&error)
-                        );
-                        return false;
-                    }
-                };
+            let (base_snapshot, stale_alias_key, _) = match self
+                .durable_patch_base_with_lookup(&mut record, &lookup, false)
+                .await
+            {
+                Ok(base) => base,
+                Err(error) => {
+                    warn!(
+                        "patch_device_update: stored record read failed for {}: {}",
+                        wacore_binary::jid::ObservedJid::from(user),
+                        store_error_classification(&error)
+                    );
+                    return false;
+                }
+            };
             let mut updated = false;
             record.edit_devices(|devices| {
                 if let Some(d) = devices.iter_mut().find(|d| d.device_id() == device_id) {
@@ -3206,25 +3259,23 @@ impl Client {
                     updated = true;
                 }
             });
-            if updated {
-                let notification_lookup = self.resolve_lookup_keys(user).await;
-                if !self
+            if updated
+                && !self
                     .publish_record_phased(
                         record,
                         wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
                         stale_alias_key,
                         user,
-                        &notification_lookup,
+                        &lookup,
                         base_snapshot,
                         mapping_guard,
                         guard,
-                        None,
+                        Some(&lookup),
                         None,
                     )
                     .await
-                {
-                    return false;
-                }
+            {
+                return false;
             }
         }
         true
@@ -3243,21 +3294,6 @@ impl Client {
                 None
             }
         }
-    }
-
-    /// Patch callers already serialize the read and their later authoritative
-    /// write. Do not start a second cache-fill worker or a cancellation-unsafe
-    /// promotion while their borrowed registry guard is held. Errors stay
-    /// distinct from a confirmed miss so patch callers never acknowledge a
-    /// notification they could not apply.
-    async fn load_device_record_guarded(
-        &self,
-        user: &str,
-        guard: &DeviceRegistryMutationGuard<'_>,
-    ) -> Result<Option<wacore::store::traits::DeviceListRecord>, wacore::store::error::StoreError>
-    {
-        let lookup = self.resolve_lookup_keys(user).await;
-        self.load_device_record_in(&lookup, Some(guard)).await
     }
 
     /// `load_device_record` for a caller holding the full `Jid`, so the known
@@ -3670,6 +3706,24 @@ impl Client {
             .await
     }
 
+    /// Preserve one pair's registry work as pending until its move
+    /// confirms. The transition is pair-checked, so a superseded pair
+    /// whose persisted LID no longer matches gains no pending status,
+    /// and it touches only the in-process persisted marker, so no
+    /// host callback runs under the brief mapping guard.
+    async fn mark_pair_registry_pending(&self, pn: &str, lid: &str) {
+        let guard = self.lid_pn_cache.lock_mutation().await;
+        self.lid_pn_cache
+            .transition_persisted_pair_state_guarded(
+                &guard,
+                pn,
+                lid,
+                crate::lid_pn_cache::PersistedPairState::Persisted,
+                crate::lid_pn_cache::PersistedPairState::RegistryPending,
+            )
+            .await;
+    }
+
     #[cfg_attr(
         feature = "tracing",
         tracing::instrument(
@@ -3684,46 +3738,59 @@ impl Client {
         lid: &str,
         in_hook: bool,
     ) -> bool {
-        // Maintenance before Mapping and Registry, as in the
-        // notification paths: a type-changing migration flushes
-        // companion session retirement, and that flush must not
-        // wait on drain permits held by a task waiting for Mapping.
+        // The currency check and the pending preservation run before
+        // maintenance and Mapping, for two reasons. The check awaits
+        // the custom mapping cache, and a callback reentering a
+        // mapping learn needs Mapping and, for its own migration,
+        // the drain permits maintenance holds. And preserving
+        // pending work ahead of maintenance means a refusal there
+        // (a connection change while waiting for permits, a failed
+        // inbound commit) leaves the pair retryable instead of
+        // marked complete with its roster unmoved. Maintenance
+        // still precedes Mapping, as in the notification paths: a
+        // type-changing migration flushes companion session
+        // retirement, and that flush must not wait on drain permits
+        // held by a task waiting for Mapping. The topology check
+        // after acquiring Mapping proves no remap landed between
+        // the currency check and the guard; on doubt, drop
+        // everything and check again.
         let Some(client) = self.self_weak.get().and_then(|weak| weak.upgrade()) else {
             warn!("migrate_device_registry: client ownership unavailable");
             return false;
         };
-        let maintenance = match client.begin_signal_maintenance_for_migration(in_hook).await {
-            Ok(maintenance) => maintenance,
-            Err(error) => {
-                warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");
-                return false;
+        let (mapping_guard, maintenance) = loop {
+            let generation = self.device_topology.current();
+            match self.discovery_pair_is_current(pn, lid).await {
+                Ok(true) => {}
+                // A superseded pair will never become current again, so
+                // there is nothing left to retry for it. It also gains
+                // no pending status, since the pair-checked transition
+                // below only ever touches this exact pair.
+                Ok(false) => return true,
+                Err(error) => {
+                    warn!(
+                        "Skipping registry discovery migration after ownership lookup failure: {error:#}"
+                    );
+                    self.mark_pair_registry_pending(pn, lid).await;
+                    return false;
+                }
             }
+            self.mark_pair_registry_pending(pn, lid).await;
+            let maintenance = match client.begin_signal_maintenance_for_migration(in_hook).await {
+                Ok(maintenance) => maintenance,
+                Err(error) => {
+                    warn!("migrate_device_registry: cannot enter Signal maintenance: {error}");
+                    return false;
+                }
+            };
+            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+            let members = MemberIndex::from_users([pn, lid]);
+            if self.device_topology.unchanged_for(generation, &members) {
+                break (mapping_guard, maintenance);
+            }
+            drop(mapping_guard);
+            drop(maintenance);
         };
-        let mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        match self
-            .discovery_pair_is_current_guarded(pn, lid, &mapping_guard)
-            .await
-        {
-            Ok(true) => {}
-            // A superseded pair will never become current again, so
-            // there is nothing left to retry for it.
-            Ok(false) => return true,
-            Err(error) => {
-                warn!(
-                    "Skipping registry discovery migration after ownership lookup failure: {error:#}"
-                );
-                self.lid_pn_cache
-                    .transition_persisted_pair_state_guarded(
-                        &mapping_guard,
-                        pn,
-                        lid,
-                        crate::lid_pn_cache::PersistedPairState::Persisted,
-                        crate::lid_pn_cache::PersistedPairState::RegistryPending,
-                    )
-                    .await;
-                return false;
-            }
-        }
         let (outcome, deferred) = self
             .migrate_device_registry_guarded(pn, lid, mapping_guard, maintenance)
             .await;

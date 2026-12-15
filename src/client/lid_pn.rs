@@ -1263,8 +1263,22 @@ impl Client {
         lid: &str,
         guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
     ) -> wacore::store::error::Result<bool> {
-        self.mapping_pair_is_current_guarded(pn, lid, false, guard)
+        self.mapping_pair_is_current(pn, lid, false, Some(guard))
             .await
+    }
+
+    /// Unguarded currency check for callers that must resolve before
+    /// acquiring Mapping: the lookups below await a custom mapping
+    /// cache, and a host callback reentering a mapping learn would
+    /// stall on the guard those callers are about to take. Callers
+    /// revalidate with the device topology after acquiring it, as
+    /// the registry migration does.
+    pub(super) async fn discovery_pair_is_current(
+        &self,
+        pn: &str,
+        lid: &str,
+    ) -> wacore::store::error::Result<bool> {
+        self.mapping_pair_is_current(pn, lid, false, None).await
     }
 
     #[inline(never)]
@@ -1273,7 +1287,19 @@ impl Client {
         pn: &str,
         lid: &str,
         check_durable_pn_for_warm_pair: bool,
-        _guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+        guard: &crate::lid_pn_cache::LidPnMutationGuard<'_>,
+    ) -> wacore::store::error::Result<bool> {
+        self.mapping_pair_is_current(pn, lid, check_durable_pn_for_warm_pair, Some(guard))
+            .await
+    }
+
+    #[inline(never)]
+    async fn mapping_pair_is_current(
+        &self,
+        pn: &str,
+        lid: &str,
+        check_durable_pn_for_warm_pair: bool,
+        _guard: Option<&crate::lid_pn_cache::LidPnMutationGuard<'_>>,
     ) -> wacore::store::error::Result<bool> {
         let forward = self.lid_pn_cache.get_current_lid(pn).await;
         let reverse = self.lid_pn_cache.get_phone_number(lid).await;

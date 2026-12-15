@@ -65,6 +65,31 @@ impl SignalMaintenance<'_> {
             self.flush().await
         })
     }
+
+    /// Lookup-carrying variant for callers that resolved aliases
+    /// before taking Mapping: retirement must not resolve again
+    /// under the guards, because that resolution awaits the custom
+    /// mapping cache a reentrant learn would stall on.
+    #[inline(never)]
+    pub(crate) fn clear_device_record_for_lookup<'a>(
+        &'a self,
+        user: &'a str,
+        lookup: &'a device_registry::UserLookupKeys,
+        record: &'a wacore::store::traits::DeviceListRecord,
+    ) -> wacore::runtime::BoxFuture<'a, Result<(), SignalMaintenanceError>> {
+        Box::pin(async move {
+            self.ensure_current()?;
+            let _change = self
+                .client
+                .signal_cache
+                .identity_continuity
+                .changing([user]);
+            self.client
+                .clear_device_record_for_lookup_unflushed(lookup, record)
+                .await;
+            self.flush().await
+        })
+    }
 }
 
 impl Client {

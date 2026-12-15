@@ -193,6 +193,129 @@ impl wacore::store::CacheStore for ParkSetsCache {
     }
 }
 
+/// Custom mapping cache whose first `get` runs a one-shot host hook
+/// before answering. Arms the reentrant mapping-learn reproductions:
+/// the hook stands in for an embedder whose cache read learns a pair.
+struct GetHookCache {
+    rows: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
+    get_hook: std::sync::Mutex<Option<DeleteHook>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl wacore::store::CacheStore for GetHookCache {
+    async fn get(
+        &self,
+        namespace: &str,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        let hook = self.get_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook()
+                .await
+                .map_err(|error| crate::CacheError::from_boxed(error.into_boxed_dyn_error()))?;
+        }
+        Ok(self
+            .rows
+            .lock()
+            .unwrap()
+            .get(&(namespace.into(), key.into()))
+            .cloned())
+    }
+
+    async fn set(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &[u8],
+        _: Option<Duration>,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .insert((namespace.into(), key.into()), value.to_vec());
+        Ok(())
+    }
+
+    async fn delete(&self, namespace: &str, key: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .remove(&(namespace.into(), key.into()));
+        Ok(())
+    }
+
+    async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+        self.rows
+            .lock()
+            .unwrap()
+            .retain(|(stored, _), _| stored != namespace);
+        Ok(())
+    }
+}
+
+/// Client whose LID-PN mapping cache is the given custom store, so a
+/// mapping resolution awaits host code exactly as embedded stores do.
+async fn mapping_get_hook_client(
+    backend: Arc<dyn wacore::store::traits::Backend>,
+    store: Arc<GetHookCache>,
+) -> Arc<Client> {
+    use crate::cache_config::{CacheConfig, CacheStores};
+    let config = CacheConfig::default().with_cache_stores(CacheStores {
+        lid_pn_cache: Some(store),
+        ..Default::default()
+    });
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend,
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        config,
+    )
+    .await;
+    client
+}
+
+/// Seed the signed ADV primary identity an Add verifies against.
+async fn seed_add_pair(
+    client: &Arc<Client>,
+    backend: &Arc<dyn wacore::store::traits::Backend>,
+    pn: &Jid,
+    lid: &Jid,
+) {
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    crate::test_utils::seed_adv_primary(client, pn).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+}
+
+fn signed_add_info(timestamp: i64) -> wacore::stanza::devices::KeyIndexInfo {
+    let mut details = waproto::whatsapp::ADVKeyIndexList::default();
+    details.raw_id = Some(1);
+    details.timestamp = Some(u64::try_from(timestamp).unwrap());
+    details.current_index = Some(9);
+    details.valid_indexes = vec![9];
+    wacore::stanza::devices::KeyIndexInfo {
+        timestamp,
+        signed_bytes: Some(crate::test_utils::sign_adv_key_index(
+            waproto::codec::adv_key_index_list_to_vec(&details),
+        )),
+    }
+}
+
 async fn check_hosted_cache_callback_ownership(cold_fill: bool, callback_enabled: bool) {
     use crate::cache_config::{CacheConfig, CacheStores};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -846,6 +969,380 @@ async fn remove_cache_set_reentrant_new_pair_learn_does_not_deadlock_in_drain_mo
     assert!(
         backend.get_devices(&lid2.user).await.unwrap().is_some(),
         "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// EeQCU reproduction, Add path. Resolving aliases for the guarded
+/// load awaits the custom mapping cache while the Add holds Mapping,
+/// Registry and, in drain mode, every message-processing permit. A
+/// host `get` that learns a new pair needs all three, so the Add must
+/// resolve aliases before taking maintenance or either guard.
+#[tokio::test]
+async fn add_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550211");
+    let lid = Jid::lid("100000000000211");
+    let pn2 = Jid::pn("12025550212");
+    let lid2 = Jid::lid("100000000000212");
+    seed_add_pair(&client, &backend, &pn, &lid).await;
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(9),
+        lid: None,
+    };
+    let info = signed_add_info(200);
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_add(&pn.user, &elem, Some(&info)),
+    )
+    .await
+    .expect("the Add must not deadlock against its own mapping-cache get in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Add must publish at the canonical LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 9));
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// EeQCU reproduction, Update path. Update resolves aliases inside
+/// the guarded load while holding Mapping and Registry, so a host
+/// mapping `get` that relearns the same pair waits on the guard its
+/// caller holds.
+#[tokio::test]
+async fn update_mapping_get_reentrant_same_pair_relearn_does_not_deadlock() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550213");
+    let lid = Jid::lid("100000000000213");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid.user, &pn.user));
+
+    let elem = wacore::stanza::devices::DeviceElement {
+        jid: pn.with_device(9),
+        key_index: Some(2),
+        lid: None,
+    };
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_update(&pn.user, &elem),
+    )
+    .await
+    .expect("the Update must not deadlock against its own mapping-cache get");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Update must publish at the canonical LID row");
+    assert_eq!(
+        record
+            .devices
+            .iter()
+            .find(|device| device.device_id() == 9)
+            .and_then(|device| device.key_index()),
+        Some(2),
+        "the key index update must land"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// EeQCU reproduction, Remove path. Remove already resolves before
+/// Mapping and Registry, but after acquiring maintenance. In drain
+/// mode a host mapping `get` that learns a new pair needs the permits
+/// Remove holds for its migration, so resolution must precede
+/// maintenance as well.
+#[tokio::test]
+async fn remove_mapping_get_reentrant_new_pair_learn_does_not_deadlock_in_drain_mode() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = Jid::pn("12025550214");
+    let lid = Jid::lid("100000000000214");
+    let pn2 = Jid::pn("12025550215");
+    let lid2 = Jid::lid("100000000000215");
+    client
+        .add_lid_pn_mapping(
+            &lid.user,
+            &pn.user,
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.user.clone().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(9, Some(9))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn2.user.clone().into(),
+            devices: [DeviceInfo::new(0, None)].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() =
+        Some(learn_hook(Arc::downgrade(&client), &lid2.user, &pn2.user));
+
+    client.enter_drain_mode_for_tests();
+    let applied = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.patch_device_remove(&pn.user, 9),
+    )
+    .await
+    .expect("the Remove must not deadlock against its own mapping-cache get in drain mode");
+    assert!(applied);
+    let record = backend
+        .get_devices(&lid.user)
+        .await
+        .unwrap()
+        .expect("the Remove must publish at the canonical LID row");
+    assert!(
+        !record.devices.iter().any(|device| device.device_id() == 9),
+        "device 9 must be removed from the canonical roster"
+    );
+    assert!(
+        backend.get_devices(&lid2.user).await.unwrap().is_some(),
+        "the callback learn must migrate the new pair roster"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// EeQCU reproduction, migration path. The currency check awaits the
+/// custom mapping cache while holding Mapping, so a host `get` that
+/// relearns the pair waits on the guard the check itself holds.
+#[tokio::test]
+async fn migration_currency_mapping_get_reentrant_relearn_does_not_deadlock() {
+    let backend = crate::test_utils::create_test_backend().await;
+    let store = Arc::new(GetHookCache {
+        rows: std::sync::Mutex::new(Default::default()),
+        get_hook: std::sync::Mutex::new(None),
+    });
+    let client = mapping_get_hook_client(backend.clone(), store.clone()).await;
+    let pn = "12025550216";
+    let lid = "100000000000216";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+    *store.get_hook.lock().unwrap() = Some(learn_hook(Arc::downgrade(&client), lid, pn));
+
+    let migrated = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the migration must not deadlock against its own mapping-cache get");
+    assert!(migrated);
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the migration must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// EeQCl reproduction. A connection change while migration waits for
+/// drain permits refuses maintenance before any registry work. The
+/// pair was already marked Persisted, so without pending work
+/// preserved ahead of maintenance the move would never retry. The
+/// retry must move the roster once maintenance is available again,
+/// and a superseded pair must not regain pending status.
+#[tokio::test]
+async fn migration_maintenance_refusal_keeps_pair_pending_until_retry_moves_it() {
+    use crate::lid_pn_cache::PersistedPairState;
+
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        crate::cache_config::CacheConfig::default(),
+    )
+    .await;
+    let pn = "12025550217";
+    let lid = "100000000000217";
+    client
+        .add_lid_pn_mapping(lid, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Persisted,
+        "setup: the learn must complete the pair"
+    );
+    backend
+        .update_device_list(DeviceListRecord {
+            user: pn.into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(1))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(1),
+        })
+        .await
+        .unwrap();
+
+    client.enter_drain_mode_for_tests();
+    let outer_scope = client.begin_signal_maintenance().await.unwrap();
+    let migration_client = Arc::clone(&client);
+    let migration = tokio::spawn(async move {
+        migration_client
+            .migrate_device_registry_on_lid_discovery(pn, lid)
+            .await
+    });
+    // The migration marks the pair pending, then parks on the permits
+    // the outer scope holds. That state is the signal it is waiting.
+    let parked = tokio::time::timeout(Duration::from_secs(10), async {
+        while client.lid_pn_cache.persisted_pair_state(pn, lid).await
+            != PersistedPairState::RegistryPending
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(
+        parked.is_ok(),
+        "the migration must preserve pending work before waiting for maintenance"
+    );
+    client
+        .connection_generation
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    drop(outer_scope);
+    let refused = tokio::time::timeout(Duration::from_secs(10), migration)
+        .await
+        .expect("the refused migration must finish once permits release")
+        .unwrap();
+    assert!(!refused, "maintenance refusal must report no move");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::RegistryPending,
+        "the refusal must leave the pair retryable, not complete"
+    );
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_some(),
+        "the PN roster must stay put until a confirmed move"
+    );
+
+    let retried = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the retry must finish");
+    assert!(retried, "the retry must move the roster");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Persisted,
+        "the confirmed move completes the pair"
+    );
+    let record = backend
+        .get_devices(lid)
+        .await
+        .unwrap()
+        .expect("the retry must move the roster to the LID row");
+    assert!(record.devices.iter().any(|device| device.device_id() == 7));
+    assert!(
+        backend.get_devices(pn).await.unwrap().is_none(),
+        "the PN row must be deleted by the retry"
+    );
+
+    // A superseded pair gains nothing from a later migration attempt:
+    // remapping the phone number completes the new pair, and the old
+    // pair stays unpersisted instead of regaining pending status.
+    let lid2 = "100000000000218";
+    client
+        .add_lid_pn_mapping(lid2, pn, crate::lid_pn_cache::LearningSource::Usync)
+        .await
+        .unwrap();
+    let superseded = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.migrate_device_registry_on_lid_discovery(pn, lid),
+    )
+    .await
+    .expect("the superseded migration attempt must finish");
+    assert!(superseded, "a superseded pair has nothing left to move");
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid).await,
+        PersistedPairState::Unpersisted,
+        "the superseded pair must not regain pending status"
+    );
+    assert_eq!(
+        client.lid_pn_cache.persisted_pair_state(pn, lid2).await,
+        PersistedPairState::Persisted,
+        "the current pair stays complete"
     );
     client.signal_shutdown_sync();
 }
