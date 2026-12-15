@@ -10,6 +10,7 @@
 
 use async_lock::{Mutex as AsyncMutex, RwLock};
 use hashbrown::HashTable;
+use hashbrown::hash_table::OccupiedEntry;
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, Hash, RandomState};
@@ -73,6 +74,30 @@ struct Slot<K, V> {
     referenced: portable_atomic::AtomicBool,
     key: K,
     hash: u64,
+}
+
+// Inlining duplicates the table probe across removal and revalidation.
+// A read that needs no write lock bypasses this helper.
+#[inline(never)]
+fn entry_by_hash<'a, K, V, Q>(
+    table: &'a mut HashTable<Slot<K, V>>,
+    hash: u64,
+    key: &Q,
+) -> Option<OccupiedEntry<'a, Slot<K, V>>>
+where
+    K: Borrow<Q>,
+    Q: Eq + ?Sized,
+{
+    table.find_entry(hash, |slot| slot.key.borrow() == key).ok()
+}
+
+fn remove_occupied<K, V>(
+    entry: OccupiedEntry<'_, Slot<K, V>>,
+    order: &mut BTreeMap<u64, u64>,
+) -> Slot<K, V> {
+    let (slot, _) = entry.remove();
+    order.remove(&slot.seq);
+    slot
 }
 
 /// An unbounded cache needs neither eviction metadata nor stored hashes.
@@ -450,8 +475,7 @@ impl<K: Hash + Eq + Clone, V> SyncTtlGuard<'_, K, V> {
                 if ttl.is_some_and(|ttl| {
                     now.saturating_duration_since(entry.get().inserted_at) >= ttl
                 }) {
-                    let (slot, _) = entry.remove();
-                    order.remove(&slot.seq);
+                    remove_occupied(entry, order);
                     None
                 } else {
                     let slot = entry.into_mut();
@@ -779,31 +803,13 @@ where
         self.remove_key_with_hash(key, self.hash_of(key))
     }
 
-    // Inlining duplicates the table probe across removal and revalidation.
-    // A read that needs no write lock bypasses this helper.
-    #[inline(never)]
-    fn entry_by_hash<Q>(
-        &mut self,
-        hash: u64,
-        key: &Q,
-    ) -> Option<hashbrown::hash_table::OccupiedEntry<'_, Slot<K, V>>>
-    where
-        K: Borrow<Q>,
-        Q: Eq + ?Sized,
-    {
-        self.table
-            .find_entry(hash, |slot| slot.key.borrow() == key)
-            .ok()
-    }
-
     fn remove_key_with_hash<Q>(&mut self, key: &Q, hash: u64) -> Option<Slot<K, V>>
     where
         K: Borrow<Q>,
         Q: Eq + ?Sized,
     {
-        let (slot, _) = self.entry_by_hash(hash, key)?.remove();
-        self.order.remove(&slot.seq);
-        Some(slot)
+        let entry = entry_by_hash(&mut self.table, hash, key)?;
+        Some(remove_occupied(entry, &mut self.order))
     }
 
     /// Remove the slot the FIFO side named by `(hash, seq)`.
@@ -1525,7 +1531,7 @@ where
             };
             // The hash survives the lock handoff, but another writer can
             // replace or remove the slot before we acquire the write lock.
-            let Some(mut occupied) = managed.entry_by_hash(hash, key) else {
+            let Some(mut occupied) = entry_by_hash(&mut managed.table, hash, key) else {
                 return value;
             };
             let entry = occupied.get_mut();
@@ -1534,8 +1540,7 @@ where
                     if (entry.seq, entry.inserted_at) == (seq, inserted_at)
                         && self.is_expired(entry, now)
                     {
-                        let (slot, _) = occupied.remove();
-                        managed.order.remove(&slot.seq);
+                        remove_occupied(occupied, &mut managed.order);
                     }
                 }
                 Update::Renew => {
@@ -1725,16 +1730,15 @@ where
                 }
             }
             Storage::Managed(inner) => {
-                let entry = inner.get(key)?;
-                let now = self.entry_time();
-                if self.is_expired(entry, now) {
-                    inner.remove_key(key);
-                    None
-                } else if matches(&entry.value) {
-                    inner.remove_key(key).map(|entry| entry.value)
-                } else {
-                    None
+                let hash = inner.hash_of(key);
+                let occupied = entry_by_hash(&mut inner.table, hash, key)?;
+                let entry = occupied.get();
+                let expired = self.is_expired(entry, self.entry_time());
+                if !expired && !matches(&entry.value) {
+                    return None;
                 }
+                let slot = remove_occupied(occupied, &mut inner.order);
+                (!expired).then_some(slot.value)
             }
         }
     }
@@ -4477,6 +4481,36 @@ mod managed_hash_budget {
             future_type(|cache| cache.get("key")),
             future_type(|cache| cache.get_inner("key", None))
         );
+    }
+
+    #[tokio::test]
+    async fn managed_removal_hashes_once_and_unlinks_only_removed_entries() {
+        let hashes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let key = counting_key(1, &hashes);
+        let cache = PortableCache::builder().max_capacity(4).build();
+        cache.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+        assert_eq!(cache.remove_if(&key, &|_| false).await, None);
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.debug_order_len().await, 1);
+
+        reset_hashes(&hashes);
+        assert_eq!(cache.remove(&key).await, Some(7));
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(cache.debug_order_len().await, 0);
+
+        let expired = PortableCache::builder()
+            .time_to_live(Duration::ZERO)
+            .build();
+        expired.insert(key.clone(), 7).await;
+        reset_hashes(&hashes);
+        assert_eq!(
+            expired.remove_if(&key, &|_| panic!("expired value")).await,
+            None
+        );
+        assert_eq!(hash_count(&hashes), 1);
+        assert_eq!(expired.entry_count_async().await, 0);
+        assert_eq!(expired.debug_order_len().await, 0);
     }
 
     #[tokio::test]
