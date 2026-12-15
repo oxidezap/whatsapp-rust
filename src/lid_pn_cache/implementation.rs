@@ -407,6 +407,13 @@ impl LidPnCache {
         self.lid_to_entry.invalidate(lid).await;
     }
 
+    #[cfg(test)]
+    pub(crate) async fn evict_forward_for_tests(&self, pn: &str) {
+        let _guard = self.lock_mutation().await;
+        let _change = self.identity_continuity.changing([pn]);
+        self.pn_to_entry.invalidate(pn).await;
+    }
+
     /// Test-only clones of the backing custom stores, one per direction map.
     #[cfg(test)]
     pub(crate) fn custom_stores_for_tests(&self) -> Vec<Arc<dyn wacore::store::CacheStore>> {

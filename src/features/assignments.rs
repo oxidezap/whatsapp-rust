@@ -6,7 +6,7 @@ use crate::appstate_sync::Mutation;
 use crate::client::{AppStateDispatchOutcome, Client};
 use crate::features::chat_actions::AppStateError;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use wa::syncd_mutation::SyncdOperation;
 use wacore::appstate::schemas;
@@ -219,12 +219,17 @@ impl Directory {
     /// pending comparison order. The entry the comparison already
     /// holds for either alias form is updated in place and takes
     /// the new rank, so an older dispatched bare clear cannot settle
-    /// this newer announcement at finalization. Callers run this
-    /// only for an announcement that actually dispatched.
-    fn refresh_announced_owner(&mut self, key: &str, alternate: Option<&str>, owner: &str) {
+    /// this newer announcement at finalization. When neither alias
+    /// form is present, the dispatched form takes a new entry at
+    /// that rank, so a later dispatched clear for the other form
+    /// still settles this announcement. Callers run this only for
+    /// an announcement that actually dispatched. Returns whether
+    /// any comparison order changed.
+    fn refresh_announced_owner(&mut self, key: &str, alternate: Option<&str>, owner: &str) -> bool {
         if self.previous.is_none() && self.pending.is_none() {
-            return;
+            return false;
         }
+        let mut changed = false;
         for comparison in [self.previous.as_mut(), self.pending.as_mut()]
             .into_iter()
             .flatten()
@@ -234,18 +239,35 @@ impl Directory {
             } else {
                 alternate.filter(|other| comparison.chats.contains_key(*other))
             };
-            if let Some(target) = target {
-                comparison.sequence = comparison.sequence.saturating_add(1);
-                let sequence = comparison.sequence;
-                if let Some(entry) = comparison.chats.get_mut(target) {
-                    if entry.agent != owner {
-                        entry.agent.clear();
-                        entry.agent.push_str(owner);
+            comparison.sequence = comparison.sequence.saturating_add(1);
+            let sequence = comparison.sequence;
+            match target {
+                Some(target) => {
+                    if let Some(entry) = comparison.chats.get_mut(target) {
+                        if entry.agent != owner {
+                            entry.agent.clear();
+                            entry.agent.push_str(owner);
+                            changed = true;
+                        }
+                        if entry.sequence != sequence {
+                            entry.sequence = sequence;
+                            changed = true;
+                        }
                     }
-                    entry.sequence = sequence;
+                }
+                None => {
+                    comparison.insert_entry(
+                        key.to_owned(),
+                        ChatEntry {
+                            agent: owner.to_owned(),
+                            sequence,
+                        },
+                    );
+                    changed = true;
                 }
             }
         }
+        changed
     }
 }
 
@@ -410,6 +432,21 @@ pub(crate) struct LiveDirectory {
     // recorded as a tagged tombstone inside a comparison survives
     // independently of this set.
     dispatched_clears: HashSet<String>,
+    // Alias resolutions committed by the latest preparation, one
+    // per prepared mutation position. Dispatch applies the
+    // committed resolution for its position instead of resolving
+    // the cache again, so an expiry between the phases cannot
+    // diverge from the committed directory. Replaced by the next
+    // preparation, cleared when the batch finishes dispatching or
+    // on reload, and never persisted.
+    committed_alternates: Option<CommittedAlternates>,
+}
+
+/// The committed alias resolution for one prepared batch.
+struct CommittedAlternates {
+    version: u64,
+    total: u32,
+    alternates: Vec<Option<String>>,
 }
 
 impl LiveDirectory {
@@ -428,6 +465,7 @@ impl LiveDirectory {
             durable_bytes: None,
             committed_bytes: None,
             dispatched_clears: HashSet::new(),
+            committed_alternates: None,
         }
     }
 }
@@ -649,6 +687,7 @@ impl ChatAssignments<'_> {
         live: &mut LiveDirectory,
         durable_version: u64,
     ) -> StoreResult<bool> {
+        live.committed_alternates = None;
         match self.load_state().await? {
             Some((bytes, directory)) => {
                 // Match either capture: the committed row survives a
@@ -1104,8 +1143,15 @@ impl ChatAssignments<'_> {
         // but dispatch never runs. The full comparison is restored
         // before serialization.
         let pending = next.pending.take();
-        for change in mutations.iter().filter_map(parse) {
-            let _ = self.apply(&mut next, change, None).await;
+        let mut alternates: Vec<Option<String>> = Vec::with_capacity(mutations.len());
+        for mutation in mutations {
+            match parse(mutation) {
+                Some(change) => {
+                    let (_, touch, _) = self.apply(&mut next, change, None, None).await;
+                    alternates.push(touch.and_then(|touch| touch.alternate));
+                }
+                None => alternates.push(None),
+            }
         }
         next.pending = pending;
         let bytes =
@@ -1137,6 +1183,11 @@ impl ChatAssignments<'_> {
                 };
             }
             current.durable_bytes = Some(bytes.clone());
+            current.committed_alternates = Some(CommittedAlternates {
+                version: state.version,
+                total: u32::try_from(mutations.len()).unwrap_or(u32::MAX),
+                alternates,
+            });
             if replace {
                 current.generation += 1;
                 let token = current.generation;
@@ -1464,6 +1515,42 @@ impl ChatAssignments<'_> {
         slot.live.as_ref().and_then(|live| live.finalize_generation)
     }
 
+    /// Whether storage confirms a PN/LID pair without conflict.
+    /// One durable direction matching the pair proves it when the
+    /// other direction is absent. A durable row for either side
+    /// naming a different counterpart conflicts, and a read error
+    /// confirms nothing.
+    async fn authoritative_alias_pair(&self, first: &str, second: &str) -> bool {
+        let (Ok(first_jid), Ok(second_jid)) = (first.parse::<Jid>(), second.parse::<Jid>()) else {
+            return false;
+        };
+        let (pn, lid) = if first_jid.server.is_pn_family() && second_jid.server.is_lid_family() {
+            (&first_jid, &second_jid)
+        } else if second_jid.server.is_pn_family() && first_jid.server.is_lid_family() {
+            (&second_jid, &first_jid)
+        } else {
+            return false;
+        };
+        let backend = self.0.persistence_manager.backend();
+        let (Ok(by_lid), Ok(by_pn)) = (
+            backend.get_lid_mapping(lid.user.as_str()).await,
+            backend.get_pn_mapping(pn.user.as_str()).await,
+        ) else {
+            return false;
+        };
+        let matches = |row: &Option<wacore::store::traits::LidPnMappingEntry>| {
+            row.as_ref().is_some_and(|row| {
+                row.lid == lid.user.as_str() && row.phone_number == pn.user.as_str()
+            })
+        };
+        let conflicts = |row: &Option<wacore::store::traits::LidPnMappingEntry>| {
+            row.as_ref().is_some_and(|row| {
+                !(row.lid == lid.user.as_str() && row.phone_number == pn.user.as_str())
+            })
+        };
+        (matches(&by_lid) || matches(&by_pn)) && !conflicts(&by_lid) && !conflicts(&by_pn)
+    }
+
     /// Collect the removals finalization must announce: chats in the
     /// comparison that the live view no longer holds, plus agents
     /// with no live record. Alias resolution must observe one
@@ -1482,65 +1569,57 @@ impl ChatAssignments<'_> {
     /// holding the directory slot. When the bound is reached the
     /// result is `None`, and the caller reports not-ready before
     /// emitting anything, leaving the comparison for the next sync.
-    async fn collect_finalization_removals<R, G, Fut>(
+    ///
+    /// Resolutions for both forms are grouped before any clear is
+    /// chosen, so one pair emits at most one clear. A reciprocal
+    /// pair groups on the scan evidence alone. A single surviving
+    /// direction groups only when `confirm` proves the pair from
+    /// storage. Without that proof the collection defers as
+    /// not-ready and emits nothing. A direction resolving to a
+    /// third form is a stale alias, not a reciprocal pair, and
+    /// those entries stay separate.
+    async fn collect_finalization_removals<R, G, CF, Fut, Fut2>(
         previous: &Directory,
         live: &Directory,
         mut generation: G,
         mut resolve: R,
+        mut confirm: CF,
     ) -> Option<(Vec<Jid>, Vec<String>)>
     where
         G: FnMut() -> u64,
         R: FnMut(Jid) -> Fut,
         Fut: Future<Output = Option<String>>,
+        CF: FnMut(String, String) -> Fut2,
+        Fut2: Future<Output = bool>,
     {
-        for _ in 0..MAX_FINALIZATION_SCAN_ATTEMPTS {
+        struct Scanned {
+            key: String,
+            jid: Jid,
+            agent_empty: bool,
+            masked_sequence: u64,
+            tagged_clear: bool,
+            alternate: Option<String>,
+        }
+        'attempts: for _ in 0..MAX_FINALIZATION_SCAN_ATTEMPTS {
             let generation_at_scan = generation();
-            let mut chat_clears: Vec<Jid> = Vec::new();
-            let mut agent_removals: Vec<String> = Vec::new();
+            let mut scanned: Vec<Scanned> = Vec::new();
             let mut resolutions: Vec<(Jid, Option<String>)> = Vec::new();
             for (key, entry) in previous.sorted_chats() {
-                if entry.agent.is_empty() {
-                    continue;
-                }
                 let Ok(jid) = key.parse::<Jid>() else {
                     continue;
                 };
                 let alt = resolve(jid.clone()).await;
                 resolutions.push((jid.clone(), alt.clone()));
-                // Only a nonempty alias supersedes this owner. An empty
-                // alias tombstone never suppresses the other alias's
-                // owner: the tombstone may be an undispatched clear
-                // that subscribers never received, while this owner
-                // was announced.
-                if alt.as_ref().is_some_and(|other| {
-                    previous.entry(other).is_some_and(|entry| {
-                        !entry.agent.is_empty()
-                            && Some(entry.sequence)
-                                > previous.entry(key).map(|entry| entry.sequence)
-                    })
-                }) {
-                    continue;
-                }
-                // Delivery evidence is a tagged tombstone in the
-                // comparison for the alias form, sequenced (tag
-                // masked off) after this owner was announced. An
-                // older dispatched clear never settles a newer
-                // assignment, and an untagged stored clear proves no
-                // delivery at all, so a clear whose dispatch never
-                // ran still emits here. A clear dispatched during
-                // this snapshot left its tombstone at dispatch, so
-                // same-snapshot pruning needs no separate evidence.
-                let cleared = alt.as_ref().is_some_and(|other| {
-                    previous.entry(other).is_some_and(|clear| {
-                        clear.agent.is_empty()
-                            && clear.sequence & LIVE_ORDER_TAG != 0
-                            && clear.sequence & !LIVE_ORDER_TAG > entry.sequence & !LIVE_ORDER_TAG
-                    })
+                scanned.push(Scanned {
+                    key: key.clone(),
+                    masked_sequence: entry.sequence & !LIVE_ORDER_TAG,
+                    tagged_clear: entry.agent.is_empty() && entry.sequence & LIVE_ORDER_TAG != 0,
+                    jid,
+                    agent_empty: entry.agent.is_empty(),
+                    alternate: alt,
                 });
-                if !cleared && live.current(key, alt.as_deref()).is_none() {
-                    chat_clears.push(jid);
-                }
             }
+            let mut agent_removals: Vec<String> = Vec::new();
             for (id, _) in previous.sorted_agents() {
                 if live.agent(id).is_none() {
                     agent_removals.push(id.clone());
@@ -1555,6 +1634,112 @@ impl ChatAssignments<'_> {
                     }
                 }
                 if stable {
+                    let index_of: HashMap<&str, usize> = scanned
+                        .iter()
+                        .enumerate()
+                        .map(|(index, entry)| (entry.key.as_str(), index))
+                        .collect();
+                    let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
+                    for entry in &scanned {
+                        if let Some(other) = &entry.alternate
+                            && index_of.contains_key(other.as_str())
+                        {
+                            let pair = if entry.key < *other {
+                                (entry.key.clone(), other.clone())
+                            } else {
+                                (other.clone(), entry.key.clone())
+                            };
+                            pairs.insert(pair);
+                        }
+                    }
+                    let mut adjacency: HashMap<&str, Vec<&str>> = HashMap::new();
+                    for (first, second) in &pairs {
+                        let first_alt = scanned[index_of[first.as_str()]].alternate.as_deref();
+                        let second_alt = scanned[index_of[second.as_str()]].alternate.as_deref();
+                        let reciprocal = first_alt == Some(second.as_str())
+                            && second_alt == Some(first.as_str());
+                        let single = (first_alt == Some(second.as_str()) && second_alt.is_none())
+                            || (second_alt == Some(first.as_str()) && first_alt.is_none());
+                        if reciprocal || (single && confirm(first.clone(), second.clone()).await) {
+                            adjacency
+                                .entry(first.as_str())
+                                .or_default()
+                                .push(second.as_str());
+                            adjacency
+                                .entry(second.as_str())
+                                .or_default()
+                                .push(first.as_str());
+                        } else if single {
+                            return None;
+                        }
+                    }
+                    if generation() != generation_at_scan {
+                        continue 'attempts;
+                    }
+                    // Delivery evidence is a tagged tombstone in the
+                    // group, sequenced (tag masked off) after the
+                    // candidate owner was announced. An older
+                    // dispatched clear never settles a newer
+                    // assignment, and an untagged stored clear proves
+                    // no delivery at all, so a clear whose dispatch
+                    // never ran still emits here.
+                    let mut visited: HashSet<usize> = HashSet::new();
+                    let mut candidates: Vec<(&str, &Jid)> = Vec::new();
+                    for start in 0..scanned.len() {
+                        if visited.contains(&start) {
+                            continue;
+                        }
+                        let mut component: Vec<usize> = Vec::new();
+                        let mut stack = vec![start];
+                        visited.insert(start);
+                        while let Some(index) = stack.pop() {
+                            component.push(index);
+                            if let Some(neighbors) = adjacency.get(scanned[index].key.as_str()) {
+                                for neighbor in neighbors {
+                                    let neighbor_index = index_of[*neighbor];
+                                    if visited.insert(neighbor_index) {
+                                        stack.push(neighbor_index);
+                                    }
+                                }
+                            }
+                        }
+                        let candidate = component
+                            .iter()
+                            .copied()
+                            .filter(|&index| !scanned[index].agent_empty)
+                            .max_by_key(|&index| {
+                                (scanned[index].masked_sequence, scanned[index].key.as_str())
+                            });
+                        let Some(candidate) = candidate else {
+                            continue;
+                        };
+                        let settled = component.iter().any(|&index| {
+                            scanned[index].tagged_clear
+                                && scanned[index].masked_sequence
+                                    > scanned[candidate].masked_sequence
+                        });
+                        if settled {
+                            continue;
+                        }
+                        let mut live_keys: Vec<&str> = component
+                            .iter()
+                            .map(|&index| scanned[index].key.as_str())
+                            .collect();
+                        if let Some(other) = scanned[candidate].alternate.as_deref() {
+                            live_keys.push(other);
+                        }
+                        let still_assigned = live_keys
+                            .iter()
+                            .filter_map(|key| live.entry(key))
+                            .max_by_key(|entry| entry.sequence & !LIVE_ORDER_TAG)
+                            .is_some_and(|entry| !entry.agent.is_empty());
+                        if !still_assigned {
+                            candidates
+                                .push((scanned[candidate].key.as_str(), &scanned[candidate].jid));
+                        }
+                    }
+                    candidates.sort_by_key(|(key, _)| *key);
+                    let chat_clears = candidates.into_iter().map(|(_, jid)| jid.clone()).collect();
                     return Some((chat_clears, agent_removals));
                 }
             }
@@ -1650,6 +1835,10 @@ impl ChatAssignments<'_> {
                 |jid: Jid| {
                     let this = self;
                     async move { this.alternate(&jid).await }
+                },
+                |first: String, second: String| {
+                    let this = self;
+                    async move { this.authoritative_alias_pair(&first, &second).await }
                 },
             )
             .await
@@ -1752,7 +1941,22 @@ impl ChatAssignments<'_> {
             }
         }
         let explicit_removal = matches!(change, Change::Agent(_, None) | Change::Chat(_, None));
-        let (outcome, touch) = self.apply(&mut current.directory, change, Some(full)).await;
+        let committed_alternate = ctx.and_then(|(version, position, total)| {
+            let stash = current.committed_alternates.as_ref()?;
+            if stash.version != version || stash.total != total {
+                return None;
+            }
+            let index = usize::try_from(position).ok()?.checked_sub(1)?;
+            stash.alternates.get(index).cloned()
+        });
+        let (outcome, touch, rank_changed) = self
+            .apply(
+                &mut current.directory,
+                change,
+                Some(full),
+                committed_alternate.as_ref(),
+            )
+            .await;
         // Provenance is usable only while its live empty tombstone
         // exists. An agent change touches no live chat entry, and a
         // chat change touched only the two keys apply reported, so
@@ -1769,8 +1973,17 @@ impl ChatAssignments<'_> {
                 current.dispatched_clears.remove(&touch.key);
             }
         }
-        if explicit_removal && current.prune_state == PruneState::Clean {
+        if (explicit_removal || rank_changed) && current.prune_state == PruneState::Clean {
             current.prune_state = PruneState::Dirty;
+        }
+        if let Some((version, position, total)) = ctx
+            && position == total
+            && current
+                .committed_alternates
+                .as_ref()
+                .is_some_and(|stash| stash.version == version && stash.total == total)
+        {
+            current.committed_alternates = None;
         }
         if let Some((version, position, total)) = ctx {
             current.version = version;
@@ -1802,7 +2015,8 @@ impl ChatAssignments<'_> {
         d: &mut Directory,
         change: Change,
         emit: Option<bool>,
-    ) -> (AppStateDispatchOutcome, Option<ChatTouch>) {
+        committed_alternate: Option<&Option<String>>,
+    ) -> (AppStateDispatchOutcome, Option<ChatTouch>, bool) {
         match change {
             Change::Agent(id, agent) => {
                 let new = agent.is_some() && d.agent(&id).is_none();
@@ -1817,6 +2031,7 @@ impl ChatAssignments<'_> {
                         pending.remove_agent(&id);
                     }
                 }
+                let mut rank_changed = false;
                 if let Some(full) = emit {
                     self.0.core.event_bus.dispatch(Event::DeviceAgentUpdate(
                         DeviceAgentUpdate::builder()
@@ -1845,17 +2060,25 @@ impl ChatAssignments<'_> {
                         }
                         for (key, chat, alternate) in announce {
                             if let Some(key) = &key {
-                                d.refresh_announced_owner(key, alternate.as_deref(), &id);
+                                rank_changed |=
+                                    d.refresh_announced_owner(key, alternate.as_deref(), &id);
                             }
                             self.emit_chat(chat, Some(id.clone()), full);
                         }
                     }
                 }
-                (AppStateDispatchOutcome::Event("DeviceAgentUpdate"), None)
+                (
+                    AppStateDispatchOutcome::Event("DeviceAgentUpdate"),
+                    None,
+                    rank_changed,
+                )
             }
             Change::Chat(chat, id) => {
                 let key = chat.to_string();
-                let alt = self.alternate(&chat).await;
+                let alt = match committed_alternate {
+                    Some(committed) => committed.clone(),
+                    None => self.alternate(&chat).await,
+                };
                 if let Some(other) = &alt {
                     d.forget(other);
                 }
@@ -1924,15 +2147,17 @@ impl ChatAssignments<'_> {
                             alternate: alt,
                             delivered_clear,
                         }),
+                        false,
                     );
                 }
+                let mut rank_changed = false;
                 if emit.is_some()
                     && let Some(owner) = id.as_deref()
                 {
                     // Preparation copies (emit None) never advance
                     // the rank. Only this dispatched announcement
                     // does, even when the owner is unchanged.
-                    d.refresh_announced_owner(&key, alt.as_deref(), owner);
+                    rank_changed = d.refresh_announced_owner(&key, alt.as_deref(), owner);
                 }
                 if let Some(full) = emit {
                     self.emit_chat(chat, id, full);
@@ -1944,6 +2169,7 @@ impl ChatAssignments<'_> {
                         alternate: alt,
                         delivered_clear,
                     }),
+                    rank_changed,
                 )
             }
         }
@@ -2876,6 +3102,624 @@ mod tests {
         );
     }
 
+    /// Regression: a first PN announcement during a replacement, for
+    /// a chat absent from the open comparison, must take a rank
+    /// there. A later dispatched LID clear settles it, so a
+    /// superseding snapshot that omits both forms emits no second
+    /// clear once the addresses link.
+    #[tokio::test]
+    async fn first_pn_announcement_recorded_in_open_comparison() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(&client, vec![agent("a", None, false)], false).await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat(pn, Some("a")),
+                chat(lid, None),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:peer@s.whatsapp.net:a")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:alias@lid:none"),
+            "PN assignment and LID clear both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            Vec::<String>::new(),
+            "later LID clear settles the earlier PN assignment"
+        );
+        finish_current(&api).await;
+        assert_eq!(recorded_events(&recorder), Vec::<String>::new());
+    }
+
+    /// Regression (agent-triggered mirror): a chat stored while its
+    /// agent is unknown takes its first announcement when the agent
+    /// arrives. That release must record the rank in the open
+    /// comparison even when neither alias form is present there.
+    #[tokio::test]
+    async fn first_agent_triggered_announcement_recorded_in_open_comparison() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        sync(&client, vec![agent("a", None, false)], false).await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                chat(pn, Some("c")),
+                agent("c", None, false),
+                chat(lid, None),
+            ],
+            true,
+        )
+        .await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:peer@s.whatsapp.net:c")
+                && recorded_events(&recorder)
+                    .iter()
+                    .any(|event| event == "chat:alias@lid:none"),
+            "agent-triggered PN assignment and LID clear both announced: {:?}",
+            recorded_events(&recorder)
+        );
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["agent:c:false"],
+            "later LID clear settles the agent-announced PN assignment"
+        );
+        finish_current(&api).await;
+        assert_eq!(recorded_events(&recorder), ["agent:c:false"]);
+    }
+
+    /// Regression: a same-owner reannouncement refreshes the
+    /// comparison rank in memory only at dispatch. The batch-end
+    /// flush must persist that order, or a restart before the next
+    /// commit revives the older rank and a later omission skips
+    /// the owed PN clear.
+    #[tokio::test]
+    async fn same_owner_reannouncement_rank_survives_restart() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let backend2 = backend.clone();
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[
+                    agent("a", None, false),
+                    chat(lid, None),
+                    chat(pn, Some("a")),
+                ],
+                true,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = prepared.attempt;
+        commit_prepared(&backend2, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
+        api.dispatch(&agent("a", None, false), true, Some((2, 1, 3)))
+            .await;
+        api.dispatch(&chat(lid, None), true, Some((2, 2, 3))).await;
+        api.flush_pending_prune().await;
+        api.dispatch(&chat(pn, Some("a")), true, Some((2, 3, 3)))
+            .await;
+        api.flush_pending_prune().await;
+        api.end_operation().await;
+        drop(operation);
+        drop(client);
+        let client2 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let recorder2 = Arc::new(Recorder::default());
+        client2
+            .core
+            .event_bus
+            .subscribe_handler(recorder2.clone())
+            .detach();
+        let api2 = client2.chat_assignments();
+        sync(&client2, vec![agent("a", None, false)], true).await;
+        recorder2.0.lock().unwrap().clear();
+        client2
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api2).await;
+        assert_eq!(
+            recorded_events(&recorder2),
+            ["chat:peer@s.whatsapp.net:none"],
+            "re-announced PN assignment removed after restart despite the older LID clear"
+        );
+        finish_current(&api2).await;
+        assert_eq!(
+            recorded_events(&recorder2),
+            ["chat:peer@s.whatsapp.net:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression (agent-triggered mirror): an announcement released
+    /// by a late agent registration refreshes the rank at dispatch.
+    /// That order must reach storage at the batch-end flush even
+    /// though the owner is unchanged, or a restart loses it.
+    #[tokio::test]
+    async fn agent_announced_rank_survives_restart() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(&client, vec![chat(pn, Some("c"))], false).await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[
+                    chat(lid, None),
+                    chat(pn, Some("c")),
+                    agent("c", None, false),
+                ],
+                true,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let attempt = prepared.attempt;
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        api.publish_replacement(attempt).await;
+        api.dispatch(&chat(lid, None), true, Some((2, 1, 3))).await;
+        api.flush_pending_prune().await;
+        api.dispatch(&chat(pn, Some("c")), true, Some((2, 2, 3)))
+            .await;
+        api.dispatch(&agent("c", None, false), true, Some((2, 3, 3)))
+            .await;
+        api.flush_pending_prune().await;
+        api.end_operation().await;
+        drop(operation);
+        drop(client);
+        let client2 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let recorder2 = Arc::new(Recorder::default());
+        client2
+            .core
+            .event_bus
+            .subscribe_handler(recorder2.clone())
+            .detach();
+        let api2 = client2.chat_assignments();
+        sync(&client2, vec![agent("c", None, false)], true).await;
+        recorder2.0.lock().unwrap().clear();
+        client2
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        finish_current(&api2).await;
+        assert_eq!(
+            recorded_events(&recorder2),
+            ["chat:peer@s.whatsapp.net:none"],
+            "agent-announced PN assignment removed after restart despite the older LID clear"
+        );
+    }
+
+    /// Regression: with only the LID to PN cache direction left, a
+    /// stable scan of both comparison entries must still emit one
+    /// clear for the pair when storage confirms the alias.
+    #[tokio::test]
+    async fn single_direction_alias_pair_emits_one_clear() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("b", None, false),
+                chat(pn, Some("b")),
+                chat(lid, Some("b")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        backend
+            .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+                lid: "alias".to_owned(),
+                phone_number: "peer".to_owned(),
+                created_at: 1,
+                updated_at: 1,
+                learning_source: "test".to_owned(),
+            })
+            .await
+            .unwrap();
+        sync(&client, vec![agent("b", None, false)], true).await;
+        recorder.0.lock().unwrap().clear();
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "one clear for the pair despite the missing PN to LID direction"
+        );
+        finish_current(&api).await;
+        assert_eq!(
+            recorded_events(&recorder),
+            ["chat:alias@lid:none"],
+            "second finish announces nothing more"
+        );
+    }
+
+    /// Regression: one surviving alias edge is enough to group the
+    /// pair before choosing the newest owner, so a stable scan does
+    /// not queue a clear per address form.
+    #[tokio::test]
+    async fn single_edge_pair_groups_before_choosing_newest() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let previous = Directory {
+            agents: Default::default(),
+            chats: [
+                (
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 1,
+                    },
+                ),
+                (
+                    lid.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 2,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            sequence: 2,
+            pending: None,
+            previous: None,
+        };
+        let live = Directory::default();
+        let (clears, removals) = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            |jid: Jid| {
+                let alt = (jid.to_non_ad().to_string() == lid).then(|| pn.to_owned());
+                std::future::ready(alt)
+            },
+            |_, _| std::future::ready(true),
+        )
+        .await
+        .expect("stable single-edge view");
+        assert_eq!(
+            clears,
+            vec![lid.parse::<Jid>().unwrap()],
+            "only the newest alias queues a clear"
+        );
+        assert!(removals.is_empty());
+    }
+
+    /// Regression: a single surviving direction without storage
+    /// proof must defer without emitting. Grouping on that edge
+    /// alone could suppress a clear owed to a different chat.
+    #[tokio::test]
+    async fn single_edge_pair_without_proof_defers() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let previous = Directory {
+            agents: Default::default(),
+            chats: [
+                (
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 1,
+                    },
+                ),
+                (
+                    lid.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 2,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            sequence: 2,
+            pending: None,
+            previous: None,
+        };
+        let live = Directory::default();
+        let result = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            |jid: Jid| {
+                let alt = (jid.to_non_ad().to_string() == lid).then(|| pn.to_owned());
+                std::future::ready(alt)
+            },
+            |_, _| std::future::ready(false),
+        )
+        .await;
+        assert!(
+            result.is_none(),
+            "unproven single-edge pair is not-ready, not a collection: {result:?}"
+        );
+    }
+
+    /// Regression: when the remaining direction resolves to a
+    /// third form, the surviving edge is stale and must not group
+    /// the pair. Both entries stay separate and each queues a clear.
+    #[tokio::test]
+    async fn conflicting_direction_is_not_reciprocal() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let previous = Directory {
+            agents: Default::default(),
+            chats: [
+                (
+                    pn.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 1,
+                    },
+                ),
+                (
+                    lid.to_owned(),
+                    ChatEntry {
+                        agent: "b".to_owned(),
+                        sequence: 2,
+                    },
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            sequence: 2,
+            pending: None,
+            previous: None,
+        };
+        let live = Directory::default();
+        let confirmations = Rc::new(Cell::new(0usize));
+        let counter = confirmations.clone();
+        let (clears, removals) = ChatAssignments::collect_finalization_removals(
+            &previous,
+            &live,
+            || 0u64,
+            |jid: Jid| {
+                let form = jid.to_non_ad().to_string();
+                let alt = if form == lid {
+                    Some(pn.to_owned())
+                } else {
+                    Some("other@lid".to_owned())
+                };
+                std::future::ready(alt)
+            },
+            move |_, _| {
+                counter.set(counter.get() + 1);
+                std::future::ready(true)
+            },
+        )
+        .await
+        .expect("conflicting directions stay separate");
+        assert_eq!(
+            clears,
+            vec![lid.parse::<Jid>().unwrap(), pn.parse::<Jid>().unwrap(),],
+            "stale edge does not suppress either clear"
+        );
+        assert!(removals.is_empty());
+        assert_eq!(
+            confirmations.get(),
+            0,
+            "a conflicting direction needs no storage proof"
+        );
+    }
+
+    /// Regression: dispatch must apply the alias resolution that
+    /// preparation committed. When the cache direction expires
+    /// between the two phases, the alternate owner still leaves
+    /// the live directory.
+    #[tokio::test]
+    async fn dispatch_uses_committed_alias_when_cache_expires() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(
+                &[agent("b", None, false), chat(lid, Some("b"))],
+                false,
+                &state,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        api.dispatch(&agent("b", None, false), true, Some((2, 1, 2)))
+            .await;
+        api.dispatch(&chat(lid, Some("b")), true, Some((2, 2, 2)))
+            .await;
+        api.end_operation().await;
+        drop(operation);
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:b"),
+            "LID assignment announced at dispatch: {:?}",
+            recorded_events(&recorder)
+        );
+        assert!(
+            api.assigned_agent(&pn.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "PN owner removed by the committed resolution"
+        );
+        assert_eq!(
+            api.assigned_agent(&lid.parse().unwrap())
+                .await
+                .unwrap()
+                .unwrap()
+                .id,
+            "b"
+        );
+    }
+
+    /// Regression (clear mirror): a dispatched LID clear whose
+    /// preparation resolved the PN alias removes the PN owner from
+    /// the live directory even when the cache expires before
+    /// dispatch.
+    #[tokio::test]
+    async fn dispatch_clear_uses_committed_alias_when_cache_expires() {
+        let pn = "peer@s.whatsapp.net";
+        let lid = "alias@lid";
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![agent("a", None, false), chat(pn, Some("a"))],
+            false,
+        )
+        .await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::new("alias", "peer", LearningSource::Other))
+            .await;
+        let operation = api.begin_operation().await;
+        let state = wacore::appstate::hash::HashState {
+            version: 2,
+            bootstrapped: true,
+            ..Default::default()
+        };
+        let prepared = api
+            .prepare(&[agent("a", None, false), chat(lid, None)], false, &state)
+            .await
+            .unwrap()
+            .unwrap();
+        commit_prepared(&backend, state, prepared).await.unwrap();
+        client.lid_pn_cache.evict_reverse_for_tests("alias").await;
+        client.lid_pn_cache.evict_forward_for_tests("peer").await;
+        api.dispatch(&agent("a", None, false), true, Some((2, 1, 2)))
+            .await;
+        api.dispatch(&chat(lid, None), true, Some((2, 2, 2))).await;
+        api.end_operation().await;
+        drop(operation);
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:none"),
+            "LID clear announced at dispatch: {:?}",
+            recorded_events(&recorder)
+        );
+        assert!(
+            api.assigned_agent(&pn.parse().unwrap())
+                .await
+                .unwrap()
+                .is_none(),
+            "PN owner removed by the committed clear resolution"
+        );
+    }
+
     /// Regression: clear provenance is retained only while its live
     /// tombstone exists. Clearing many mapped chats (known PN/LID
     /// mapping, so apply leaves no live tombstone) must not grow
@@ -3184,6 +4028,7 @@ mod tests {
                 };
                 std::future::ready(alt)
             },
+            |_, _| std::future::ready(true),
         )
         .await
         .expect("scan stabilizes within the bound");
@@ -3259,6 +4104,7 @@ mod tests {
                 };
                 std::future::ready(alt)
             },
+            |_, _| std::future::ready(true),
         )
         .await
         .expect("scan stabilizes within the bound");
@@ -3336,6 +4182,7 @@ mod tests {
                 };
                 std::future::ready(alt)
             },
+            |_, _| std::future::ready(true),
         )
         .await;
         assert!(
