@@ -1,6 +1,6 @@
 use super::*;
 use crate::store::traits::*;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
 use wacore::store::error::Result;
 
@@ -36,6 +36,10 @@ pub(crate) struct ProbeBackend {
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
     pub(crate) gate_once: bool,
+    /// Matching calls to let through before the gate parks one, for a
+    /// method an earlier step of the same flow also calls.
+    pub(crate) gate_skip: usize,
+    pub(crate) noop_group_metadata_put: bool,
     gate_taken: AtomicBool,
     pub(crate) gate2: Option<async_channel::Receiver<()>>,
     pub(crate) entered2: Option<async_channel::Sender<()>>,
@@ -43,6 +47,7 @@ pub(crate) struct ProbeBackend {
     pub(crate) gate2_enabled: Option<Arc<AtomicBool>>,
     pub(crate) gate2_once: bool,
     gate2_taken: AtomicBool,
+    gate_seen: AtomicUsize,
     fail_save: bool,
     pub(crate) fail_maintenance: bool,
 }
@@ -69,6 +74,8 @@ impl ProbeBackend {
                 detach_identity_writes: false,
                 identity_gate_key: None,
                 gate_once: false,
+                gate_skip: 0,
+                noop_group_metadata_put: false,
                 gate_taken: AtomicBool::new(false),
                 gate2: None,
                 entered2: None,
@@ -76,6 +83,7 @@ impl ProbeBackend {
                 gate2_enabled: None,
                 gate2_once: false,
                 gate2_taken: AtomicBool::new(false),
+                gate_seen: AtomicUsize::new(0),
                 fail_save: false,
                 fail_maintenance: false,
             },
@@ -107,6 +115,8 @@ impl ProbeBackend {
             &self.gate_enabled,
             self.gate_once,
             &self.gate_taken,
+            Some(&self.gate_seen),
+            self.gate_skip,
             &self.entered,
             &self.gate,
         )
@@ -117,6 +127,8 @@ impl ProbeBackend {
             &self.gate2_enabled,
             self.gate2_once,
             &self.gate2_taken,
+            None,
+            0,
             &self.entered2,
             &self.gate2,
         )
@@ -129,6 +141,8 @@ impl ProbeBackend {
         gate_enabled: &Option<Arc<AtomicBool>>,
         gate_once: bool,
         gate_taken: &AtomicBool,
+        seen: Option<&AtomicUsize>,
+        skip: usize,
         entered: &Option<async_channel::Sender<()>>,
         gate: &Option<async_channel::Receiver<()>>,
     ) {
@@ -139,6 +153,9 @@ impl ProbeBackend {
             .as_ref()
             .is_some_and(|enabled| !enabled.load(Ordering::Acquire))
         {
+            return;
+        }
+        if seen.is_some_and(|seen| seen.fetch_add(1, Ordering::SeqCst) < skip) {
             return;
         }
         if gate_once && gate_taken.swap(true, Ordering::SeqCst) {

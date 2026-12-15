@@ -116,7 +116,7 @@ impl std::fmt::Debug for GroupNodeError {
 }
 use std::num::NonZeroU32;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{CompactString, Jid, Server};
+use wacore_binary::{CompactString, Jid, JidExt, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
 // Re-export AddressingMode from types::message for convenience
@@ -1230,11 +1230,7 @@ impl ProtocolNode for GroupMetadataResponse {
         let id_str = attrs
             .optional_string("id")
             .ok_or(GroupNodeError::MissingId)?;
-        let id = if id_str.contains('@') {
-            id_str.parse()?
-        } else {
-            Jid::group(id_str.as_ref())
-        };
+        let id = parse_group_id(id_str.as_ref())?;
 
         let subject = attrs
             .optional_string("subject")
@@ -1628,11 +1624,7 @@ impl ProtocolNode for GroupOverviewData {
         let id_str = attrs
             .optional_string("id")
             .ok_or(GroupNodeError::MissingId)?;
-        let id = if id_str.contains('@') {
-            id_str.parse()?
-        } else {
-            Jid::group(id_str.as_ref())
-        };
+        let id = parse_group_id(id_str.as_ref())?;
         let subject = attrs
             .optional_string("subject")
             .map(|value| value.into_owned());
@@ -1830,6 +1822,159 @@ impl IqSpec for GroupParticipatingIq {
             parse_community_participating_response(response)
         }
     }
+}
+
+/// Bulk participating-groups query for roster refresh callers.
+///
+/// Sends the same request as [`GroupParticipatingIq`], but returns
+/// [`BatchGroupMetadataResult`] rows so a truncated entry stays visible as
+/// [`BatchGroupMetadataResult::Truncated`] instead of being parsed as a full
+/// group with an empty roster. Callers that publish rosters refetch the
+/// truncated rows in batches. Generic callers keep [`GroupParticipatingIq`]
+/// and its semantics unchanged.
+#[derive(Debug, Clone, Default)]
+pub struct GroupParticipatingRefreshIq;
+
+impl GroupParticipatingRefreshIq {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl IqSpec for GroupParticipatingRefreshIq {
+    type Response = Vec<BatchGroupMetadataResult>;
+    type Error = GroupNodeError;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        build_participating_iq()
+    }
+
+    fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        parse_participating_refresh_response(response)
+    }
+}
+
+fn parse_participating_refresh_response(
+    response: &NodeRef<'_>,
+) -> Result<Vec<BatchGroupMetadataResult>, GroupNodeError> {
+    // Every container occurrence and every direct row is collected: a
+    // second container or a direct row beside a container must not hide
+    // rows from the caller's duplicate validation. Identical duplicates
+    // are the caller's to dedupe; contradictions fail there.
+    let mut groups = Vec::new();
+    let mut seen_shape = false;
+    if response.tag == "groups" || response.tag == "communities" {
+        let (child_tag, is_community) = if response.tag == "groups" {
+            ("group", false)
+        } else {
+            ("community", true)
+        };
+        groups.extend(parse_refresh_entries(response, child_tag, is_community)?);
+        seen_shape = true;
+    } else {
+        let mut direct_group = false;
+        let mut direct_community = false;
+        for child in response.children().unwrap_or_default() {
+            match child.tag.as_ref() {
+                "groups" => {
+                    seen_shape = true;
+                    groups.extend(parse_refresh_entries(child, "group", false)?);
+                }
+                "communities" => {
+                    seen_shape = true;
+                    groups.extend(parse_refresh_entries(child, "community", true)?);
+                }
+                "group" => direct_group = true,
+                "community" => direct_community = true,
+                _ => {}
+            }
+        }
+        if direct_group {
+            seen_shape = true;
+            groups.extend(parse_refresh_entries(response, "group", false)?);
+        }
+        if direct_community {
+            seen_shape = true;
+            groups.extend(parse_refresh_entries(response, "community", true)?);
+        }
+    }
+    if !seen_shape {
+        return Err(GroupNodeError::MissingParticipating {
+            container: "groups",
+            child: "group",
+        });
+    }
+    Ok(groups)
+}
+
+fn batch_group_result(
+    node: &NodeRef<'_>,
+    is_community: bool,
+) -> Result<BatchGroupMetadataResult, GroupNodeError> {
+    Ok(match batch_group_shape(node)? {
+        BatchGroupShape::Full => {
+            let mut full = GroupMetadataResponse::try_from_node_ref(node)?;
+            if is_community {
+                full.is_parent_group = true;
+            }
+            BatchGroupMetadataResult::Full(Box::new(full))
+        }
+        BatchGroupShape::Truncated { id, size } => BatchGroupMetadataResult::Truncated { id, size },
+        BatchGroupShape::Forbidden(id) => BatchGroupMetadataResult::Forbidden(id),
+        BatchGroupShape::NotFound(id) => BatchGroupMetadataResult::NotFound(id),
+    })
+}
+
+fn collect_batch_group_rows(
+    parent: &NodeRef<'_>,
+    child_tag: &'static str,
+    is_community: bool,
+) -> Result<Vec<BatchGroupMetadataResult>, GroupNodeError> {
+    parent
+        .get_children_by_tag(child_tag)
+        .map(|node| batch_group_result(node, is_community))
+        .collect()
+}
+
+fn parse_refresh_entries(
+    parent: &NodeRef<'_>,
+    child_tag: &'static str,
+    is_community: bool,
+) -> Result<Vec<BatchGroupMetadataResult>, GroupNodeError> {
+    // A list container carrying bytes or text instead of child nodes is
+    // malformed, not empty: reading it as an empty roster would clean the
+    // groups bit on the strength of content nobody parsed.
+    if matches!(
+        parent.content,
+        Some(wacore_binary::NodeContentRef::Bytes(_) | wacore_binary::NodeContentRef::String(_))
+    ) {
+        return Err(GroupNodeError::MissingParticipating {
+            container: if is_community {
+                "communities"
+            } else {
+                "groups"
+            },
+            child: child_tag,
+        });
+    }
+    let rows = collect_batch_group_rows(parent, child_tag, is_community)?;
+    // A populated container with no recognized rows is malformed, not an
+    // empty roster. A genuinely empty container (no children) stays empty.
+    let populated = matches!(
+        &parent.content,
+        Some(wacore_binary::NodeContentRef::Nodes(nodes)) if !nodes.is_empty()
+    );
+    if populated && rows.is_empty() {
+        return Err(GroupNodeError::MissingParticipating {
+            container: if is_community {
+                "communities"
+            } else {
+                "groups"
+            },
+            child: child_tag,
+        });
+    }
+    Ok(rows)
 }
 
 /// IQ specification for getting slim overviews of all groups the user is
@@ -3505,11 +3650,20 @@ impl JoinGroupResult {
 }
 
 fn parse_group_id(id_str: &str) -> Result<Jid, wacore_binary::jid::JidError> {
-    if id_str.contains('@') {
-        id_str.parse()
+    let id: Jid = if id_str.contains('@') {
+        id_str.parse()?
     } else {
-        Ok(Jid::group(id_str))
+        Jid::group(id_str)
+    };
+    // A group row naming a phone-number (or any non-group) JID is
+    // malformed: publishing it would store a roster under a key no
+    // group lookup owns.
+    if !id.is_group() {
+        return Err(wacore_binary::jid::JidError::InvalidFormat(
+            id_str.to_string(),
+        ));
     }
+    Ok(id)
 }
 
 /// Child tags of the join-response shapes, shared by the strict parser and
@@ -4078,21 +4232,18 @@ impl IqSpec for BatchGetGroupInfoIq {
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        use BatchGroupMetadataResult as Item;
-
-        required_child(response, "groups")?
-            .get_children_by_tag("group")
-            .map(|group| {
-                Ok(match batch_group_shape(group)? {
-                    BatchGroupShape::Full => {
-                        Item::Full(Box::new(GroupMetadataResponse::try_from_node_ref(group)?))
-                    }
-                    BatchGroupShape::Truncated { id, size } => Item::Truncated { id, size },
-                    BatchGroupShape::Forbidden(id) => Item::Forbidden(id),
-                    BatchGroupShape::NotFound(id) => Item::NotFound(id),
-                })
-            })
-            .collect()
+        // Collect every container, not just the first: a contradictory row
+        // in a later container must reach the caller's duplicate check
+        // instead of hiding behind a full row in the first one.
+        required_child(response, "groups")?;
+        let mut rows = Vec::new();
+        for container in response.get_children_by_tag("groups") {
+            // Same container validation as the participating parser: a
+            // container carrying text instead of rows is malformed, not
+            // empty, even beside a container with the requested roster.
+            rows.extend(parse_refresh_entries(container, "group", false)?);
+        }
+        Ok(rows)
     }
 }
 
@@ -5919,6 +6070,263 @@ mod tests {
             assert_eq!(groups.len(), 1);
             assert!(groups[0].is_parent_group);
         }
+    }
+
+    #[test]
+    fn participating_refresh_keeps_truncated_entries_truncated() {
+        let response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("groups")
+                .children([
+                    NodeBuilder::new("group")
+                        .attr("id", "120363000000000043@g.us")
+                        .attr("subject", "Full group")
+                        .children([NodeBuilder::new("participant")
+                            .attr("jid", "1555000043@s.whatsapp.net")
+                            .build()])
+                        .build(),
+                    NodeBuilder::new("group")
+                        .attr("id", "120363000000000044@g.us")
+                        .attr("truncated", "true")
+                        .attr("size", "42")
+                        .build(),
+                ])
+                .build()])
+            .build();
+
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        match &entries[0] {
+            BatchGroupMetadataResult::Full(info) => {
+                assert_eq!(info.participants.len(), 1);
+            }
+            other => panic!("expected Full, got {other:?}"),
+        }
+        assert!(matches!(
+            &entries[1],
+            BatchGroupMetadataResult::Truncated { size: 42, .. }
+        ));
+
+        // The generic participating parser still folds the truncated entry
+        // into a full group; the refresh spec is the only one that keeps the
+        // truncation visible.
+        let generic = GroupParticipatingIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert_eq!(generic.groups.len(), 2);
+        assert!(generic.groups[1].participants.is_empty());
+    }
+
+    #[test]
+    fn participating_refresh_requires_the_protocol_truncated_size() {
+        let parse = |size: Option<u32>| {
+            let mut group = NodeBuilder::new("group")
+                .attr("id", "120363000000000045@g.us")
+                .attr("truncated", "true");
+            if let Some(size) = size {
+                group = group.attr("size", size.to_string());
+            }
+            let response = NodeBuilder::new("iq")
+                .children([NodeBuilder::new("groups").children([group.build()]).build()])
+                .build();
+            GroupParticipatingRefreshIq::new().parse_response(&response.as_node_ref())
+        };
+
+        assert!(matches!(
+            parse(Some(42)).unwrap().as_slice(),
+            [BatchGroupMetadataResult::Truncated { size: 42, .. }]
+        ));
+        assert!(parse(None).is_err(), "truncated without size must fail");
+        assert!(
+            parse(Some(GROUP_INFO_PARTICIPANT_LIMIT + 1)).is_err(),
+            "an oversized truncated size must fail like the batch parser"
+        );
+    }
+
+    #[test]
+    fn participating_refresh_combines_groups_and_communities() {
+        let response = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000046@g.us")
+                        .attr("subject", "Regular group")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("communities")
+                    .children([NodeBuilder::new("community")
+                        .attr("id", "120363000000000047@g.us")
+                        .attr("subject", "Parent group")
+                        .build()])
+                    .build(),
+            ])
+            .build();
+
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert_eq!(entries.len(), 2);
+        match &entries[1] {
+            BatchGroupMetadataResult::Full(info) => {
+                assert!(info.is_parent_group, "communities are parent groups");
+            }
+            other => panic!("expected Full, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn participating_refresh_empty_container_is_an_empty_list() {
+        let response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("groups").build()])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn participating_refresh_rejects_non_node_list_content() {
+        for container in [
+            NodeBuilder::new("groups")
+                .bytes(b"not nodes".to_vec())
+                .build(),
+            NodeBuilder::new("groups")
+                .string_content("not nodes")
+                .build(),
+            NodeBuilder::new("communities")
+                .bytes(b"not nodes".to_vec())
+                .build(),
+        ] {
+            let response = NodeBuilder::new("iq").children([container]).build();
+            let error = GroupParticipatingRefreshIq::new()
+                .parse_response(&response.as_node_ref())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("missing <"),
+                "non-node list content must not read as an empty list: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn participating_refresh_returns_rows_from_every_container() {
+        // Duplicate containers and mixed direct/container forms must not
+        // hide rows from the caller's duplicate validation.
+        let duplicate_containers = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000050@g.us")
+                        .attr("subject", "First")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000050@g.us")
+                        .attr("subject", "Second")
+                        .build()])
+                    .build(),
+            ])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&duplicate_containers.as_node_ref())
+            .unwrap();
+        assert_eq!(entries.len(), 2, "both container rows are returned");
+
+        let mixed_forms = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("group")
+                    .attr("id", "120363000000000051@g.us")
+                    .attr("subject", "Direct")
+                    .build(),
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", "120363000000000052@g.us")
+                        .attr("subject", "Container")
+                        .build()])
+                    .build(),
+            ])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&mixed_forms.as_node_ref())
+            .unwrap();
+        assert_eq!(
+            entries.len(),
+            2,
+            "direct and container rows are both returned"
+        );
+    }
+
+    #[test]
+    fn participating_refresh_rejects_populated_container_without_recognized_rows() {
+        for container in [
+            NodeBuilder::new("groups")
+                .children([NodeBuilder::new("unexpected").build()])
+                .build(),
+            NodeBuilder::new("communities")
+                .children([NodeBuilder::new("unexpected").build()])
+                .build(),
+        ] {
+            let response = NodeBuilder::new("iq").children([container]).build();
+            let error = GroupParticipatingRefreshIq::new()
+                .parse_response(&response.as_node_ref())
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("missing <"),
+                "a populated container with no recognized rows is not an empty list: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn participating_refresh_without_a_participating_shape_fails() {
+        let response = NodeBuilder::new("iq").build();
+        let error = GroupParticipatingRefreshIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("missing <groups>"),
+            "unexpected error: {error}"
+        );
+    }
+
+    #[test]
+    fn batch_get_group_info_collects_rows_from_every_groups_container() {
+        let group = "120363000000000060@g.us";
+        let forbidden = NodeBuilder::new("group")
+            .attr("id", group)
+            .attr("error", "403")
+            .build();
+        let response = NodeBuilder::new("iq")
+            .children([
+                NodeBuilder::new("groups")
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group)
+                        .attr("subject", "Full group")
+                        .build()])
+                    .build(),
+                NodeBuilder::new("groups").children([forbidden]).build(),
+            ])
+            .build();
+
+        let spec = BatchGetGroupInfoIq::new(&[]);
+        let entries = spec.parse_response(&response.as_node_ref()).unwrap();
+        assert_eq!(entries.len(), 2, "both container rows are returned");
+        assert!(matches!(entries[0], BatchGroupMetadataResult::Full(_)));
+        assert!(matches!(
+            &entries[1],
+            BatchGroupMetadataResult::Forbidden(id) if id.to_string() == group
+        ));
+
+        let single = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("groups")
+                .children([NodeBuilder::new("group").attr("id", group).build()])
+                .build()])
+            .build();
+        let entries = spec.parse_response(&single.as_node_ref()).unwrap();
+        assert_eq!(entries.len(), 1, "a single container stays valid");
     }
 
     #[test]

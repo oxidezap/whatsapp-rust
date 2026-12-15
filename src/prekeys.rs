@@ -977,7 +977,14 @@ impl Client {
                 return false;
             }
         }
-        let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
+        let Ok((_sessions, _mapping)) = self
+            .device_list_identity_guards(
+                users,
+                #[cfg(feature = "metrics")]
+                None,
+            )
+            .await
+        else {
             return false;
         };
         for user in users {

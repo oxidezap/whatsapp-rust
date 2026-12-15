@@ -5099,18 +5099,11 @@ impl Client {
                 Option<GroupDeviceSnapshot>,
                 Option<Vec<Jid>>,
             ) = if force_skdm {
-                (
-                    refreshed_devices.map(|all| {
-                        GroupDeviceSnapshot::Owned(wacore::send::ResolvedGroupDevices::new(all))
-                    }),
-                    None,
-                )
+                (refreshed_devices.map(GroupDeviceSnapshot::Owned), None)
             } else {
                 let initial_targets = match refreshed_devices {
                     Some(all) => {
-                        let all = GroupDeviceSnapshot::Owned(
-                            wacore::send::ResolvedGroupDevices::new(all),
-                        );
+                        let all = GroupDeviceSnapshot::Owned(all);
                         let cached_map = self.skdm_device_map(&to_str).await;
                         let needs = self.filter_skdm_targets(
                             &to_str,
@@ -5192,14 +5185,14 @@ impl Client {
             let addressed = match all_devices_for_phash {
                 Some(GroupDeviceSnapshot::Shared(all)) => all,
                 Some(GroupDeviceSnapshot::Owned(all)) => std::sync::Arc::new(all),
-                None => std::sync::Arc::new(wacore::send::ResolvedGroupDevices::new(
+                None => std::sync::Arc::new(
                     self.resolve_group_devices_uncached(
                         &group_info,
                         &own_sending_jid,
                         crate::cache::Freshness::CachePreferred,
                     )
                     .await?,
-                )),
+                ),
             };
             let skdm_target_devices = match skdm_target_devices {
                 Some(targets) => targets,
@@ -16248,6 +16241,452 @@ mod tests {
                 .await
                 .is_none(),
             "a stale addressing mode must force a full group re-query"
+        );
+    }
+
+    /// Issue #2388: a LID-mode group whose roster carries a legacy
+    /// PN-addressed participant resolves that member's devices in the PN
+    /// namespace. Refreshing the group metadata does not change the roster
+    /// shape, so the PN devices rode every stanza under
+    /// `addressing_mode="lid"` and the server nacked 421 forever, with a
+    /// full SKDM redistribution on each attempt. WA Web drops the
+    /// unconvertible devices before sending; the stanza must therefore
+    /// carry only LID recipients, and the follow-up send must be warm
+    /// (no `<participants>` redistribution at all).
+    #[tokio::test]
+    async fn lid_group_send_never_emits_pn_recipients() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let fixture = GroupSendFixture::new_lid(2).await;
+        let client = &fixture.client;
+        let legacy_pn = Jid::pn("5511000099999");
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(legacy_pn.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(legacy_pn.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &legacy_pn).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut lid_to_pn_map = std::collections::HashMap::new();
+        for participant in &cached.participants {
+            if let Some(pn) = cached.phone_jid_for_lid_user(&participant.user) {
+                lid_to_pn_map.insert(participant.user.clone(), pn.clone());
+            }
+        }
+        let mut participants = cached.participants.clone();
+        participants.push(legacy_pn.clone());
+        client
+            .get_group_cache()
+            .insert(
+                fixture.group.clone(),
+                Arc::new(GroupRoutingInfo::with_lid_to_pn_map(
+                    participants,
+                    AddressingMode::Lid,
+                    lid_to_pn_map,
+                )),
+            )
+            .await;
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED1"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED1");
+        let stanza = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("stanza must reach the wire")
+        .expect("capture must resolve");
+        assert_eq!(
+            stanza.attrs().optional_string("addressing_mode").as_deref(),
+            Some("lid")
+        );
+        let participants = stanza
+            .get_optional_child("participants")
+            .expect("cold send distributes");
+        let targets = participants.children().expect("participant targets");
+        assert!(!targets.is_empty(), "cold send targets the LID members");
+        for target in targets {
+            let jid = target.attrs().optional_jid("jid").expect("target jid");
+            assert!(
+                jid.is_lid(),
+                "LID-mode stanza must not carry PN recipients, got {jid}"
+            );
+            assert_ne!(jid.user, legacy_pn.user);
+        }
+        assert_eq!(
+            fixture.member_has_sender_key().await,
+            Some(true),
+            "the cold send distributed and marked the LID member"
+        );
+
+        let capture = client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", "LIDGROUPMIXED2"),
+        );
+        let send = fixture.send_with_id("LIDGROUPMIXED2");
+        let warm = tokio::join!(
+            send,
+            tokio::time::timeout(std::time::Duration::from_secs(5), capture)
+        )
+        .1
+        .expect("warm stanza must reach the wire")
+        .expect("capture must resolve");
+        assert!(
+            warm.get_optional_child("participants").is_none(),
+            "the follow-up send is warm: no SKDM redistribution storm"
+        );
+    }
+
+    /// PR #2392 review thread: in a PN-mode group, a roster member addressed
+    /// by LID whose pair verifies reciprocally (`Lold`/`P`) is normalized to
+    /// its PN wire device at resolve time. A remap of `P` to a newer LID
+    /// landing between that verification and session planning must not
+    /// rebind the member: the SKDM stays encrypted under the verified
+    /// `Lold` session, while the wire `<to>` keeps the PN roster form.
+    /// Split into the same steps a send performs (resolve, remap, prepare)
+    /// so the interleaving is deterministic.
+    #[tokio::test]
+    async fn pn_group_converted_member_keeps_verified_lid_session_after_remap() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lold.user.to_string(),
+                phone.user.to_string(),
+                1,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            resolved.devices().iter().all(|d| !d.is_lid()),
+            "PN-mode fan-out stays PN on the wire, got {:?}",
+            resolved.devices()
+        );
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+
+        // The remap lands after verification, before planning.
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE1",
+                force_distribution: false,
+                distribution_targets: Some(vec![wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            targets[0].attrs().optional_jid("jid"),
+            Some(wire_phone),
+            "wire addressing keeps the PN roster form"
+        );
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "SKDM must encrypt under the verified Lold session"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+    }
+
+    /// Same verified member, wider distribution list: an uncovered plain PN
+    /// device rides along in the same SKDM fan-out. Its presence must not
+    /// discard the converted member's frozen binding, and the uncovered
+    /// device itself keeps planning's per-device LID upgrade lookup.
+    #[tokio::test]
+    async fn pn_group_frozen_binding_survives_an_uncovered_distribution_target() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::libsignal::protocol::SessionStore as _;
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        async fn session_bytes(client: &Arc<Client>, jid: &Jid) -> Vec<u8> {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .expect("seeded peer session")
+                .serialize()
+                .unwrap()
+        }
+
+        async fn has_session(client: &Arc<Client>, jid: &Jid) -> bool {
+            let adapter = client.signal_adapter();
+            adapter
+                .session_store
+                .load_session(&jid.to_protocol_address())
+                .await
+                .unwrap()
+                .is_some()
+        }
+
+        let fixture = GroupSendFixture::new().await;
+        let client = &fixture.client;
+        let snapshot = client.persistence_manager.get_device_snapshot();
+        let own_pn = snapshot.pn.clone().expect("fixture own pn");
+        let own_lid = snapshot.lid.clone().expect("fixture own lid");
+
+        let lold = Jid::lid("200000000000099");
+        let lnew = Jid::lid("200000000000100");
+        let phone = Jid::pn("5511000099998");
+        let extra_lid = Jid::lid("200000000000098");
+        let extra_phone = Jid::pn("5511000099997");
+        for (lid, pn, ts) in [
+            (lold.user.to_string(), phone.user.to_string(), 1),
+            (extra_lid.user.to_string(), extra_phone.user.to_string(), 1),
+        ] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid,
+                    pn,
+                    ts,
+                    crate::lid_pn_cache::LearningSource::Usync,
+                ))
+                .await;
+        }
+        client
+            .device_registry_cache
+            .raw_insert_for_tests(
+                Arc::from(lold.user.as_str()),
+                Arc::new(DeviceListRecord {
+                    user: Arc::from(lold.user.as_str()),
+                    devices: [DeviceInfo::new(0, None)].into(),
+                    timestamp: wacore::time::now_secs(),
+                    phash: None,
+                    raw_id: None,
+                }),
+            )
+            .await;
+        crate::test_utils::seed_peer_session(client, &lold).await;
+        crate::test_utils::seed_peer_session(client, &lnew).await;
+        crate::test_utils::seed_peer_session(client, &extra_lid).await;
+
+        let cached = client
+            .get_group_cache()
+            .get(&fixture.group)
+            .await
+            .expect("group metadata");
+        let mut participants = cached.participants.clone();
+        participants.push(lold.clone());
+        let info = Arc::new(GroupRoutingInfo::new(participants, AddressingMode::Pn));
+        client
+            .get_group_cache()
+            .insert(fixture.group.clone(), Arc::clone(&info))
+            .await;
+
+        let resolved = client
+            .resolve_group_devices_memoized(&fixture.group, &info, &own_pn)
+            .await
+            .expect("resolve should succeed");
+        let wire_phone = phone.with_device(0);
+        let extra_wire = extra_phone.with_device(0);
+        assert!(
+            resolved.devices().contains(&wire_phone),
+            "verified member resolves to its PN wire device, got {:?}",
+            resolved.devices()
+        );
+        assert!(
+            !resolved.devices().contains(&extra_wire),
+            "the uncovered device is outside the resolved phash set"
+        );
+        assert_eq!(
+            resolved.frozen_signal_for(&wire_phone),
+            Some(&lold),
+            "the converted member froze its verified LID at resolve time"
+        );
+        assert_eq!(resolved.frozen_signal_for(&extra_wire), None);
+
+        let lold_before = session_bytes(client, &lold).await;
+        let lnew_before = session_bytes(client, &lnew).await;
+        let extra_before = session_bytes(client, &extra_lid).await;
+
+        client
+            .lid_pn_cache
+            .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                lnew.user.to_string(),
+                phone.user.to_string(),
+                2,
+                crate::lid_pn_cache::LearningSource::Usync,
+            ))
+            .await;
+
+        let message = wa::Message::text("hi");
+        let mut adapter = client.signal_adapter();
+        let mut stores = adapter.as_signal_stores();
+        let prepared = wacore::send::prepare_group_stanza(
+            &*client.runtime,
+            &mut stores,
+            &**client,
+            wacore::send::GroupStanzaRequest {
+                group: &info,
+                own_jid: &own_pn,
+                own_lid: &own_lid,
+                account: snapshot.account.as_deref(),
+                to: &fixture.group,
+                message: &message,
+                message_id: "REMAPRACE2",
+                force_distribution: false,
+                distribution_targets: Some(vec![extra_wire.clone(), wire_phone.clone()]),
+                distribution_policy: wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
+                phash_devices: Some(&resolved),
+                edit: None,
+                extra_nodes: &[],
+                pre_encoded: None,
+            },
+        )
+        .await
+        .expect("prepare should reach the SKDM fan-out");
+
+        let participants = prepared
+            .node
+            .get_optional_child("participants")
+            .expect("SKDM distribution node");
+        let targets = participants.children().expect("participant targets");
+        assert_eq!(targets.len(), 2);
+        let mut wire_targets: Vec<Jid> = targets
+            .iter()
+            .map(|target| target.attrs().optional_jid("jid").expect("target jid"))
+            .collect();
+        wire_targets.sort_by(|a, b| a.user.cmp(&b.user));
+        let mut expected = vec![extra_wire.clone(), wire_phone.clone()];
+        expected.sort_by(|a, b| a.user.cmp(&b.user));
+        assert_eq!(wire_targets, expected, "wire addressing is unchanged");
+        assert_ne!(
+            session_bytes(client, &lold).await,
+            lold_before,
+            "the uncovered target must not discard the frozen Lold binding"
+        );
+        assert_eq!(
+            session_bytes(client, &lnew).await,
+            lnew_before,
+            "a post-verification remap must not rebind the member to Lnew"
+        );
+        assert_ne!(
+            session_bytes(client, &extra_lid).await,
+            extra_before,
+            "the uncovered PN device keeps its LID upgrade lookup"
+        );
+        assert!(
+            !has_session(client, &extra_phone).await,
+            "the uncovered device encrypts under its LID session, not a new PN one"
         );
     }
 

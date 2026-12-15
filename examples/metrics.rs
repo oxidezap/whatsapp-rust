@@ -20,8 +20,15 @@ fn main() {
     // Install a Prometheus recorder. `install_recorder()` sets the global recorder
     // and returns a handle you can render from your own HTTP endpoint. Use
     // `PrometheusBuilder::install()` instead (inside a Tokio runtime) to also serve
-    // `/metrics` on 0.0.0.0:9000 automatically.
+    // `/metrics` on 0.0.0.0:9000 automatically. Buckets turn
+    // `wa_diag_prepare_seconds` into a true histogram with a `_bucket` series
+    // for `histogram_quantile` queries. Without them it renders as a summary.
     let handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .set_buckets_for_metric(
+            metrics_exporter_prometheus::Matcher::Full("wa_diag_prepare_seconds".to_owned()),
+            &[0.01, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0],
+        )
+        .expect("non-empty buckets")
         .install_recorder()
         .expect("install prometheus recorder");
 
