@@ -988,30 +988,39 @@ impl Client {
                 return false;
             }
         }
-        // Race the guard acquisition itself against the caller's captured
-        // shutdown. Subscribing afresh at the end would miss a shutdown
-        // that fired while this check was parked on a session lock.
-        let guards = futures::select_biased! {
-            _ = wacore::runtime::wait_for_shutdown(shutdown).fuse() => return false,
-            guards = self.device_list_identity_guards(users).fuse() => guards,
-        };
-        let Ok((_sessions, _mapping)) = guards else {
-            return false;
-        };
-        for user in users {
-            let primary = wacore::types::jid::adv_account_jid(user);
-            match self.device_list_account_identity(&primary).await {
-                Ok(None) => {}
-                _ => return false,
-            }
-            if !self
-                .group_identity_missing(&primary, generation, true)
-                .await
-            {
+        // Race the whole read-only check against the caller's captured
+        // shutdown, guard acquisition and identity reads alike.
+        // Subscribing afresh at the end would miss a shutdown that fired
+        // while this check was parked on a session lock or a backend
+        // identity read, and dropping the raced future releases the
+        // guards it holds.
+        let check = async {
+            let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
                 return false;
+            };
+            for user in users {
+                let primary = wacore::types::jid::adv_account_jid(user);
+                match self.device_list_account_identity(&primary).await {
+                    Ok(None) => {}
+                    _ => return false,
+                }
+                if !self
+                    .group_identity_missing(&primary, generation, true)
+                    .await
+                {
+                    return false;
+                }
             }
-        }
-        ensure_adv_bootstrap_scope(&self.connection_generation, generation, shutdown).is_ok()
+            true
+        };
+        use futures::FutureExt as _;
+        futures::pin_mut!(check);
+        let confirmed = futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(shutdown).fuse() => return false,
+            confirmed = check.fuse() => confirmed,
+        };
+        confirmed
+            && ensure_adv_bootstrap_scope(&self.connection_generation, generation, shutdown).is_ok()
     }
 
     fn remember_group_identity_miss(&self, primary: &Jid, miss: GroupIdentityMiss) {

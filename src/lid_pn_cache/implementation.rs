@@ -184,6 +184,8 @@ pub struct LidPnCache {
     /// mappings plus registry snapshot without a concurrent writer slipping
     /// between those steps.
     mutation: async_lock::Mutex<()>,
+    #[cfg(test)]
+    mutation_waiters: std::sync::atomic::AtomicUsize,
     // This instance's startup writes break bootstrap ties. Retained external
     // cache rows carry no such provenance. Drop this state
     // after bootstrap; ordinary learning never grows a permanent shadow index.
@@ -296,6 +298,8 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_store(s.clone(), NS_LID, config.timeout),
                 pn_to_entry: TypedCache::from_store(s, NS_PN, config.timeout),
                 mutation: async_lock::Mutex::new(()),
+                #[cfg(test)]
+                mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_finished: AtomicBool::new(false),
                 identity_continuity,
@@ -309,6 +313,8 @@ impl LidPnCache {
                 lid_to_entry: TypedCache::from_local(config.build_with_tti()),
                 pn_to_entry: TypedCache::from_local(config.build_with_tti()),
                 mutation: async_lock::Mutex::new(()),
+                #[cfg(test)]
+                mutation_waiters: std::sync::atomic::AtomicUsize::new(0),
                 startup_writes: std::sync::Mutex::new(None),
                 startup_finished: AtomicBool::new(false),
                 identity_continuity,
@@ -371,9 +377,17 @@ impl LidPnCache {
     }
 
     pub(crate) async fn lock_mutation(&self) -> LidPnMutationGuard<'_> {
-        LidPnMutationGuard {
-            _guard: self.mutation.lock().await,
-        }
+        #[cfg(test)]
+        self.mutation_waiters.fetch_add(1, Ordering::AcqRel);
+        let guard = self.mutation.lock().await;
+        #[cfg(test)]
+        self.mutation_waiters.fetch_sub(1, Ordering::AcqRel);
+        LidPnMutationGuard { _guard: guard }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mutation_waiters_for_tests(&self) -> usize {
+        self.mutation_waiters.load(Ordering::Acquire)
     }
 
     #[cfg(test)]

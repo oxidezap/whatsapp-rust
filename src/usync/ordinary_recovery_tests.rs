@@ -1242,7 +1242,7 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
         let users = vec![ordinary.clone(), hosted.clone()];
         tokio::spawn(async move {
             client
-                .fetch_user_devices_once(users.into(), Freshness::CachePreferred, None)
+                .fetch_user_devices_once(users.into(), Freshness::CachePreferred, None, false)
                 .await
         })
     };
