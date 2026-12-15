@@ -107,11 +107,6 @@ pub struct BatchedSyncOutcome {
     pub fatal: Vec<WAPatchName>,
     pub retryable: Vec<WAPatchName>,
     pub skipped: Vec<WAPatchName>,
-    /// Names refused on the page that carried a RetryAfter hint. A
-    /// subset of `retryable`, kept separate so a caller applying the
-    /// server floor does not floor siblings that an earlier page
-    /// already left retryable on their ordinary schedule.
-    pub retry_floored: Vec<WAPatchName>,
     pub reached_server: bool,
 }
 
@@ -164,7 +159,6 @@ impl CriticalSyncPlan {
             retryable,
             skipped,
             reached_server: _,
-            retry_floored: _,
         } = outcome;
         let retry: Vec<WAPatchName> = retryable.iter().chain(skipped).copied().collect();
         Self {

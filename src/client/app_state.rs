@@ -21,15 +21,47 @@ use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
 
-pub(crate) struct AppStateSyncFailure(Box<AppStateSyncFailureKind>);
+pub(crate) struct AppStateSyncFailure {
+    kind: Box<AppStateSyncFailureKind>,
+    // Collections sent on the page a classified global refusal turned
+    // away. Kept here instead of on the public outcome so the outcome
+    // shape stays the five buckets consumers construct. Empty for
+    // every failure that did not refuse a page.
+    refused: CollectionSet,
+}
 
 impl AppStateSyncFailure {
     fn new(kind: AppStateSyncFailureKind) -> Self {
-        Self(Box::new(kind))
+        Self {
+            kind: Box::new(kind),
+            refused: CollectionSet::default(),
+        }
     }
 
     fn kind(&self) -> &AppStateSyncFailureKind {
-        &self.0
+        &self.kind
+    }
+
+    fn note_refused(&mut self, refused: CollectionSet) {
+        self.refused = refused;
+    }
+
+    fn refused(&self) -> CollectionSet {
+        self.refused
+    }
+
+    /// Names from the refused page that `outcome` left retryable.
+    ///
+    /// Intersecting with the outcome keeps a floor off collections an
+    /// earlier page already synced or left on another bucket, even if
+    /// the refused set names them.
+    pub(crate) fn refused_retryable(&self, outcome: &BatchedSyncOutcome) -> Vec<WAPatchName> {
+        outcome
+            .retryable
+            .iter()
+            .copied()
+            .filter(|name| self.refused.contains(*name))
+            .collect()
     }
 
     pub(crate) fn is_stale_connection(&self) -> bool {
@@ -45,7 +77,7 @@ impl AppStateSyncFailure {
 
 impl std::fmt::Display for AppStateSyncFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(&*self.0, f)
+        std::fmt::Display::fmt(&*self.kind, f)
     }
 }
 
@@ -58,7 +90,7 @@ impl std::fmt::Debug for AppStateSyncFailure {
 
 impl std::error::Error for AppStateSyncFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.0)
+        Some(&*self.kind)
     }
 }
 
@@ -2872,10 +2904,12 @@ impl Client {
                 // Only the refused page waits out the floor; a sibling
                 // an earlier page left retryable keeps its ordinary
                 // schedule, in its own owner when unclaimed.
+                let refused = error.refused();
                 let (floored, ordinary): (Vec<WAPatchName>, Vec<WAPatchName>) = outcome
                     .retryable
                     .iter()
-                    .partition(|name| outcome.retry_floored.contains(name));
+                    .copied()
+                    .partition(|name| refused.contains(*name));
                 // Both groups are one first sync: without a caller
                 // obligation, the floored partition counts a
                 // background slice the ordinary partition then joins,
@@ -4734,10 +4768,11 @@ impl Client {
                     // Only the refused page waits out the floor; a
                     // sibling an earlier page left retryable keeps its
                     // ordinary schedule.
-                    client.merge_retry_floor_for_collections(
-                        &outcome.retry_floored,
-                        next_floor,
-                    );
+                    let refused = error
+                        .as_ref()
+                        .map(|failure| failure.refused_retryable(&outcome))
+                        .unwrap_or_default();
+                    client.merge_retry_floor_for_collections(&refused, next_floor);
                 }
                 // Absorb merges landed during the round, then decide completion.
                 // The settles upgrade is tagged with its report's generation
@@ -5766,22 +5801,34 @@ impl Client {
                     return Ok(());
                 }
                 Err(e) => {
-                    let failure: AppStateSyncFailure = e.into();
+                    let mut failure: AppStateSyncFailure = e.into();
                     // Bucket only the names this page actually sent, so a
                     // refusal cannot relabel held or already-synced siblings.
+                    // The refused set rides on the failure itself, marked
+                    // by name, so no caller has to guess which retryable
+                    // entries came from this page.
                     if let Some(global) = global_iq_outcome(&failure) {
-                        let refused: Vec<WAPatchName> = pending
-                            .iter()
-                            .filter(|name| requested.contains(**name))
-                            .copied()
-                            .collect();
-                        match global {
-                            GlobalIqOutcome::Fatal => outcome.fatal.extend(refused),
-                            GlobalIqOutcome::RetryAfter(_) => {
-                                outcome.retry_floored.extend(refused.iter().copied());
-                                outcome.retryable.extend(refused);
+                        let mut refused = CollectionSet::default();
+                        for &name in &pending {
+                            if requested.contains(name) {
+                                refused.insert(name);
                             }
                         }
+                        match global {
+                            GlobalIqOutcome::Fatal => outcome.fatal.extend(
+                                pending
+                                    .iter()
+                                    .copied()
+                                    .filter(|name| refused.contains(*name)),
+                            ),
+                            GlobalIqOutcome::RetryAfter(_) => outcome.retryable.extend(
+                                pending
+                                    .iter()
+                                    .copied()
+                                    .filter(|name| refused.contains(*name)),
+                            ),
+                        }
+                        failure.note_refused(refused);
                     }
                     return Err(failure);
                 }
@@ -14022,6 +14069,111 @@ mod global_iq_tests {
         answers.add_permits(1);
         await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
         assert_eq!(recorder.records().len(), 1);
+        server.abort();
+    }
+
+    async fn asked_names(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        index: usize,
+    ) -> Vec<String> {
+        let frame = crate::test_utils::decode_sent_iq(transport, index).await;
+        let frame = frame.get().to_owned();
+        frame
+            .get_optional_child("sync")
+            .expect("a sync IQ")
+            .get_children_by_tag("collection")
+            .filter_map(|collection| {
+                collection
+                    .attrs()
+                    .optional_string("name")
+                    .map(|name| name.as_ref().to_owned())
+            })
+            .collect()
+    }
+
+    /// Page one leaves `regular_high` retryable and asks for another page
+    /// of `regular`. Page two meets a global 503 with a 30 second hint.
+    /// The attempt ends there with both names retryable and the refused
+    /// set naming only `regular`. The report then sends `regular_high`
+    /// on its ordinary one second budget while `regular` waits out the
+    /// hint, and the bootstrap settles only after both owners finish.
+    #[cfg(feature = "instance-clock")]
+    #[tokio::test]
+    async fn multipage_503_floors_only_the_refused_page() {
+        let (client, transport, clock) = clocked_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let (scope, outcome, error, server) = mixed_attempt(
+            &client,
+            &transport,
+            vec![
+                MixedStep::MixedPage("500"),
+                MixedStep::Global("503", Some("30")),
+                MixedStep::Clean,
+                MixedStep::Clean,
+            ],
+            2,
+            &answers,
+        )
+        .await;
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "the attempt stops at the refused page instead of paging on"
+        );
+        assert!(
+            outcome.synced.is_empty() && outcome.fatal.is_empty() && outcome.skipped.is_empty()
+        );
+        assert_eq!(outcome.retryable.len(), 2);
+        assert!(outcome.retryable.contains(&WAPatchName::Regular));
+        assert!(outcome.retryable.contains(&WAPatchName::RegularHigh));
+        let err = error.expect("page two meets a global 503");
+        let refused = err.refused();
+        assert!(refused.contains(WAPatchName::Regular));
+        assert!(
+            !refused.contains(WAPatchName::RegularHigh),
+            "a name an earlier page left retryable was not sent on the refused page"
+        );
+        assert_eq!(err.refused_retryable(&outcome), vec![WAPatchName::Regular]);
+
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+        let merged_at = clock.monotonic_time();
+        client.report_background_attempt(
+            "test multipage 503 split",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::Regular, WAPatchName::RegularHigh],
+            (outcome, Some(err)),
+        );
+
+        advance_to_floor(&clock, &transport, merged_at + Duration::from_secs(1), 2).await;
+        await_frames(&transport, 3).await;
+        assert_eq!(
+            asked_names(&transport, 2).await,
+            vec!["regular_high".to_owned()],
+            "the earlier page sibling keeps its ordinary schedule"
+        );
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the floored slice is still owed"
+        );
+
+        advance_to_floor(&clock, &transport, merged_at + Duration::from_secs(30), 3).await;
+        await_frames(&transport, 4).await;
+        assert_eq!(asked_names(&transport, 3).await, vec!["regular".to_owned()]);
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::Regular)).await;
+        crate::test_utils::poll_until("the split bootstrap to settle", || {
+            !client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        assert!(
+            recorder.records().is_empty(),
+            "pure retryable outcomes dispatch nothing at report time"
+        );
         server.abort();
     }
 
@@ -22818,7 +22970,6 @@ mod critical_bootstrap_tests {
             fatal: fatal.to_vec(),
             retryable: retryable.to_vec(),
             skipped: skipped.to_vec(),
-            retry_floored: Vec::new(),
             reached_server,
         }
     }

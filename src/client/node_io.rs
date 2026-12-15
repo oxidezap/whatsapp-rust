@@ -2476,6 +2476,7 @@ impl Client {
         // background sync below, and would send that sync immediately behind
         // a server-directed backoff.
         let mut critical_retry_floor = Duration::ZERO;
+        let mut refused_on_page: Vec<WAPatchName> = Vec::new();
         let (outcome, error) = result;
         let outcome = match error {
             None => {
@@ -2496,6 +2497,7 @@ impl Client {
                     Some(app_state::GlobalIqOutcome::Fatal) => outcome,
                     Some(app_state::GlobalIqOutcome::RetryAfter(floor)) => {
                         critical_retry_floor = floor;
+                        refused_on_page = e.refused_retryable(&outcome);
                         outcome
                     }
                     None => BatchedSyncOutcome::all_retryable(&CRITICAL_COLLECTIONS),
@@ -2513,8 +2515,7 @@ impl Client {
         let refused_floored: Vec<WAPatchName> = if critical_retry_floor.is_zero() {
             Vec::new()
         } else {
-            outcome
-                .retry_floored
+            refused_on_page
                 .iter()
                 .filter(|name| CRITICAL_COLLECTIONS.contains(name))
                 .copied()
