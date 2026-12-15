@@ -136,6 +136,7 @@ impl Client {
         group_jid: &str,
         done: &[Jid],
         chain: Option<wacore::send::SenderChainIdentity>,
+        through_seq: u64,
     ) {
         if done.is_empty() {
             return;
@@ -143,8 +144,14 @@ impl Client {
         self.device_topology.confirm_sender_key_pending(
             group_jid,
             done,
-            crate::sender_key_device_cache::PendingSettle::Delivery(chain),
+            crate::sender_key_device_cache::PendingSettle::Delivery(chain, through_seq),
         );
+    }
+
+    /// Pend sequence a delivery sent now may settle through.
+    #[inline(never)]
+    pub(crate) fn sender_key_pending_seq(&self, group_jid: &str) -> u64 {
+        self.device_topology.sender_key_pending_seq(group_jid)
     }
 
     /// Settle only the reconciling debt of a marking pass that
@@ -322,6 +329,24 @@ impl Client {
         };
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;
+        // The landed cold write proves any older owed cleanup for
+        // the devices it actually updated; own devices were
+        // filtered out of the write and settle nothing.
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let updated: Vec<Jid> = device_jids
+            .iter()
+            .filter(|jid| {
+                !snapshot
+                    .lid
+                    .as_ref()
+                    .is_some_and(|own| own.user == jid.user)
+                    && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
+            })
+            .cloned()
+            .collect();
+        if !updated.is_empty() {
+            self.confirm_sender_key_cold(group_jid, &updated);
+        }
         Ok(())
     }
 

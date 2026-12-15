@@ -1073,6 +1073,11 @@ pub(crate) struct PendingRetries {
     // only the owner counter (the connected-retention gate measures this).
     #[allow(clippy::box_collection)]
     entries: Option<Box<std::collections::HashMap<String, PendingRetry>>>,
+    /// Detached continuations (lane-timeout deferrals) by processing
+    /// key, with their owner token. One per key: a second deferral
+    /// for the same receipt coalesces into the running one instead
+    /// of accumulating retained requests behind a stalled lane.
+    deferred: Option<Box<std::collections::HashMap<String, u64>>>,
     next_owner: u64,
 }
 
@@ -1091,6 +1096,30 @@ impl PendingRetries {
 
     pub(crate) fn clear(&mut self) {
         self.entries = None;
+        self.deferred = None;
+    }
+
+    /// Register a detached continuation for `key`; `None` when one
+    /// is already running for it (the caller drops its duplicate).
+    fn claim_deferred(&mut self, key: &str) -> Option<u64> {
+        let deferred = self.deferred.get_or_insert_default();
+        if deferred.contains_key(key) {
+            return None;
+        }
+        self.next_owner += 1;
+        deferred.insert(key.to_owned(), self.next_owner);
+        Some(self.next_owner)
+    }
+
+    fn release_deferred(&mut self, key: &str, owner: u64) {
+        if let Some(deferred) = &mut self.deferred
+            && deferred.get(key) == Some(&owner)
+        {
+            deferred.remove(key);
+            if deferred.is_empty() {
+                self.deferred = None;
+            }
+        }
     }
 
     fn entries_mut(&mut self) -> &mut std::collections::HashMap<String, PendingRetry> {
@@ -2262,6 +2291,19 @@ impl Client {
                 let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
                     return Err(error);
                 };
+                let key = build_retry_processing_key(
+                    &continuation.chat,
+                    &continuation.message_id,
+                    &continuation.wire_requester,
+                );
+                let Some(owner) = self
+                    .pending_retries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_deferred(&key)
+                else {
+                    return Ok(());
+                };
                 let runtime = Arc::clone(&self.runtime);
                 runtime.spawn_detached(Box::pin(async move {
                     loop {
@@ -2292,6 +2334,11 @@ impl Client {
                             Ok(()) => break,
                         }
                     }
+                    client
+                        .pending_retries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .release_deferred(&key, owner);
                 }));
                 Ok(())
             }
@@ -2592,6 +2639,15 @@ impl Client {
                 let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
                     return Err(error);
                 };
+                let key = build_retry_processing_key(&chat, &message_id, &requester);
+                let Some(owner) = self
+                    .pending_retries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_deferred(&key)
+                else {
+                    return Ok(());
+                };
                 let pre_encoded = pre_encoded.map(<[u8]>::to_vec);
                 let runtime = Arc::clone(&self.runtime);
                 runtime.spawn_detached(Box::pin(async move {
@@ -2609,6 +2665,11 @@ impl Client {
                     {
                         log::warn!("deferred status retry retransmission failed: {error}");
                     }
+                    client
+                        .pending_retries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .release_deferred(&key, owner);
                 }));
                 Ok(())
             }

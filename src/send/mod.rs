@@ -3377,7 +3377,7 @@ impl Client {
         // Exact rows, namespace included: the merged map reads a
         // user cold when any alias row is cold, which would settle
         // cleanup while the candidate's own LID row stays warm.
-        let warm: Vec<Jid> = rows
+        let warm: std::collections::HashSet<Jid> = rows
             .iter()
             .filter(|(_, has_key)| *has_key)
             .filter_map(|(jid, _)| jid.parse::<Jid>().ok())
@@ -3523,14 +3523,10 @@ impl Client {
                     (retry, superseded)
                 },
             );
-            if !superseded.is_empty() && current.is_some() {
-                // A successor chain exists: rotation cleared the old
-                // marks before creating it, so the debt is moot.
-                self.confirm_sender_key_cold(group_str, &superseded);
-            } else if !superseded.is_empty() {
-                // No current chain is not proof the marks were
-                // cleared: a failed durable delete leaves a cache
-                // tombstone over warm rows. Only devices whose rows
+            if !superseded.is_empty() {
+                // A successor chain (or none) is not proof the marks
+                // were cleared: a failed un-mark or durable delete
+                // leaves warm rows behind. Only devices whose rows
                 // already read cold are settled; warm ones retry the
                 // targeted cold write, and an unreadable store keeps
                 // the debt owed.
@@ -4646,6 +4642,7 @@ impl Client {
                             AddressingMode::Pn
                         },
                         chain: distributed_chain,
+                        pending_seq: self.sender_key_pending_seq(&to.to_string()),
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
@@ -4721,6 +4718,7 @@ impl Client {
                                 AddressingMode::Pn
                             },
                             chain: distributed_chain,
+                            pending_seq: self.sender_key_pending_seq(&to.to_string()),
                         }),
                     ),
                 );

@@ -2734,6 +2734,10 @@ impl Client {
                 return;
             }
             let own_lid = own_lid.clone();
+            // Debt pended after this ack was admitted (a forget
+            // that timed out behind the warm write) is newer than
+            // the delivery and must survive its settlement.
+            let through_seq = client.sender_key_pending_seq(&status.to_string());
             client
                 .update_sender_key_devices_guarded(
                     &status.to_string(),
@@ -2750,6 +2754,7 @@ impl Client {
                 &status.to_string(),
                 &waiter.devices,
                 Some(waiter.chain),
+                through_seq,
             );
         }));
     }
@@ -2945,6 +2950,7 @@ impl Client {
                 &waiter.jid.to_string(),
                 &waiter.ack_devices,
                 group_devices.as_ref().and_then(|group| group.chain),
+                group_devices.as_ref().map_or(0, |group| group.pending_seq),
             );
         }
         if server.as_str() == waiter.expected {
@@ -5039,6 +5045,7 @@ mod tests {
             message_secret: None,
             addressing_mode: wacore::types::message::AddressingMode::Pn,
             chain: None,
+            pending_seq: 0,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

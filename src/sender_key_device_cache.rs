@@ -312,10 +312,16 @@ struct PendingDevice {
     /// drops debts whose chain is no longer current. `None` when
     /// the chain could not be read; those retry unconditionally.
     chain: Option<wacore::send::SenderChainIdentity>,
+    /// Sequence of the pend that (re)asserted this owed debt. A
+    /// delivery settles only debt pended before that delivery was
+    /// sent: a forget requested after the send must survive its
+    /// ack, however late the ack's warm write lands.
+    owed_seq: u64,
 }
 
 #[derive(Default)]
 struct PendingColdGroup {
+    next_seq: u64,
     // Deduplicated on pend. Rollback device lists are one group's
     // failed targets, touched only on the error path, so a vec scan
     // beats hashing machinery here too.
@@ -333,7 +339,7 @@ pub(crate) enum PendingSettle {
     /// owed cleanup stamped with the same chain (or unstamped) is
     /// moot; another chain's debt and in-flight reconciliation
     /// are not settled by it.
-    Delivery(Option<wacore::send::SenderChainIdentity>),
+    Delivery(Option<wacore::send::SenderChainIdentity>, u64),
     /// The marking pass reconciled cleanly: only its own debt.
     Reconciled,
 }
@@ -384,6 +390,12 @@ impl PendingColdState {
         chain: Option<wacore::send::SenderChainIdentity>,
         owed: bool,
     ) {
+        let seq = if owed {
+            entry.next_seq += 1;
+            entry.next_seq
+        } else {
+            0
+        };
         for device in devices {
             match entry
                 .devices
@@ -396,6 +408,7 @@ impl PendingColdState {
                         // already covers the reconciling read gate.
                         pending.owed = true;
                         pending.reconciling = false;
+                        pending.owed_seq = seq;
                     } else {
                         pending.reconciling = true;
                     }
@@ -408,6 +421,7 @@ impl PendingColdState {
                     owed,
                     reconciling: !owed,
                     chain,
+                    owed_seq: seq,
                 }),
             }
         }
@@ -512,6 +526,17 @@ impl PendingColdState {
             .is_some_and(|(_, entry)| entry.devices.iter().any(|pending| pending.owed))
     }
 
+    /// Current pend sequence for the group: a delivery sent now
+    /// settles owed debt through this sequence and no newer.
+    #[inline(never)]
+    pub(crate) fn pending_seq(&self, group_jid: &str) -> u64 {
+        let groups = self.groups.lock().unwrap_or_else(|p| p.into_inner());
+        groups
+            .as_ref()
+            .and_then(|groups| groups.iter().find(|(group, _)| group == group_jid))
+            .map_or(0, |(_, entry)| entry.next_seq)
+    }
+
     /// Settle `done` devices per `settle`. Waiters whose devices
     /// are no longer owed under their generation fire after the
     /// lock drops; stale waiters are dropped instead of retained.
@@ -533,8 +558,10 @@ impl PendingColdState {
                             pending.owed = false;
                             pending.reconciling = false;
                         }
-                        PendingSettle::Delivery(chain) => {
-                            if pending.chain.is_none() || pending.chain == chain {
+                        PendingSettle::Delivery(chain, through_seq) => {
+                            if (pending.chain.is_none() || pending.chain == chain)
+                                && pending.owed_seq <= through_seq
+                            {
                                 pending.owed = false;
                             }
                         }
@@ -1098,7 +1125,7 @@ mod tests {
         state.confirm(
             group,
             std::slice::from_ref(&dev),
-            PendingSettle::Delivery(None),
+            PendingSettle::Delivery(None, u64::MAX),
         );
         assert!(!state.has_pending(group));
         assert!(matches!(rx.try_recv(), Ok(Some(()))));
@@ -1115,6 +1142,39 @@ mod tests {
         state.apply_pending(group, &map);
         assert_eq!(map.device_has_key("111", 5), Some(true));
         assert_eq!(state.retained_bytes(), 0);
+    }
+
+    /// A delivery sent before a forget was pended must not settle
+    /// that newer debt when its ack lands; a delivery sent after
+    /// the pend settles it.
+    #[test]
+    fn delivery_settles_only_debt_pended_before_it() {
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let dev: Jid = "111:5@lid".parse().unwrap();
+        let counter = Arc::new(portable_atomic::AtomicU64::new(3));
+        let sent_before_forget = state.pending_seq(group);
+        state.pend(
+            group,
+            std::slice::from_ref(&dev),
+            3,
+            Arc::clone(&counter),
+            None,
+            None,
+        );
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_before_forget),
+        );
+        assert!(state.has_pending(group), "older ack cleared newer forget");
+        let sent_after_forget = state.pending_seq(group);
+        state.confirm(
+            group,
+            std::slice::from_ref(&dev),
+            PendingSettle::Delivery(None, sent_after_forget),
+        );
+        assert!(!state.has_pending(group));
     }
 
     /// Retiring a generation drops its waiters (closing their

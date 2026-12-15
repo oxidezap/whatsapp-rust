@@ -692,13 +692,14 @@ fn settle_scheduled_ack(
         && let Some(record) = repair.marked_devices.as_ref()
     {
         let chain = repair.group.as_ref().and_then(|group| group.chain);
+        let through_seq = repair.group.as_ref().map_or(0, |group| group.pending_seq);
         let marked = match record.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
             Some(crate::send::MarkedDevicesState::Marked(devices)) => Some(devices.clone()),
             _ => None,
         };
         match marked {
             Some(devices) => {
-                client.confirm_sender_key_delivery(&to.to_string(), &devices, chain);
+                client.confirm_sender_key_delivery(&to.to_string(), &devices, chain, through_seq);
             }
             None => {
                 // Marking is still in flight under the group lane.
@@ -713,7 +714,12 @@ fn settle_scheduled_ack(
                     if let Some(crate::send::MarkedDevicesState::Marked(devices)) =
                         record.lock().unwrap_or_else(|p| p.into_inner()).as_ref()
                     {
-                        client.confirm_sender_key_delivery(&to.to_string(), devices, chain);
+                        client.confirm_sender_key_delivery(
+                            &to.to_string(),
+                            devices,
+                            chain,
+                            through_seq,
+                        );
                     }
                 }));
             }
