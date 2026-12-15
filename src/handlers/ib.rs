@@ -289,6 +289,15 @@ async fn run_dirty_batch(
         .iter()
         .any(|bit| bit.dirty_type == DirtyType::SyncdAppState);
 
+    // Both cleans bind to the connection this batch was admitted on,
+    // captured before any wait: a clean goes on that socket or not at
+    // all, never on a replacement installed while the batch waited.
+    let bound = crate::client::OwnedBoundConnection::capture(
+        &client_clone,
+        scope.generation(),
+        shutdown.clone(),
+    );
+
     // Groups/newsletter_metadata: wait for offline sync per WAWebHandleDirtyBits.
     if wait_for_offline {
         client_clone.wait_for_offline_delivery_end().await;
@@ -340,11 +349,33 @@ async fn run_dirty_batch(
             let newsletter_bits: Vec<DirtyBit> = bits
                 .extract_if(.., |bit| bit.dirty_type != DirtyType::Groups)
                 .collect();
-            if !newsletter_bits.is_empty()
-                && let Err(e) = client_clone.clean_dirty_bits_batch(newsletter_bits).await
-                && !client_clone.is_shutting_down()
-            {
-                warn!("Failed to send clean dirty bits IQ: {e:?}");
+            if !newsletter_bits.is_empty() {
+                // Independent of the completion wait below: an unanswered
+                // newsletter clean must not hold the groups refresh and
+                // clean behind its reply. The detached clean runs under
+                // the same bound connection, so retirement stops it too,
+                // and the groups bits stay out of it either way.
+                match bound.clone() {
+                    Some(bound) => {
+                        let client2 = Arc::clone(&client_clone);
+                        let runtime = client2.runtime.clone();
+                        runtime
+                            .spawn(Box::pin(async move {
+                                let bound = bound.bind(&client2);
+                                if let Err(e) = client2
+                                    .clean_dirty_bits_batch_in_scope(newsletter_bits, &bound)
+                                    .await
+                                    && !client2.is_shutting_down()
+                                {
+                                    warn!("Failed to send clean dirty bits IQ: {e:?}");
+                                }
+                            }))
+                            .detach();
+                    }
+                    None => {
+                        warn!("Failed to send clean dirty bits IQ: not connected");
+                    }
+                }
             }
             if !wait_for_offline_completion(&client_clone, scope, &shutdown).await {
                 return;
@@ -387,7 +418,16 @@ async fn run_dirty_batch(
         bits
     };
 
-    if let Err(e) = client_clone.clean_dirty_bits_batch(bits).await
+    let final_clean = match &bound {
+        Some(bound) => {
+            let bound = bound.bind(&client_clone);
+            client_clone
+                .clean_dirty_bits_batch_in_scope(bits, &bound)
+                .await
+        }
+        None => Err(crate::request::IqError::NotConnected),
+    };
+    if let Err(e) = final_clean
         && !client_clone.is_shutting_down()
     {
         warn!("Failed to send clean dirty bits IQ: {e:?}");
@@ -916,6 +956,7 @@ mod tests {
     #[tokio::test]
     async fn mixed_bulletin_cleans_by_barrier_class_without_delaying_app_state() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_drain_mode_for_tests();
         let collector = Arc::new(TestEventCollector::default());
         let _subscription = client.subscribe_handler(collector.clone());
@@ -1025,6 +1066,7 @@ mod tests {
     #[tokio::test]
     async fn failed_grouped_clean_still_resyncs_syncd_app_state() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_live_mode_for_tests();
 
         let node = dirty_ib(&[
@@ -1181,6 +1223,7 @@ mod tests {
         client: &Arc<Client>,
         bits: Vec<DirtyBit>,
     ) -> tokio::task::JoinHandle<()> {
+        crate::test_utils::authenticate_iq_test_client(client);
         let scope = client.sync_scope(None);
         let client = Arc::clone(client);
         let shutdown = client.connection_shutdown_signal();
@@ -1189,10 +1232,21 @@ mod tests {
 
     #[tokio::test]
     async fn groups_bit_refreshes_roster_before_the_grouped_clean() {
+        use crate::store::release::tests::ProbeBackend;
         use wacore::client::context::GroupRoutingInfo;
         use wacore::types::message::AddressingMode;
 
-        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let (mut probe, _) = ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "put_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_live_mode_for_tests();
         let group: Jid = "120363000000000201@g.us".parse().unwrap();
         let members = vec![Jid::pn("1555000202"), Jid::pn("1555000203")];
@@ -1226,6 +1280,33 @@ mod tests {
         )
         .await;
 
+        // The roster write is parked in the backend. No clean frame may
+        // reach the wire while persistence is still blocked.
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("the roster write reaches the gated backend")
+            .unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "no clean frame is sent while the roster write is blocked"
+        );
+        release_tx.send(()).await.unwrap();
+
+        crate::test_utils::poll_until("clean frame after the roster write", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_some(),
+            "the refreshed roster is persisted before the clean frame"
+        );
         let cleaned = answer_clean_iq(&client, &transport, 1).await;
         assert_eq!(
             cleaned,
@@ -1236,16 +1317,6 @@ mod tests {
             Some(members),
             "the clean follows the published roster"
         );
-        assert!(
-            client
-                .persistence_manager
-                .backend()
-                .get_group_metadata(&group.to_string())
-                .await
-                .unwrap()
-                .is_some(),
-            "the refreshed roster is persisted before the clean"
-        );
         assert_eq!(transport.sent_count(), 2);
         client.signal_shutdown_sync();
     }
@@ -1253,6 +1324,7 @@ mod tests {
     #[tokio::test]
     async fn repeated_groups_markers_clean_together_after_one_refresh() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_live_mode_for_tests();
         let group: Jid = "120363000000000210@g.us".parse().unwrap();
         let members = vec![Jid::pn("1555000341")];
@@ -1294,6 +1366,7 @@ mod tests {
         use wacore::types::message::AddressingMode;
 
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_live_mode_for_tests();
         let group: Jid = "120363000000000202@g.us".parse().unwrap();
         let stale_member = Jid::pn("1555000211");
@@ -1812,8 +1885,145 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waiting_batch_final_clean_is_bound_to_the_original_socket() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.enter_live_mode_for_tests();
+        let task = spawn_groups_batch(
+            &client,
+            vec![DirtyBit::with_timestamp(DirtyType::Groups, 1725000201)],
+        );
+        let frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            frame.get().attrs().optional_string("xmlns").as_deref(),
+            Some("w:g2"),
+            "the first frame is the refresh"
+        );
+
+        // Replace the socket under the same generation while the refresh
+        // reply is pending, then answer it. The final clean captured the
+        // original socket and must not go out on the replacement.
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        crate::test_utils::answer_iq(
+            &client,
+            &sent_iq_id(&frame),
+            &refresh_groups_result(&sent_iq_id(&frame), vec![]),
+        )
+        .await;
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("the batch settles after the refresh answer")
+            .unwrap();
+        assert_eq!(
+            transport.sent_count(),
+            1,
+            "only the refresh frame was sent; no clean reaches the replacement socket"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_refresh_starts_while_newsletter_clean_is_unanswered() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+
+        // The newsletter clean is on the wire and stays unanswered. The
+        // refresh must still start as soon as offline delivery ends.
+        let clean_frame = crate::test_utils::decode_sent_iq(&transport, 0).await;
+        assert_eq!(
+            clean_frame
+                .get()
+                .attrs()
+                .optional_string("xmlns")
+                .as_deref(),
+            Some("urn:xmpp:whatsapp:dirty"),
+            "the split frame is the newsletter clean"
+        );
+        client.complete_offline_sync(0).await;
+        crate::test_utils::poll_until("groups refresh without the newsletter reply", || {
+            transport.sent_count() >= 2
+        })
+        .await;
+        let cleaned = answer_refresh_then_groups_clean(&client, &transport, 1).await;
+        assert_eq!(
+            cleaned,
+            vec![("groups".to_string(), Some("1725000201".to_string()))],
+            "groups clean once, with no duplicate newsletter bit"
+        );
+        task.await.unwrap();
+        assert_eq!(transport.sent_count(), 3);
+
+        let result = NodeBuilder::new("iq").attr("type", "result").build();
+        crate::test_utils::answer_iq(&client, &sent_iq_id(&clean_frame), &result).await;
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn waiting_batch_newsletter_clean_is_bound_to_the_original_socket() {
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_backend(
+            crate::test_utils::create_test_backend().await,
+        )
+        .await;
+        client.enter_drain_mode_for_tests();
+
+        let listeners_before = client.offline_sync_notifier.total_listeners();
+        let task = spawn_groups_batch(
+            &client,
+            vec![
+                DirtyBit::with_timestamp(DirtyType::Groups, 1725000201),
+                DirtyBit::with_timestamp(DirtyType::NewsletterMetadata, 1725000204),
+            ],
+        );
+        crate::test_utils::poll_until("offline wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+
+        // Replace the socket under the same generation while the batch
+        // waits, then let the bounded wait time out into the split.
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.enter_drain_mode_for_tests();
+        tokio::time::advance(std::time::Duration::from_secs(61)).await;
+        crate::test_utils::poll_until("extended completion wait registered", || {
+            client.offline_sync_notifier.total_listeners() > listeners_before
+        })
+        .await;
+        assert_eq!(
+            transport.sent_count(),
+            0,
+            "no newsletter clean reaches the replacement socket"
+        );
+
+        client.notify_connection_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(5), task)
+            .await
+            .expect("extended wait exits on retirement")
+            .unwrap();
+        assert_eq!(transport.sent_count(), 0);
+        client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
     async fn groups_refresh_waits_for_offline_delivery_end() {
         let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        crate::test_utils::authenticate_iq_test_client(&client);
         client.enter_drain_mode_for_tests();
 
         let node = dirty_ib(&[("groups", "1725000201")]);
