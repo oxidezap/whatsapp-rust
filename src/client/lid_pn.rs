@@ -1555,6 +1555,11 @@ impl Client {
                 .has_pending_pairwise_writes_for_user(pn)
                 .await;
         let moved = standard.migrated != 0 || hosted.migrated != 0;
+        // Retirement during the scan leaves sessions unmoved with
+        // zero skipped counts; that is not completion.
+        if !self.cold_lid_scope_valid(scope) {
+            return (false, moved);
+        }
         if needs_flush {
             if !self.cold_lid_scope_valid(scope) {
                 return (false, moved);

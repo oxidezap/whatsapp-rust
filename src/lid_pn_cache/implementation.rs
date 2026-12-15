@@ -517,20 +517,46 @@ impl LidPnCache {
                 .is_some_and(|stored| stored.as_ref() == &*entry.lid),
             None => entry.persisted.load(Ordering::Acquire),
         };
-        Some((
-            CompactString::from(&*entry.lid),
-            persisted,
-            entry.migration_pending.load(Ordering::Acquire),
-        ))
+        let pending = entry.migration_pending.load(Ordering::Acquire)
+            || self.migration_pending_marker(phone, &entry.lid).await;
+        Some((CompactString::from(&*entry.lid), persisted, pending))
     }
 
     /// Mark whether `phone -> lid`'s discovery migration is still
     /// pending. No-op when the cached pair has moved on.
-    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, active: bool) {
+    pub(crate) async fn set_migration_pending(&self, phone: &str, lid: &str, pending: bool) {
         if let Some(entry) = self.pn_to_entry.get(phone).await
             && &*entry.lid == lid
         {
-            entry.migration_pending.store(active, Ordering::Release);
+            entry.migration_pending.store(pending, Ordering::Release);
+        }
+        // Mirror into process-local state when a separate marker
+        // cache exists: with a custom store each read decodes a
+        // fresh entry whose flag is cleared, so the entry flag
+        // alone would forget unfinished migration. The marker
+        // rides the persisted-marker cache under a prefixed key
+        // (phone numbers are digits, so it cannot collide).
+        if let Some(cache) = &self.persisted {
+            let key: Arc<str> = Arc::from(format!("pending:{phone}"));
+            if pending {
+                cache.insert(key, Arc::from(lid)).await;
+            } else if cache
+                .get(&*key)
+                .await
+                .is_some_and(|stored| stored.as_ref() == lid)
+            {
+                cache.invalidate(&*key).await;
+            }
+        }
+    }
+
+    async fn migration_pending_marker(&self, phone: &str, lid: &str) -> bool {
+        match &self.persisted {
+            Some(cache) => cache
+                .get(&*format!("pending:{phone}"))
+                .await
+                .is_some_and(|stored| stored.as_ref() == lid),
+            None => false,
         }
     }
 
@@ -555,7 +581,7 @@ impl LidPnCache {
         };
         let migration_pending = self.pn_to_entry.get(phone).await.is_some_and(|entry| {
             &*entry.lid == lid && entry.migration_pending.load(Ordering::Acquire)
-        });
+        }) || self.migration_pending_marker(phone, lid).await;
         persisted
             && !migration_pending
             && self
