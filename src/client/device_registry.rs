@@ -1164,12 +1164,32 @@ impl Client {
 
     async fn update_device_list_guarded_inner(
         &self,
-        mut record: wacore::store::traits::DeviceListRecord,
+        record: wacore::store::traits::DeviceListRecord,
         update: wacore::store::traits::DeviceAccountTypeUpdate,
         guard: &DeviceRegistryMutationGuard<'_>,
         checked_flip_delete: bool,
     ) -> Result<(), wacore::store::error::StoreError> {
-        let resolved = self.resolve_guarded_write(&mut record, update).await?;
+        self.update_device_list_guarded_inner_with_lookup(
+            record,
+            update,
+            guard,
+            checked_flip_delete,
+            None,
+        )
+        .await
+    }
+
+    async fn update_device_list_guarded_inner_with_lookup(
+        &self,
+        mut record: wacore::store::traits::DeviceListRecord,
+        update: wacore::store::traits::DeviceAccountTypeUpdate,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        checked_flip_delete: bool,
+        given_lookup: Option<&UserLookupKeys>,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        let resolved = self
+            .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
+            .await?;
         // Publish cache first, as before. Readers that must wait for
         // the durable ACK do so through the registry guard and
         // topology generations, not through this ordering. On a write
@@ -1192,18 +1212,25 @@ impl Client {
     }
 
     /// Resolve the exact alias pair and account-type carry for one
-    /// guarded write. Runs under the caller's mapping and registry
-    /// guards so the chosen canonical key cannot shift between
-    /// resolution and the durable write that follows it.
-    async fn resolve_guarded_write(
+    /// guarded write, under the caller's mapping and registry guards
+    /// so the chosen canonical key cannot shift mid-write.
+    /// `given_lookup` carries keys resolved before the mapping guard
+    /// was taken: resolving here would await a custom mapping cache
+    /// (host code) under Mapping and Registry, where a callback
+    /// reentering a mapping learn stalls on those same guards.
+    async fn resolve_guarded_write_with_lookup(
         &self,
         record: &mut wacore::store::traits::DeviceListRecord,
         update: wacore::store::traits::DeviceAccountTypeUpdate,
+        given_lookup: Option<&UserLookupKeys>,
     ) -> Result<GuardedWriteResolution, wacore::store::error::StoreError> {
         use wacore::store::traits::DeviceAccountTypeUpdate;
 
         let original_user = Arc::clone(&record.user);
-        let lookup = self.resolve_lookup_keys(&original_user).await;
+        let lookup = match given_lookup {
+            Some(lookup) => lookup.clone(),
+            None => self.resolve_lookup_keys(&original_user).await,
+        };
         // One allocation for the canonical name: the record carries it and
         // the cache is keyed by it, and both hold the same `Arc`.
         let canonical_key: Arc<str> = Arc::from(lookup.canonical_key());
@@ -1742,6 +1769,17 @@ impl Client {
         want_cleanup: bool,
     ) -> Result<DurableSourceSelection, wacore::store::error::StoreError> {
         let lookup = self.resolve_lookup_keys(user).await;
+        self.select_durable_source_with_lookup(record, &lookup, want_cleanup)
+            .await
+    }
+
+    async fn select_durable_source_with_lookup(
+        &self,
+        record: &mut wacore::store::traits::DeviceListRecord,
+        lookup: &UserLookupKeys,
+        want_cleanup: bool,
+    ) -> Result<DurableSourceSelection, wacore::store::error::StoreError> {
+        let lookup = lookup.clone();
         let canonical: Arc<str> = Arc::from(lookup.canonical_key());
         let records: [Option<&wacore::store::traits::DeviceListRecord>; 1] = [Some(record)];
         let core = self
@@ -1842,6 +1880,7 @@ impl Client {
     /// deletion then run under reacquired guards with the exact
     /// resolved pair. Returns false on any failure.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     async fn publish_record_phased(
         &self,
         record: wacore::store::traits::DeviceListRecord,
@@ -1852,6 +1891,7 @@ impl Client {
         base_snapshot: Option<wacore::store::traits::DeviceListRecord>,
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
+        given_lookup: Option<&UserLookupKeys>,
     ) -> bool {
         if !self.device_registry_cache.is_custom() {
             // Local fast path: in-process cache effects are
@@ -1860,7 +1900,13 @@ impl Client {
             let _mapping_hold = mapping_guard;
             let original_before = Arc::clone(&record.user);
             if let Err(error) = self
-                .update_device_list_guarded_inner(record, update, &guard, true)
+                .update_device_list_guarded_inner_with_lookup(
+                    record,
+                    update,
+                    &guard,
+                    true,
+                    given_lookup,
+                )
                 .await
             {
                 warn!(
@@ -1909,6 +1955,7 @@ impl Client {
             base_snapshot,
             mapping_guard,
             guard,
+            given_lookup,
         )
         .await
     }
@@ -1931,8 +1978,12 @@ impl Client {
         base_snapshot: Option<wacore::store::traits::DeviceListRecord>,
         mapping_guard: crate::lid_pn_cache::LidPnMutationGuard<'_>,
         guard: DeviceRegistryMutationGuard<'_>,
+        given_lookup: Option<&UserLookupKeys>,
     ) -> bool {
-        let resolved = match self.resolve_guarded_write(&mut record, update).await {
+        let resolved = match self
+            .resolve_guarded_write_with_lookup(&mut record, update, given_lookup)
+            .await
+        {
             Ok(resolved) => resolved,
             Err(error) => {
                 warn!(
@@ -1964,7 +2015,13 @@ impl Client {
 
         let mapping_guard = self.lid_pn_cache.lock_mutation().await;
         let guard = self.device_topology.lock_registry().await;
-        let alias_after = self.resolve_lookup_keys(user).await;
+        // With keys resolved before the guards, re-resolving here
+        // would await host code under them; the topology touch
+        // check below is what proves no remap landed meanwhile.
+        let alias_after = match given_lookup {
+            Some(lookup) => lookup.clone(),
+            None => self.resolve_lookup_keys(user).await,
+        };
         let alias_ok = alias_after.canonical_key() == resolved.canonical_key.as_ref()
             && alias_keys
                 .iter()
@@ -2502,6 +2559,7 @@ impl Client {
                 base_snapshot,
                 mapping_guard,
                 guard,
+                None,
             )
             .await
         })
@@ -2545,6 +2603,15 @@ impl Client {
         device_ids: &[u16],
     ) {
         let lookup = self.resolve_lookup_keys(user).await;
+        self.delete_sessions_for_lookup_unflushed(&lookup, device_ids)
+            .await;
+    }
+
+    async fn delete_sessions_for_lookup_unflushed(
+        &self,
+        lookup: &UserLookupKeys,
+        device_ids: &[u16],
+    ) {
         for (key, server) in lookup.signal_namespaces() {
             for &device_id in device_ids {
                 let mut jid = Jid::new(key, server);
@@ -2657,11 +2724,26 @@ impl Client {
                     return false;
                 }
             };
-            // Mapping before Registry, as in Add and Update: the
-            // durable base selection below must not race a remap.
-            let mapping_guard = self.lid_pn_cache.lock_mutation().await;
-            let guard = self.device_topology.lock_registry().await;
-            let loaded = match self.load_device_record_guarded(user, &guard).await {
+            // Resolve the alias pair before taking Mapping and
+            // Registry: resolution awaits a custom mapping cache
+            // (host code), and a callback reentering a mapping learn
+            // would stall on those same guards. The topology check
+            // after acquiring them proves no remap landed between
+            // resolution and the guards; on doubt, resolve again.
+            let (lookup, mapping_guard, guard) = loop {
+                let generation = self.device_topology.current();
+                let lookup = self.resolve_lookup_keys(user).await;
+                let mapping_guard = self.lid_pn_cache.lock_mutation().await;
+                let guard = self.device_topology.lock_registry().await;
+                let members =
+                    MemberIndex::from_users(lookup.all_keys().chain(std::iter::once(user)));
+                if self.device_topology.unchanged_for(generation, &members) {
+                    break (lookup, mapping_guard, guard);
+                }
+                drop(guard);
+                drop(mapping_guard);
+            };
+            let loaded = match self.load_device_record_in(&lookup, Some(&guard)).await {
                 Ok(record) => record,
                 Err(error) => {
                     warn!(
@@ -2680,18 +2762,20 @@ impl Client {
                 // carry, its account type. The cleanup union still
                 // names companions only the stale row held, so their
                 // sessions and sender-key marks retire too.
-                let (base_snapshot, stale_alias_key, cleanup_record) =
-                    match self.durable_patch_base(&mut record, user, true).await {
-                        Ok(base) => base,
-                        Err(error) => {
-                            warn!(
-                                "patch_device_remove: stored record read failed for {}: {}",
-                                wacore_binary::jid::ObservedJid::from(user),
-                                store_error_classification(&error)
-                            );
-                            return false;
-                        }
-                    };
+                let (base_snapshot, stale_alias_key, cleanup_record) = match self
+                    .durable_patch_base_with_lookup(&mut record, &lookup, true)
+                    .await
+                {
+                    Ok(base) => base,
+                    Err(error) => {
+                        warn!(
+                            "patch_device_remove: stored record read failed for {}: {}",
+                            wacore_binary::jid::ObservedJid::from(user),
+                            store_error_classification(&error)
+                        );
+                        return false;
+                    }
+                };
                 let present = record
                     .devices
                     .iter()
@@ -2712,7 +2796,7 @@ impl Client {
                     // `resolve_devices` says "gone" but the tracker still vouches
                     // `has_key=true` would silently skip SKDM redistribution.
                     if let Err(e) = self
-                        .delete_sender_key_rows_for_device(user, device_id)
+                        .delete_sender_key_rows_for_lookup(&lookup, device_id)
                         .await
                     {
                         warn!(
@@ -2722,24 +2806,24 @@ impl Client {
                         );
                         return false;
                     }
-                    self.delete_sessions_for_devices_unflushed(user, &[device_id])
+                    self.delete_sessions_for_lookup_unflushed(&lookup, &[device_id])
                         .await;
                     if let Err(error) = maintenance.flush().await {
                         warn!("patch_device_remove: cannot persist session retirement: {error}");
                         return false;
                     }
                     record.edit_devices(|devices| devices.retain(|d| d.device_id() != device_id));
-                    let notification_lookup = self.resolve_lookup_keys(user).await;
                     return self
                         .publish_record_phased(
                             record,
                             wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
                             stale_alias_key,
                             user,
-                            &notification_lookup,
+                            &lookup,
                             base_snapshot,
                             mapping_guard,
                             guard,
+                            Some(&lookup),
                         )
                         .await;
                 }
@@ -2764,7 +2848,17 @@ impl Client {
         user: &str,
         device_id: u16,
     ) -> Result<(), wacore::store::error::StoreError> {
-        self.delete_sender_key_rows_for_device_inner(user, device_id)
+        let lookup = self.resolve_lookup_keys(user).await;
+        self.delete_sender_key_rows_for_device_inner(&lookup, device_id)
+            .await
+    }
+
+    async fn delete_sender_key_rows_for_lookup(
+        &self,
+        lookup: &UserLookupKeys,
+        device_id: u16,
+    ) -> Result<(), wacore::store::error::StoreError> {
+        self.delete_sender_key_rows_for_device_inner(lookup, device_id)
             .await
     }
 
@@ -2773,11 +2867,10 @@ impl Client {
     #[inline(never)]
     fn delete_sender_key_rows_for_device_inner<'a>(
         &'a self,
-        user: &'a str,
+        lookup: &'a UserLookupKeys,
         device_id: u16,
     ) -> wacore::runtime::BoxFuture<'a, Result<(), wacore::store::error::StoreError>> {
         Box::pin(async move {
-            let lookup = self.resolve_lookup_keys(user).await;
             let namespaces = lookup.signal_namespaces();
             let mut device_id_buffer = itoa::Buffer::new();
             let device_id_text = device_id_buffer.format(device_id);
@@ -2830,8 +2923,26 @@ impl Client {
         ),
         wacore::store::error::StoreError,
     > {
+        let lookup = self.resolve_lookup_keys(user).await;
+        self.durable_patch_base_with_lookup(record, &lookup, want_cleanup)
+            .await
+    }
+
+    async fn durable_patch_base_with_lookup(
+        &self,
+        record: &mut wacore::store::traits::DeviceListRecord,
+        lookup: &UserLookupKeys,
+        want_cleanup: bool,
+    ) -> Result<
+        (
+            Option<wacore::store::traits::DeviceListRecord>,
+            Option<Arc<str>>,
+            Option<wacore::store::traits::DeviceListRecord>,
+        ),
+        wacore::store::error::StoreError,
+    > {
         let mut selection = self
-            .select_durable_source(record, user, want_cleanup)
+            .select_durable_source_with_lookup(record, lookup, want_cleanup)
             .await?;
         let supports_types = self
             .persistence_manager
@@ -2841,13 +2952,11 @@ impl Client {
             // Legacy adapters derive no stale alias from durable
             // selection. Detect the owed deletion directly so a
             // replay after a failed flip delete still converges.
-            let lookup = self.resolve_lookup_keys(user).await;
-            selection.stale_alias_key = self.outstanding_alias_key(&lookup).await?;
+            selection.stale_alias_key = self.outstanding_alias_key(lookup).await?;
         }
         let base_snapshot = if supports_types {
             selection.selected.then(|| record.clone())
         } else {
-            let lookup = self.resolve_lookup_keys(user).await;
             let batch_keys: Vec<&str> = lookup.all_keys().collect();
             let backend = self.persistence_manager.backend();
             let rows = backend.get_devices_batch(&batch_keys).await?;
@@ -2946,6 +3055,7 @@ impl Client {
                         base_snapshot,
                         mapping_guard,
                         guard,
+                        None,
                     )
                     .await
                 {
@@ -3479,11 +3589,11 @@ impl Client {
                     }
                 };
                 let mut canonical_won = false;
-                if let Some(current) = canonical
+                if let Some(current) = &canonical
                     && !current.devices.is_empty()
-                    && (record.devices.is_empty() || migration_canonical_wins(&current, &record))
+                    && (record.devices.is_empty() || migration_canonical_wins(current, &record))
                 {
-                    record = current;
+                    record = current.clone();
                     canonical_won = true;
                 }
                 record.user = Arc::from(lid);
@@ -3492,14 +3602,11 @@ impl Client {
                 // stores the PN type, or clears when PN carried none.
                 // A canonical win preserves the type already stored
                 // under LID.
-                let update = if canonical_won || !backend.supports_device_account_types() {
-                    wacore::store::traits::DeviceAccountTypeUpdate::Preserve
+                let pn_type = if canonical_won || !backend.supports_device_account_types() {
+                    None
                 } else {
                     match backend.get_device_account_type(pn).await {
-                        Ok(Some(value)) => {
-                            wacore::store::traits::DeviceAccountTypeUpdate::Store(value)
-                        }
-                        Ok(None) => wacore::store::traits::DeviceAccountTypeUpdate::Clear,
+                        Ok(value) => Some(value),
                         Err(error) => {
                             warn!(
                                 "Failed to read PN account type during migration: {}",
@@ -3509,6 +3616,66 @@ impl Client {
                         }
                     }
                 };
+                let update = match pn_type {
+                    None => wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+                    Some(Some(value)) => {
+                        wacore::store::traits::DeviceAccountTypeUpdate::Store(value)
+                    }
+                    Some(None) => wacore::store::traits::DeviceAccountTypeUpdate::Clear,
+                };
+                // A PN win carrying a different type than the LID row
+                // it replaces is an account-type change for the
+                // canonical account: companions only the LID roster
+                // held retire before the new type commits, or their
+                // sessions and sender-key marks outlive the epoch
+                // that authorized them. Failure leaves the move
+                // pending for the next discovery retry.
+                if let Some(winning_type) = pn_type
+                    && let Some(current) = &canonical
+                    && !current.devices.is_empty()
+                {
+                    match backend.get_device_account_type(lid).await {
+                        Ok(Some(stored_type)) if Some(stored_type) != winning_type => {
+                            let lookup = UserLookupKeys::PnWithLid {
+                                lid: lid.into(),
+                                pn: pn.into(),
+                            };
+                            let companions: Vec<u16> = current
+                                .devices
+                                .iter()
+                                .map(|device| device.device_id())
+                                .filter(|device_id| *device_id != 0)
+                                .collect();
+                            for device_id in &companions {
+                                if let Err(error) = self
+                                    .delete_sender_key_rows_for_lookup(&lookup, *device_id)
+                                    .await
+                                {
+                                    warn!(
+                                        "Failed to retire LID companion marks during migration: {}",
+                                        store_error_classification(&error)
+                                    );
+                                    return false;
+                                }
+                            }
+                            self.delete_sessions_for_lookup_unflushed(&lookup, &companions)
+                                .await;
+                            self.flush_signal_cache_batch_safe_logged(
+                                "migrate_device_registry",
+                                None,
+                            )
+                            .await;
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            warn!(
+                                "Failed to read LID account type during migration: {}",
+                                store_error_classification(&error)
+                            );
+                            return false;
+                        }
+                    }
+                }
 
                 // Preserve routes through the plain writer, as in
                 // the guarded writer: adapters without typed storage

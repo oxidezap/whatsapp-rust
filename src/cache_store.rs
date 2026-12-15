@@ -27,7 +27,13 @@ pub use wacore::store::cache::{CacheError, CacheResult, CacheStore};
 /// operation instead of leaking or transferring to a reused address.
 /// `None` until the first suppression, so an idle cache retains
 /// nothing for it; the atomic keeps the common read off the lock.
-type SuppressedEntries = Vec<(Weak<dyn CacheStore>, &'static str, String)>;
+/// Each suppression carries the generation at which it was recorded:
+/// a host operation only clears suppressions that already existed when
+/// it started, so a slow ack cannot erase a newer suppression whose
+/// unconfirmed bytes it never resolved.
+type SuppressedEntries = Vec<(Weak<dyn CacheStore>, &'static str, String, u64)>;
+
+static SUPPRESSION_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static SUPPRESSED: std::sync::Mutex<Option<SuppressedEntries>> = std::sync::Mutex::new(None);
 static ANY_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -35,7 +41,7 @@ static ANY_SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 fn suppressed_with<R>(f: impl FnOnce(&mut Option<SuppressedEntries>) -> R) -> R {
     let mut guard = SUPPRESSED.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(entries) = guard.as_mut() {
-        entries.retain(|(store, _, _)| store.strong_count() > 0);
+        entries.retain(|(store, _, _, _)| store.strong_count() > 0);
         if entries.is_empty() {
             *guard = None;
         }
@@ -57,7 +63,7 @@ fn suppressed_is_suppressed(store: &Arc<dyn CacheStore>, namespace: &str, key: &
         entries.as_ref().is_some_and(|entries| {
             entries
                 .iter()
-                .any(|(entry_store, entry_namespace, entry_key)| {
+                .any(|(entry_store, entry_namespace, entry_key, _)| {
                     *entry_namespace == namespace && entry_key == key && entry_store.ptr_eq(&weak)
                 })
         })
@@ -66,28 +72,41 @@ fn suppressed_is_suppressed(store: &Arc<dyn CacheStore>, namespace: &str, key: &
 
 fn suppressed_insert(store: &Arc<dyn CacheStore>, namespace: &'static str, key: &str) {
     let weak = Arc::downgrade(store);
+    let generation = SUPPRESSION_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
     suppressed_with(|entries| {
         let entries = entries.get_or_insert_with(Vec::new);
-        if !entries
-            .iter()
-            .any(|(entry_store, entry_namespace, entry_key)| {
+        match entries
+            .iter_mut()
+            .find(|(entry_store, entry_namespace, entry_key, _)| {
                 *entry_namespace == namespace && entry_key == key && entry_store.ptr_eq(&weak)
-            })
-        {
-            entries.push((weak, namespace, key.to_string()));
+            }) {
+            Some(entry) => entry.3 = generation,
+            None => entries.push((weak, namespace, key.to_string(), generation)),
         }
     });
 }
 
-fn suppressed_clear(store: &Arc<dyn CacheStore>, namespace: &str, key: Option<&str>) {
+/// Watermark captured before a host operation starts; its success
+/// only proves suppressions recorded at or before this point.
+fn suppression_watermark() -> u64 {
+    SUPPRESSION_GENERATION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+fn suppressed_clear(
+    store: &Arc<dyn CacheStore>,
+    namespace: &str,
+    key: Option<&str>,
+    watermark: u64,
+) {
     if !ANY_SUPPRESSED.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
     let weak = Arc::downgrade(store);
     suppressed_with(|entries| {
         if let Some(entries) = entries.as_mut() {
-            entries.retain(|(entry_store, entry_namespace, entry_key)| {
-                !(*entry_namespace == namespace
+            entries.retain(|(entry_store, entry_namespace, entry_key, generation)| {
+                !(*generation <= watermark
+                    && *entry_namespace == namespace
                     && key.is_none_or(|key| entry_key == key)
                     && entry_store.ptr_eq(&weak))
             });
@@ -297,6 +316,7 @@ where
                 ..
             } => {
                 let key_str = key.to_string();
+                let watermark = suppression_watermark();
                 match serde_json::to_vec(&value) {
                     Ok(bytes) => {
                         if let Err(e) = store.set(namespace, &key_str, &bytes, *ttl).await {
@@ -306,7 +326,7 @@ where
                             );
                             return Err(e);
                         }
-                        suppressed_clear(store, namespace, Some(&key_str));
+                        suppressed_clear(store, namespace, Some(&key_str), watermark);
                         Ok(())
                     }
                     Err(e) => {
@@ -344,6 +364,7 @@ where
                 store, namespace, ..
             } => {
                 let key_str = key.to_string();
+                let watermark = suppression_watermark();
                 if let Err(error) = store.delete(namespace, &key_str).await {
                     log::warn!(
                         "TypedCache[{namespace}]: delete failed for {}",
@@ -351,7 +372,7 @@ where
                     );
                     return Err(error);
                 }
-                suppressed_clear(store, namespace, Some(&key_str));
+                suppressed_clear(store, namespace, Some(&key_str), watermark);
             }
         }
         Ok(())
@@ -363,12 +384,15 @@ where
             Inner::Local(cache) => cache.clear().await,
             Inner::Custom {
                 store, namespace, ..
-            } => match store.clear(namespace).await {
-                Ok(()) => suppressed_clear(store, namespace, None),
-                Err(_) => {
-                    log::warn!("TypedCache[{namespace}]: clear failed");
+            } => {
+                let watermark = suppression_watermark();
+                match store.clear(namespace).await {
+                    Ok(()) => suppressed_clear(store, namespace, None, watermark),
+                    Err(_) => {
+                        log::warn!("TypedCache[{namespace}]: clear failed");
+                    }
                 }
-            },
+            }
         }
     }
 
@@ -439,5 +463,80 @@ impl<K, V> TypedCache<K, V> {
             Inner::Local(_) => None,
             Inner::Custom { store, .. } => Some(Arc::clone(store)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct MapStore {
+        entries: Mutex<HashMap<(String, String), Vec<u8>>>,
+    }
+
+    impl CacheStore for MapStore {
+        async fn get(&self, namespace: &str, key: &str) -> CacheResult<Option<Vec<u8>>> {
+            Ok(self
+                .entries
+                .lock()
+                .unwrap()
+                .get(&(namespace.to_string(), key.to_string()))
+                .cloned())
+        }
+
+        async fn set(
+            &self,
+            namespace: &str,
+            key: &str,
+            value: &[u8],
+            _ttl: Option<Duration>,
+        ) -> CacheResult<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .insert((namespace.to_string(), key.to_string()), value.to_vec());
+            Ok(())
+        }
+
+        async fn delete(&self, namespace: &str, key: &str) -> CacheResult<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .remove(&(namespace.to_string(), key.to_string()));
+            Ok(())
+        }
+
+        async fn clear(&self, namespace: &str) -> CacheResult<()> {
+            self.entries
+                .lock()
+                .unwrap()
+                .retain(|(entry_namespace, _), _| entry_namespace != namespace);
+            Ok(())
+        }
+    }
+
+    /// A host ack that started before a suppression was recorded must
+    /// not clear it: the operation never resolved those bytes. A
+    /// later operation, started after the suppression, still clears.
+    #[test]
+    fn stale_ack_does_not_clear_newer_suppression() {
+        let store: Arc<dyn CacheStore> = Arc::new(MapStore::default());
+        let stale_watermark = suppression_watermark();
+        suppressed_insert(&store, "test-generation", "key");
+        suppressed_clear(&store, "test-generation", Some("key"), stale_watermark);
+        assert!(suppressed_is_suppressed(&store, "test-generation", "key"));
+
+        let fresh_watermark = suppression_watermark();
+        suppressed_clear(&store, "test-generation", Some("key"), fresh_watermark);
+        assert!(!suppressed_is_suppressed(&store, "test-generation", "key"));
+
+        // Re-suppressing bumps the generation, so the previous fresh
+        // watermark is stale for the new suppression too.
+        suppressed_insert(&store, "test-generation", "key");
+        suppressed_clear(&store, "test-generation", None, fresh_watermark);
+        assert!(suppressed_is_suppressed(&store, "test-generation", "key"));
     }
 }

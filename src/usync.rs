@@ -100,6 +100,11 @@ struct VerifiedDeviceListEnvelope {
 struct StagedDeviceLists {
     response: DeviceListResponse,
     proofs: Vec<Option<VerifiedDeviceListEnvelope>>,
+    /// Prior roster for each stale row, positionally aligned with
+    /// `proofs`: staging resolved it through the proposed mapping it
+    /// then filtered out, so planning cannot reload it by the row's
+    /// own address alone. Read-only fallback evidence, never a write.
+    stale_priors: Vec<Option<wacore::store::traits::DeviceListRecord>>,
 }
 
 #[derive(Default)]
@@ -117,6 +122,10 @@ struct StagedAccount {
     rejected: bool,
     empty: bool,
     requires_maintenance: bool,
+    /// Maintenance owed only because a staged row changed the
+    /// account type; a later row in the same batch can supersede
+    /// that change back to the stored type, cancelling the debt.
+    type_maintenance: bool,
 }
 
 impl StagedAccounts {
@@ -135,6 +144,7 @@ impl StagedAccounts {
             rejected: false,
             empty: false,
             requires_maintenance: false,
+            type_maintenance: false,
         });
         index
     }
@@ -313,6 +323,42 @@ fn projection_requires_maintenance(
         .devices
         .iter()
         .any(|device| device_requires_cleanup(device, current, decoded, retained))
+}
+
+/// Record one staged projection's maintenance debt. The cached
+/// record selection replaced with the durable row still carries
+/// cleanup evidence (revoked key indexes) final planning acts on,
+/// so it is checked alongside the projection base without becoming
+/// one. Type-only debt is tracked separately: a later row can
+/// supersede the type change before anything is published.
+#[allow(clippy::too_many_arguments)]
+fn note_staged_maintenance(
+    row: &mut StagedAccount,
+    previous: Option<&wacore::store::traits::DeviceListRecord>,
+    cleanup: Option<&wacore::store::traits::DeviceListRecord>,
+    devices: &[wacore::store::traits::DeviceInfo],
+    decoded: Option<&wacore::adv::DecodedKeyIndex>,
+    account_type_changed: bool,
+    mode: DeviceListApplyMode,
+    retained: &mut std::collections::HashSet<u16>,
+) {
+    let base = projection_requires_maintenance(previous, devices, decoded, false, mode, retained)
+        || cleanup.is_some_and(|cleanup| {
+            !previous.is_some_and(|previous| crate::client::same_device_record(previous, cleanup))
+                && projection_requires_maintenance(
+                    Some(cleanup),
+                    devices,
+                    decoded,
+                    false,
+                    mode,
+                    retained,
+                )
+        });
+    row.requires_maintenance |= base;
+    if account_type_changed && !base {
+        row.type_maintenance |=
+            projection_requires_maintenance(previous, devices, decoded, true, mode, retained);
+    }
 }
 
 /// The one unsigned transition: a valid primary-only reply flips a
@@ -2483,6 +2529,16 @@ impl Client {
                     .map(|(_, proof)| proof.clone())
                     .collect::<Vec<_>>()
             });
+            let stale_priors = staged.as_ref().map(|staged| {
+                staged
+                    .response
+                    .device_lists
+                    .iter()
+                    .zip(&staged.stale_priors)
+                    .filter(|(list, _)| !rejected.contains(&&list.user))
+                    .map(|(_, prior)| prior.clone())
+                    .collect::<Vec<_>>()
+            });
             let plan = Box::pin(self.plan_device_list_response_guarded(
                 &accepted,
                 mode,
@@ -2490,6 +2546,7 @@ impl Client {
                 identities,
                 maintenance,
                 proofs.as_deref(),
+                stale_priors.as_deref(),
             ))
             .await?;
             let mut eviction_keys = Vec::new();
@@ -2845,6 +2902,10 @@ impl Client {
                 registry_guard,
             )
             .await?;
+        // The cached rows durable selection is about to replace:
+        // their revoked-index metadata is cleanup evidence the
+        // maintenance decision must not lose.
+        let cleanup_records_vec = projection_records_vec.clone();
         self.select_durable_records(&mut projection_records_vec)
             .await?;
         let supports_types = self
@@ -2855,7 +2916,21 @@ impl Client {
             .stored_account_types_for_records(&projection_records_vec)
             .await?;
         let mut projection_records = projection_records_vec.into_iter();
+        let mut cleanup_records = cleanup_records_vec.into_iter();
         let mut proofs = vec![None; response.device_lists.len()];
+        let mut stale_priors: Vec<Option<wacore::store::traits::DeviceListRecord>> =
+            vec![None; response.device_lists.len()];
+        // Stored type per account address, for resolving type-only
+        // maintenance against the batch's final accepted type.
+        let mut stored_type_by_user: HashMap<Jid, Option<waproto::whatsapp::ADVEncryptionType>> =
+            HashMap::new();
+        for (position, list) in response.device_lists.iter().enumerate() {
+            let user = list.user.with_device(0);
+            stored_type_by_user.insert(user.clone(), stored_types[position]);
+            if let Some(alias) = alias_for(&user) {
+                stored_type_by_user.insert(alias.clone(), stored_types[position]);
+            }
+        }
         // Effective type per account from rows already staged in
         // this batch, so an unsigned flip after a signed HOSTED row
         // is admitted exactly as final planning would retire it.
@@ -2864,6 +2939,7 @@ impl Client {
         let mut retained = std::collections::HashSet::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
+            let cleanup_record = cleanup_records.next().flatten();
             let Some(bytes) = list.key_index_bytes.as_deref() else {
                 // An unsigned row carries no signature to verify, so
                 // the epoch check the hosted branch performs below is
@@ -2896,8 +2972,10 @@ impl Client {
                         supports_types && unsigned_hosted_flip(base_type, list);
                     let devices = project_adv_devices(list, None, previous_record.as_ref());
                     let index = accounts.track(&list.user.with_device(0));
-                    accounts.rows[index].requires_maintenance |= projection_requires_maintenance(
+                    note_staged_maintenance(
+                        &mut accounts.rows[index],
                         previous_record.as_ref(),
+                        cleanup_record.as_ref(),
                         &devices,
                         None,
                         account_type_changed,
@@ -3022,6 +3100,7 @@ impl Client {
             // account still publishes in either order.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
+                stale_priors[position] = previous_record.clone();
                 proofs[position] = Some(VerifiedDeviceListEnvelope {
                     verified,
                     key,
@@ -3061,8 +3140,10 @@ impl Client {
             );
             if metadata_only {
                 let index = accounts.track(&user);
-                accounts.rows[index].requires_maintenance |= projection_requires_maintenance(
+                note_staged_maintenance(
+                    &mut accounts.rows[index],
                     previous_record.as_ref(),
+                    cleanup_record.as_ref(),
                     &devices,
                     Some(verified.decoded()),
                     account_type_changed,
@@ -3198,6 +3279,7 @@ impl Client {
                 });
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
+                    row.type_maintenance = false;
                 }
                 running_types.clear();
                 let mut records = self
@@ -3207,13 +3289,25 @@ impl Client {
                         registry_guard,
                     )
                     .await?;
+                let cleanup_records = records.clone();
                 self.select_durable_records(&mut records).await?;
                 let replan_stored_types = self.stored_account_types_for_records(&records).await?;
-                for (position, ((list, proof), previous)) in response
+                stored_type_by_user.clear();
+                for (position, list) in response.device_lists.iter().enumerate() {
+                    let user = list.user.with_device(0);
+                    stored_type_by_user.insert(user.clone(), replan_stored_types[position]);
+                    if let Some(alias) =
+                        staged_mapping(&proposed, &user).or_else(|| staged_mapping(&current, &user))
+                    {
+                        stored_type_by_user.insert(alias.clone(), replan_stored_types[position]);
+                    }
+                }
+                for (position, (((list, proof), previous), cleanup)) in response
                     .device_lists
                     .iter()
                     .zip(&proofs)
                     .zip(records)
+                    .zip(cleanup_records)
                     .enumerate()
                 {
                     let user = list.user.with_device(0);
@@ -3257,8 +3351,10 @@ impl Client {
                         if raw_changed { None } else { previous.as_ref() },
                     );
                     let index = accounts.track(&user);
-                    accounts.rows[index].requires_maintenance |= projection_requires_maintenance(
+                    note_staged_maintenance(
+                        &mut accounts.rows[index],
                         previous.as_ref(),
+                        cleanup.as_ref(),
                         &devices,
                         decoded,
                         account_type_changed,
@@ -3288,24 +3384,49 @@ impl Client {
                     }
                 }
             }
+            // Type-only debt survives only when the batch's final
+            // accepted type actually differs from the stored one: a
+            // superseded flip publishes nothing the planner would
+            // retire companions for.
+            let type_debt_stands = |row: &StagedAccount| {
+                if !row.type_maintenance {
+                    return false;
+                }
+                let alias = staged_mapping(&proposed, &row.user)
+                    .or_else(|| staged_mapping(&current, &row.user));
+                let final_type = running_types
+                    .get(&row.user)
+                    .or_else(|| alias.and_then(|alias| running_types.get(alias)))
+                    .copied();
+                let stored_type = stored_type_by_user
+                    .get(&row.user)
+                    .or_else(|| alias.and_then(|alias| stored_type_by_user.get(alias)))
+                    .copied()
+                    .flatten();
+                final_type != stored_type
+            };
             if accounts
                 .rows
                 .iter()
-                .any(|row| !row.rejected && row.requires_maintenance)
+                .any(|row| !row.rejected && (row.requires_maintenance || type_debt_stands(row)))
             {
                 return Err(DeviceListMaintenanceRequired.into());
             }
         }
-        let proofs = response
-            .device_lists
-            .iter()
-            .zip(proofs)
-            .filter(|(list, _)| !staged_rejected(&accounts, &list.user.with_device(0)))
-            .map(|(_, proof)| proof)
-            .collect();
+        let mut accepted_proofs = Vec::new();
+        let mut accepted_stale_priors = Vec::new();
+        for ((list, proof), stale_prior) in
+            response.device_lists.iter().zip(proofs).zip(stale_priors)
+        {
+            if !staged_rejected(&accounts, &list.user.with_device(0)) {
+                accepted_proofs.push(proof);
+                accepted_stale_priors.push(stale_prior);
+            }
+        }
         Ok(StagedDeviceLists {
             response: accepted,
-            proofs,
+            proofs: accepted_proofs,
+            stale_priors: accepted_stale_priors,
         })
     }
 
@@ -3900,6 +4021,7 @@ impl Client {
         context: DeviceListIdentityContext<'a>,
         maintenance: Option<&SignalMaintenance<'_>>,
         proofs: Option<&[Option<VerifiedDeviceListEnvelope>]>,
+        stale_priors: Option<&[Option<wacore::store::traits::DeviceListRecord>]>,
     ) -> Result<DeviceListPlan<'a>, DeviceSyncError> {
         let recovered_identity = context.recovered;
         let mut fetched_devices = Vec::new();
@@ -4189,8 +4311,16 @@ impl Client {
                     // the accepted row's.
                     continue;
                 }
+                // The prior may live under the alias staging resolved
+                // through the mapping it filtered out as stale; its
+                // staged copy is the only read path left. It stays a
+                // return value: the mapping is not learned and the
+                // roster is not rewritten.
+                let staged_prior = stale_priors
+                    .and_then(|priors| priors.get(position))
+                    .and_then(Option::as_ref);
                 if !mode.is_group()
-                    && let Some(prior) = existing_record.clone()
+                    && let Some(prior) = existing_record.clone().or_else(|| staged_prior.cloned())
                     && !prior.devices.is_empty()
                 {
                     stale_fallbacks.push((
@@ -8089,6 +8219,7 @@ mod tests {
                         &guard,
                         DeviceListIdentityContext::default(),
                         Some(&maintenance),
+                        None,
                         None,
                     )
                     .await

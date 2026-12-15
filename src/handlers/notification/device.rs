@@ -879,11 +879,29 @@ pub(crate) async fn handle_account_sync_devices(
         .map(|v| v as i64)
         .unwrap_or_else(|| client.runtime.wall_time_secs());
 
-    // Preserve existing raw_id so account_sync doesn't erase it
-    let existing_raw_id = client
-        .load_device_record(&from_jid.user)
-        .await
-        .and_then(|r| r.raw_id);
+    // Preserve existing raw_id so account_sync doesn't erase it.
+    let existing = client.load_device_record(&from_jid.user).await;
+    let existing_raw_id = existing.as_ref().and_then(|r| r.raw_id);
+    // A verified signed bound on the stored row is monotonic
+    // evidence this unverified notification cannot erase: keep the
+    // bound timestamp and re-stamp the marker over the sanitized
+    // dhash, so a later stale signed refresh still fails its check.
+    // The notification timestamp itself is never marked signed.
+    let signed_bound = existing
+        .as_ref()
+        .and_then(crate::usync::signed_timestamp_bound);
+    let (timestamp, phash) = match signed_bound {
+        Some(bound) => (
+            bound,
+            Some(crate::usync::mark_signed_phash(
+                crate::usync::sanitize_wire_phash(dhash.as_deref()).as_deref(),
+            )),
+        ),
+        None => (
+            timestamp,
+            crate::usync::sanitize_wire_phash(dhash.as_deref()),
+        ),
+    };
 
     // Build DeviceListRecord for storage
     // Note: update_device_list() will automatically store under LID if mapping is known
@@ -896,10 +914,7 @@ pub(crate) async fn handle_account_sync_devices(
             })
             .collect(),
         timestamp,
-        // The dhash is wire input stored beside an unverified
-        // timestamp; it must not carry the internal signed-bound
-        // marker (see `sanitize_wire_phash`).
-        phash: crate::usync::sanitize_wire_phash(dhash.as_deref()),
+        phash,
         raw_id: existing_raw_id,
     };
 
