@@ -3020,6 +3020,78 @@ async fn group_absent_check_stops_on_shutdown_during_identity_read() {
     client.signal_shutdown_sync();
 }
 
+/// Shutdown racing the group primary fallback read. B is omitted from
+/// the leader reply, so the resolve ends unresolved for B and falls
+/// back to B's primary after a stored-identity read. That read parks
+/// in the gate; firing shutdown must stop the resolve with the
+/// connection error before the read is released.
+#[tokio::test]
+async fn group_fallback_stops_on_shutdown_during_identity_read() {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let a = Jid::pn("12025550751");
+    let b = Jid::pn("12025550752");
+    seed_adv_primary(&client, &a).await;
+    gate_enabled.store(true, Ordering::Release);
+    let leader = tokio::spawn({
+        let running = client.clone();
+        let users = vec![a.clone(), b.clone()];
+        async move { running.get_group_user_devices_owned(users).await }
+    });
+    let first = decode_sent_iq(&transport, 0).await;
+    let id = first
+        .get()
+        .attrs()
+        .optional_string("id")
+        .unwrap()
+        .into_owned();
+    let row_a = adv_wire_response(&a, signed_key_index_bytes(vec![1], 1))
+        .get_optional_child("usync")
+        .unwrap()
+        .get_optional_child("list")
+        .unwrap()
+        .children()
+        .unwrap()[0]
+        .clone();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .children([NodeBuilder::new("usync")
+            .children([NodeBuilder::new("list").children([row_a]).build()])
+            .build()])
+        .build();
+    answer_iq(&client, &id, &response).await;
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("fallback identity read must reach the gate")
+        .expect("gate channel open");
+    assert!(
+        !leader.is_finished(),
+        "leader is parked in the fallback read"
+    );
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("leader must stop on shutdown before the read is released")
+        .unwrap();
+    let error = result.unwrap_err();
+    assert!(
+        error.to_string().contains("not connected"),
+        "leader stops with the connection error: {error}"
+    );
+    release_tx.send(()).await.unwrap();
+    client.signal_shutdown_sync();
+}
+
 /// Shutdown racing the pre-claim reread probe. The victim is parked in
 /// the absent check, its generation moves, and the restart reread parks
 /// in the backend gate. Firing shutdown must stop it with the connection
@@ -3895,9 +3967,12 @@ fn lid_row_with_pn(lid: &Jid, pn: &Jid, signature: Vec<u8>) -> wacore_binary::No
 /// the LID only. The PN joiner for A is already waiting on the flight
 /// when the retry IQ is captured (but not yet answered). With
 /// `contradictory`, a second entry maps the same LID to a different PN.
+/// With `digit_collision`, an unrequested entry maps a PN whose digits
+/// equal A's LID digits to yet another LID.
 #[allow(clippy::too_many_arguments)]
 async fn narrower_lid_retry_setup(
     contradictory: bool,
+    digit_collision: bool,
 ) -> (
     Arc<Client>,
     Arc<crate::transport::mock::CapturingMockTransport>,
@@ -3951,6 +4026,25 @@ async fn narrower_lid_retry_setup(
         rows.insert(
             1,
             lid_row_with_pn(&a_lid, &Jid::pn("12025550699"), vec![0xff; 16]),
+        );
+    }
+    if digit_collision {
+        // An unrequested entry whose PN digits equal A's LID digits. It
+        // names a different account in the other namespace and must not
+        // make A's LID subject ambiguous. Its primaries are seeded so
+        // the row itself applies cleanly and only the mapping survives
+        // into refusal translation.
+        let other_lid = Jid::lid("100000000000698");
+        let colliding_pn = Jid::pn(a_lid.user.as_str());
+        seed_adv_primary(&client, &other_lid).await;
+        seed_adv_primary(&client, &colliding_pn).await;
+        rows.insert(
+            1,
+            lid_row_with_pn(
+                &other_lid,
+                &colliding_pn,
+                signed_key_index_bytes(vec![1], 1),
+            ),
         );
     }
     let response = NodeBuilder::new("iq")
@@ -4029,7 +4123,7 @@ async fn narrower_lid_retry_setup(
 #[tokio::test]
 async fn pn_joiner_inherits_lid_retry_refusal_via_response_mapping() {
     let (client, transport, _a_pn, _a_lid, leader, joiner, retry_iq, _next) =
-        narrower_lid_retry_setup(false).await;
+        narrower_lid_retry_setup(false, false).await;
     answer_iq_refusal(&client, &retry_iq, "503", "45").await;
     let leader_error = leader.await.unwrap().unwrap_err();
     assert!(
@@ -4054,7 +4148,7 @@ async fn pn_joiner_inherits_lid_retry_refusal_via_response_mapping() {
 #[tokio::test]
 async fn contradictory_alias_mapping_cannot_misattribute_refusal() {
     let (client, transport, a_pn, _a_lid, leader, joiner, retry_iq, next_index) =
-        narrower_lid_retry_setup(true).await;
+        narrower_lid_retry_setup(true, false).await;
     answer_iq_refusal(&client, &retry_iq, "503", "45").await;
     let leader_error = leader.await.unwrap().unwrap_err();
     assert!(
@@ -4071,4 +4165,144 @@ async fn contradictory_alias_mapping_cannot_misattribute_refusal() {
     let devices = joiner.await.unwrap().unwrap();
     assert_devices_for(&devices, &[&a_pn]);
     client.signal_shutdown_sync();
+}
+
+/// An unrequested response row whose PN digits equal the retried LID's
+/// digits names a different account in the other namespace. It must
+/// not make the LID refusal ambiguous, so the PN waiter still inherits
+/// the refusal with its backoff and spends no IQ.
+#[tokio::test]
+async fn pn_joiner_inherits_lid_retry_refusal_despite_pn_digit_collision() {
+    let (client, transport, _a_pn, _a_lid, leader, joiner, retry_iq, _next) =
+        narrower_lid_retry_setup(false, true).await;
+    answer_iq_refusal(&client, &retry_iq, "503", "45").await;
+    let leader_error = leader.await.unwrap().unwrap_err();
+    assert!(
+        leader_error.to_string().contains("code=503"),
+        "{leader_error}"
+    );
+    let joiner_result = tokio::time::timeout(Duration::from_secs(5), joiner).await;
+    let joiner_error = match joiner_result {
+        Ok(joiner) => joiner.unwrap().unwrap_err(),
+        Err(_) => {
+            client.signal_shutdown_sync();
+            panic!("PN joiner must inherit the refusal instead of fetching");
+        }
+    };
+    assert!(
+        joiner_error.to_string().contains("code=503"),
+        "PN joiner inherits the translated refusal: {joiner_error}"
+    );
+    assert!(
+        joiner_error.to_string().contains("backoff=Some(45)"),
+        "backoff preserved: {joiner_error}"
+    );
+    assert_eq!(transport.sent_count(), 2, "joiner spends no IQ");
+    client.signal_shutdown_sync();
+}
+
+fn scoped_refusal_for_translation(users: Vec<Jid>, targeted_recovery: bool) -> DeviceSyncError {
+    use crate::request::{IqError, RejectionStanza};
+    let stanza = RejectionStanza::from(crate::test_utils::node_to_owned_ref(
+        &NodeBuilder::new("error")
+            .attr("code", "503")
+            .attr("backoff", "45")
+            .build(),
+    ));
+    DeviceSyncErrorKind::IqServerRefusal {
+        error: IqError::ServerError {
+            code: 503,
+            text: "service-unavailable".into(),
+            error_type: None,
+            backoff: Some(45),
+            response: stanza,
+        },
+        users,
+        targeted_recovery,
+    }
+    .into()
+}
+
+fn refusal_translation_parts(error: &DeviceSyncError) -> (Vec<Jid>, bool, Option<u32>) {
+    match error.kind() {
+        DeviceSyncErrorKind::IqServerRefusal {
+            error: IqError::ServerError { backoff, .. },
+            users,
+            targeted_recovery,
+        } => (users.clone(), *targeted_recovery, *backoff),
+        other => panic!("expected a scoped refusal, got {other:?}"),
+    }
+}
+
+fn lid_mapping(lid: &str, phone_number: &str) -> wacore::usync::UsyncLidMapping {
+    wacore::usync::UsyncLidMapping {
+        phone_number: phone_number.into(),
+        lid: lid.into(),
+    }
+}
+
+/// A LID refusal subject matches mappings only through their LID side.
+/// A second mapping whose PN digits equal the subject's LID digits
+/// names another account and cannot make the match ambiguous. The
+/// backoff and targeted-recovery flag ride through unchanged.
+#[test]
+fn refusal_translation_scopes_lid_subjects_to_lid_mappings() {
+    let a_pn = Jid::pn("12025550721");
+    let x_lid = Jid::lid("100000000000721");
+    let refusal = scoped_refusal_for_translation(vec![x_lid.clone()], true);
+    let translated = translate_refusal_subjects(
+        refusal,
+        std::slice::from_ref(&a_pn),
+        &[
+            lid_mapping(x_lid.user.as_str(), a_pn.user.as_str()),
+            lid_mapping("100000000000722", x_lid.user.as_str()),
+        ],
+    );
+    let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![a_pn]);
+    assert!(targeted_recovery);
+    assert_eq!(backoff, Some(45));
+}
+
+/// The mirror image. A PN refusal subject matches mappings only
+/// through their PN side, so a mapping whose LID digits equal the
+/// subject's PN digits cannot make the match ambiguous.
+#[test]
+fn refusal_translation_scopes_pn_subjects_to_pn_mappings() {
+    let a_lid = Jid::lid("100000000000731");
+    let x_pn = Jid::pn("12025550731");
+    let refusal = scoped_refusal_for_translation(vec![x_pn.clone()], false);
+    let translated = translate_refusal_subjects(
+        refusal,
+        std::slice::from_ref(&a_lid),
+        &[
+            lid_mapping(a_lid.user.as_str(), x_pn.user.as_str()),
+            lid_mapping(x_pn.user.as_str(), "12025550732"),
+        ],
+    );
+    let (users, targeted_recovery, backoff) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![a_lid]);
+    assert!(!targeted_recovery);
+    assert_eq!(backoff, Some(45));
+}
+
+/// Two mappings in the subject's own namespace naming different
+/// counterparts stay ambiguous, and the refusal keeps its retry
+/// subject instead of guessing.
+#[test]
+fn refusal_translation_keeps_same_namespace_ambiguity() {
+    let x_lid = Jid::lid("100000000000741");
+    let first_pn = Jid::pn("12025550741");
+    let second_pn = Jid::pn("12025550742");
+    let refusal = scoped_refusal_for_translation(vec![x_lid.clone()], false);
+    let translated = translate_refusal_subjects(
+        refusal,
+        &[first_pn, second_pn],
+        &[
+            lid_mapping(x_lid.user.as_str(), "12025550741"),
+            lid_mapping(x_lid.user.as_str(), "12025550742"),
+        ],
+    );
+    let (users, _, _) = refusal_translation_parts(&translated);
+    assert_eq!(users, vec![x_lid]);
 }

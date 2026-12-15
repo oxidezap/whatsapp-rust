@@ -292,7 +292,7 @@ pub(crate) struct AdvBootstrapRegistry {
 
 type GroupIdentityMisses = crate::portable_cache::SyncTtlCache<Jid, GroupIdentityMiss>;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct GroupIdentityMiss {
     generation: u64,
     primary_epoch: u64,
@@ -902,18 +902,28 @@ impl Client {
         generation: u64,
         answered_absent_only: bool,
     ) -> bool {
-        let Some(registry) = self.adv_bootstrap_if_initialized() else {
-            return false;
-        };
-        let Some(miss) = registry
+        self.group_identity_miss_snapshot(primary, generation, answered_absent_only)
+            .await
+            .is_some()
+    }
+
+    /// The still-valid miss for one primary, with the member index the
+    /// validity check just built from its resolved alias. The batch
+    /// check reuses both for its final synchronous recheck instead of
+    /// resolving aliases a second time.
+    async fn group_identity_miss_snapshot(
+        &self,
+        primary: &Jid,
+        generation: u64,
+        answered_absent_only: bool,
+    ) -> Option<(GroupIdentityMiss, crate::client::member_index::MemberIndex)> {
+        let registry = self.adv_bootstrap_if_initialized()?;
+        let miss = registry
             .group_misses
             .get()
-            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))
-        else {
-            return false;
-        };
+            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))?;
         if answered_absent_only && !miss.answered_absent {
-            return false;
+            return None;
         }
         let alias = self.device_list_identity_alias(primary).await;
         let target = alias.as_ref().filter(|jid| jid.is_lid()).unwrap_or(primary);
@@ -922,10 +932,11 @@ impl Client {
         if let Some(alias) = &alias {
             members.insert(alias.user.as_str());
         }
+        let members = members.build();
         let users = || {
             std::iter::once(primary.user.as_str()).chain(alias.iter().map(|jid| jid.user.as_str()))
         };
-        miss.generation == generation
+        (miss.generation == generation
             && self
                 .lid_pn_cache
                 .identity_continuity
@@ -936,10 +947,11 @@ impl Client {
                 .unchanged_primary_for(Some(miss.primary_epoch), users())
             && self
                 .device_topology
-                .unchanged_for(miss.topology_generation, &members.build())
+                .unchanged_for(miss.topology_generation, &members)
             && registry
                 .parked_identity_epoch(target, generation, self.runtime.monotonic_time())
-                .is_none()
+                .is_none())
+        .then_some((miss, members))
     }
 
     /// Whether any verdict is remembered, without allocating the cache
@@ -958,7 +970,9 @@ impl Client {
     /// interleave. Hosted and other namespaces keep the unmodified
     /// fetch, which preserves their fallback filtering. Any member
     /// that still needs a query, or any doubt, returns false. The
-    /// sampled generation is rechecked live at the end.
+    /// verdicts are rechecked synchronously at the end, so a forget
+    /// landing while a later member reads still fails the batch
+    /// closed. The sampled generation is rechecked live at the end.
     pub(crate) async fn group_absent_confirmed(
         &self,
         users: &[Jid],
@@ -998,20 +1012,37 @@ impl Client {
             let Ok((_sessions, _mapping)) = self.device_list_identity_guards(users).await else {
                 return false;
             };
+            let mut checked: Vec<(
+                Jid,
+                GroupIdentityMiss,
+                crate::client::member_index::MemberIndex,
+            )> = Vec::with_capacity(users.len());
             for user in users {
                 let primary = wacore::types::jid::adv_account_jid(user);
                 match self.device_list_account_identity(&primary).await {
                     Ok(None) => {}
                     _ => return false,
                 }
-                if !self
-                    .group_identity_missing(&primary, generation, true)
+                let Some((miss, members)) = self
+                    .group_identity_miss_snapshot(&primary, generation, true)
                     .await
-                {
+                else {
                     return false;
-                }
+                };
+                checked.push((primary, miss, members));
             }
-            true
+            // A forget needs no session or mapping guard, so it can
+            // land while a later member above is still reading. Recheck
+            // every verdict and topology stamp synchronously, with the
+            // member indexes the snapshots already built. An unrelated
+            // touch does not intersect a member index and keeps the
+            // skip, and no registry guard is held across reads.
+            checked.iter().all(|(primary, miss, members)| {
+                cache.with(|entries| entries.get(primary).copied()) == Some(*miss)
+                    && self
+                        .device_topology
+                        .unchanged_for(miss.topology_generation, members)
+            })
         };
         use futures::FutureExt as _;
         futures::pin_mut!(check);

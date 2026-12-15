@@ -660,6 +660,140 @@ async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
     client.signal_shutdown_sync();
 }
 
+/// What lands while the batch absent check is parked reading B, after A
+/// has already passed. A primary forget removes A's verdict and records
+/// the topology touch without taking the session or mapping guards the
+/// check holds, exactly like a device notification.
+#[derive(Clone, Copy)]
+enum AbsentBatchTouch {
+    None,
+    PrimaryForget,
+    AliasTouch,
+    UnrelatedForget,
+}
+
+/// Seed answered-absent verdicts for A (PN with a known LID alias) and
+/// B at the current epochs, then run one batch check parked inside
+/// B's identity read. The read gate announces A, its alias, and B in
+/// order; the first two are released so A passes before the touch.
+async fn absent_batch_decision(touch: AbsentBatchTouch) -> bool {
+    use crate::store::release::tests::ProbeBackend;
+    use crate::test_utils::create_iq_test_client_with_backend;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let gate_enabled = Arc::new(AtomicBool::new(false));
+    let (mut probe, _) = ProbeBackend::new();
+    let (entered_tx, entered_rx) = async_channel::unbounded();
+    let (release_tx, release_rx) = async_channel::unbounded();
+    probe.gate_method = "load_identity";
+    probe.gate_enabled = Some(gate_enabled.clone());
+    probe.entered = Some(entered_tx);
+    probe.gate = Some(release_rx);
+    let (client, _transport) = create_iq_test_client_with_backend(Arc::new(probe)).await;
+    let a_pn = Jid::pn("12025550711");
+    let a_lid = Jid::lid("100000000000711");
+    let b_pn = Jid::pn("12025550712");
+    let unrelated = Jid::pn("12025550713");
+    client
+        .lid_pn_cache
+        .add(&crate::lid_pn_cache::LidPnEntry::new(
+            a_lid.user.as_str(),
+            a_pn.user.as_str(),
+            crate::lid_pn_cache::LearningSource::DeviceNotification,
+        ))
+        .await;
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let miss = GroupIdentityMiss {
+        generation,
+        primary_epoch: client
+            .signal_cache
+            .identity_continuity
+            .primary_snapshot()
+            .unwrap(),
+        mapping_epoch: client.lid_pn_cache.identity_continuity.snapshot().unwrap(),
+        topology_generation: client.device_topology.current(),
+        answered_absent: true,
+    };
+    client.remember_group_identity_miss(&a_pn, miss);
+    client.remember_group_identity_miss(&b_pn, miss);
+    let users = vec![a_pn.clone(), b_pn.clone()];
+    gate_enabled.store(true, Ordering::Release);
+    let victim = tokio::spawn({
+        let running = client.clone();
+        let users = users.clone();
+        let shutdown = running.connection_shutdown_signal();
+        async move {
+            running
+                .group_absent_confirmed(&users, generation, &shutdown)
+                .await
+        }
+    });
+    // A speaks first, then its alias, then B. Release A and its alias
+    // so A passes its per-member check, then hold B parked.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+            .await
+            .expect("identity read must reach the gate")
+            .expect("gate channel open");
+        release_tx.send(()).await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(5), entered_rx.recv())
+        .await
+        .expect("B's identity read must reach the gate")
+        .expect("gate channel open");
+    match touch {
+        AbsentBatchTouch::None => {}
+        AbsentBatchTouch::PrimaryForget => {
+            client
+                .forget_group_identity_misses_for(&a_pn, Some(&a_lid))
+                .await;
+        }
+        AbsentBatchTouch::AliasTouch => {
+            client.device_topology.record([a_lid.user.as_str()]);
+        }
+        AbsentBatchTouch::UnrelatedForget => {
+            client
+                .forget_group_identity_misses_for(&unrelated, None)
+                .await;
+        }
+    }
+    release_tx.send(()).await.unwrap();
+    let decision = tokio::time::timeout(Duration::from_secs(5), victim)
+        .await
+        .expect("batch check must finish once B's read is released")
+        .unwrap();
+    client.signal_shutdown_sync();
+    decision
+}
+
+#[tokio::test]
+async fn absent_batch_without_touch_still_skips_the_fetch() {
+    assert!(absent_batch_decision(AbsentBatchTouch::None).await);
+}
+
+#[tokio::test]
+async fn absent_batch_forgetting_an_earlier_member_forces_the_fetch() {
+    assert!(
+        !absent_batch_decision(AbsentBatchTouch::PrimaryForget).await,
+        "a forget landing after A passed must invalidate the whole batch"
+    );
+}
+
+#[tokio::test]
+async fn absent_batch_touching_an_earlier_alias_forces_the_fetch() {
+    assert!(
+        !absent_batch_decision(AbsentBatchTouch::AliasTouch).await,
+        "a topology touch on A's alias must invalidate the whole batch"
+    );
+}
+
+#[tokio::test]
+async fn absent_batch_unrelated_touch_keeps_the_skip() {
+    assert!(
+        absent_batch_decision(AbsentBatchTouch::UnrelatedForget).await,
+        "a touch on an unrelated user must not invalidate the batch"
+    );
+}
+
 #[cfg(feature = "instance-clock")]
 #[tokio::test]
 async fn group_identity_miss_evicts_expired_entries_before_a_fresh_one() {

@@ -538,17 +538,21 @@ fn translate_refusal_subjects(
             translated.push(user.clone());
             continue;
         }
-        // Compare digits first. Two different counterparts, requested
-        // or not, make the association ambiguous.
+        // Match only the subject's own namespace field. Digits in the
+        // other namespace name a different account, so they can never
+        // supply a second counterpart. Two different counterparts in
+        // the same namespace make the association ambiguous.
         let mut found: Option<(&str, wacore_binary::Server)> = None;
         let mut ambiguous = false;
         for mapping in mappings {
-            let counterpart = if user.user == mapping.lid.as_str() {
-                Some((mapping.phone_number.as_str(), wacore_binary::Server::Pn))
-            } else if user.user == mapping.phone_number.as_str() {
-                Some((mapping.lid.as_str(), wacore_binary::Server::Lid))
-            } else {
-                None
+            let counterpart = match user.server {
+                wacore_binary::Server::Lid if user.user == mapping.lid.as_str() => {
+                    Some((mapping.phone_number.as_str(), wacore_binary::Server::Pn))
+                }
+                wacore_binary::Server::Pn if user.user == mapping.phone_number.as_str() => {
+                    Some((mapping.lid.as_str(), wacore_binary::Server::Lid))
+                }
+                _ => None,
             };
             if let Some(counterpart) = counterpart {
                 if found.is_some_and(|previous| previous != counterpart) {
@@ -1596,7 +1600,11 @@ impl Client {
                         // must not be memoized as complete.
                         let candidates =
                             Self::group_primary_fallback_candidates(&unresolved, &all_devices);
-                        let fallbacks = self.group_primary_fallback_devices(candidates).await;
+                        let fallbacks = race_scope_shutdown(
+                            &scope,
+                            Box::pin(self.group_primary_fallback_devices(candidates)),
+                        )
+                        .await?;
                         scope.ensure_current(self)?;
                         all_devices.extend(fallbacks);
                     }
