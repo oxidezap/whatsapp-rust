@@ -523,22 +523,26 @@ fn translate_refusal_subjects(
     };
     let mut translated: Vec<Jid> = Vec::with_capacity(users.len());
     for user in &users {
-        if originals.contains(user) {
+        if !translated.contains(user) {
             translated.push(user.clone());
-            continue;
         }
-        // Match only the subject's own namespace field. Digits in the
-        // other namespace name a different account, so they can never
-        // supply a second counterpart. Two different counterparts in
-        // the same namespace make the association ambiguous.
+        // Match only the subject's own namespace field, hosted forms
+        // included. Digits in the other namespace name a different
+        // account, so they can never supply a second counterpart. Two
+        // different counterparts in the same namespace make the
+        // association ambiguous.
         let mut found: Option<(&str, wacore_binary::Server)> = None;
         let mut ambiguous = false;
         for mapping in mappings {
             let counterpart = match user.server {
-                wacore_binary::Server::Lid if user.user == mapping.lid.as_str() => {
+                wacore_binary::Server::Lid | wacore_binary::Server::HostedLid
+                    if user.user == mapping.lid.as_str() =>
+                {
                     Some((mapping.phone_number.as_str(), wacore_binary::Server::Pn))
                 }
-                wacore_binary::Server::Pn if user.user == mapping.phone_number.as_str() => {
+                wacore_binary::Server::Pn | wacore_binary::Server::Hosted
+                    if user.user == mapping.phone_number.as_str() =>
+                {
                     Some((mapping.lid.as_str(), wacore_binary::Server::Lid))
                 }
                 _ => None,
@@ -551,14 +555,20 @@ fn translate_refusal_subjects(
                 found = Some(counterpart);
             }
         }
-        let translated_user = match found {
-            Some((digits, server)) if !ambiguous => originals
-                .iter()
-                .find(|original| original.user == digits && original.server == server)
-                .cloned(),
-            _ => None,
-        };
-        translated.push(translated_user.unwrap_or_else(|| user.clone()));
+        if let Some((digits, server)) = found.filter(|_| !ambiguous) {
+            // The counterpart may have been requested in its hosted
+            // form; attribute to the exact requested subject.
+            let hosted = match server {
+                wacore_binary::Server::Pn => wacore_binary::Server::Hosted,
+                _ => wacore_binary::Server::HostedLid,
+            };
+            if let Some(original) = originals.iter().find(|original| {
+                original.user == digits && (original.server == server || original.server == hosted)
+            }) && !translated.contains(original)
+            {
+                translated.push(original.clone());
+            }
+        }
     }
     match error.into_iq() {
         Ok(iq) => DeviceSyncErrorKind::IqServerRefusal {
@@ -1699,8 +1709,15 @@ impl Client {
             ))
             .await?;
             drop(lease);
-            self.merge_fetched_devices(&scope, &mut all_devices, &mut unresolved, &led, fetched)
-                .await?;
+            self.merge_fetched_devices(
+                &scope,
+                &mut all_devices,
+                &mut unresolved,
+                &led,
+                fetched,
+                group,
+            )
+            .await?;
             scope.ensure_current(self)?;
             let (still_missing, seq) = self
                 .wait_absorb_and_judge_refusal(&scope, &mut all_devices, covered, group, &wait)
@@ -1950,13 +1967,19 @@ impl Client {
         unresolved: &mut Vec<Jid>,
         led_users: &[Jid],
         fetched: Vec<Jid>,
+        group: bool,
     ) -> Result<(), DeviceSyncError> {
-        for user in led_users {
-            let resolved = fetched
+        // Only the group fallback consumes `unresolved`; ordinary
+        // lookups skip the scan entirely.
+        if group {
+            let fetched_keys: std::collections::HashSet<(&str, wacore_binary::Server)> = fetched
                 .iter()
-                .any(|device| device.user == user.user && device.server == user.server);
-            if !resolved {
-                unresolved.push(user.clone());
+                .map(|device| (device.user.as_str(), device.server))
+                .collect();
+            for user in led_users {
+                if !fetched_keys.contains(&(user.user.as_str(), user.server)) {
+                    unresolved.push(user.clone());
+                }
             }
         }
         self.remove_superseded_raced(scope, all_devices, &fetched)
