@@ -13,6 +13,8 @@ use wacore_binary::{Jid, JidExt as _};
 mod hosted_recovery_tests;
 
 #[cfg(test)]
+mod device_list_flights_tests;
+#[cfg(test)]
 mod group_cache_progress_tests;
 #[cfg(test)]
 mod ordinary_recovery_tests;
