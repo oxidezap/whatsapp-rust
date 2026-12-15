@@ -116,7 +116,7 @@ impl std::fmt::Debug for GroupNodeError {
 }
 use std::num::NonZeroU32;
 use wacore_binary::builder::NodeBuilder;
-use wacore_binary::{CompactString, Jid, Server};
+use wacore_binary::{CompactString, Jid, JidExt, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
 // Re-export AddressingMode from types::message for convenience
