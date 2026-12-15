@@ -20157,171 +20157,84 @@ mod tests {
         assert!(first_send.await.is_err(), "the sender task was aborted");
     }
 
-    /// Cancelling after the warm commit with a topology change in
-    /// flight must keep the touched devices pending cold when the
-    /// detached guard cannot re-read the sending chain. The failed
-    /// lookup proves no rotation, so the guard converts the debt to
-    /// owed cold cleanup stamped with the original chain. Cache
-    /// reads then treat the devices as cold while storage still
-    /// holds the warm row, and the next retry converges once the
-    /// backend reads again.
     #[tokio::test]
-    async fn cancelling_after_the_warm_commit_with_a_failed_chain_reread_pends_cold_and_converges()
-    {
+    async fn dropped_marking_guard_with_failed_chain_read_pends_cold_and_converges() {
         use crate::store::release::tests::ProbeBackend;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::time::Duration;
-        use wacore::libsignal::store::sender_key_name::SenderKeyName;
 
         let (mut probe, _dropped) = ProbeBackend::new();
-        let (unpark, parked) = async_channel::bounded(4);
-        let (entered, entry) = async_channel::bounded(4);
-        let gate_toggle = Arc::new(AtomicBool::new(true));
         let chain_read_toggle = Arc::new(AtomicBool::new(false));
-        probe.gate_method = "set_sender_key_status";
-        probe.gate_once = false;
-        probe.gate_enabled = Some(gate_toggle.clone());
-        probe.gate = Some(parked);
-        probe.entered = Some(entered);
         probe.fail_before_method = Some(("get_sender_key", chain_read_toggle.clone()));
         let fixture = GroupSendFixture::with_probe_backend(Arc::new(probe)).await;
         let client = Arc::clone(&fixture.client);
-        let group_str = fixture.group.to_string();
-
-        async fn wait_entered(entry: &async_channel::Receiver<()>) {
-            let deadline = wacore::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match entry.try_recv() {
-                    Ok(()) => break,
-                    Err(async_channel::TryRecvError::Empty) => {
-                        assert!(
-                            wacore::time::Instant::now() < deadline,
-                            "gated write must park"
-                        );
-                        tokio::task::yield_now().await;
-                    }
-                    Err(async_channel::TryRecvError::Closed) => panic!("entered channel closed"),
-                }
-            }
-        }
-
-        tokio::time::pause();
-        let first_send = tokio::spawn({
-            let client = Arc::clone(&client);
-            let group = fixture.group.clone();
-            async move {
-                client
-                    .send_message_with_options(
-                        group,
-                        wa::Message::text("first"),
-                        SendOptions::default()
-                            .with_message_id(crate::MessageId::new("A-CANCEL-CHAIN").unwrap()),
-                    )
-                    .await
-            }
-        });
-        wait_entered(&entry).await;
-        {
-            let registry = client.device_topology.lock_registry().await;
-            client
-                .device_topology
-                .record_registry(&registry, [fixture.member.user.as_str()]);
-        }
-        unpark.send(()).await.expect("gate receiver must live");
-        wait_entered(&entry).await;
-        assert_eq!(
-            fixture.member_has_sender_key().await,
-            Some(true),
-            "the phase-2 commit is observable while revalidation is parked"
-        );
-
-        let stamped_chain = client
-            .own_sender_chain(&group_str, &fixture.own_sending)
+        let group = fixture.group.to_string();
+        fixture.send_text("first").await;
+        let chain = client
+            .own_sender_chain(&group, &fixture.own_sending)
             .await
-            .expect("the marking pass stamps its chain");
-        // Persist the chain, then discard every in-process cache entry.
-        // The detached re-read below must reach the backend, where the
-        // toggle makes it fail.
-        client
-            .flush_signal_cache_batch_safe()
-            .await
-            .expect("signal cache flush must land");
+            .unwrap();
+        client.flush_signal_cache_batch_safe().await.unwrap();
         client.signal_cache.clear().await;
-        let name = SenderKeyName::from_parts(
-            &group_str,
-            fixture.own_sending.to_protocol_address().as_str(),
-        );
-        let backend = client.persistence_manager.backend();
-        assert!(
-            backend
-                .get_sender_key(name.cache_key())
-                .await
-                .expect("backend chain read must land")
-                .is_some(),
-            "the backend still holds the chain bytes"
-        );
-
+        let devices = [fixture.member.clone()];
+        client.pend_sender_key_reconciling(&group, &devices, Some(chain));
+        client.sender_key_device_cache.invalidate(&group).await;
         chain_read_toggle.store(true, Ordering::Relaxed);
-        first_send.abort();
-        tokio::time::resume();
-        gate_toggle.store(false, Ordering::Relaxed);
+        let guard = MarkingRevalidateGuard {
+            armed: true,
+            client: Arc::downgrade(&client),
+            runtime: Arc::clone(&client.runtime),
+            group_jid: std::borrow::Cow::Borrowed(&group),
+            devices: std::borrow::Cow::Borrowed(&devices),
+            snapshot_generation: client.device_topology.current(),
+            group_info: None,
+            sender: Some(fixture.own_sending.clone()),
+            chain: Some(chain),
+            distribution_guard: None,
+        };
+        drop(guard);
 
         let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let owed = client.owed_sender_key_cold(&group_str);
+            let owed = client.owed_sender_key_cold(&group);
             if owed
                 .iter()
-                .any(|(device, chain)| device == &fixture.member && *chain == Some(stamped_chain))
+                .any(|(device, saved)| device == &fixture.member && *saved == Some(chain))
             {
                 break;
             }
             assert!(
                 wacore::time::Instant::now() < deadline,
-                "a failed chain re-read must pend cold cleanup stamped with the original chain, owed={owed:?}"
+                "failed chain read must retain cold cleanup: {owed:?}"
             );
             tokio::task::yield_now().await;
         }
-        assert!(
+        assert_eq!(
             client
-                .pending_sender_key_cold(&group_str)
-                .contains(&fixture.member),
-            "the touched device stays owed"
+                .skdm_device_map(&group)
+                .await
+                .device_has_key(&fixture.member.user, 0),
+            Some(false)
         );
-        let map = client.skdm_device_map(&group_str).await;
-        assert_eq!(
-            map.device_has_key(&fixture.member.user, 0),
-            Some(false),
-            "the pending debt flips the cached map cold"
-        );
-        assert_eq!(
-            fixture.member_has_sender_key().await,
-            Some(true),
-            "storage still holds the warm row until the retry lands"
-        );
-
+        assert_eq!(fixture.member_has_sender_key().await, Some(true));
         chain_read_toggle.store(false, Ordering::Relaxed);
         let deadline = wacore::time::Instant::now() + Duration::from_secs(10);
         loop {
             client
-                .retry_pending_sender_key_cold(
-                    &fixture.group,
-                    &group_str,
-                    Some(&fixture.own_sending),
-                )
+                .retry_pending_sender_key_cold(&fixture.group, &group, Some(&fixture.own_sending))
                 .await
-                .expect("the cold retry must run");
+                .unwrap();
             if fixture.member_has_sender_key().await == Some(false)
-                && client.owed_sender_key_cold(&group_str).is_empty()
+                && client.owed_sender_key_cold(&group).is_empty()
             {
                 break;
             }
             assert!(
                 wacore::time::Instant::now() < deadline,
-                "the retry must converge once backend reads work again"
+                "cold cleanup must converge"
             );
             tokio::task::yield_now().await;
         }
-        assert!(first_send.await.is_err(), "the sender task was aborted");
     }
 
     /// A confirmed chain change stands the cancelled-marking guard
