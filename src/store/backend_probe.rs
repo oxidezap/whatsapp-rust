@@ -312,18 +312,24 @@ macro_rules! forward_domains {
                         .or(self.fail_device_lists_after);
                     if let Some(after) = after {
                         // Same call markers as the direct branch so
-                        // probe synchronization sees one call shape.
+                        // probe synchronization sees one call shape,
+                        // including on the injected-failure exit.
                         self.before_call("update_device_lists").await;
+                        let mut result = Ok(());
                         for (index, record) in records.into_iter().enumerate() {
                             if index == after {
-                                return Err(wacore::store::error::StoreError::Io(
+                                result = Err(wacore::store::error::StoreError::Io(
                                     std::io::Error::other("synthetic partial device-list failure"),
                                 ));
+                                break;
                             }
-                            self.backend.update_device_list(record).await?;
+                            if let Err(error) = self.backend.update_device_list(record).await {
+                                result = Err(error);
+                                break;
+                            }
                         }
                         self.before_call("after:update_device_lists").await;
-                        return Ok(());
+                        return result;
                     }
                     self.before_call("update_device_lists").await;
                     if let Some((method, failing)) = &self.fail_before_method

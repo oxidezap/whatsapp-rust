@@ -589,15 +589,10 @@ impl PendingDeviceSync {
     pub(crate) fn clear_all(&self) {
         let mut guard = self.lock();
         self.sealed.store(true, std::sync::atomic::Ordering::SeqCst);
-        if let Some(state) = guard.as_mut() {
-            state.offline.clear();
-            state.online.clear();
-            state.cleanup.clear();
-            crate::client::release_after_burst(&mut state.offline);
-            crate::client::release_after_burst_map(&mut state.online);
-            state.account = None;
-            state.epoch += 1;
-        }
+        // Terminal: drop the whole state so burst-sized tables are
+        // released instead of retained for the process lifetime.
+        // Admission checks the seal first, so no state can resurrect.
+        *guard = None;
     }
 
     /// Queued offline users, online claims in flight, and retained
