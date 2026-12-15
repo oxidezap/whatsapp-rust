@@ -1794,6 +1794,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_marker_lookup_handles_both_sides_of_the_stack_limit() {
+        let cache = LidPnCache::with_config(&CacheEntryConfig::new(None, 8), None);
+        let lid = "100000000000001";
+        for len in [15, 32, 33] {
+            let phone = "1".repeat(len);
+            let mut buf = [0; 40];
+            assert_eq!(pending_marker_key(&phone, &mut buf).is_some(), len <= 32);
+            cache.set_migration_pending(&phone, lid, true).await;
+            assert!(cache.migration_pending_marker(&phone, lid).await);
+            assert!(
+                !cache
+                    .migration_pending_marker(&phone, "100000000000002")
+                    .await
+            );
+            cache.set_migration_pending(&phone, lid, false).await;
+            assert!(!cache.migration_pending_marker(&phone, lid).await);
+        }
+    }
+
+    #[tokio::test]
     async fn persisted_marker_is_pair_specific() {
         let cache = LidPnCache::new();
         let pn = "559980000099";

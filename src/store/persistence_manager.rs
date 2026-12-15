@@ -2089,6 +2089,17 @@ mod tests {
     use wacore::store::traits::DeviceStore;
     use wacore::time::Instant;
 
+    #[test]
+    fn only_the_clean_state_can_skip_a_device_save() {
+        use DeviceSaveState::{Clean, Dirty, SaveInFlight};
+        for state in [Clean, Dirty, SaveInFlight] {
+            assert!(DeviceSaveState::from_u8(state as u8) == state);
+        }
+        for byte in 3..=u8::MAX {
+            assert!(DeviceSaveState::from_u8(byte) == Dirty);
+        }
+    }
+
     #[cfg(feature = "mobile-core")]
     #[tokio::test]
     async fn companion_installation_cannot_be_rebound_by_a_device_command() {
