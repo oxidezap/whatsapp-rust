@@ -440,21 +440,9 @@ struct AppStateClientPersistence {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for AppStateClientPersistence {
-    async fn prepare_business_assignments(
-        &self,
-        mutations: &[crate::appstate_sync::Mutation],
-        replace: bool,
-        state: &wacore::appstate::hash::HashState,
-    ) -> wacore::store::error::Result<Option<wacore::appstate_sync::PreparedBusinessAssignments>>
-    {
-        let client = self.client.upgrade().ok_or_else(|| {
-            wacore::store::error::StoreError::Io(std::io::Error::other(
-                "client dropped before assignment preparation",
-            ))
-        })?;
-        Box::pin(client.chat_assignments().prepare(mutations, replace, state)).await
-    }
-
+    // Only the `_at` form is overridden: the processor's sole call site
+    // passes a delivery offset, so the offset-less override was dead code
+    // the linker still had to carry through the trait vtable.
     async fn prepare_business_assignments_at(
         &self,
         mutations: &[crate::appstate_sync::Mutation],
