@@ -16,8 +16,9 @@ use thiserror::Error;
 use wacore::iq::groups::{
     CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
     DeleteCommunityIq, GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription,
-    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LinkSubgroup, LinkSubgroupsIq,
-    QueryLinkedGroupIq, UnlinkSubgroupsIq,
+    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup,
+    LinkSubgroupsIq, MemberAddMode, MembershipApprovalMode, MembershipRequest, QueryLinkedGroupIq,
+    RevokeInviteV4Iq, SetCommunityMembershipApprovalIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
 use wacore_binary::Jid;
@@ -343,6 +344,272 @@ impl<'a> Community<'a> {
         self.client
             .execute(DeleteCommunityIq::new(community_jid))
             .await?;
+        Ok(())
+    }
+
+    /// Change the community subject.
+    pub async fn update_subject(
+        &self,
+        community_jid: impl Into<Jid>,
+        subject: GroupSubject,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_subject(community_jid, subject)
+            .await?)
+    }
+
+    /// Restrict (`true`) or open up editing of the community info.
+    pub async fn set_locked(
+        &self,
+        community_jid: impl Into<Jid>,
+        locked: bool,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_locked(community_jid, locked)
+            .await?)
+    }
+
+    /// Admins only can post (`true`), or every member can.
+    pub async fn set_announcement(
+        &self,
+        community_jid: impl Into<Jid>,
+        admins_only: bool,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_announce(community_jid, admins_only)
+            .await?)
+    }
+
+    /// Who may add members: admins only, or any member.
+    pub async fn set_member_add_mode(
+        &self,
+        community_jid: impl Into<Jid>,
+        mode: MemberAddMode,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_member_add_mode(community_jid, mode)
+            .await?)
+    }
+
+    /// Turn the community join approval on or off.
+    ///
+    /// Sends `<community_join>`, never `<group_join>`: with the group tag the
+    /// server accepts the request without applying the setting.
+    pub async fn set_membership_approval(
+        &self,
+        community_jid: impl Into<Jid>,
+        mode: MembershipApprovalMode,
+    ) -> Result<(), CommunityError> {
+        let community_jid = &community_jid.into();
+        self.client
+            .execute(SetCommunityMembershipApprovalIq::new(community_jid, mode))
+            .await?;
+        Ok(())
+    }
+
+    /// Change the community description, or remove it with `None`.
+    ///
+    /// `prev` is the conflict token; `Resolve` reads it from the community
+    /// first, which is the only safe choice when it is not already at hand.
+    pub async fn update_description(
+        &self,
+        community_jid: impl Into<Jid>,
+        description: Option<GroupDescription>,
+        prev: PreviousDescription<'_>,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_description(community_jid, description, prev)
+            .await?)
+    }
+
+    /// Disappearing messages timer. `0` turns them off.
+    ///
+    /// Switching off travels as `<not_ephemeral/>`, not as
+    /// `<ephemeral expiration="0"/>`.
+    pub async fn set_ephemeral(
+        &self,
+        community_jid: impl Into<Jid>,
+        expiration: u32,
+    ) -> Result<(), CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .set_ephemeral(community_jid, expiration)
+            .await?)
+    }
+
+    /// Add participants to the community.
+    ///
+    /// Delegates to the group path so the privacy tokens attached when
+    /// `PRIVACY_TOKEN_SENDING_ON_GROUP_PARTICIPANT_ADD` is on, and the routing
+    /// cache updates after an accepted addition, are not skipped.
+    pub async fn add_participants(
+        &self,
+        community_jid: impl Into<Jid>,
+        participants: &[Jid],
+    ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .add_participants(community_jid, participants)
+            .await?)
+    }
+
+    /// Promote participants to community admins.
+    pub async fn promote_participants(
+        &self,
+        community_jid: impl Into<Jid>,
+        participants: &[Jid],
+    ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .promote_participants(community_jid, participants)
+            .await?)
+    }
+
+    /// Demote community admins.
+    pub async fn demote_participants(
+        &self,
+        community_jid: impl Into<Jid>,
+        participants: &[Jid],
+    ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .demote_participants(community_jid, participants)
+            .await?)
+    }
+
+    /// Join requests waiting for approval.
+    pub async fn request_participants_list(
+        &self,
+        community_jid: impl Into<Jid>,
+    ) -> Result<Vec<MembershipRequest>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .get_membership_requests(community_jid)
+            .await?)
+    }
+
+    /// Approve pending join requests.
+    pub async fn approve_join_requests(
+        &self,
+        community_jid: impl Into<Jid>,
+        participants: &[Jid],
+    ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .approve_membership_requests(community_jid, participants)
+            .await?)
+    }
+
+    /// Reject pending join requests.
+    pub async fn reject_join_requests(
+        &self,
+        community_jid: impl Into<Jid>,
+        participants: &[Jid],
+    ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .reject_membership_requests(community_jid, participants)
+            .await?)
+    }
+
+    /// Current invite link of the community.
+    pub async fn invite_link(
+        &self,
+        community_jid: impl Into<Jid>,
+    ) -> Result<String, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .get_invite_link(community_jid, false)
+            .await?)
+    }
+
+    /// Rotate the invite link: the previous one stops working.
+    pub async fn revoke_invite(
+        &self,
+        community_jid: impl Into<Jid>,
+    ) -> Result<String, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .get_invite_link(community_jid, true)
+            .await?)
+    }
+
+    /// Revoke the V4 invite sent to one person: the token carried by a
+    /// `CommunityInviteMessage`, not the shared link.
+    pub async fn revoke_invite_v4(
+        &self,
+        community_jid: impl Into<Jid>,
+        invited_jid: impl Into<Jid>,
+    ) -> Result<(), CommunityError> {
+        let community_jid = &community_jid.into();
+        let invited_jid = &invited_jid.into();
+        Ok(self
+            .client
+            .execute(RevokeInviteV4Iq::new(community_jid, invited_jid))
+            .await?)
+    }
+
+    /// Community metadata from an invite code, without joining.
+    pub async fn get_invite_info(&self, code: &str) -> Result<GroupMetadata, CommunityError> {
+        Ok(self.client.groups().get_invite_info(code).await?)
+    }
+
+    /// Join a community with an invite link or code.
+    pub async fn accept_invite(&self, code: &str) -> Result<JoinGroupResult, CommunityError> {
+        Ok(self.client.groups().join_with_invite_code(code).await?)
+    }
+
+    /// Accept a V4 invite: the one carried by a `CommunityInviteMessage`.
+    pub async fn accept_invite_v4(
+        &self,
+        community_jid: impl Into<Jid>,
+        code: &str,
+        expiration: i64,
+        admin_jid: impl Into<Jid>,
+    ) -> Result<JoinGroupResult, CommunityError> {
+        Ok(self
+            .client
+            .groups()
+            .join_with_invite_v4(community_jid, code, expiration, admin_jid)
+            .await?)
+    }
+
+    /// Leave the community. Deleting it is `deactivate`; leaving a group is a
+    /// different request entirely.
+    ///
+    /// The cached routing metadata is invalidated the same way `Groups::leave`
+    /// does it: without this, a later `routing_info` call answers from the warm
+    /// or persisted snapshot with the pre-leave roster and never asks the
+    /// server, and that snapshot survives a restart.
+    pub async fn leave(&self, community_jid: impl Into<Jid>) -> Result<(), CommunityError> {
+        let community_jid = &community_jid.into();
+        self.client
+            .execute(LeaveCommunityIq::new(community_jid))
+            .await?;
+        self.client
+            .lock_group_metadata(community_jid)
+            .await
+            .invalidate()
+            .await;
         Ok(())
     }
 
