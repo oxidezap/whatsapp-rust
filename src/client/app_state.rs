@@ -31,6 +31,7 @@ pub(crate) struct AppStateSyncFailure {
 }
 
 impl AppStateSyncFailure {
+    #[inline(never)]
     fn new(kind: AppStateSyncFailureKind) -> Self {
         Self {
             kind: Box::new(kind),
@@ -38,6 +39,7 @@ impl AppStateSyncFailure {
         }
     }
 
+    #[inline(never)]
     fn kind(&self) -> &AppStateSyncFailureKind {
         &self.kind
     }
@@ -47,6 +49,7 @@ impl AppStateSyncFailure {
         self.refused = refused;
     }
 
+    #[inline(never)]
     fn refused(&self) -> CollectionSet {
         self.refused
     }
@@ -66,6 +69,7 @@ impl AppStateSyncFailure {
             .collect()
     }
 
+    #[inline(never)]
     pub(crate) fn is_stale_connection(&self) -> bool {
         match self.kind() {
             AppStateSyncFailureKind::StaleConnection => true,
@@ -78,6 +82,7 @@ impl AppStateSyncFailure {
 }
 
 impl std::fmt::Display for AppStateSyncFailure {
+    #[inline(never)]
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(&*self.kind, f)
     }
@@ -91,6 +96,7 @@ impl std::fmt::Debug for AppStateSyncFailure {
 }
 
 impl std::error::Error for AppStateSyncFailure {
+    #[inline(never)]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.kind)
     }
@@ -205,6 +211,7 @@ impl std::fmt::Debug for AppStateSyncFailureKind {
 }
 
 impl<T: Into<AppStateSyncFailureKind>> From<T> for AppStateSyncFailure {
+    #[inline(never)]
     fn from(value: T) -> Self {
         Self::new(value.into())
     }
@@ -287,6 +294,7 @@ pub(crate) struct FatalSyncOutcomeGate {
 
 #[cfg(test)]
 impl FatalSyncOutcomeGate {
+    #[inline(never)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             claimed: AtomicBool::new(false),
@@ -315,6 +323,7 @@ impl FatalSyncOutcomeGate {
             .forget();
     }
 
+    #[inline(never)]
     pub(crate) fn release_worker(&self) {
         self.release.add_permits(1);
     }
@@ -341,6 +350,7 @@ pub(crate) struct AppStateDownloads {
 }
 
 impl AppStateDownloads {
+    #[inline(never)]
     pub(crate) fn new(config: crate::AppStateDownloadConfig) -> Self {
         Self {
             config,
@@ -348,6 +358,7 @@ impl AppStateDownloads {
         }
     }
 
+    #[inline(never)]
     fn budget(&self) -> &crate::download::memory::MemoryBudget {
         self.budget
             .get_or_init(|| crate::download::memory::MemoryBudget::new(self.config.max_bytes()))
@@ -367,6 +378,7 @@ enum PrefetchMetadata<'a> {
     ResourceTest(&'a wacore::appstate::patch_decode::PatchList),
 }
 impl<'a> PrefetchMetadata<'a> {
+    #[inline(never)]
     fn list(self) -> Option<&'a wacore::appstate::patch_decode::PatchList> {
         match self {
             Self::Checked(checked) => checked.can_download().then_some(checked.list()),
@@ -383,12 +395,14 @@ type PrefetchedBlobs =
 struct BlobDownloadFailure(Arc<crate::download::ClientDownloadError>);
 
 impl std::fmt::Display for BlobDownloadFailure {
+    #[inline(never)]
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         std::fmt::Display::fmt(self.0.as_ref(), formatter)
     }
 }
 
 impl std::error::Error for BlobDownloadFailure {
+    #[inline(never)]
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         // Arc delegates source() past the concrete error. Preserve its type so
         // the collection caller can recover the download classification too.
@@ -563,11 +577,13 @@ pub(crate) struct BootstrapGate(AtomicU64);
 impl BootstrapGate {
     /// Armed by pairing before any connection exists, so generation zero owns
     /// the first write and every later connection outranks it.
+    #[inline(never)]
     pub(crate) fn new(outstanding: bool) -> Self {
         Self(AtomicU64::new(BootstrapState::new(outstanding).word()))
     }
 
     /// Whether the bootstrap still owes work, whoever last said so.
+    #[inline(never)]
     pub(crate) fn is_armed(&self) -> bool {
         BootstrapState::from_word(self.0.load(Ordering::Acquire)).is_armed()
     }
@@ -733,6 +749,7 @@ struct SplitSettlementState {
 }
 
 impl SplitSettlement {
+    #[inline(never)]
     fn new(generation: u64, outstanding: usize) -> Arc<Self> {
         Arc::new(Self {
             generation,
@@ -745,11 +762,13 @@ impl SplitSettlement {
         })
     }
 
+    #[inline(never)]
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }
 
     /// The surviving root for this settlement after any unions.
+    #[inline(never)]
     pub(crate) fn resolve(self: &Arc<Self>) -> Arc<Self> {
         let mut current = Arc::clone(self);
         loop {
@@ -968,6 +987,7 @@ struct AdmittedAuthority {
 }
 
 impl RetrySchedulerShared {
+    #[inline(never)]
     fn new() -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(RetryMergeState {
@@ -991,6 +1011,7 @@ impl RetrySchedulerShared {
         })
     }
 
+    #[inline(never)]
     fn lock_state(&self) -> std::sync::MutexGuard<'_, RetryMergeState> {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
@@ -1281,6 +1302,7 @@ impl RetrySchedulerShared {
         Some((settlement, mask))
     }
 
+    #[inline(never)]
     fn is_accepting(&self) -> bool {
         self.lock_state().accepting
     }
@@ -1356,6 +1378,7 @@ impl RetrySchedulerShared {
     /// The latest floor deadline this owner carries, owner-wide or
     /// per-collection.
     #[cfg(test)]
+    #[inline(never)]
     fn not_before(&self) -> Option<wacore::time::Instant> {
         let state = self.lock_state();
         state
@@ -1367,6 +1390,7 @@ impl RetrySchedulerShared {
     }
 
     /// Only the owner-wide floor, which binds every collection alike.
+    #[inline(never)]
     fn owner_not_before(&self) -> Option<wacore::time::Instant> {
         self.lock_state().not_before
     }
@@ -1385,6 +1409,7 @@ impl RetrySchedulerShared {
         )
     }
 
+    #[inline(never)]
     fn not_before_for(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
         Self::floor_deadline(&self.lock_state(), name)
     }
@@ -1392,6 +1417,7 @@ impl RetrySchedulerShared {
     /// Whether this owner carries bootstrap settlement authority for
     /// `generation` in any slot: a pending, drained or admitted settles
     /// upgrade, or a split-settlement obligation pending or attached.
+    #[inline(never)]
     fn carries_bootstrap_authority(&self, generation: u64) -> bool {
         let state = self.lock_state();
         let settles =
@@ -1435,6 +1461,7 @@ struct RetryClaimGuard {
 }
 
 impl Drop for RetryClaimGuard {
+    #[inline(never)]
     fn drop(&mut self) {
         let mut state = self
             .registry
@@ -1617,6 +1644,7 @@ struct ServerSyncMark {
 }
 
 impl SyncInFlight {
+    #[inline(never)]
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             state: std::sync::Mutex::new(SyncInFlightState {
@@ -1633,6 +1661,7 @@ impl SyncInFlight {
     /// briefly the holder, and a concurrent [`ReservationWait::SkipBehindSync`]
     /// sync that looked in that window would stand down and report a collection
     /// skipped that nothing was actually doing.
+    #[inline(never)]
     pub(crate) fn is_held(&self, name: WAPatchName) -> bool {
         self.state
             .lock()
@@ -1704,6 +1733,7 @@ impl SyncInFlight {
     /// shorthand here lets the registry's own tests stay about the token and
     /// wake-up rules rather than repeating a holder kind they do not exercise.
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn try_begin(self: &Arc<Self>, name: WAPatchName) -> Option<SyncInFlightGuard> {
         self.try_begin_as(name, SyncHolder::Sync).ok()
     }
@@ -1782,6 +1812,7 @@ impl SyncInFlight {
     }
 
     /// The mark version `generation` has registered for `name`, if any.
+    #[inline(never)]
     pub(crate) fn server_sync_recheck_version(
         &self,
         name: WAPatchName,
@@ -1844,6 +1875,7 @@ impl SyncInFlight {
     }
 
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn has_active_server_sync_runner(&self, name: WAPatchName) -> bool {
         self.state
             .lock()
@@ -1854,6 +1886,7 @@ impl SyncInFlight {
     }
 
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn has_server_sync_mark(&self, name: WAPatchName) -> bool {
         self.state
             .lock()
@@ -1882,6 +1915,7 @@ impl SyncInFlight {
         self.released.notify(usize::MAX);
     }
 
+    #[inline(never)]
     pub(crate) fn len(&self) -> usize {
         self.state
             .lock()
@@ -1945,6 +1979,7 @@ pub(crate) struct SyncInFlightGuard {
 }
 
 impl Drop for SyncInFlightGuard {
+    #[inline(never)]
     fn drop(&mut self) {
         let mut state = self
             .registry
@@ -2162,6 +2197,7 @@ async fn wait_for_connection_scope<T>(
 struct CollectionSet(u8);
 
 impl CollectionSet {
+    #[inline(never)]
     fn insert(&mut self, name: WAPatchName) -> bool {
         let mask = 1 << name.reservation_rank();
         let inserted = self.0 & mask == 0;
@@ -2169,36 +2205,44 @@ impl CollectionSet {
         inserted
     }
 
+    #[inline(never)]
     fn contains(self, name: WAPatchName) -> bool {
         self.0 & (1 << name.reservation_rank()) != 0
     }
 
+    #[inline(never)]
     fn remove(&mut self, name: WAPatchName) {
         self.0 &= !(1 << name.reservation_rank());
     }
 
+    #[inline(never)]
     fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
     }
 
+    #[inline(never)]
     fn intersection(self, other: Self) -> Self {
         Self(self.0 & other.0)
     }
 
+    #[inline(never)]
     fn difference(self, other: Self) -> Self {
         Self(self.0 & !other.0)
     }
 
+    #[inline(never)]
     fn is_subset_of(self, other: Self) -> bool {
         self.0 & !other.0 == 0
     }
 
+    #[inline(never)]
     fn is_empty(self) -> bool {
         self.0 == 0
     }
 }
 
 impl FromIterator<WAPatchName> for CollectionSet {
+    #[inline(never)]
     fn from_iter<T: IntoIterator<Item = WAPatchName>>(iter: T) -> Self {
         let mut set = Self::default();
         for name in iter {
@@ -2321,6 +2365,7 @@ impl Client {
     // WaAppStateSyncClient.ts:598-665/744 uses authoritative local state, namespace 3
     // and ignores server snapshots. Cobalt MutationRequestBuilder and whalibmob
     // retain snapshot bootstrap, so the host must select a profile explicitly.
+    #[inline(never)]
     fn authoritative_app_state(&self) -> Result<bool, AppStateSyncFailure> {
         #[cfg(feature = "mobile-core")]
         if let Some(session) = self.primary_mobile_session() {
@@ -2349,6 +2394,7 @@ impl Client {
         Ok(false)
     }
 
+    #[inline(never)]
     pub(crate) fn get_app_state_processor(&self) -> &Arc<AppStateProcessor> {
         self.app_state_processor.get_or_init(|| {
             debug!("Initializing AppStateProcessor for the first time.");
@@ -2362,6 +2408,7 @@ impl Client {
         })
     }
 
+    #[inline(never)]
     fn external_blob_job<'a>(
         &'a self,
         ext: &'a wa::ExternalBlobReference,
@@ -2388,6 +2435,7 @@ impl Client {
     /// referenced by `patch_lists`, keyed by directPath, fetching concurrently
     /// under the configured concurrency and shared capacity budget. Failures
     /// retain their source for the collection processor.
+    #[inline(never)]
     fn pre_download_external_blobs(
         &self,
         patch_lists: impl Into<Vec<wacore::appstate::patch_decode::PatchList>>,
@@ -2412,6 +2460,7 @@ impl Client {
         (patch_lists, blobs)
     }
 
+    #[inline(never)]
     fn pre_download_one_external_blobs(
         &self,
         patch_list: wacore::appstate::patch_decode::PatchList,
@@ -2526,6 +2575,7 @@ impl Client {
         pre_downloaded
     }
 
+    #[inline(never)]
     pub(crate) fn start_sync_task_worker(
         self: &Arc<Self>,
         receiver: async_channel::Receiver<MajorSyncTask>,
@@ -2821,6 +2871,7 @@ impl Client {
     /// a failure with no global classification: such an error carries no
     /// per-collection buckets to retry from, and for a dirty-bit request the
     /// trigger is already consumed — nothing would ask again.
+    #[inline(never)]
     pub(crate) fn report_background_attempt(
         self: &Arc<Self>,
         label: &str,
@@ -3022,6 +3073,7 @@ impl Client {
     /// scheduler under the live scope and waits there for the replacement
     /// connection, but nothing is dispatched to consumers about the
     /// retired socket's outcome. Returns whether the work was admitted.
+    #[inline(never)]
     pub(crate) fn retain_background_retry_quiet(
         self: &Arc<Self>,
         scope: SyncScope,
@@ -3183,6 +3235,7 @@ impl Client {
     }
 
     /// Open a scope for work starting now on the live connection.
+    #[inline(never)]
     pub(crate) fn sync_scope(&self, deadline: Option<wacore::time::Instant>) -> SyncScope {
         SyncScope {
             generation: self.connection_generation.load(Ordering::SeqCst),
@@ -3196,12 +3249,14 @@ impl Client {
     /// follows an await and precedes something observable — a write, a dispatch,
     /// a scheduled retry — and nowhere else, so there is one answer per boundary
     /// rather than one per author.
+    #[inline(never)]
     pub(crate) fn admits(&self, scope: SyncScope) -> Result<(), ScopeLost> {
         scope.admits(self.connection_generation.load(Ordering::SeqCst), || {
             self.runtime.monotonic_time()
         })
     }
 
+    #[inline(never)]
     fn admits_bound_sync(
         &self,
         scope: SyncScope,
@@ -3313,6 +3368,7 @@ impl Client {
     /// past the sync itself: the critical scope carries the watchdog's deadline,
     /// and running out of it is not a reason to withhold what the connection has
     /// already earned.
+    #[inline(never)]
     pub(crate) fn scope_is_current(&self, scope: SyncScope) -> bool {
         self.admits(scope) != Err(ScopeLost::Retired)
     }
@@ -3447,6 +3503,7 @@ impl Client {
     /// it: that one requests a snapshot only when the persisted version is zero,
     /// so a full sync routed through it becomes incremental and the caller's
     /// snapshot silently never happens.
+    #[inline(never)]
     fn schedule_app_state_task_retry(self: &Arc<Self>, name: WAPatchName, full_sync: bool) {
         self.schedule_app_state_task_retry_with_delay_floor(name, full_sync, Duration::ZERO);
     }
@@ -3573,6 +3630,7 @@ impl Client {
     /// during the version reads between admission and send — so the
     /// send paths recheck through here. Lock order is the established
     /// registry-then-shared.
+    #[inline(never)]
     fn collection_retry_floor_pending(&self, name: WAPatchName) -> bool {
         self.collection_retry_floor_deadline(name)
             .is_some_and(|deadline| deadline > self.runtime.monotonic_time())
@@ -3887,6 +3945,7 @@ impl Client {
     /// held. Those are not in `collections`, so without it a later clean round
     /// would look like everything recovered. Only a bootstrap-settling
     /// report records that evidence, on new owners and merged ones alike.
+    #[inline(never)]
     pub(crate) fn schedule_app_state_retry(
         self: &Arc<Self>,
         collections: Vec<WAPatchName>,
@@ -3908,6 +3967,7 @@ impl Client {
     /// duplicate report carrying a later deadline holds the pending
     /// scheduler to it instead of sending ahead of it, and never renews
     /// the budget. Production callers pass no floor yet.
+    #[inline(never)]
     pub(crate) fn schedule_app_state_retry_with_delay_floor(
         self: &Arc<Self>,
         collections: Vec<WAPatchName>,
@@ -5621,6 +5681,7 @@ impl Client {
     }
 
     #[cfg(test)]
+    #[inline(never)]
     pub(crate) fn install_fatal_sync_outcome_gate_for_test(&self, gate: Arc<FatalSyncOutcomeGate>) {
         *self
             .fatal_sync_outcome_gate
@@ -7686,6 +7747,7 @@ impl AppStateDispatchOutcome {
     /// (`Malformed`) or a claim without an effect (`Skipped`) must never read
     /// as a bare event name, or a drifted mutation is indistinguishable from
     /// a working one. The caller owns the `SET archive target=…` half.
+    #[inline(never)]
     fn effect(self) -> Cow<'static, str> {
         match self {
             Self::Event(name) => Cow::Borrowed(name),
@@ -7900,6 +7962,7 @@ fn redacted_index(
         "setting_disableLinkPreviews" | "setting_unarchiveChats" => &["setting"],
         _ => &[],
     };
+    #[inline(never)]
     fn render(kind: IndexLogKind, label: &str, arg: &str) -> String {
         match kind {
             Jid => redact_jid_or_fingerprint(arg),
@@ -8028,6 +8091,7 @@ enum MutationEffectDetail {
 }
 
 impl MutationEffectDetail {
+    #[inline(never)]
     fn render(self, out: &mut String) {
         use std::fmt::Write;
         match self {
@@ -8351,6 +8415,7 @@ impl Client {
         clippy::manual_async_fn,
         reason = "the explicit async block keeps the dispatch state machine out of line"
     )]
+    #[inline(never)]
     fn dispatch_app_state_mutation_inner<'a>(
         &'a self,
         m: &'a mut crate::appstate_sync::Mutation,
@@ -8750,6 +8815,7 @@ mod tests {
 
     #[cfg(feature = "mobile-core")]
     #[test]
+    #[inline(never)]
     fn app_state_preserves_mobile_session_error_source() {
         let error = AppStateSyncFailure::from(wacore::mobile::MobileSessionError::InvalidDevice);
         assert!(
@@ -8759,6 +8825,7 @@ mod tests {
     }
 
     #[test]
+    #[inline(never)]
     fn external_blob_resolution_preserves_bytes_and_missing_path_errors() {
         let blobs = HashMap::from([(
             "/snapshot".into(),
@@ -8784,6 +8851,7 @@ mod tests {
         );
     }
 
+    #[inline(never)]
     fn empty_recovery(collection: &str, version: u64) -> wa::SyncdSnapshotRecovery {
         let mut recovery = wa::SyncdSnapshotRecovery::default();
         recovery.collection_name = Some(collection.to_string());
