@@ -770,6 +770,7 @@ impl SplitSettlement {
     /// the resolved root, so the merged counts can neither lose nor
     /// double-count a slice. The survivor settles the gate exactly
     /// once, when its merged outstanding count reaches zero.
+    #[inline(never)]
     pub(crate) fn union_roots(first: Arc<Self>, second: Arc<Self>) -> Arc<Self> {
         let first = first.resolve();
         let second = second.resolve();
@@ -797,6 +798,7 @@ impl SplitSettlement {
     /// Resolve one slice. Returns the value to settle the gate with when this
     /// was the last slice on the report's generation, and nothing while
     /// slices remain or once the generation has retired.
+    #[inline(never)]
     pub(crate) fn report(self: &Arc<Self>, dirty: bool, generation: u64) -> Option<bool> {
         let mut root = self.resolve();
         loop {
@@ -1045,6 +1047,7 @@ impl RetrySchedulerShared {
 
     /// Record duplicate work. Returns false when the owner is finishing, in
     /// which case the caller treats the collection as unclaimed.
+    #[inline(never)]
     fn merge(
         &self,
         extra: &[WAPatchName],
@@ -1104,6 +1107,7 @@ impl RetrySchedulerShared {
     /// attempt started is separate, at the point the fetch actually
     /// reaches the server, so a name joining while this owner waits out a
     /// holder still finds the fold window open.
+    #[inline(never)]
     fn begin_attempt(&self, name: WAPatchName, now: wacore::time::Instant) -> BeginAttempt {
         let mut state = self.lock_state();
         if Self::floor_deadline(&state, name).is_some_and(|deadline| deadline > now) {
@@ -1233,6 +1237,7 @@ impl RetrySchedulerShared {
 
     /// The obligation this owner already carries for `generation`, from
     /// either its pending slot or its last local attachment.
+    #[inline(never)]
     fn carried_obligation(&self, generation: u64) -> Option<SplitSettlementAttach> {
         let state = self.lock_state();
         state
@@ -1271,6 +1276,7 @@ impl RetrySchedulerShared {
     /// Fold merged extras into the caller's authoritative set, in place
     /// and under this lock, so no cloned snapshot is taken before the
     /// holder waits. Extras stay recorded here until admission seals.
+    #[inline(never)]
     fn merge_extra_into(&self, collections: &mut Vec<WAPatchName>, now: wacore::time::Instant) {
         let state = self.lock_state();
         for &name in &state.extra {
@@ -1329,6 +1335,7 @@ impl RetrySchedulerShared {
         }
     }
 
+    #[inline(never)]
     fn admitted_snapshot(&self) -> AdmittedAuthority {
         self.lock_state().admitted
     }
@@ -1869,6 +1876,7 @@ impl SyncInFlight {
     /// merge pass, so taking it here means a merge either landed before the
     /// close (and `try_close` sees it) or lands after it (and the caller
     /// spawns a fresh scheduler instead of recording into this one).
+    #[inline(never)]
     fn close_retry_scheduler(&self, shared: &RetrySchedulerShared) -> bool {
         let _state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         shared.try_close()
@@ -1879,6 +1887,7 @@ impl SyncInFlight {
     /// owners call this once instead of draining and closing in a retry
     /// loop: merges either landed before it (and are in the returned vec)
     /// or land after it (and spawn a fresh scheduler).
+    #[inline(never)]
     fn close_retry_and_take_extra(&self, shared: &RetrySchedulerShared) -> Vec<WAPatchName> {
         let _state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let mut state = shared.lock_state();
@@ -3193,6 +3202,7 @@ impl Client {
     /// connection. Synthetic clients that drive sends authenticate
     /// their fixture (see `create_iq_test_client`) exactly like a live
     /// connection does.
+    #[inline(never)]
     fn bind_scope(&self, generation: u64) -> ScopeBinding<'_> {
         match self.capture_connection_scope() {
             Ok(bound) if bound.generation == generation => ScopeBinding::Bound(bound),
@@ -3207,6 +3217,7 @@ impl Client {
     /// still needs, and arming would cost it one it does not. Routing every
     /// write through here is what keeps that check from being the caller's job —
     /// it was forgotten twice when it was.
+    #[inline(never)]
     pub(crate) fn settle_bootstrap(&self, scope: SyncScope, outstanding: bool) {
         // Two guards, closing two different holes, which is why neither alone
         // was enough on the previous attempts.
@@ -3353,6 +3364,7 @@ impl Client {
     /// `connected` says whether the client went on to dispatch `Connected`
     /// anyway, which is the difference between "degraded but usable" and "still
     /// retrying", and is the only part a consumer cannot infer from the buckets.
+    #[inline(never)]
     pub(crate) fn dispatch_app_state_sync_failed(
         &self,
         outcome: &BatchedSyncOutcome,
