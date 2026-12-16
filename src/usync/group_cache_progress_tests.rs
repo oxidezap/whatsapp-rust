@@ -1762,7 +1762,7 @@ async fn hashed_update_forgets_resolved_contact_and_blocks_stale_verdict() {
         let control_pn = control_pn.clone();
         async move {
             running
-                .ensure_adv_account_identity_for_refresh(&control_pn, true)
+                .ensure_adv_account_identity_for_refresh(&control_pn, true, None)
                 .await
         }
     });
@@ -1796,7 +1796,7 @@ async fn hashed_update_forgets_resolved_contact_and_blocks_stale_verdict() {
         let a_pn = a_pn.clone();
         async move {
             running
-                .ensure_adv_account_identity_for_refresh(&a_pn, true)
+                .ensure_adv_account_identity_for_refresh(&a_pn, true, None)
                 .await
         }
     });
@@ -1857,10 +1857,11 @@ async fn hashed_update_forgets_resolved_contact_and_blocks_stale_verdict() {
         .children([NodeBuilder::new("update").attr("hash", "s7oK").build()])
         .build();
     handle_devices_notification(&client, &notification.as_node_ref()).await;
-    let pending = client.pending_device_sync.take_all();
     assert!(
-        pending.contains(&a_lid.to_non_ad()),
-        "hashed contact enqueued for refresh: {pending:?}"
+        client
+            .pending_device_sync
+            .contains_for_test(&a_lid.to_non_ad()),
+        "hashed contact enqueued for refresh"
     );
     let bundle_id = bundle_iq
         .get()
