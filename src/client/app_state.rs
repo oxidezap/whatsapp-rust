@@ -42,6 +42,7 @@ impl AppStateSyncFailure {
         &self.kind
     }
 
+    #[inline(never)]
     fn note_refused(&mut self, refused: CollectionSet) {
         self.refused = refused;
     }
@@ -55,6 +56,7 @@ impl AppStateSyncFailure {
     /// Intersecting with the outcome keeps a floor off collections an
     /// earlier page already synced or left on another bucket, even if
     /// the refused set names them.
+    #[inline(never)]
     pub(crate) fn refused_retryable(&self, outcome: &BatchedSyncOutcome) -> Vec<WAPatchName> {
         outcome
             .retryable
@@ -594,6 +596,7 @@ impl BootstrapGate {
     /// arming would make the gate *easier* to clear — and it broke the rule
     /// `settle_bootstrap` relies on, that the tag only ever moves forward. Both
     /// writers now obey it.
+    #[inline(never)]
     pub(crate) fn arm_for_pairing(&self, current_generation: u64) {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
@@ -619,6 +622,7 @@ impl BootstrapGate {
     ///
     /// Returns whether the write took. A stale writer losing here is the point,
     /// not a failure.
+    #[inline(never)]
     pub(crate) fn settle(&self, generation: u64, outstanding: bool) -> bool {
         let mut current = self.0.load(Ordering::Acquire);
         loop {
@@ -830,6 +834,7 @@ impl SplitSettlement {
     /// registry lock and attach the obligation, or extend it as the one
     /// governing obligation, before any of the new slices can resolve,
     /// so no report can observe the count short-handed in between.
+    #[inline(never)]
     pub(crate) fn add_participants(self: &Arc<Self>, count: usize) {
         if count == 0 {
             return;
@@ -854,6 +859,7 @@ impl SplitSettlement {
     /// A would-be participant refused its slot, so the report can never
     /// prove every slice clean. Its slot is given up and the rest still
     /// resolve, ending armed.
+    #[inline(never)]
     fn exclude(self: &Arc<Self>) {
         let mut root = self.resolve();
         loop {
@@ -989,6 +995,7 @@ impl RetrySchedulerShared {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    #[inline(never)]
     fn apply_merge(
         state: &mut RetryMergeState,
         extra: &[WAPatchName],
@@ -1067,6 +1074,7 @@ impl RetrySchedulerShared {
     /// without recording duplicate work: a pure floor propagation must
     /// not put the name in `extra`, where the next fetch would fold it
     /// back into a batch its own floor then rejects whole.
+    #[inline(never)]
     fn merge_floor(&self, name: WAPatchName, deadline: wacore::time::Instant) -> bool {
         let mut state = self.lock_state();
         if !state.accepting {
@@ -1087,6 +1095,7 @@ impl RetrySchedulerShared {
     /// attempt yet, checked and recorded under the same lock. After a first
     /// attempt the caller gives the name its own scheduler instead, so it
     /// never inherits this owner's remaining delay or budget.
+    #[inline(never)]
     fn merge_if_unattempted(
         &self,
         extra: &[WAPatchName],
@@ -1125,6 +1134,7 @@ impl RetrySchedulerShared {
     /// unmarked and the extras still recorded here, so an error return or
     /// a dropped round re-offers them on the next attempt instead of
     /// losing them inside the failed fetch.
+    #[inline(never)]
     fn admit_for_fetch(
         &self,
         collections: &[WAPatchName],
@@ -1212,6 +1222,7 @@ impl RetrySchedulerShared {
     /// displacing it. A newer generation replaces the pending slot and
     /// clears the attachment record, leaving the retired obligation
     /// unresolved behind it.
+    #[inline(never)]
     fn merge_settlement(&self, obligation: Arc<SplitSettlement>, names: CollectionSet) -> bool {
         let generation = obligation.generation();
         let mut state = self.lock_state();
@@ -1255,6 +1266,7 @@ impl RetrySchedulerShared {
     /// Take the pending settlement only when it is not newer than the
     /// consuming generation. A newer obligation stays pending for the
     /// drain that runs on its own generation.
+    #[inline(never)]
     fn take_settlement(&self, generation: u64) -> Option<(SplitSettlementAttach, CollectionSet)> {
         let mut state = self.lock_state();
         if let Some(pending) = &state.settlement
@@ -1296,6 +1308,7 @@ impl RetrySchedulerShared {
     /// ones in place for the drain that runs on their generation. Taking
     /// and filtering them here would spend a fresh report's authority and
     /// stranded evidence on a round from the generation before it.
+    #[inline(never)]
     fn drain_upgrades(&self, generation: u64) -> DrainedUpgrades {
         let mut state = self.lock_state();
         let stranded_generation = match state.stranded_generation {
@@ -1360,6 +1373,7 @@ impl RetrySchedulerShared {
 
     /// The floor deadline binding `name`: the later of the owner-wide
     /// floor and any floor recorded for this collection alone.
+    #[inline(never)]
     fn floor_deadline(state: &RetryMergeState, name: WAPatchName) -> Option<wacore::time::Instant> {
         later_floor(
             state.not_before,
@@ -1398,6 +1412,7 @@ impl RetrySchedulerShared {
     /// Stop accepting merges when none is left unapplied. The owner calls
     /// this at every exit that is not a cancellation: merged collections
     /// are fetched by continuing the loop, never by dropping them here.
+    #[inline(never)]
     fn try_close(&self) -> bool {
         let mut state = self.lock_state();
         if state.extra.is_empty() {
@@ -1642,6 +1657,7 @@ impl SyncInFlight {
     /// landed first (and the claim stays for its fetch) or lands after
     /// (and finds no claim, spawning the fresh owner instead — never
     /// a second owner beside a still-recorded duplicate).
+    #[inline(never)]
     fn release_batched_retry_claim(&self, name: WAPatchName, shared: &Arc<RetrySchedulerShared>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let key = SyncRegistryKey::Claim(RetryClaimKey::Batched(name));
@@ -1658,6 +1674,7 @@ impl SyncInFlight {
     }
 
     /// Reserve `name` for `holder`, or report what already holds it.
+    #[inline(never)]
     pub(crate) fn try_begin_as(
         self: &Arc<Self>,
         name: WAPatchName,
@@ -1725,6 +1742,7 @@ impl SyncInFlight {
     /// at its next scope check for reasons of its own and must not take the
     /// newer runner's ownership with it. Only a mark from an older
     /// generation is replaced, since that runner is the retired one.
+    #[inline(never)]
     pub(crate) fn claim_server_sync_recheck(
         &self,
         name: WAPatchName,
@@ -1784,6 +1802,7 @@ impl SyncInFlight {
     /// or `None` when nothing newer is owed. Passing `u64::MAX` hands the
     /// collection to the retry scheduler wholesale, leftover included. The
     /// mark storage itself is handed back when the last mark clears.
+    #[inline(never)]
     pub(crate) fn finish_server_sync_recheck(
         &self,
         name: WAPatchName,
@@ -1813,6 +1832,7 @@ impl SyncInFlight {
     /// Give up ownership without discharging, for a runner stopped by its
     /// scope or shutdown. The mark stays for the next claim on this
     /// generation, and a mark from a newer generation is left alone.
+    #[inline(never)]
     pub(crate) fn abandon_server_sync_recheck(&self, name: WAPatchName, generation: u64) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(marks) = state.server_sync_marks.as_mut()
@@ -1848,6 +1868,7 @@ impl SyncInFlight {
     /// token check. Retry claims deliberately survive: their schedulers
     /// wait out the reconnect and rebind, and dropping a claim here would
     /// let a duplicate spawn beside the sleeper it was merged into.
+    #[inline(never)]
     pub(crate) fn clear(&self) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state
@@ -3259,6 +3280,7 @@ impl Client {
     }
 
     #[cfg(feature = "mobile-core")]
+    #[inline(never)]
     fn checkpoint_mobile_companion_bootstrap(&self, scope: SyncScope) {
         if self.mobile_companion_session().is_none() {
             return;
@@ -3394,6 +3416,7 @@ impl Client {
     /// rounds. A collection that is fine syncs incrementally; one with no
     /// baseline is fetched as a snapshot; one whose snapshot still will not
     /// validate fails as before and asks the primary again.
+    #[inline(never)]
     pub(crate) fn converge_after_dropped_recovery(self: &Arc<Self>, collections: &[WAPatchName]) {
         for &name in collections {
             info!(
@@ -3406,6 +3429,7 @@ impl Client {
 
     /// [`Self::converge_after_dropped_recovery`] for one collection, from a
     /// caller holding `&self`.
+    #[inline(never)]
     fn converge_after_dropped_recovery_weak(&self, name: WAPatchName) {
         match self.self_weak.get().and_then(|w| w.upgrade()) {
             Some(client) => client.converge_after_dropped_recovery(&[name]),
@@ -5233,6 +5257,7 @@ impl Client {
     /// Insert `name` in `reservation_rank` order, skipping duplicates.
     /// Placed one by one rather than sorted: the set is at most six
     /// elements, and a generic sort over them monomorphizes to kilobytes.
+    #[inline(never)]
     fn insert_by_reservation_rank(collections: &mut Vec<WAPatchName>, name: WAPatchName) {
         if collections.contains(&name) {
             return;
