@@ -438,6 +438,9 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         video_fec_recovered: now
             .video_fec_recovered
             .saturating_sub(then.video_fec_recovered),
+        video_fec_recovered_bytes: now
+            .video_fec_recovered_bytes
+            .saturating_sub(then.video_fec_recovered_bytes),
         video_fec_parity_matched: now
             .video_fec_parity_matched
             .saturating_sub(then.video_fec_parity_matched),
@@ -464,6 +467,13 @@ fn window_delta(now: &CallMediaStats, then: &CallMediaStats) -> CallMediaStats {
         video_fec_bytes_sent: now
             .video_fec_bytes_sent
             .saturating_sub(then.video_fec_bytes_sent),
+        video_reports_sent: now
+            .video_reports_sent
+            .saturating_sub(then.video_reports_sent),
+        // NOT deltas: these are the values carried by the latest report, not counters.
+        last_video_report_fraction_lost: now.last_video_report_fraction_lost,
+        last_video_report_bytes_received: now.last_video_report_bytes_received,
+        last_video_report_receive_rate_bps: now.last_video_report_receive_rate_bps,
     }
 }
 

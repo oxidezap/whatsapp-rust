@@ -416,6 +416,7 @@ impl wacore::socket::noise_socket::SendObserver for OnDemandHistoryGuard {
             generation: self.entry.scope.connection_generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
+            account_binding: None,
         };
         bound.ensure_current().is_err()
     }
@@ -1507,7 +1508,11 @@ impl Client {
                                 crate::send::SendPipelineOptions {
                                     request_id: Some(request_id),
                                     peer: true,
-                                    send_scope: Some((scope.0, socket)),
+                                    send_scope: Some(crate::send::SendScope {
+                                        generation: scope.0,
+                                        socket,
+                                        shutdown: None,
+                                    }),
                                     send_observer: Some(Box::new(observer)),
                                     ..Default::default()
                                 },
@@ -1754,7 +1759,11 @@ impl Client {
                     crate::send::SendPipelineOptions {
                         request_id: Some(&request_id),
                         peer: true,
-                        send_scope: Some((generation, socket)),
+                        send_scope: Some(crate::send::SendScope {
+                            generation,
+                            socket,
+                            shutdown: None,
+                        }),
                         ..Default::default()
                     },
                 )

@@ -89,7 +89,9 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | ScheduledMessageRevealed
         | ScheduledMessagePosted
         | ChatThemeUpdate
-        | NoteEditUpdate => Some(false),
+        | NoteEditUpdate
+        | DeviceAgentUpdate
+        | ChatAssignmentUpdate => Some(false),
         _ => None,
     }
 }

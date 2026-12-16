@@ -18,6 +18,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
 use portable_atomic::AtomicU64;
+use wacore_binary::Jid;
 
 use super::member_index::{ChangedMembers, MemberIndex};
 
@@ -81,6 +82,20 @@ struct TopologyLog {
     /// Highest generation evicted from `entries` (0 = nothing evicted).
     /// A memo older than this cannot be proven clean and must recompute.
     floor: u64,
+    /// Weak handle to the shared registry mutex allocation, admitted
+    /// under this log's mutex. The allocation retires when the last
+    /// queued operation drops its lease.
+    registry: Weak<async_lock::Mutex<()>>,
+    /// Lazily created pending sender-key cold-cleanup registry. The
+    /// state exists only after a rollback cold write has failed once
+    /// on this client, so idle clients allocate nothing for it. It
+    /// lives here rather than inline in `SenderKeyDeviceCache`
+    /// because this struct is already behind an `Arc` in the client,
+    /// while the cache type's inline size is pinned. The slot is paid
+    /// for by admitting the registry weak handle under the log mutex
+    /// instead of a second mutex, so the topology keeps its
+    /// pre-pending size.
+    sender_key_pending: Option<Arc<crate::sender_key_device_cache::PendingColdState>>,
 }
 
 impl TopologyLog {
@@ -102,32 +117,43 @@ impl TopologyLog {
     }
 }
 
-type RegistryMutexSlot = std::sync::Mutex<Weak<async_lock::Mutex<()>>>;
-
 /// Shared tracker: a monotonic generation plus the bounded changed-users log.
+/// Outcome of a guarded batch publish whose durable write landed.
+/// `CacheFailedAfterDurable` means the rows are committed but at
+/// least one cache insert failed, so the caller still owes its
+/// post-commit cleanup before reporting the failure for retry. The
+/// bool reports whether every stale alias eviction was confirmed:
+/// only then is the durable row guaranteed to be what later reads
+/// see, which an unscoped caller needs before it may treat the
+/// durable result as the answer. A real backend failure stays `Err`
+/// on the publish call itself and never reaches this type.
+pub(crate) enum DeviceListBatchPublishOutcome {
+    Published,
+    CacheFailedAfterDurable(wacore::store::error::StoreError, bool),
+}
+
 pub(crate) struct DeviceTopology {
     generation: AtomicU64,
     log: std::sync::Mutex<TopologyLog>,
-    registry_mutation: RegistryMutexSlot,
 }
 
 /// Keep one mutex shared by every holder and queued acquisition, and release
 /// its weak allocation header when the last operation retires. A permanently
 /// stored async mutex retains its 72-byte event after even an uncontended use.
 struct RegistryMutexLease<'a> {
-    slot: &'a RegistryMutexSlot,
+    log: &'a std::sync::Mutex<TopologyLog>,
     mutex: Option<Arc<async_lock::Mutex<()>>>,
 }
 
 impl Drop for RegistryMutexLease<'_> {
     /// Retire idle state under the same admission lock used by new operations.
     fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(|p| p.into_inner());
+        let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
         // Decrement under admission too: concurrent final cancellations must
         // not both observe the other's lease and leave a dead weak header.
         drop(self.mutex.take());
-        if slot.strong_count() == 0 {
-            *slot = Weak::new();
+        if log.registry.strong_count() == 0 {
+            log.registry = Weak::new();
         }
     }
 }
@@ -149,8 +175,9 @@ impl DeviceTopology {
                 entries: VecDeque::new(),
                 fingerprints: 0,
                 floor: 0,
+                registry: Weak::new(),
+                sender_key_pending: None,
             }),
-            registry_mutation: std::sync::Mutex::new(Weak::new()),
         })
     }
 
@@ -158,21 +185,145 @@ impl DeviceTopology {
         self.generation.load(Ordering::Acquire)
     }
 
+    /// The pending sender-key cold-cleanup registry, once any rollback
+    /// has needed it on this client. Cloned out from under the log lock
+    /// so callers never hold topology admission while the registry's
+    /// own lock runs.
+    fn sender_key_pending_arc(
+        &self,
+    ) -> Option<Arc<crate::sender_key_device_cache::PendingColdState>> {
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sender_key_pending
+            .clone()
+    }
+
+    fn sender_key_pending_or_init(&self) -> Arc<crate::sender_key_device_cache::PendingColdState> {
+        self.log
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .sender_key_pending
+            .get_or_insert_with(
+                || Arc::new(crate::sender_key_device_cache::PendingColdState::new()),
+            )
+            .clone()
+    }
+
+    #[inline(never)]
+    pub(crate) fn pend_sender_key_cold(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        generation: u64,
+        counter: Arc<AtomicU64>,
+        notify: Option<futures::channel::oneshot::Sender<()>>,
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        self.sender_key_pending_or_init()
+            .pend(group_jid, devices, generation, counter, notify, chain);
+    }
+
+    #[inline(never)]
+    pub(crate) fn pend_sender_key_reconciling(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        self.sender_key_pending_or_init()
+            .pend_reconciling(group_jid, devices, chain);
+    }
+
+    #[inline(never)]
+    pub(crate) fn owed_sender_key_devices(
+        &self,
+        group_jid: &str,
+    ) -> Vec<(Jid, Option<wacore::send::SenderChainIdentity>)> {
+        self.sender_key_pending_arc()
+            .map_or_else(Vec::new, |state| state.owed_devices(group_jid))
+    }
+
+    #[inline(never)]
+    pub(crate) fn retire_sender_key_waiters(&self) {
+        if let Some(state) = self.sender_key_pending_arc() {
+            state.retire_stale_waiters();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_sender_key_devices(&self, group_jid: &str) -> Vec<Jid> {
+        self.sender_key_pending_arc()
+            .map_or_else(Vec::new, |state| state.pending_devices(group_jid))
+    }
+
+    #[inline(never)]
+    pub(crate) fn sender_key_pending_seq(&self) -> u64 {
+        self.sender_key_pending_arc()
+            .map_or(0, |state| state.global_pending_seq())
+    }
+
+    pub(crate) fn has_pending_sender_key(&self, group_jid: &str) -> bool {
+        self.sender_key_pending_arc()
+            .is_some_and(|state| state.has_pending(group_jid))
+    }
+
+    #[inline(never)]
+    pub(crate) fn confirm_sender_key_pending(
+        &self,
+        group_jid: &str,
+        done: &[Jid],
+        settle: crate::sender_key_device_cache::PendingSettle,
+    ) {
+        if let Some(state) = self.sender_key_pending_arc() {
+            state.confirm(group_jid, done, settle);
+        }
+    }
+
+    #[inline(never)]
+    pub(crate) fn apply_sender_key_pending(
+        &self,
+        group_jid: &str,
+        map: &crate::sender_key_device_cache::SenderKeyDeviceMap,
+    ) {
+        if let Some(state) = self.sender_key_pending_arc() {
+            state.apply_pending(group_jid, map);
+        }
+    }
+
+    /// Retained bytes of pending cold-cleanup state, for the memory
+    /// report. Zero until the registry exists.
+    #[inline(never)]
+    pub(crate) fn sender_key_pending_bytes(&self) -> u64 {
+        self.sender_key_pending_arc()
+            .map_or(0, |state| state.retained_bytes())
+    }
+
     /// Share one mutex across holders and queued acquisitions, retaining
     /// publication ordering through ACK and retiring its allocation when idle.
+    /// Strong refs on the shared registry mutex (holder lease, guard,
+    /// and every queued acquisition). Tests poll this to witness a
+    /// worker actually waiting on `lock_registry` instead of guessing
+    /// with yields.
+    #[cfg(test)]
+    pub(crate) fn registry_lock_refs_for_test(&self) -> usize {
+        let slot = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        slot.registry
+            .upgrade()
+            .map(|mutex| Arc::strong_count(&mutex))
+            .unwrap_or(0)
+    }
+
     pub(crate) async fn lock_registry(&self) -> DeviceRegistryMutationGuard<'_> {
         let lease = {
-            let mut slot = self
-                .registry_mutation
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mutex = slot.upgrade().unwrap_or_else(|| {
+            let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+            let mutex = log.registry.upgrade().unwrap_or_else(|| {
                 let mutex = Arc::new(async_lock::Mutex::new(()));
-                *slot = Arc::downgrade(&mutex);
+                log.registry = Arc::downgrade(&mutex);
                 mutex
             });
             RegistryMutexLease {
-                slot: &self.registry_mutation,
+                log: &self.log,
                 mutex: Some(mutex),
             }
         };
@@ -197,17 +348,14 @@ impl DeviceTopology {
     /// reported and the caller degrades conservatively instead.
     pub(crate) fn try_lock_registry(&self) -> Option<DeviceRegistryMutationGuard<'_>> {
         let lease = {
-            let mut slot = self
-                .registry_mutation
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let mutex = slot.upgrade().unwrap_or_else(|| {
+            let mut log = self.log.lock().unwrap_or_else(|p| p.into_inner());
+            let mutex = log.registry.upgrade().unwrap_or_else(|| {
                 let mutex = Arc::new(async_lock::Mutex::new(()));
-                *slot = Arc::downgrade(&mutex);
+                log.registry = Arc::downgrade(&mutex);
                 mutex
             });
             RegistryMutexLease {
-                slot: &self.registry_mutation,
+                log: &self.log,
                 mutex: Some(mutex),
             }
         };
@@ -389,7 +537,7 @@ impl DeviceTopology {
 
 /// The device registry cache plus its topology tracker, fused so every write
 /// records the change. Reads are pass-through; the only write entry points
-/// are [`insert`](Self::insert), [`invalidate`](Self::invalidate) and the
+/// are [`try_insert`](Self::try_insert), [`invalidate`](Self::invalidate) and the
 /// non-recording [`promote_guarded`](Self::promote_guarded), whose caller
 /// orders the DB fallback under the registry guard.
 pub(crate) struct DeviceRegistryCache {
@@ -426,40 +574,79 @@ impl DeviceRegistryCache {
         self.cache.get(key).await
     }
 
-    /// Write a record and log the touched users. `touched` carries the keys
-    /// whose answers change (canonical key, plus the original alias when the
-    /// canonical flipped).
-    pub(crate) async fn insert<'a>(
+    /// Write a record and log the touched users only after the cache
+    /// write confirms. `touched` carries the keys whose answers change
+    /// (canonical key, plus the original alias when the canonical
+    /// flipped).
+    pub(crate) async fn try_insert<'a>(
         &self,
         guard: &DeviceRegistryMutationGuard<'_>,
         key: Arc<str>,
         record: Arc<wacore::store::traits::DeviceListRecord>,
         touched: impl IntoIterator<Item = &'a str>,
-    ) {
-        self.cache.insert(key, record).await;
+    ) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_insert(key, record).await?;
         self.topology.record_registry(guard, touched);
+        Ok(())
     }
 
-    /// Batched [`insert`](Self::insert): every record lands in the cache and
-    /// the batch is logged as ONE topology change. A usync response for a
-    /// large group is hundreds of records; recorded one at a time they were
-    /// hundreds of generation bumps and lock round trips, and enough log
-    /// entries to overflow it, so a refresh that touched one group forced
-    /// every other group's memo to recompute.
-    pub(crate) async fn insert_batch<'a>(
+    /// Fallible batch insert: writes every row and returns the failed
+    /// row positions (empty on full success, so the common path
+    /// allocates no failure list) plus the first failure. Topology
+    /// recording stays with the caller, which records successful rows
+    /// before the durable write and failed aliases only after their
+    /// eviction, so a memo can never restamp a stale failed entry.
+    pub(crate) async fn try_insert_batch(
         &self,
-        guard: &DeviceRegistryMutationGuard<'_>,
         records: impl IntoIterator<Item = (Arc<str>, Arc<wacore::store::traits::DeviceListRecord>)>,
-        touched: impl IntoIterator<Item = &'a str>,
-    ) {
-        for (key, record) in records {
-            self.cache.insert(key, record).await;
+    ) -> (Vec<usize>, Option<crate::cache_store::CacheError>) {
+        let mut failed = Vec::new();
+        let mut failure = None;
+        for (index, (key, record)) in records.into_iter().enumerate() {
+            if let Err(error) = self.cache.try_insert(key, record).await {
+                failed.push(index);
+                failure.get_or_insert(error);
+            }
         }
-        self.topology.record_registry(guard, touched);
+        (failed, failure)
+    }
+
+    /// Cache-only eviction with no topology record, for clearing stale
+    /// aliases after a cache write failed on a row whose durable write
+    /// landed. A database failure deliberately leaves the published
+    /// cache row in place, so callers do not use this for that case.
+    pub(crate) async fn try_evict(&self, key: &str) -> crate::cache_store::CacheResult<()> {
+        let result = self.cache.try_invalidate(key).await;
+        if result.is_err() {
+            self.cache.suppress_key(key);
+        }
+        result
     }
 
     pub(crate) async fn invalidate(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.cache.invalidate(key).await;
+        self.topology.record_registry(guard, [key]);
+    }
+
+    /// Fallible [`invalidate`](Self::invalidate): topology is recorded
+    /// only after the cache removal is confirmed, so a failing custom
+    /// store leaves both the entry and the topology untouched for the
+    /// caller to retry or abort.
+    pub(crate) async fn try_invalidate(
+        &self,
+        guard: &DeviceRegistryMutationGuard<'_>,
+        key: &str,
+    ) -> crate::cache_store::CacheResult<()> {
+        self.cache.try_invalidate(key).await?;
+        self.record_invalidation(guard, key);
+        Ok(())
+    }
+
+    /// Record one invalidation in topology without touching the cache.
+    /// For callers whose durable delete succeeded while the cache
+    /// removal stayed unconfirmed: memos must not survive the mutation
+    /// even though the stale entry itself may remain.
+    pub(crate) fn record_invalidation(&self, guard: &DeviceRegistryMutationGuard<'_>, key: &str) {
         self.topology.record_registry(guard, [key]);
     }
 
@@ -669,12 +856,18 @@ mod tests {
     #[test]
     fn registry_mutex_concurrent_lease_retirement_releases_the_header() {
         for _ in 0..16 {
-            let slot = super::RegistryMutexSlot::new(std::sync::Weak::new());
+            let slot = std::sync::Mutex::new(super::TopologyLog {
+                entries: std::collections::VecDeque::new(),
+                fingerprints: 0,
+                floor: 0,
+                registry: std::sync::Weak::new(),
+                sender_key_pending: None,
+            });
             let mutex = std::sync::Arc::new(async_lock::Mutex::new(()));
-            *slot.lock().unwrap() = std::sync::Arc::downgrade(&mutex);
+            slot.lock().unwrap().registry = std::sync::Arc::downgrade(&mutex);
             let leases: Vec<_> = (0..8)
                 .map(|_| super::RegistryMutexLease {
-                    slot: &slot,
+                    log: &slot,
                     mutex: Some(mutex.clone()),
                 })
                 .collect();
@@ -690,10 +883,29 @@ mod tests {
                 }
             });
             assert!(std::sync::Weak::ptr_eq(
-                &slot.lock().unwrap(),
+                &slot.lock().unwrap().registry,
                 &std::sync::Weak::new()
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn try_registry_lock_shares_and_retires_the_registry_slot() {
+        let topology = DeviceTopology::new();
+        let first = topology.lock_registry().await;
+        assert!(topology.try_lock_registry().is_none());
+        drop(first);
+        let acquired = topology
+            .try_lock_registry()
+            .expect("idle registry must be available");
+        let mut waiting = Box::pin(topology.lock_registry());
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(waiting);
+        drop(acquired);
+        assert!(std::sync::Weak::ptr_eq(
+            &topology.log.lock().unwrap().registry,
+            &std::sync::Weak::new()
+        ));
     }
 
     /// A queued read shares the writer's mutex through its ACK; the final
@@ -708,17 +920,10 @@ mod tests {
         let second = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
             .await
             .unwrap();
-        assert!(
-            topology
-                .registry_mutation
-                .lock()
-                .unwrap()
-                .upgrade()
-                .is_some()
-        );
+        assert!(topology.log.lock().unwrap().registry.upgrade().is_some());
         drop(second);
         assert!(std::sync::Weak::ptr_eq(
-            &topology.registry_mutation.lock().unwrap(),
+            &topology.log.lock().unwrap().registry,
             &std::sync::Weak::new()
         ));
     }
@@ -734,12 +939,12 @@ mod tests {
         drop(first);
         drop(waiting);
         assert!(std::sync::Weak::ptr_eq(
-            &topology.registry_mutation.lock().unwrap(),
+            &topology.log.lock().unwrap().registry,
             &std::sync::Weak::new()
         ));
         drop(topology.lock_registry().await);
         assert!(std::sync::Weak::ptr_eq(
-            &topology.registry_mutation.lock().unwrap(),
+            &topology.log.lock().unwrap().registry,
             &std::sync::Weak::new()
         ));
     }
@@ -762,9 +967,111 @@ mod tests {
             .unwrap();
         drop(last);
         assert!(std::sync::Weak::ptr_eq(
-            &topology.registry_mutation.lock().unwrap(),
+            &topology.log.lock().unwrap().registry,
             &std::sync::Weak::new()
         ));
+    }
+
+    /// The pending cold registry is created only after a failed rollback
+    /// write, so its slot must not add idle bytes to a connected client.
+    /// The budget is the pre-pending topology: the generation, the log
+    /// mutex, and the registry slot mutex. The deque element type does not
+    /// affect the header size being measured here.
+    #[test]
+    fn topology_size_pays_for_the_pending_slot() {
+        #[allow(dead_code)]
+        struct LegacyLog {
+            entries: std::collections::VecDeque<(u64, u64)>,
+            fingerprints: usize,
+            floor: u64,
+        }
+        let legacy = size_of::<portable_atomic::AtomicU64>()
+            + size_of::<std::sync::Mutex<LegacyLog>>()
+            + size_of::<std::sync::Mutex<std::sync::Weak<async_lock::Mutex<()>>>>();
+        assert!(
+            size_of::<DeviceTopology>() <= legacy,
+            "DeviceTopology={} B grew past its pre-pending size {legacy} B (log={} B)",
+            size_of::<DeviceTopology>(),
+            size_of::<std::sync::Mutex<super::TopologyLog>>(),
+        );
+    }
+
+    /// Pending cold state is per topology and per group. A waiter fires
+    /// only when its own devices settle under its own generation. A
+    /// stale-generation waiter is dropped, never fired.
+    #[tokio::test]
+    async fn pending_cold_state_is_per_topology_and_per_group() {
+        use std::sync::Arc;
+        use wacore_binary::Jid;
+
+        let topology = DeviceTopology::new();
+        let other = DeviceTopology::new();
+        let counter = Arc::new(portable_atomic::AtomicU64::new(7));
+        let dev_a: Jid = "111:0@lid".parse().unwrap();
+        let dev_b: Jid = "222:0@lid".parse().unwrap();
+        assert_eq!(topology.sender_key_pending_bytes(), 0);
+        assert!(!topology.has_pending_sender_key("group-a@g.us"));
+
+        let (tx, mut rx) = futures::channel::oneshot::channel();
+        topology.pend_sender_key_cold(
+            "group-a@g.us",
+            std::slice::from_ref(&dev_a),
+            7,
+            Arc::clone(&counter),
+            Some(tx),
+            None,
+        );
+        assert!(topology.has_pending_sender_key("group-a@g.us"));
+        assert!(!topology.has_pending_sender_key("group-b@g.us"));
+        assert!(
+            !other.has_pending_sender_key("group-a@g.us"),
+            "pending state never crosses topologies"
+        );
+        assert!(topology.sender_key_pending_bytes() > 0);
+
+        topology.confirm_sender_key_pending(
+            "group-b@g.us",
+            std::slice::from_ref(&dev_a),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
+        assert!(
+            futures::poll!(&mut rx).is_pending(),
+            "confirming another group must not fire the waiter"
+        );
+
+        let (stale_tx, mut stale_rx) = futures::channel::oneshot::channel();
+        topology.pend_sender_key_cold(
+            "group-b@g.us",
+            std::slice::from_ref(&dev_b),
+            6,
+            Arc::clone(&counter),
+            Some(stale_tx),
+            None,
+        );
+        topology.confirm_sender_key_pending(
+            "group-b@g.us",
+            std::slice::from_ref(&dev_b),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
+        assert!(
+            matches!(
+                futures::poll!(&mut stale_rx),
+                std::task::Poll::Ready(Err(_))
+            ),
+            "a stale-generation waiter is dropped, not fired"
+        );
+
+        topology.confirm_sender_key_pending(
+            "group-a@g.us",
+            std::slice::from_ref(&dev_a),
+            crate::sender_key_device_cache::PendingSettle::ColdWrite,
+        );
+        assert!(
+            matches!(futures::poll!(&mut rx), std::task::Poll::Ready(Ok(()))),
+            "the waiter fires once its devices settle"
+        );
+        assert!(!topology.has_pending_sender_key("group-a@g.us"));
+        assert_eq!(topology.sender_key_pending_bytes(), 0);
     }
 
     fn members(users: &[&str]) -> MemberIndex {

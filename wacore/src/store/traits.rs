@@ -1099,12 +1099,118 @@ pub trait SignalStore: Send + Sync {
     }
 }
 
+/// A prepared directory write: its bytes plus the completion
+/// lease the backend worker must hold until the write lands.
+pub struct DirectoryWrite {
+    pub bytes: Vec<u8>,
+    pub lease: Option<crate::appstate_sync::DirectoryCommitLease>,
+}
+
+/// One app-state cursor commit, carrying the inputs its existing
+/// `commit_*_with_labels` and `set_version_with_labels` methods take. The
+/// snapshot batch variant keeps the optimized MAC transfer: the caller must
+/// discard the vector even on error or cancellation.
+pub enum AppStateCommit<'a> {
+    Patch {
+        removed_index_macs: &'a [Vec<u8>],
+        added: &'a [AppStateMutationMAC],
+    },
+    Snapshot {
+        mutation_macs: &'a mut Vec<AppStateMutationMAC>,
+    },
+    Version,
+}
+
 /// WhatsApp app state synchronization storage.
 ///
 /// Handles sync keys, version tracking, and mutation MACs for the app state protocol.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait AppSyncStore: Send + Sync {
+    /// Optional per-device business directory. Older backends return `None`
+    /// and retain assignments only in memory. There is deliberately no
+    /// standalone setter: the directory is written by
+    /// [`Self::commit_app_state_with_directory`], atomically with the cursor
+    /// commit it belongs to, so it can never get ahead of that cursor.
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+
+    /// Replace the stored directory bytes only if they still equal
+    /// `expected`, atomically under the same lock or transaction that
+    /// guards directory writes. Used to discharge a snapshot comparison
+    /// after its removals were announced, without touching the cursor,
+    /// MACs, or a newer obligation that landed meanwhile. Returns
+    /// whether the replacement happened. Backends without directory
+    /// storage return `Ok(false)`.
+    async fn replace_business_directory_if_match(
+        &self,
+        _expected: &[u8],
+        _replacement: &[u8],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Commit a collection state change, optionally writing the prepared
+    /// `regular` business directory in the same atomic unit. Backends that
+    /// persist a directory must override this so the directory and the
+    /// cursor become visible together; the default delegates to the
+    /// existing `commit_*_with_labels` methods and drops `directory`, which
+    /// keeps pre-directory backends working with in-memory assignments.
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        _directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                self.commit_patch_with_labels(name, state, removed_index_macs, added, label_commit)
+                    .await
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                self.commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                    .await
+            }
+            AppStateCommit::Version => {
+                self.set_version_with_labels(name, state, label_commit)
+                    .await
+            }
+        }
+    }
+
+    /// Like [`Self::commit_app_state_with_directory`], additionally
+    /// holding the write's completion lease for the whole commit so
+    /// a backend worker that outlives a cancelled caller still owns
+    /// the completion signal assignments waiters need. Backends
+    /// that detach their writes must clone the lease into the
+    /// worker (the SQLite backend does so via its write record);
+    /// in-line backends get this default, which holds it in this
+    /// future until the commit returns.
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
+    ) -> Result<()> {
+        let _lease = directory.as_ref().and_then(|write| write.lease.clone());
+        self.commit_app_state_with_directory(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|write| write.bytes),
+        )
+        .await
+    }
+
     /// Get an app state sync key by ID.
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>>;
 

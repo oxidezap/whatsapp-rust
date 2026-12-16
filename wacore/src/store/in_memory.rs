@@ -440,14 +440,43 @@ impl Equivalent<MsgGroupKey> for MsgGroupKeyRef<'_> {
     }
 }
 
+/// Materialized `regular` projections behind the one lazy pointer in
+/// [`InMemoryState`]: the label projection and the prepared business
+/// directory. Either can exist without the other (label commits never
+/// touch the directory, directory commits never touch labels), so the
+/// container is dropped only when both are absent. Labels are present
+/// exactly when `sync_state` is `Some`, which every operation that
+/// installs label rows also sets.
 #[derive(Default)]
-struct InMemoryLabelProjection {
+struct InMemoryRegularProjection {
+    business_directory: Option<Box<[u8]>>,
     /// Materialized `label_edit` definitions from `regular`.
     chat_labels: HashMap<String, ChatLabel>,
     /// Materialized `(label_id, chat_jid) -> action_timestamp_ms` from `regular`.
     chat_label_memberships: HashMap<(String, String), Option<i64>>,
     /// `(version, complete)` for the materialized `regular` label projection.
     sync_state: Option<(u64, bool)>,
+}
+
+impl InMemoryRegularProjection {
+    fn labels_present(&self) -> bool {
+        self.sync_state.is_some()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.business_directory.is_none()
+            && !self.labels_present()
+            && self.chat_labels.is_empty()
+            && self.chat_label_memberships.is_empty()
+    }
+
+    /// Release label rows and their table allocations, leaving any
+    /// business directory untouched.
+    fn clear_labels(&mut self) {
+        self.chat_labels = HashMap::new();
+        self.chat_label_memberships = HashMap::new();
+        self.sync_state = None;
+    }
 }
 
 #[derive(Default)]
@@ -517,13 +546,14 @@ struct InMemoryState {
 
     // --- AppSync ---
     sync_keys: HashMap<Vec<u8>, AppStateSyncKey>,
-    // Box<[u8]> is 16B vs Vec's 24B so adding `labels: Option<Box<...>>` (8B) keeps
-    // `InMemoryState` at zero net size growth for sessions without label state.
     latest_sync_key_id: Option<Box<[u8]>>,
     versions: HashMap<String, HashState>,
     /// Raw value MACs indexed by [`MutationMacKey`].
     mutation_macs: MutationMacMap,
-    labels: Option<Box<InMemoryLabelProjection>>,
+    // One lazy pointer for every materialized `regular` projection
+    // (labels and business directory), so sessions with neither pay the
+    // same single pointer they paid for labels alone.
+    regular: Option<Box<InMemoryRegularProjection>>,
 
     // --- Protocol ---
     /// Unified per-device sender key tracking: group_jid -> (device_jid -> has_key)
@@ -556,6 +586,37 @@ struct InMemoryState {
 }
 
 impl InMemoryState {
+    fn drop_regular_if_empty(&mut self) {
+        if self
+            .regular
+            .as_deref()
+            .is_some_and(InMemoryRegularProjection::is_empty)
+        {
+            self.regular = None;
+        }
+    }
+
+    /// Clear only the label projection, dropping the shared container
+    /// when no business directory remains.
+    fn clear_labels(&mut self) {
+        if let Some(proj) = self.regular.as_deref_mut() {
+            proj.clear_labels();
+        }
+        self.drop_regular_if_empty();
+    }
+
+    fn business_directory(&self) -> Option<&[u8]> {
+        self.regular
+            .as_deref()
+            .and_then(|proj| proj.business_directory.as_deref())
+    }
+
+    fn set_business_directory(&mut self, data: Box<[u8]>) {
+        self.regular
+            .get_or_insert_with(|| Box::new(InMemoryRegularProjection::default()))
+            .business_directory = Some(data);
+    }
+
     fn put_macs(&mut self, name: &str, rows: &[AppStateMutationMAC]) {
         for row in rows {
             self.mutation_macs.insert(
@@ -575,6 +636,52 @@ impl InMemoryState {
                 index_mac,
             })
             .map(|mac| mac.to_vec())
+    }
+
+    fn commit_snapshot_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        mutation_macs: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        self.mutation_macs
+            .retain(|k, _| k.collection.as_ref() != name);
+        self.put_macs(name, mutation_macs);
+        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
+        {
+            self.clear_labels();
+        } else {
+            apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        }
+        self.versions.insert(name.to_string(), state);
+    }
+
+    fn commit_patch_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        removed_index_macs: &[Vec<u8>],
+        added: &[AppStateMutationMAC],
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
+        self.delete_macs(name, removed_index_macs);
+        self.put_macs(name, added);
+    }
+
+    fn commit_version_locked(
+        &mut self,
+        name: &str,
+        state: HashState,
+        prev: Option<&HashState>,
+        label_commit: Option<LabelCommit<'_>>,
+    ) {
+        apply_in_memory_label_commit(self, name, &state, prev, label_commit);
+        self.versions.insert(name.to_string(), state);
     }
 
     fn delete_macs(&mut self, name: &str, keys: &[Vec<u8>]) {
@@ -669,11 +776,39 @@ pub struct InMemoryBackend {
     fail_sender_key_writes: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     fail_sender_key_reads: AtomicBool,
-    /// Parks the next `load_signed_prekey` on a barrier. Test hook: lets a
-    /// harness promote a rotated key while a lookup is already in flight,
-    /// which is the window a caller's re-read exists to close.
+    /// Test hooks parking the next `load_signed_prekey` or `get_version`
+    /// on a barrier (one slot each in `TestReadGates`). The signed-prekey
+    /// gate lets a harness promote a rotated key while a lookup is
+    /// already in flight, which is the window a caller's re-read exists
+    /// to close. The version gate lets a harness retire a connection
+    /// while a batch is between its scope check and its send, which is
+    /// the window the bound-send checks exist to close. Both share this
+    /// one boxed slot: arming allocates, but the unarmed hooks cost the
+    /// single mutex the signed-prekey hook already had, so the retained
+    /// layout does not grow.
     #[cfg(any(test, feature = "test-util"))]
-    signed_prekey_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    read_gates: std::sync::Mutex<Option<Box<TestReadGates>>>,
+}
+
+/// Armed read gates behind `InMemoryBackend::read_gates`. Allocated only
+/// when a harness arms one, so the unarmed backend carries no gate bytes
+/// beyond the slot pointer inside its mutex.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct TestReadGates {
+    signed_prekey: Option<Arc<async_lock::Barrier>>,
+    version: Option<TestVersionGate>,
+}
+
+/// A version-read gate. `name` restricts it to one collection. `skips`
+/// lets that many matching reads through first, so a harness can park a
+/// later read (a page-two request construction) instead of the first
+/// matching read it arms behind (page-one application).
+#[cfg(any(test, feature = "test-util"))]
+struct TestVersionGate {
+    name: Option<String>,
+    skips: usize,
+    barrier: Arc<async_lock::Barrier>,
 }
 
 impl InMemoryBackend {
@@ -850,7 +985,7 @@ impl InMemoryBackend {
             #[cfg(any(test, feature = "test-util"))]
             fail_sender_key_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
-            signed_prekey_read_gate: std::sync::Mutex::new(None),
+            read_gates: std::sync::Mutex::new(None),
         }
     }
 
@@ -906,14 +1041,59 @@ impl InMemoryBackend {
         self.fail_sender_key_reads.store(fail, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    fn take_read_gate(
+        &self,
+        take: impl FnOnce(&mut TestReadGates) -> Option<Arc<async_lock::Barrier>>,
+    ) -> Option<Arc<async_lock::Barrier>> {
+        let mut slot = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gates = slot.as_deref_mut()?;
+        let gate = take(gates);
+        if gates.signed_prekey.is_none() && gates.version.is_none() {
+            *slot = None;
+        }
+        gate
+    }
+
     /// Park the next `load_signed_prekey` on `gate`, which it waits on twice:
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_signed_prekey_read(&self, gate: Arc<async_lock::Barrier>) {
-        *self
-            .signed_prekey_read_gate
+        let mut gates = self
+            .read_gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().signed_prekey = Some(gate);
+    }
+
+    /// Park the next `get_version` on `gate`, which it waits on twice:
+    /// once to signal it has arrived, once to be released.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
+        self.gate_version_read_after(None, 0, gate);
+    }
+
+    /// Park the version read for `name` after `skips` matching reads
+    /// have passed. `None` matches every collection.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_version_read_after(
+        &self,
+        name: Option<&str>,
+        skips: usize,
+        gate: Arc<async_lock::Barrier>,
+    ) {
+        let mut gates = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().version = Some(TestVersionGate {
+            name: name.map(str::to_owned),
+            skips,
+            barrier: gate,
+        });
     }
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
@@ -1182,18 +1362,9 @@ impl SignalStore for InMemoryBackend {
 
     async fn load_signed_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
         #[cfg(any(test, feature = "test-util"))]
-        {
-            // Taken, not borrowed, so the guard never crosses the await and
-            // only the first read after arming is gated.
-            let gate = self
-                .signed_prekey_read_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(gate) = gate {
-                gate.wait().await;
-                gate.wait().await;
-            }
+        if let Some(gate) = self.take_read_gate(|gates| gates.signed_prekey.take()) {
+            gate.wait().await;
+            gate.wait().await;
         }
         Ok(self
             .state
@@ -1458,23 +1629,23 @@ fn apply_in_memory_label_commit(
     let fresh_genesis =
         prev_version.is_none_or(|prev| prev.version == 0 && prev.hash == [0u8; 128]);
     if commit.replace || fresh_genesis {
-        if let Some(proj) = s.labels.as_deref_mut() {
+        if let Some(proj) = s.regular.as_deref_mut() {
             proj.chat_labels.clear();
             proj.chat_label_memberships.clear();
             proj.sync_state = None;
         }
     } else if s
-        .labels
+        .regular
         .as_deref()
         .and_then(|proj| proj.sync_state.map(|(version, _)| version))
         != prev_version.map(|prev| prev.version)
     {
-        s.labels = None;
+        s.clear_labels();
         return;
     }
     let proj = s
-        .labels
-        .get_or_insert_with(|| Box::new(InMemoryLabelProjection::default()));
+        .regular
+        .get_or_insert_with(|| Box::new(InMemoryRegularProjection::default()));
     for op in commit.ops {
         match op {
             LabelMutationOp::UpsertLabel(label) => {
@@ -1512,6 +1683,31 @@ fn apply_in_memory_label_commit(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for InMemoryBackend {
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .business_directory()
+            .map(<[u8]>::to_vec))
+    }
+
+    async fn replace_business_directory_if_match(
+        &self,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<bool> {
+        let mut state = self.state.lock().await;
+        if state
+            .business_directory()
+            .is_some_and(|current| current == expected)
+        {
+            state.set_business_directory(replacement.into());
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         Ok(self.state.lock().await.sync_keys.get(key_id).cloned())
     }
@@ -1524,6 +1720,21 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_version(&self, name: &str) -> Result<Option<HashState>> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = self.take_read_gate(|gates| {
+            let slot = gates
+                .version
+                .as_mut()
+                .filter(|slot| slot.name.as_deref().is_none_or(|n| n == name))?;
+            if slot.skips > 0 {
+                slot.skips -= 1;
+                return None;
+            }
+            gates.version.take().map(|slot| slot.barrier)
+        }) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         Ok(self.state.lock().await.versions.get(name).cloned())
     }
 
@@ -1531,7 +1742,7 @@ impl AppSyncStore for InMemoryBackend {
         let mut s = self.state.lock().await;
         s.versions.remove(name);
         if name == crate::appstate::schemas::WAPatchName::Regular.as_str() {
-            s.labels = None;
+            s.clear_labels();
         }
         Ok(())
     }
@@ -1622,10 +1833,14 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
-        s.delete_macs(name, removed_index_macs);
-        s.put_macs(name, added);
+        s.commit_patch_locked(
+            name,
+            state,
+            prev.as_ref(),
+            removed_index_macs,
+            added,
+            label_commit,
+        );
         Ok(())
     }
 
@@ -1638,15 +1853,7 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        s.mutation_macs.retain(|k, _| k.collection.as_ref() != name);
-        s.put_macs(name, mutation_macs);
-        if label_commit.is_none() && name == crate::appstate::schemas::WAPatchName::Regular.as_str()
-        {
-            s.labels = None;
-        } else {
-            apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        }
-        s.versions.insert(name.to_string(), state);
+        s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
         Ok(())
     }
 
@@ -1658,8 +1865,44 @@ impl AppSyncStore for InMemoryBackend {
     ) -> Result<()> {
         let mut s = self.state.lock().await;
         let prev = s.versions.get(name).cloned();
-        apply_in_memory_label_commit(&mut s, name, &state, prev.as_ref(), label_commit);
-        s.versions.insert(name.to_string(), state);
+        s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+        Ok(())
+    }
+
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        let mut s = self.state.lock().await;
+        let prev = s.versions.get(name).cloned();
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                s.commit_patch_locked(
+                    name,
+                    state,
+                    prev.as_ref(),
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                );
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                s.commit_snapshot_locked(name, state, prev.as_ref(), mutation_macs, label_commit);
+            }
+            AppStateCommit::Version => {
+                s.commit_version_locked(name, state, prev.as_ref(), label_commit);
+            }
+        }
+        if let Some(data) = directory {
+            s.set_business_directory(data.into_boxed_slice());
+        }
         Ok(())
     }
 
@@ -1675,7 +1918,7 @@ impl AppSyncStore for InMemoryBackend {
 impl InMemoryBackend {
     async fn read_chat_labels_filtered(&self, custom_only: bool) -> Result<ChatLabelsView> {
         let s = self.state.lock().await;
-        let Some(proj) = s.labels.as_deref() else {
+        let Some(proj) = s.regular.as_deref().filter(|proj| proj.labels_present()) else {
             return Ok(ChatLabelsView::uninitialized());
         };
         let hash_state = s
@@ -2666,7 +2909,10 @@ impl DeviceStore for InMemoryBackend {
             || !state.sender_keys.is_empty()
             || !state.sync_keys.is_empty()
             || !state.versions.is_empty()
-            || state.labels.is_some()
+            || state
+                .regular
+                .as_deref()
+                .is_some_and(|proj| !proj.is_empty())
             || !state.mutation_macs.is_empty()
             || !state.sender_key_devices.is_empty()
             || !state.lid_mappings.is_empty()
@@ -2788,8 +3034,12 @@ impl DeviceStore for InMemoryBackend {
         for (k, v) in &state.mutation_macs {
             bytes += k.collection.len() + k.index_mac.len() + v.len();
         }
-        if let Some(proj) = state.labels.as_deref() {
-            bytes += size_of::<InMemoryLabelProjection>();
+        if let Some(proj) = state.regular.as_deref() {
+            bytes += size_of::<InMemoryRegularProjection>();
+            if let Some(directory) = proj.business_directory.as_deref() {
+                bytes += directory.len();
+                rows += 1;
+            }
             account!(proj.chat_labels, |k: &String, v: &ChatLabel| {
                 k.capacity() + v.id.capacity() + v.name.capacity()
             });
@@ -3070,6 +3320,41 @@ fn hb_table_bytes<K, V, S>(map: &HbHashMap<K, V, S>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn last_read_gate_releases_the_shared_slot() {
+        for version_first in [false, true] {
+            let store = InMemoryBackend::new();
+            let gate = || Arc::new(async_lock::Barrier::new(1));
+            store.gate_next_signed_prekey_read(gate());
+            store.gate_version_read_after(Some("regular"), 1, gate());
+            store.get_version("regular_high").await.unwrap();
+            store.get_version("regular").await.unwrap();
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.version.as_ref().unwrap().skips, 0);
+                assert!(gates.signed_prekey.is_some());
+            }
+            if version_first {
+                store.get_version("regular").await.unwrap();
+            } else {
+                store.load_signed_prekey(1).await.unwrap();
+            }
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.signed_prekey.is_some(), version_first);
+                assert_eq!(gates.version.is_some(), !version_first);
+            }
+            if version_first {
+                store.load_signed_prekey(1).await.unwrap();
+            } else {
+                store.get_version("regular").await.unwrap();
+            }
+            assert!(store.read_gates.lock().unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn device_account_type_preserves_on_plain_writes_and_clears_on_delete() {
@@ -5512,7 +5797,7 @@ mod tests {
             .unwrap();
 
         let populated = backend.resource_report().await;
-        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryLabelProjection>() as u64);
+        assert!(populated.memory_bytes.unwrap() > size_of::<InMemoryRegularProjection>() as u64);
         assert!(populated.pages.unwrap() >= 4);
 
         backend.delete_version("regular").await.unwrap();
@@ -5520,8 +5805,118 @@ mod tests {
         assert_eq!(cleared.pages, Some(0));
         assert!(
             populated.memory_bytes.unwrap() - cleared.memory_bytes.unwrap()
-                >= size_of::<InMemoryLabelProjection>() as u64
+                >= size_of::<InMemoryRegularProjection>() as u64
         );
+    }
+
+    #[tokio::test]
+    async fn regular_projection_labels_and_directory_clear_independently() {
+        use wacore::store::traits::AppSyncStore as _;
+        let backend = InMemoryBackend::new();
+        let state = || HashState {
+            version: 1,
+            hash: [1; 128],
+            bootstrapped: true,
+            ..Default::default()
+        };
+
+        // Directory only: labels stay uninitialized, and clearing them
+        // does not drop the container or the directory.
+        backend
+            .commit_app_state_with_directory(
+                "regular",
+                state(),
+                AppStateCommit::Version,
+                None,
+                Some(vec![1, 2, 3]),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice())
+        );
+        assert!(!backend.read_chat_labels().await.unwrap().is_synced());
+        backend.delete_version("regular").await.unwrap();
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice()),
+            "clearing labels must not clear the directory"
+        );
+        assert!(backend.state.lock().await.regular.is_some());
+
+        // Labels only on top: the directory survives a label commit, and
+        // clearing labels afterwards still leaves it in place.
+        let label = ChatLabel::new("10", "Customers");
+        let ops = [LabelMutationOp::UpsertLabel(label)];
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                state(),
+                &[],
+                Some(LabelCommit {
+                    replace: true,
+                    ops: &ops,
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(backend.read_chat_labels().await.unwrap().is_synced());
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice())
+        );
+        let with_both = backend.resource_report().await;
+        assert!(with_both.pages.unwrap() >= 3);
+
+        backend.delete_version("regular").await.unwrap();
+        assert!(!backend.read_chat_labels().await.unwrap().is_synced());
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([1, 2, 3].as_slice()),
+            "deleting the regular version clears labels, not the directory"
+        );
+
+        // CAS on the grouped directory still compares exact bytes.
+        assert!(
+            !backend
+                .replace_business_directory_if_match(&[9], &[7])
+                .await
+                .unwrap()
+        );
+        assert!(
+            backend
+                .replace_business_directory_if_match(&[1, 2, 3], &[7])
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            backend.read_business_directory().await.unwrap().as_deref(),
+            Some([7].as_slice())
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_regular_projection_is_not_retained() {
+        let backend = InMemoryBackend::new();
+        assert_eq!(backend.resource_report().await.memory_bytes, Some(0));
+        backend
+            .commit_snapshot_with_labels(
+                "regular",
+                HashState {
+                    version: 1,
+                    hash: [1; 128],
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        // A snapshot commit without a label commit clears labels. With no
+        // directory either, the shared container must drop again.
+        assert!(backend.state.lock().await.regular.is_none());
     }
 
     fn kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {

@@ -2271,13 +2271,14 @@ async fn seed_registry_winner_loser(
     let guard = client.device_topology.lock_registry().await;
     client
         .device_registry_cache
-        .insert(
+        .try_insert(
             &guard,
             Arc::clone(&older_lid.user),
             Arc::new(older_lid),
             [PEER_LID, PEER_PN],
         )
-        .await;
+        .await
+        .unwrap();
 }
 
 /// Success control for the winner/loser seeding: no retirement, the
@@ -2425,8 +2426,9 @@ async fn registry_migration_after_commit_failure_evicts_stale_cache() {
             raw.update_device_list(record.clone()).await.unwrap();
             client
                 .device_registry_cache
-                .insert(&guard, user, Arc::new(record), [PEER_PN, PEER_LID])
-                .await;
+                .try_insert(&guard, user, Arc::new(record), [PEER_PN, PEER_LID])
+                .await
+                .unwrap();
         }
     }
     client.enter_live_mode_for_tests();

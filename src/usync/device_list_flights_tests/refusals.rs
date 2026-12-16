@@ -542,6 +542,7 @@ async fn strict_refresh_retry_refusal_keeps_original_pn_subject() {
                     users.into(),
                     crate::cache::Freshness::Refresh,
                     None,
+                    None,
                     false,
                 )
                 .await

@@ -374,6 +374,88 @@ async fn guarded_label_write_stops_waiting_when_connection_closes() {
 }
 
 #[tokio::test]
+async fn guarded_send_waiting_for_assignments_releases_send_lock_on_shutdown() {
+    let (client, transport) = seeded_client().await;
+    let api = client.chat_assignments();
+    // A previous preparation whose commit lease stays held models a
+    // cancelled writer whose backend commit is still landing. The
+    // next begin_operation must wait on that lease witness.
+    let state = wacore::appstate::hash::HashState {
+        version: 8,
+        bootstrapped: true,
+        ..Default::default()
+    };
+    let mut prepared = api.prepare(&[], false, &state).await.unwrap().unwrap();
+    let lease = prepared.lease.take().expect("prepared lease");
+    let backend = client.persistence_manager.backend();
+    let sender = {
+        let client = Arc::clone(&client);
+        tokio::spawn(async move {
+            let labels = client.labels();
+            let guard = labels.guard().unwrap();
+            client
+                .send_app_state_patch_in_scope(
+                    "regular",
+                    vec![wa::SyncdMutation::default()],
+                    Some(&guard.scope),
+                )
+                .await
+        })
+    };
+    // The patch IQ lands and is accepted. Its trailing re-sync then
+    // reaches the assignments wait, still holding the send lock.
+    let patch = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let patch_id = patch.get().attrs().optional_string("id").unwrap();
+    crate::test_utils::answer_iq(&client, &patch_id, &empty_sync_result(&patch_id, "regular"))
+        .await;
+    let resync = crate::test_utils::decode_sent_iq(&transport, 1).await;
+    let resync_id = resync.get().attrs().optional_string("id").unwrap();
+    crate::test_utils::answer_iq(
+        &client,
+        &resync_id,
+        &empty_sync_result(&resync_id, "regular"),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !api.operation_lock_held_for_test().await {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("send reaches the assignments wait behind the held lease");
+    assert!(
+        client.app_state_send_lock.try_lock().is_none(),
+        "send lock stays held while the send waits"
+    );
+    client.notify_connection_shutdown();
+    let result = tokio::time::timeout(Duration::from_secs(2), sender)
+        .await
+        .expect("shutdown ends the assignments wait without the old lease")
+        .expect("send task does not panic");
+    let outcome = result.expect("accepted patch returns with the re-sync deferred");
+    assert_eq!(
+        outcome.sync,
+        SyncOutcome::Deferred,
+        "retired-scope re-sync reports deferred instead of writing"
+    );
+    assert!(
+        client.app_state_send_lock.try_lock().is_some(),
+        "send lock released at shutdown while the old lease is still held"
+    );
+    assert_eq!(
+        backend
+            .get_version("regular")
+            .await
+            .unwrap()
+            .map(|state| state.version),
+        Some(7),
+        "retired scope wrote nothing"
+    );
+    assert_eq!(transport.sent().len(), 2, "no retry after shutdown");
+    drop(lease);
+}
+
+#[tokio::test]
 async fn guarded_label_disconnect_releases_waiter_and_reservations() {
     let (client, transport) = seeded_client().await;
     let task = spawn_guarded_add(&client);

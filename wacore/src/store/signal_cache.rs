@@ -261,6 +261,17 @@ impl IdentityContinuity {
         }
     }
 
+    /// Raw write generation, including mutations still in progress
+    /// (their `changing` guard increments it before any visible
+    /// change). Unavailable continuity reports a constant maximum;
+    /// readers that need freshness must revalidate what they read.
+    pub fn write_generation(&self) -> u64 {
+        match self.state.lock() {
+            Ok(state) => state.generation,
+            Err(_) => u64::MAX,
+        }
+    }
+
     pub fn snapshot(&self) -> Option<u64> {
         let state = self.state.lock().ok()?;
         // A send starting during a mutation must include that mutation in its
@@ -2945,6 +2956,33 @@ impl SignalStoreCache {
         backend: &dyn SignalStore,
         epoch: Option<u64>,
     ) -> Result<bool, IdentityPersistenceError> {
+        self.persist_identity_and_alias_in_epoch_guarded(
+            address,
+            alias,
+            data,
+            backend,
+            epoch,
+            &|| true,
+        )
+        .await
+    }
+
+    /// Guarded form of [`Self::persist_identity_and_alias_in_epoch`]:
+    /// `admit` is rechecked after the final awaited identity loads
+    /// and before any cache staging or backend write, so a caller
+    /// whose originating refresh retired while this write waited on
+    /// locks or storage observes `false` with nothing mutated. Once
+    /// admission passes, the write proceeds through its storage ACK
+    /// exactly as the unguarded form does.
+    pub async fn persist_identity_and_alias_in_epoch_guarded(
+        &self,
+        address: &ProtocolAddress,
+        alias: Option<&ProtocolAddress>,
+        data: &[u8],
+        backend: &dyn SignalStore,
+        epoch: Option<u64>,
+        admit: &(dyn Fn() -> bool + Send + Sync),
+    ) -> Result<bool, IdentityPersistenceError> {
         let key: [u8; 32] = data
             .try_into()
             .map_err(|_| IdentityPersistenceError::InvalidBootstrapIdentity)?;
@@ -2970,6 +3008,9 @@ impl SignalStoreCache {
             // Preserve the observed absence/equality for change classification.
             // An uncached first write must not retire another request's epoch.
             observed.push((Arc::from(address.as_str()), previous));
+        }
+        if !admit() {
+            return Ok(false);
         }
         for (address, previous) in observed {
             state.cache.insert(address, previous);
@@ -10655,6 +10696,67 @@ mod cold_read_race_tests {
         backend.pause_identity_write.store(false, Ordering::Relaxed);
         cache.flush(&backend).await.unwrap();
         assert!(backend.identity.lock().unwrap().is_none());
+    }
+
+    /// Admission is rechecked after the awaited identity loads and
+    /// before anything is staged or written: a caller whose refresh
+    /// retired while the load was blocked must observe `false` with
+    /// the cache and the backend untouched.
+    #[tokio::test]
+    async fn guarded_persist_rechecks_admission_after_load_before_staging() {
+        let cache = Arc::new(SignalStoreCache::new());
+        let backend = Arc::new(GatedColdRead::new(1));
+        let primary = ProtocolAddress::new("12025550181@s.whatsapp.net", 0.into());
+        let admitted = Arc::new(AtomicBool::new(true));
+        let epoch = cache.identity_continuity.snapshot();
+        let write = {
+            let cache = cache.clone();
+            let backend = backend.clone();
+            let admitted = admitted.clone();
+            let primary = primary.clone();
+            tokio::spawn(async move {
+                cache
+                    .persist_identity_and_alias_in_epoch_guarded(
+                        &primary,
+                        None,
+                        &[1; 32],
+                        &*backend,
+                        epoch,
+                        &move || admitted.load(Ordering::Relaxed),
+                    )
+                    .await
+            })
+        };
+        backend.arrived.wait().await;
+        admitted.store(false, Ordering::Relaxed);
+        backend.release.wait().await;
+        let result = write.await.expect("write task").expect("persist succeeds");
+        assert!(!result, "retired admission rejects the write");
+        assert!(
+            cache.try_get_identity(&primary).is_none(),
+            "nothing was staged into the cache"
+        );
+        assert!(
+            backend.identity.lock().unwrap().is_none(),
+            "nothing was written to the backend"
+        );
+
+        admitted.store(true, Ordering::Relaxed);
+        assert!(
+            cache
+                .persist_identity_and_alias_in_epoch_guarded(
+                    &primary,
+                    None,
+                    &[1; 32],
+                    &*backend,
+                    epoch,
+                    &move || admitted.load(Ordering::Relaxed),
+                )
+                .await
+                .expect("persist succeeds"),
+            "admitted write still lands"
+        );
+        assert_eq!(*backend.identity.lock().unwrap(), Some([1; 32]));
     }
 
     #[tokio::test]

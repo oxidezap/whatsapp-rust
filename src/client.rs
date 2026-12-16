@@ -10,16 +10,18 @@ pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
     BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, redact_jid,
+    fingerprint_id, global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
-pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
+pub(crate) use app_state::{
+    FatalSyncOutcomeGate, SyncHolder, batched_sync_outcome_tests::batch_result,
+};
 #[cfg(any(feature = "bench-harness", test))]
 mod bench_startup;
 mod builder;
 mod connection_scope;
 mod context_impl;
-pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
+pub(crate) use connection_scope::{AccountBinding, BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
 pub(crate) use device_registry::DeviceRegistryProbe;
@@ -831,12 +833,16 @@ pub struct MemoryReport {
     /// during teardown.
     pub msg_secret_buffer: usize,
     /// Users awaiting a device-list refresh, and the dedup that suppresses a
-    /// second refresh for the same user while one is outstanding.
+    /// second refresh for the same user while one is outstanding. Retained
+    /// post-commit cleanup records count too (one per user whose removal or
+    /// reset is still owed), so a user can appear in both the queue and the
+    /// cleanup count.
     ///
     /// Offline entries are drained by `doPendingDeviceSync` at the end of the
-    /// backlog; an entry the *online* path adds leaves when its refresh
-    /// finishes. A value that stays high outside a drain means refreshes are
-    /// not completing, not that many users were seen.
+    /// backlog and survive an ordinary disconnect until that flush succeeds
+    /// or the account changes; an entry the *online* path adds leaves when
+    /// its refresh finishes. A value that stays high outside a drain means
+    /// refreshes are not completing, not that many users were seen.
     pub pending_device_sync: usize,
     /// Group refreshes in flight or within their connection-scoped cooldown.
     pub pending_group_device_resync: usize,
@@ -1696,6 +1702,10 @@ pub(crate) struct OfflineSyncMetrics {
 
 type ResponseWaiterSender = futures::channel::oneshot::Sender<Arc<wacore_binary::OwnedNodeRef>>;
 
+type TimedAckPayload = (Arc<wacore_binary::OwnedNodeRef>, wacore::time::Instant);
+type TimedAckSender = futures::channel::oneshot::Sender<TimedAckPayload>;
+type TimedAckReceiver = futures::channel::oneshot::Receiver<TimedAckPayload>;
+
 /// What a streaming waiter is handed when its response arrives.
 pub(crate) enum StreamedResponse<'s, 'a> {
     /// An `<iq type="result">` decoded on demand: the stream stands inside the
@@ -1722,9 +1732,21 @@ pub(crate) type StreamSink = Box<dyn FnOnce(StreamedResponse<'_, '_>)>;
 pub(crate) enum ResponseWaiter {
     /// Classic request/response: hand the node to whoever is awaiting it.
     Iq(ResponseWaiterSender),
+    /// A scheduled publish/cancel ack, stamped with its arrival
+    /// instant at delivery: the settler's deadline decision must
+    /// use when the ack arrived, not when the settler next polls,
+    /// or a timely rejection buffered across the deadline is lost.
+    TimedAck(TimedAckSender),
     /// Compare the server's `phash` against ours; act only if they differ.
     Phash(PhashWaiter),
-    GroupPhash(PhashWaiter, crate::send::group_repair::GroupSendSnapshot),
+    /// Boxed: the snapshot sits in every bucket of the retained
+    /// waiter map, so its inline size is paid per bucket even when
+    /// no group send is in flight; one allocation per group send
+    /// keeps idle retention flat as the snapshot grows.
+    GroupPhash(
+        PhashWaiter,
+        Box<crate::send::group_repair::GroupSendSnapshot>,
+    ),
     /// A status stanza carrying an SKDM: the recipients are marked warm only
     /// once the server acks, never on the write. See [`StatusSkdmWaiter`].
     StatusSkdm(StatusSkdmWaiter),
@@ -1907,7 +1929,7 @@ impl ResponseWaiterMap {
                 waiter.registered_epoch >= epoch
             }
             ResponseWaiter::StatusSkdm(waiter) => waiter.registered_epoch >= epoch,
-            ResponseWaiter::Iq(_) | ResponseWaiter::Stream(_) => true,
+            ResponseWaiter::Iq(_) | ResponseWaiter::TimedAck(_) | ResponseWaiter::Stream(_) => true,
         });
         self.sweep_epoch = self.sweep_epoch.wrapping_add(1);
     }
@@ -2240,6 +2262,10 @@ pub struct Client {
     /// Counts entries into the parked publication above.
     #[cfg(test)]
     pub(crate) media_conn_test_in_store: AtomicU32,
+    /// Test gate parked after a fatal sync outcome is classified and
+    /// before its caller decides what to do with it.
+    #[cfg(test)]
+    pub(crate) fatal_sync_outcome_gate: std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>,
 
     #[cfg(feature = "client-lifecycle")]
     pub(crate) login_transition: std::sync::Mutex<()>,

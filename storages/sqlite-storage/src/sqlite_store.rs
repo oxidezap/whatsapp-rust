@@ -611,6 +611,27 @@ fn upsert_app_state_version(
     Ok(())
 }
 
+/// Store the prepared business directory on the device row itself, the
+/// same singleton-blob shape as `status_privacy`, so a client that never
+/// syncs assignments pays no extra table page. A missing device row is
+/// an error, never a silent drop: directory writes run inside the
+/// cursor commit, and `NotFound` keeps that failure typed.
+#[inline(never)]
+fn upsert_business_directory(
+    conn: &mut SqliteConnection,
+    data: &[u8],
+    device_id: i32,
+) -> std::result::Result<(), DieselError> {
+    let rows = diesel::sql_query("UPDATE device SET business_directory = ? WHERE id = ?")
+        .bind::<diesel::sql_types::Binary, _>(data)
+        .bind::<diesel::sql_types::Integer, _>(device_id)
+        .execute(conn)?;
+    if rows == 0 {
+        return Err(DieselError::NotFound);
+    }
+    Ok(())
+}
+
 fn insert_app_state_mutation_macs(
     conn: &mut SqliteConnection,
     name: &str,
@@ -696,6 +717,7 @@ struct AppStateWrite {
     data: Vec<u8>,
     macs: OwnedAppStateMacBatch,
     labels: Option<(bool, Vec<LabelMutationOp>)>,
+    directory: Option<DirectoryWrite>,
 }
 
 enum OwnedAppStateMacBatch {
@@ -3361,6 +3383,7 @@ impl SqliteStore {
         name: &str,
         state: &HashState,
         label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> Result<()> {
         self.write_app_state_for_device(
@@ -3368,6 +3391,7 @@ impl SqliteStore {
             state,
             OwnedAppStateMacBatch::None,
             label_commit,
+            directory,
             device_id,
         )
         .await
@@ -3438,6 +3462,7 @@ impl SqliteStore {
         state: &HashState,
         mac_batch: OwnedAppStateMacBatch,
         label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> StoreFuture<'a, Result<()>> {
         let version = state.version;
@@ -3447,13 +3472,23 @@ impl SqliteStore {
             data: crate::wire::encode_hash_state(state),
             macs: mac_batch,
             labels: label_commit.map(|c| (c.replace, c.ops.to_vec())),
+            directory,
         });
         Box::pin(async move {
             self.with_retry("commit_app_state", || {
                 let write = Arc::clone(&write);
                 Box::new(move |conn: &mut SqliteConnection| {
-                    let AppStateWrite { name, data, macs, labels } = &*write;
-                    if labels.is_none() && matches!(macs, OwnedAppStateMacBatch::None) {
+                    let AppStateWrite {
+                        name,
+                        data,
+                        macs,
+                        labels,
+                        directory,
+                    } = &*write;
+                    if labels.is_none()
+                        && matches!(macs, OwnedAppStateMacBatch::None)
+                        && directory.is_none()
+                    {
                         return upsert_app_state_version(conn, name, data, device_id);
                     }
                     conn.transaction(|conn| {
@@ -3475,6 +3510,9 @@ impl SqliteStore {
                                 .bind::<Text, _>(name)
                                 .bind::<Integer, _>(device_id)
                                 .execute(conn)?;
+                        }
+                        if let Some(directory) = directory {
+                            upsert_business_directory(conn, &directory.bytes, device_id)?;
                         }
                         match macs {
                             OwnedAppStateMacBatch::None => Ok(()),
@@ -3508,6 +3546,7 @@ impl SqliteStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn commit_app_state_patch_with_labels_for_device(
         &self,
         name: &str,
@@ -3515,6 +3554,7 @@ impl SqliteStore {
         removed_index_macs: &[Vec<u8>],
         added: &[AppStateMutationMAC],
         label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
         device_id: i32,
     ) -> Result<()> {
         self.write_app_state_for_device(
@@ -3525,6 +3565,7 @@ impl SqliteStore {
                 added: added.to_vec(),
             },
             label_commit,
+            directory,
             device_id,
         )
         .await
@@ -4661,6 +4702,48 @@ fn kyber_row(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl AppSyncStore for SqliteStore {
+    async fn read_business_directory(&self) -> Result<Option<Vec<u8>>> {
+        #[derive(diesel::QueryableByName)]
+        struct Row {
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
+            data: Option<Vec<u8>>,
+        }
+        let id = self.device_id;
+        self.read_query(move |conn| {
+            diesel::sql_query("SELECT business_directory AS data FROM device WHERE id = ?")
+                .bind::<diesel::sql_types::Integer, _>(id)
+                .get_result::<Row>(conn)
+                .optional()
+                .map(|row| row.and_then(|r| r.data))
+                .map_err(database_error)
+        })
+        .await
+    }
+
+    async fn replace_business_directory_if_match(
+        &self,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> Result<bool> {
+        let id = self.device_id;
+        let expected = expected.to_vec();
+        let replacement = replacement.to_vec();
+        self.write_blocking(move |conn| {
+            // One conditional update compares and replaces atomically, so
+            // a newer obligation that landed meanwhile never matches.
+            diesel::sql_query(
+                "UPDATE device SET business_directory = ? WHERE id = ? AND business_directory = ?",
+            )
+            .bind::<diesel::sql_types::Binary, _>(&replacement)
+            .bind::<diesel::sql_types::Integer, _>(id)
+            .bind::<diesel::sql_types::Binary, _>(&expected)
+            .execute(conn)
+            .map(|rows| rows == 1)
+            .map_err(database_error)
+        })
+        .await
+    }
+
     async fn get_sync_key(&self, key_id: &[u8]) -> Result<Option<AppStateSyncKey>> {
         self.get_app_state_sync_key_for_device(key_id, self.device_id)
             .await
@@ -4731,6 +4814,7 @@ impl AppSyncStore for SqliteStore {
             removed_index_macs,
             added,
             None,
+            None,
             self.device_id,
         )
         .await
@@ -4773,6 +4857,7 @@ impl AppSyncStore for SqliteStore {
             removed_index_macs,
             added,
             label_commit,
+            None,
             self.device_id,
         )
         .await
@@ -4801,6 +4886,7 @@ impl AppSyncStore for SqliteStore {
             &state,
             OwnedAppStateMacBatch::Snapshot(std::mem::take(mutation_macs)),
             label_commit,
+            None,
             self.device_id,
         )
     }
@@ -4815,9 +4901,76 @@ impl AppSyncStore for SqliteStore {
             name,
             &state,
             label_commit,
+            None,
             self.device_id,
         )
         .await
+    }
+
+    async fn commit_app_state_with_directory(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<Vec<u8>>,
+    ) -> Result<()> {
+        self.commit_app_state_with_directory_and_lease(
+            name,
+            state,
+            commit,
+            label_commit,
+            directory.map(|bytes| DirectoryWrite { bytes, lease: None }),
+        )
+        .await
+    }
+
+    async fn commit_app_state_with_directory_and_lease(
+        &self,
+        name: &str,
+        state: HashState,
+        commit: AppStateCommit<'_>,
+        label_commit: Option<LabelCommit<'_>>,
+        directory: Option<DirectoryWrite>,
+    ) -> Result<()> {
+        match commit {
+            AppStateCommit::Patch {
+                removed_index_macs,
+                added,
+            } => {
+                self.commit_app_state_patch_with_labels_for_device(
+                    name,
+                    &state,
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                    directory,
+                    self.device_id,
+                )
+                .await
+            }
+            AppStateCommit::Snapshot { mutation_macs } => {
+                self.write_app_state_for_device(
+                    name,
+                    &state,
+                    OwnedAppStateMacBatch::Snapshot(std::mem::take(mutation_macs)),
+                    label_commit,
+                    directory,
+                    self.device_id,
+                )
+                .await
+            }
+            AppStateCommit::Version => {
+                self.set_app_state_version_with_labels_for_device(
+                    name,
+                    &state,
+                    label_commit,
+                    directory,
+                    self.device_id,
+                )
+                .await
+            }
+        }
     }
 
     async fn read_chat_labels(&self) -> Result<ChatLabelsView> {
@@ -7083,6 +7236,179 @@ mod tests {
         SqliteStore::open(&db_name)
             .await
             .expect("Failed to create test store")
+    }
+
+    #[tokio::test]
+    async fn business_directory_round_trip() {
+        let db = read_routing_tests::TempDb::new("business-directory");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        assert_eq!(store.read_business_directory().await.unwrap(), None);
+        assert!(
+            !store
+                .replace_business_directory_if_match(b"missing", b"replacement")
+                .await
+                .unwrap(),
+            "CAS with no stored directory replaces nothing"
+        );
+        assert_eq!(store.read_business_directory().await.unwrap(), None);
+        for (version, blob) in [(1u64, b"first".as_slice()), (2, b"second")] {
+            store
+                .commit_app_state_with_directory(
+                    "regular",
+                    HashState {
+                        version,
+                        bootstrapped: true,
+                        ..Default::default()
+                    },
+                    AppStateCommit::Version,
+                    None,
+                    Some(blob.to_vec()),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                store.read_business_directory().await.unwrap().as_deref(),
+                Some(blob)
+            );
+            assert_eq!(
+                store.get_version("regular").await.unwrap().unwrap().version,
+                version
+            );
+        }
+        drop(store);
+        let reopened = SqliteStore::open(&url).await.unwrap();
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec())
+        );
+        assert_eq!(
+            reopened
+                .get_version("regular")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            2
+        );
+        // A device save rewrites the device row through its explicit
+        // column list and must leave the directory column untouched.
+        let device = DeviceStore::load(&reopened)
+            .await
+            .unwrap()
+            .expect("device row exists");
+        DeviceStore::save(&reopened, &device).await.unwrap();
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec()),
+            "device save must not clobber the directory column"
+        );
+        // CAS controls: a stale expected blob replaces nothing, the
+        // exact current blob replaces once, and the same expected blob
+        // is stale immediately afterwards.
+        assert!(
+            !reopened
+                .replace_business_directory_if_match(b"first", b"third")
+                .await
+                .unwrap(),
+            "stale CAS must not replace"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"second".to_vec())
+        );
+        assert!(
+            reopened
+                .replace_business_directory_if_match(b"second", b"third")
+                .await
+                .unwrap(),
+            "matching CAS replaces"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"third".to_vec())
+        );
+        assert!(
+            !reopened
+                .replace_business_directory_if_match(b"second", b"fourth")
+                .await
+                .unwrap(),
+            "already-replaced CAS is stale"
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"third".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn business_directory_commit_failure_rolls_back_cursor_and_directory() {
+        let db = read_routing_tests::TempDb::new("business-directory-rollback");
+        let url = db.url();
+        let store = SqliteStore::open(&url).await.unwrap();
+        store.create_new_device().await.unwrap();
+        store
+            .commit_app_state_with_directory(
+                "regular",
+                HashState {
+                    version: 1,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                AppStateCommit::Version,
+                None,
+                Some(b"first".to_vec()),
+            )
+            .await
+            .unwrap();
+        // Abort the directory update. In the commit transaction it runs
+        // after the version upsert, so only a real rollback keeps both the
+        // prior cursor and the prior directory.
+        {
+            let mut conn = store.pool.get().unwrap();
+            diesel::sql_query(
+                "CREATE TRIGGER reject_business_directory BEFORE UPDATE OF business_directory \
+                 ON device BEGIN SELECT RAISE(ABORT, 'synthetic directory failure'); END",
+            )
+            .execute(&mut *conn)
+            .unwrap();
+        }
+        let err = store
+            .commit_app_state_with_directory(
+                "regular",
+                HashState {
+                    version: 2,
+                    bootstrapped: true,
+                    ..Default::default()
+                },
+                AppStateCommit::Version,
+                None,
+                Some(b"second".to_vec()),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            std::error::Error::source(&err)
+                .unwrap()
+                .to_string()
+                .contains("synthetic directory failure")
+        );
+        drop(store);
+        let reopened = SqliteStore::open(&url).await.unwrap();
+        assert_eq!(
+            reopened
+                .get_version("regular")
+                .await
+                .unwrap()
+                .unwrap()
+                .version,
+            1
+        );
+        assert_eq!(
+            reopened.read_business_directory().await.unwrap(),
+            Some(b"first".to_vec())
+        );
     }
 
     fn test_kyber_row(id: u32, last_resort: bool, created_at_ms: i64) -> KyberPreKeyRow {

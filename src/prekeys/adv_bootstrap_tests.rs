@@ -461,7 +461,7 @@ async fn refuse_group_lookup(
 ) {
     let first = transport.sent_count();
     let (result, ()) = tokio::join!(
-        client.ensure_adv_account_identity_for_refresh(primary, true),
+        client.ensure_adv_account_identity_for_refresh(primary, true, None),
         async {
             let bundle = decode_sent_iq(transport, first).await;
             assert_eq!(request_jid(&bundle, "key"), *primary);
@@ -513,7 +513,7 @@ async fn group_identity_miss_excludes_backoff_throttling_and_faults() {
     for code in ["400", "429", "503"] {
         let first = transport.sent_count();
         let (result, ()) = tokio::join!(
-            client.ensure_adv_account_identity_for_refresh(&primary, true),
+            client.ensure_adv_account_identity_for_refresh(&primary, true, None),
             async {
                 let bundle = decode_sent_iq(&transport, first).await;
                 answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
@@ -563,7 +563,7 @@ async fn group_identity_miss_yields_to_parked_and_stored_keys() {
     for _ in 0..2 {
         assert_eq!(
             client
-                .ensure_adv_account_identity_for_refresh(&primary, true)
+                .ensure_adv_account_identity_for_refresh(&primary, true, None)
                 .await
                 .unwrap(),
             key
@@ -598,7 +598,7 @@ async fn group_identity_miss_cannot_cover_an_alias_learned_during_the_query() {
     refuse_group_lookup(&client, &transport, &primary, Some(&lid)).await;
     let account = crate::test_utils::adv_test_account();
     let (result, ()) = tokio::join!(
-        client.ensure_adv_account_identity_for_refresh(&primary, true),
+        client.ensure_adv_account_identity_for_refresh(&primary, true, None),
         async {
             let bundle = decode_sent_iq(&transport, 2).await;
             answer_whole_iq_refusal(&client, &iq_id(&bundle)).await;
@@ -646,7 +646,7 @@ async fn group_identity_miss_waits_for_a_primary_install_in_progress() {
     let address = primary.to_protocol_address();
     let lock = client.session_lock_for(address.as_str()).await;
     let guard = lock.lock().await;
-    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true);
+    let lookup = client.ensure_adv_account_identity_for_refresh(&primary, true, None);
     tokio::pin!(lookup);
     assert!(futures::poll!(&mut lookup).is_pending());
     client
@@ -2404,6 +2404,199 @@ fn parked_identity_keys_are_single_use_epoch_carrying_and_expiring() {
         None,
         "nor is it consumed under the new connection"
     );
+    assert_eq!(
+        registry.take_parked_identity_key(&primary, 3, wacore::time::Instant::now()),
+        Some(([3u8; 32], Some(7))),
+        "a generation-mismatched take leaves the parked key for its own connection"
+    );
+}
+
+/// A retired refresh scope refuses the identity query before the
+/// parked key is consumed, so the entry stays parked for a live
+/// caller instead of being spent by work from the dead connection.
+#[tokio::test]
+async fn retired_scope_does_not_consume_parked_identity_key_in_identity_query() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let primary = Jid::lid("100000000000418");
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&primary, account.as_ref(), revision, || client
+                .device_sync_account_and_revision(),)
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+    assert!(scope.is_live(&client));
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), [9u8; 32])],
+    );
+
+    client.advance_generation_for_test(1, Ordering::SeqCst);
+    assert!(
+        !scope.is_live(&client),
+        "generation rotation retires the scope"
+    );
+    let result = client
+        .query_identity_key_only(&primary, None, Some(&scope))
+        .await;
+    assert!(
+        result.is_err(),
+        "retired scope refuses before any parked-key fast path"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &primary,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the parked key was not consumed by the retired scope"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// A bootstrap whose scope retired before the parked take starts
+/// must not consume the replacement connection's parked key: the
+/// take compares against the caller's captured scope generation,
+/// not the live generation at entry.
+#[tokio::test]
+async fn retired_scope_generation_does_not_consume_replacement_parked_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let primary = Jid::lid("100000000000419");
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let (account, revision) = client.device_sync_account_and_revision();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+
+    // The connection retires and is replaced before this bootstrap
+    // reaches the parked take; the replacement parks its own answer.
+    client.advance_generation_for_test(1, Ordering::SeqCst);
+    let replacement_generation = client.connection_generation.load(Ordering::Acquire);
+    assert_ne!(replacement_generation, generation);
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        replacement_generation,
+        client.runtime.monotonic_time(),
+        [(primary.clone(), [3u8; 32])],
+    );
+
+    let taken = client
+        .take_parked_account_identity(&primary, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken.is_none(),
+        "retired scope generation must not match the replacement entry"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &primary,
+            replacement_generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the replacement key stays parked for its own connection"
+    );
+    client.signal_shutdown_sync();
+}
+
+/// Losing the account binding while the connection generation still
+/// matches must not spend the one-shot parked key: the parked take
+/// rechecks the full refresh scope before the direct LID take and
+/// again after the PN alias resolution, so the next live lookup
+/// still finds the entry parked.
+#[tokio::test]
+async fn scope_binding_loss_does_not_consume_parked_identity_key() {
+    let (client, _transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let pn = Jid::pn("12025550420");
+    let lid = Jid::lid("100000000000420");
+    let lid_direct = Jid::lid("100000000000421");
+    let (account, revision) = client.device_sync_account_and_revision();
+    assert!(
+        client
+            .pending_device_sync
+            .add_offline(&pn, account.as_ref(), revision, || {
+                client.device_sync_account_and_revision()
+            })
+    );
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::Acquire);
+    let scope = client
+        .capture_device_refresh_scope(&account, epoch, revision, generation)
+        .expect("live scope captured");
+    seed_lid_alias(&client, &pn, &lid).await;
+    let parked_epoch = client.signal_cache.identity_continuity.primary_snapshot();
+    client.adv_bootstrap().park_identity_keys(
+        parked_epoch,
+        generation,
+        client.runtime.monotonic_time(),
+        [(lid.clone(), [4u8; 32]), (lid_direct.clone(), [5u8; 32])],
+    );
+    assert!(scope.is_live(&client), "scope starts live");
+
+    // The account binding moves underneath the scope while the
+    // connection generation stays put.
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550421"))))
+        .await;
+    assert!(
+        !scope.is_live(&client),
+        "account rebinding retires the scope"
+    );
+    assert_eq!(
+        client.connection_generation.load(Ordering::Acquire),
+        scope.generation(),
+        "only the binding was lost, not the generation"
+    );
+
+    let taken = client
+        .take_parked_account_identity(&pn, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken.is_none(),
+        "binding loss after alias resolution must refuse the PN take"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the alias parked key remains for the next live lookup"
+    );
+
+    let taken_direct = client
+        .take_parked_account_identity(&lid_direct, scope.generation(), Some(&scope))
+        .await;
+    assert!(
+        taken_direct.is_none(),
+        "binding loss must refuse the direct LID take before consuming"
+    );
+    assert_eq!(
+        client.adv_bootstrap().parked_identity_epoch(
+            &lid_direct,
+            generation,
+            client.runtime.monotonic_time()
+        ),
+        Some(parked_epoch),
+        "the directly parked key remains for the next live lookup"
+    );
+    client.signal_shutdown_sync();
 }
 
 /// A member whose primary identity changed after the batch loses its
@@ -2669,5 +2862,81 @@ async fn group_identity_miss_fails_closed_after_topology_log_overflow() {
             .await,
         "overflowed topology log must fail closed for the old snapshot"
     );
+    client.signal_shutdown_sync();
+}
+
+/// A scoped bootstrap whose account moved after the identity reply
+/// arrived must not publish the stale anchor. The account moves on the
+/// same generation while persistence waits on the session lock.
+#[tokio::test]
+async fn scoped_bootstrap_does_not_publish_anchor_after_account_move() {
+    use crate::store::commands::DeviceCommand;
+
+    let (client, transport) = create_iq_test_client().await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    let account_a = Jid::pn("12025550901");
+    let primary = Jid::pn("12025550941");
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(account_a.clone())))
+        .await;
+    let (_, account_revision) = client.device_sync_account_and_revision();
+    assert!(client.pending_device_sync.add_offline(
+        &primary,
+        Some(&account_a),
+        account_revision,
+        || client.device_sync_account_and_revision(),
+    ));
+    let epoch = client.pending_device_sync.current_epoch_for_test();
+    let generation = client.connection_generation.load(Ordering::SeqCst);
+    let scope = client
+        .capture_device_refresh_scope(
+            &Some(account_a.clone()),
+            epoch,
+            account_revision,
+            generation,
+        )
+        .expect("live scope captured");
+
+    let scoped_client = client.clone();
+    let primary_owned = primary.clone();
+    let leader = tokio::spawn(async move {
+        scoped_client
+            .ensure_adv_account_identity_for_refresh(&primary_owned, false, Some(&scope))
+            .await
+    });
+    let bundle = decode_sent_iq(&transport, 0).await;
+    assert_eq!(request_jid(&bundle, "key"), primary);
+
+    let session_lock = client
+        .session_lock_for(primary.to_protocol_address().as_str())
+        .await;
+    let session_guard = session_lock.lock().await;
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(Jid::pn("12025550902"))))
+        .await;
+    let account = crate::test_utils::adv_test_account();
+    answer(&client, &iq_id(&bundle), &primary, account, true).await;
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !leader.is_finished(),
+        "bootstrap parks on the session lock before persistence"
+    );
+    drop(session_guard);
+
+    let result = tokio::time::timeout(Duration::from_secs(5), leader)
+        .await
+        .expect("bootstrap settles after the lock releases")
+        .unwrap();
+    assert!(result.is_err(), "stale scoped bootstrap must not succeed");
+    assert_eq!(
+        client.cached_adv_account_identity(&primary).await.unwrap(),
+        None,
+        "no stale anchor is published"
+    );
+    assert_eq!(transport.sent_count(), 1, "only the bundle query was sent");
     client.signal_shutdown_sync();
 }

@@ -701,6 +701,10 @@ pub struct MediaStats {
     /// Lost video packets rebuilt from the peer's repair packets.
     #[builder(default)]
     pub video_fec_recovered: u32,
+    /// Payload bytes rebuilt by FEC. RTCP counts the received repair bytes separately
+    /// and excludes these locally reconstructed bytes.
+    #[builder(default)]
+    pub video_fec_recovered_bytes: u64,
     /// Repair packets whose complete group matched their parity: packets are kept as the peer protected them.
     #[builder(default)]
     pub video_fec_parity_matched: u32,
@@ -734,6 +738,21 @@ pub struct MediaStats {
     /// total budget can take it out of the encoder's target.
     #[builder(default)]
     pub video_fec_bytes_sent: u64,
+    /// Video reception reports emitted, in Sender or Receiver Report form, including while
+    /// outbound video is send-gated.
+    #[builder(default)]
+    pub video_reports_sent: u32,
+    /// Fraction lost (in 256ths) carried by the most recent video reception report block.
+    #[builder(default)]
+    pub last_video_report_fraction_lost: u8,
+    /// Payload bytes received on the peer's video stream as of the most recent video reception
+    /// report block.
+    #[builder(default)]
+    pub last_video_report_bytes_received: u32,
+    /// Receive rate in bit/s from the latest video report block. Multi-session blocks
+    /// omit this field, so the value is zero for those reports.
+    #[builder(default)]
+    pub last_video_report_receive_rate_bps: u32,
 }
 
 impl MediaStats {
