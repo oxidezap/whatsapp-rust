@@ -302,6 +302,22 @@ impl std::fmt::Debug for IqError {
 }
 
 impl IqError {
+    /// The server refusal's code and backoff hint, when this error is one.
+    /// The facade variant and an unclassified core error carry the same
+    /// pair; callers classifying a refusal read it here instead of
+    /// restating both matches.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn server_code_backoff(&self) -> Option<(u16, Option<u32>)> {
+        match self {
+            IqError::ServerError { code, backoff, .. } => Some((*code, *backoff)),
+            IqError::Unclassified(wacore::request::IqError::ServerError {
+                code, backoff, ..
+            }) => Some((*code, *backoff)),
+            _ => None,
+        }
+    }
+
     pub(crate) fn is_transport_unavailable(&self) -> bool {
         match self {
             IqError::NotConnected | IqError::Disconnected(_) | IqError::InternalChannelClosed => {
