@@ -970,6 +970,7 @@ pub(crate) fn sanitize_wire_phash(phash: Option<&str>) -> Option<Box<str>> {
         .map(Box::<str>::from)
 }
 
+#[inline(never)]
 fn project_adv_devices(
     list: &wacore::usync::UserDeviceList,
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
@@ -1061,6 +1062,7 @@ fn projection_requires_maintenance(
 /// one. Type-only debt is tracked separately: a later row can
 /// supersede the type change before anything is published.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn note_staged_maintenance(
     row: &mut StagedAccount,
     previous: Option<&wacore::store::traits::DeviceListRecord>,
