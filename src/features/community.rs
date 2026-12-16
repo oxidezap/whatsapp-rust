@@ -14,13 +14,11 @@ use crate::features::mex::{MexError, mex_request};
 use crate::request::IqError;
 use thiserror::Error;
 use wacore::iq::groups::{
-    AddParticipantsIq, CommunityCreateIq, CommunityParticipatingIq,
-    CommunityParticipatingOverviewIq, DeleteCommunityIq, GetGroupInviteLinkIq,
-    GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription, GroupSubject,
-    JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup, LinkSubgroupsIq,
-    MemberAddMode, MembershipApprovalMode, MembershipRequest, QueryLinkedGroupIq, RevokeInviteV4Iq,
-    SetGroupAnnouncementIq, SetGroupLockedIq, SetGroupMembershipApprovalIq, SetGroupSubjectIq,
-    SetMemberAddModeIq, UnlinkSubgroupsIq,
+    CommunityCreateIq, CommunityParticipatingIq, CommunityParticipatingOverviewIq,
+    DeleteCommunityIq, GetLinkedGroupsParticipantsIq, GroupCreateOptions, GroupDescription,
+    GroupSubject, JoinGroupResult, JoinLinkedGroupIq, LeaveCommunityIq, LinkSubgroup,
+    LinkSubgroupsIq, MemberAddMode, MembershipApprovalMode, MembershipRequest, QueryLinkedGroupIq,
+    RevokeInviteV4Iq, SetCommunityMembershipApprovalIq, UnlinkSubgroupsIq,
 };
 use wacore::iq::mex_operations::{fetch_all_subgroups, query_subgroup_participant_count};
 use wacore_binary::Jid;
@@ -355,11 +353,11 @@ impl<'a> Community<'a> {
         community_jid: impl Into<Jid>,
         subject: GroupSubject,
     ) -> Result<(), CommunityError> {
-        let community_jid = &community_jid.into();
-        self.client
-            .execute(SetGroupSubjectIq::new(community_jid, subject))
-            .await?;
-        Ok(())
+        Ok(self
+            .client
+            .groups()
+            .set_subject(community_jid, subject)
+            .await?)
     }
 
     /// Restrict (`true`) or open up editing of the community info.
@@ -368,14 +366,11 @@ impl<'a> Community<'a> {
         community_jid: impl Into<Jid>,
         locked: bool,
     ) -> Result<(), CommunityError> {
-        let community_jid = &community_jid.into();
-        let iq = if locked {
-            SetGroupLockedIq::lock(community_jid)
-        } else {
-            SetGroupLockedIq::unlock(community_jid)
-        };
-        self.client.execute(iq).await?;
-        Ok(())
+        Ok(self
+            .client
+            .groups()
+            .set_locked(community_jid, locked)
+            .await?)
     }
 
     /// Admins only can post (`true`), or every member can.
@@ -384,14 +379,11 @@ impl<'a> Community<'a> {
         community_jid: impl Into<Jid>,
         admins_only: bool,
     ) -> Result<(), CommunityError> {
-        let community_jid = &community_jid.into();
-        let iq = if admins_only {
-            SetGroupAnnouncementIq::announce(community_jid)
-        } else {
-            SetGroupAnnouncementIq::unannounce(community_jid)
-        };
-        self.client.execute(iq).await?;
-        Ok(())
+        Ok(self
+            .client
+            .groups()
+            .set_announce(community_jid, admins_only)
+            .await?)
     }
 
     /// Who may add members: admins only, or any member.
@@ -400,11 +392,11 @@ impl<'a> Community<'a> {
         community_jid: impl Into<Jid>,
         mode: MemberAddMode,
     ) -> Result<(), CommunityError> {
-        let community_jid = &community_jid.into();
-        self.client
-            .execute(SetMemberAddModeIq::new(community_jid, mode))
-            .await?;
-        Ok(())
+        Ok(self
+            .client
+            .groups()
+            .set_member_add_mode(community_jid, mode)
+            .await?)
     }
 
     /// Turn the community join approval on or off.
@@ -418,7 +410,7 @@ impl<'a> Community<'a> {
     ) -> Result<(), CommunityError> {
         let community_jid = &community_jid.into();
         self.client
-            .execute(SetGroupMembershipApprovalIq::community(community_jid, mode))
+            .execute(SetCommunityMembershipApprovalIq::new(community_jid, mode))
             .await?;
         Ok(())
     }
@@ -457,15 +449,19 @@ impl<'a> Community<'a> {
     }
 
     /// Add participants to the community.
+    ///
+    /// Delegates to the group path so the privacy tokens attached when
+    /// `PRIVACY_TOKEN_SENDING_ON_GROUP_PARTICIPANT_ADD` is on, and the routing
+    /// cache updates after an accepted addition, are not skipped.
     pub async fn add_participants(
         &self,
         community_jid: impl Into<Jid>,
         participants: &[Jid],
     ) -> Result<Vec<ParticipantChangeResponse>, CommunityError> {
-        let community_jid = &community_jid.into();
         Ok(self
             .client
-            .execute(AddParticipantsIq::new(community_jid, participants))
+            .groups()
+            .add_participants(community_jid, participants)
             .await?)
     }
 
@@ -538,10 +534,10 @@ impl<'a> Community<'a> {
         &self,
         community_jid: impl Into<Jid>,
     ) -> Result<String, CommunityError> {
-        let community_jid = &community_jid.into();
         Ok(self
             .client
-            .execute(GetGroupInviteLinkIq::new(community_jid, false))
+            .groups()
+            .get_invite_link(community_jid, false)
             .await?)
     }
 
@@ -550,10 +546,10 @@ impl<'a> Community<'a> {
         &self,
         community_jid: impl Into<Jid>,
     ) -> Result<String, CommunityError> {
-        let community_jid = &community_jid.into();
         Ok(self
             .client
-            .execute(GetGroupInviteLinkIq::new(community_jid, true))
+            .groups()
+            .get_invite_link(community_jid, true)
             .await?)
     }
 
@@ -599,12 +595,22 @@ impl<'a> Community<'a> {
 
     /// Leave the community. Deleting it is `deactivate`; leaving a group is a
     /// different request entirely.
+    ///
+    /// The cached routing metadata is invalidated the same way `Groups::leave`
+    /// does it: without this, a later `routing_info` call answers from the warm
+    /// or persisted snapshot with the pre-leave roster and never asks the
+    /// server, and that snapshot survives a restart.
     pub async fn leave(&self, community_jid: impl Into<Jid>) -> Result<(), CommunityError> {
         let community_jid = &community_jid.into();
-        Ok(self
-            .client
+        self.client
             .execute(LeaveCommunityIq::new(community_jid))
-            .await?)
+            .await?;
+        self.client
+            .lock_group_metadata(community_jid)
+            .await
+            .invalidate()
+            .await;
+        Ok(())
     }
 
     /// Remove participants from the parent and all linked groups.
