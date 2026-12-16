@@ -202,16 +202,15 @@ fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
             // The key carries exactly the fields Jid equality
             // observes (agent normalized), for participant and
             // phone alike, so sorted keys compare as outcomes.
-            fn participant_key(
-                participant: &GroupParticipantResponse,
-            ) -> (
-                &str,
+            type ParticipantKey<'a> = (
+                &'a str,
                 wacore_binary::Server,
                 u16,
                 u16,
                 u8,
-                Option<(&str, wacore_binary::Server, u16, u16, u8)>,
-            ) {
+                Option<(&'a str, wacore_binary::Server, u16, u16, u8)>,
+            );
+            fn participant_key(participant: &GroupParticipantResponse) -> ParticipantKey<'_> {
                 let jid = &participant.jid;
                 (
                     jid.user.as_str(),
