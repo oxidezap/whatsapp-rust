@@ -98,7 +98,6 @@ pub struct BotMessageContext<'a> {
 }
 
 /// Pass 1: base bot key.
-#[inline(never)]
 fn derive_base_bot_key(message_secret: &[u8]) -> Result<[u8; KEY_SIZE], BotMessageError> {
     if message_secret.len() != KEY_SIZE {
         return Err(BotMessageError::InvalidSecretLength {
@@ -113,7 +112,6 @@ fn derive_base_bot_key(message_secret: &[u8]) -> Result<[u8; KEY_SIZE], BotMessa
 }
 
 /// Pass 2: per-message AES-GCM key.
-#[inline(never)]
 fn derive_per_message_key(
     base_key: &[u8; KEY_SIZE],
     ctx: &BotMessageContext<'_>,
@@ -130,7 +128,6 @@ fn derive_per_message_key(
     out
 }
 
-#[inline(never)]
 fn build_aad_with_sender(msg_id: &str, sender_user_jid: &str) -> Vec<u8> {
     let mut aad = Vec::with_capacity(msg_id.len() + 1 + sender_user_jid.len());
     aad.extend_from_slice(msg_id.as_bytes());
@@ -148,8 +145,6 @@ fn build_aad(ctx: &BotMessageContext<'_>) -> Vec<u8> {
 /// `enc_iv` must be 12 bytes; `enc_payload` must be `ciphertext || 16-byte tag`.
 /// On success returns the plaintext bytes (a serialised `wa::Message` protobuf,
 /// **with no PKCS7 padding** — Signal-style padding is not used for msmsg).
-#[cold]
-#[inline(never)]
 pub fn decrypt_bot_message(
     message_secret: &[u8],
     enc_iv: &[u8],
@@ -179,7 +174,6 @@ pub fn decrypt_bot_message(
     Ok(out)
 }
 
-#[inline(never)]
 fn encrypt_bot_message_with_aad(
     plaintext: &[u8],
     message_secret: &[u8],
@@ -217,8 +211,6 @@ pub fn encrypt_bot_message(
 /// - `k1 = HKDF-SHA256(root_secret, None, "Bot Message", 32)`
 /// - `k2 = HKDF-SHA256(k1, None, msg_id || own_lid_user_jid || bot_user_jid, 32)`
 /// - `AAD = msg_id || 0x00 || own_lid_user_jid`
-#[cold]
-#[inline(never)]
 pub fn encrypt_wasa_message(
     plaintext: &[u8],
     root_secret: &[u8],
@@ -240,7 +232,6 @@ pub fn encrypt_wasa_message(
     Ok((payload, iv))
 }
 
-#[inline(never)]
 fn encrypt_wasa_message_with_iv(
     plaintext: &[u8],
     root_secret: &[u8],
