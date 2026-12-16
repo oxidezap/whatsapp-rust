@@ -5145,6 +5145,25 @@ impl Client {
             if !remerged.is_empty() {
                 shared.merge(&remerged, None, None, None);
             }
+            // A name still held behind its own server floor never got
+            // an attempt after that floor landed; the sibling rounds
+            // that exhausted this budget were not its rounds. Hand it
+            // to the successor closure with the late names -- the
+            // closure transfers the floors with it -- instead of
+            // reporting it exhausted and dropping its retry.
+            let now = runtime.monotonic_time();
+            let floored: Vec<WAPatchName> = pending
+                .iter()
+                .filter(|name| {
+                    shared
+                        .not_before_for(**name)
+                        .is_some_and(|deadline| deadline > now)
+                })
+                .copied()
+                .collect();
+            if !floored.is_empty() {
+                shared.merge(&floored, None, None, None);
+            }
             let mut prepared = client.close_retry_and_prepare_successor(
                 &shared,
                 absorbed_generation,
