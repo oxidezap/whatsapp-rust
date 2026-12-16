@@ -255,11 +255,9 @@ impl DeviceTopology {
     /// with yields.
     #[cfg(test)]
     pub(crate) fn registry_lock_refs_for_test(&self) -> usize {
-        let slot = self
-            .log
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        slot.registry.upgrade()
+        let slot = self.log.lock().unwrap_or_else(|p| p.into_inner());
+        slot.registry
+            .upgrade()
             .map(|mutex| Arc::strong_count(&mutex))
             .unwrap_or(0)
     }

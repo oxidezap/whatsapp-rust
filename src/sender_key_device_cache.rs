@@ -412,7 +412,7 @@ impl PendingColdState {
                     } else {
                         pending.reconciling = true;
                     }
-                    if chain.is_some() {
+                    if chain.is_some() && (owed || !pending.owed) {
                         pending.chain = chain;
                     }
                 }
@@ -1106,6 +1106,41 @@ mod tests {
     /// reconciliation, a clean reconciliation clears only itself,
     /// and a cold write clears both. The waiter fires exactly when
     /// its owed debt clears.
+    #[test]
+    fn reconciling_does_not_relabel_owed_cleanup() {
+        use wacore::libsignal::protocol::{KeyPair, SenderKeyRecord};
+        fn chain(id: u32) -> wacore::send::SenderChainIdentity {
+            let pair = KeyPair::generate(&mut rand::make_rng::<rand::rngs::StdRng>());
+            let mut record = SenderKeyRecord::new_empty();
+            record
+                .add_sender_key_state(
+                    3,
+                    id,
+                    0,
+                    &[7u8; 32],
+                    pair.public_key,
+                    Some(pair.private_key),
+                )
+                .unwrap();
+            wacore::send::SenderChainIdentity::from_record(&record).unwrap()
+        }
+        let state = PendingColdState::new();
+        let group = "120363000000000001@g.us";
+        let device: Jid = "111:5@lid".parse().unwrap();
+        let old = chain(1);
+        let current = chain(2);
+        state.pend(
+            group,
+            std::slice::from_ref(&device),
+            1,
+            Arc::new(AtomicU64::new(1)),
+            None,
+            Some(old),
+        );
+        state.pend_reconciling(group, std::slice::from_ref(&device), Some(current));
+        assert_eq!(state.owed_devices(group), vec![(device, Some(old))]);
+    }
+
     #[test]
     fn pending_debts_settle_independently() {
         let state = PendingColdState::new();
