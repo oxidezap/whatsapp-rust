@@ -2143,6 +2143,11 @@ impl Client {
         }
         let signal_settle = self.cleanup_connection_state().await;
 
+        // Shutdown is terminal and logout ends here, so queued offline
+        // device-sync work has no next connection to flush on. Drop it
+        // rather than carry one account's queue into a dead client.
+        self.pending_device_sync.clear_all();
+
         // The write-behind secret drain is detached; a clean exit right after
         // a capture must not lose the only copy. Sealing first degrades any
         // straggler capture (a lane worker still draining its backlog) to an
@@ -2738,7 +2743,12 @@ impl Client {
         // Reset dead-socket timestamps so stale values from the previous
         // connection don't trigger an immediate reconnect on the next one.
         self.stats.reset_connection_activity();
-        self.pending_device_sync.clear();
+        // Online device-sync claims die with the connection. Queued offline
+        // work deliberately survives: a flush that failed or never ran
+        // retries on the next connection's flush or the next online arrival
+        // for that user, under the same account (binding is rechecked
+        // there). Terminal shutdown clears the queue instead.
+        self.pending_device_sync.clear_online();
         // The report is stamped with the generation being retired, not the one
         // just installed, so it silences that drain's own stale finisher
         // without claiming the slot the next drain will need.

@@ -19,7 +19,7 @@ mod bench_startup;
 mod builder;
 mod connection_scope;
 mod context_impl;
-pub(crate) use connection_scope::{BoundConnection, OwnedBoundConnection};
+pub(crate) use connection_scope::{AccountBinding, BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
 pub(crate) use device_registry::{merge_cleanup_devices, same_device_record, union_cleanup_record};
@@ -830,12 +830,16 @@ pub struct MemoryReport {
     /// during teardown.
     pub msg_secret_buffer: usize,
     /// Users awaiting a device-list refresh, and the dedup that suppresses a
-    /// second refresh for the same user while one is outstanding.
+    /// second refresh for the same user while one is outstanding. Retained
+    /// post-commit cleanup records count too (one per user whose removal or
+    /// reset is still owed), so a user can appear in both the queue and the
+    /// cleanup count.
     ///
     /// Offline entries are drained by `doPendingDeviceSync` at the end of the
-    /// backlog; an entry the *online* path adds leaves when its refresh
-    /// finishes. A value that stays high outside a drain means refreshes are
-    /// not completing, not that many users were seen.
+    /// backlog and survive an ordinary disconnect until that flush succeeds
+    /// or the account changes; an entry the *online* path adds leaves when
+    /// its refresh finishes. A value that stays high outside a drain means
+    /// refreshes are not completing, not that many users were seen.
     pub pending_device_sync: usize,
     /// Group refreshes in flight or within their connection-scoped cooldown.
     pub pending_group_device_resync: usize,
