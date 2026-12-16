@@ -2351,18 +2351,14 @@ impl ChatAssignments<'_> {
                         let mut announce: Vec<(Option<String>, Option<String>, Jid)> = Vec::new();
                         for key in d.keys_for_agent(&id) {
                             if let Ok(chat) = key.parse::<Jid>() {
-                                let alternate = self.alternate(&chat).await;
-                                if Self::is_current_with_alternate(d, key, alternate.as_deref()) {
+                                let verified = self.reciprocal_alternate(&chat).await;
+                                if Self::is_current_with_alternate(d, key, verified.as_deref()) {
                                     // Retirement proof is taken at
                                     // this announcement instant: the
                                     // pair must be reciprocal now, or
                                     // the other form stays in both
                                     // the live view and the comparison
                                     // as the separate chat it is.
-                                    let verified = match &alternate {
-                                        Some(_) => self.reciprocal_alternate(&chat).await,
-                                        None => None,
-                                    };
                                     let key = has_comparison.then(|| key.clone());
                                     announce.push((key, verified, chat));
                                 }
@@ -2684,6 +2680,52 @@ mod tests {
         );
         assert_eq!(api.assigned_chats("a").await.unwrap(), vec![lid]);
         assert_eq!(api.assigned_chats("b").await.unwrap(), vec![pn]);
+    }
+
+    #[tokio::test]
+    async fn stale_reverse_alias_does_not_hide_waiting_assignment() {
+        let client = crate::test_utils::create_test_client().await;
+        let recorder = Arc::new(Recorder::default());
+        client
+            .core
+            .event_bus
+            .subscribe_handler(recorder.clone())
+            .detach();
+        sync(
+            &client,
+            vec![
+                agent("b", None, false),
+                chat("alias@lid", Some("c")),
+                chat("peer@s.whatsapp.net", Some("b")),
+            ],
+            false,
+        )
+        .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "alias",
+                "peer",
+                1,
+                LearningSource::Other,
+            ))
+            .await;
+        client
+            .lid_pn_cache
+            .add(&LidPnEntry::with_timestamp(
+                "other",
+                "peer",
+                2,
+                LearningSource::Other,
+            ))
+            .await;
+        recorder.0.lock().unwrap().clear();
+        sync(&client, vec![agent("c", None, false)], false).await;
+        assert!(
+            recorded_events(&recorder)
+                .iter()
+                .any(|event| event == "chat:alias@lid:c")
+        );
     }
 
     #[tokio::test]
