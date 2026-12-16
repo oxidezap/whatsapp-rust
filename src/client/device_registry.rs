@@ -2084,7 +2084,10 @@ impl Client {
         if !backend.supports_device_account_types() {
             return Ok(selection);
         }
-        let mut lookups: HashMap<usize, UserLookupKeys> = HashMap::new();
+        // Resolved keys by record position: dense indices, so slots
+        // replace a position-keyed hash map. Sized lazily on first
+        // insert so a batch with nothing to resolve allocates none.
+        let mut lookups: Vec<Option<UserLookupKeys>> = Vec::new();
         if prefer_canonical {
             for (position, slot) in records.iter().enumerate() {
                 if let Some(existing) = slot {
@@ -2092,7 +2095,10 @@ impl Client {
                         (0, Some(given)) => given.clone(),
                         _ => self.resolve_lookup_keys(&existing.user).await,
                     };
-                    lookups.insert(position, lookup);
+                    if lookups.is_empty() {
+                        lookups.resize_with(records.len(), || None);
+                    }
+                    lookups[position] = Some(lookup);
                 }
             }
         }
@@ -2101,7 +2107,8 @@ impl Client {
             // key, so a one-direction lookup still fetches both rows.
             let mut keys: Vec<&str> = Vec::new();
             for key in lookups
-                .values()
+                .iter()
+                .flatten()
                 .flat_map(|lookup| lookup.all_keys())
                 .chain(records.iter().flatten().map(|record| record.user.as_ref()))
             {
@@ -2148,8 +2155,11 @@ impl Client {
                     .collect();
                 let alias_rows = backend.get_devices_batch(&alias_keys).await?;
                 selection.rows.extend(alias_rows);
+                if lookups.is_empty() {
+                    lookups.resize_with(records.len(), || None);
+                }
                 for (position, lookup) in missing_lookups {
-                    lookups.insert(position, lookup);
+                    lookups[position] = Some(lookup);
                 }
             }
         }
@@ -2166,19 +2176,26 @@ impl Client {
             let own = by_user.get(existing.user.as_ref()).copied();
             selection.selected[position] = if prefer_canonical {
                 lookups
-                    .get(&position)
+                    .get(position)
+                    .and_then(Option::as_ref)
                     .and_then(|lookup| by_user.get(lookup.canonical_key()).copied())
                     .or(own)
                     .or_else(|| {
-                        lookups.get(&position).and_then(|lookup| {
-                            lookup.all_keys().find_map(|key| by_user.get(key).copied())
-                        })
+                        lookups
+                            .get(position)
+                            .and_then(Option::as_ref)
+                            .and_then(|lookup| {
+                                lookup.all_keys().find_map(|key| by_user.get(key).copied())
+                            })
                     })
             } else {
                 own.or_else(|| {
-                    lookups.get(&position).and_then(|lookup| {
-                        lookup.all_keys().find_map(|key| by_user.get(key).copied())
-                    })
+                    lookups
+                        .get(position)
+                        .and_then(Option::as_ref)
+                        .and_then(|lookup| {
+                            lookup.all_keys().find_map(|key| by_user.get(key).copied())
+                        })
                 })
             };
         }
