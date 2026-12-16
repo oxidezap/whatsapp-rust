@@ -6832,18 +6832,41 @@ impl Client {
         {
             // Storage and cache keep the last row for each canonical account.
             // Verify every row first, then return exactly that same snapshot.
-            let mut last_by_account =
-                std::collections::HashMap::with_capacity(device_records.len());
-            let mut duplicate = false;
-            for (position, record) in device_records.iter().enumerate() {
-                let key = self.canonical_device_record_key(&record.user).await;
-                if let Some(previous) = last_by_account.insert(key, position) {
-                    if track_subjects {
-                        accepted_subjects[previous] = None;
-                    }
-                    duplicate = true;
-                }
+            // The tail only ever looks accounts up, so the index is a
+            // sorted Vec probed by binary search instead of another
+            // hash table; `record_keys` stays position-aligned for
+            // the removal filter below.
+            let mut record_keys = Vec::with_capacity(device_records.len());
+            for record in &device_records {
+                record_keys.push(self.canonical_device_record_key(&record.user).await);
             }
+            let mut order: Vec<usize> = (0..device_records.len()).collect();
+            order.sort_unstable_by(|a, b| {
+                record_keys[*a]
+                    .as_str()
+                    .cmp(record_keys[*b].as_str())
+                    .then(a.cmp(b))
+            });
+            let mut last_by_account: Vec<(wacore_binary::CompactString, usize)> = Vec::new();
+            let mut duplicate = false;
+            for group in order.chunk_by(|a, b| record_keys[*a] == record_keys[*b]) {
+                let (&last, earlier) = group.split_last().expect("non-empty group");
+                if !earlier.is_empty() {
+                    duplicate = true;
+                    if track_subjects {
+                        for &previous in earlier {
+                            accepted_subjects[previous] = None;
+                        }
+                    }
+                }
+                last_by_account.push((record_keys[last].clone(), last));
+            }
+            let last_position = |key: &wacore_binary::CompactString| {
+                last_by_account
+                    .binary_search_by(|(account, _)| account.as_str().cmp(key.as_str()))
+                    .ok()
+                    .map(|index| last_by_account[index].1)
+            };
             if duplicate {
                 pending_identity_resets.retain(|reset| {
                     reset
@@ -6851,22 +6874,20 @@ impl Client {
                         .is_none_or(|position| accepted_subjects[position].is_some())
                 });
             }
-            let mut covered: std::collections::HashSet<(wacore_binary::CompactString, u16)> =
-                std::collections::HashSet::new();
+            let mut covered: Vec<(wacore_binary::CompactString, u16)> = Vec::new();
             if type_reset_pending || !deferred_type_resets.is_empty() {
                 // Type retirement follows the final accepted row for
                 // each canonical account, in group planning too. The
                 // final row's own update and pre-loop stored type are
                 // the single source for that decision, resolved on
                 // demand from the winning position.
-                let final_type_for =
-                    |key: &wacore_binary::CompactString| match last_by_account.get(key) {
-                        Some(position) => FinalAccountType::resolve(
-                            account_type_updates[*position],
-                            accepted_stored_types[*position],
-                        ),
-                        None => FinalAccountType::Unknown,
-                    };
+                let final_type_for = |key: &wacore_binary::CompactString| match last_position(key) {
+                    Some(position) => FinalAccountType::resolve(
+                        account_type_updates[position],
+                        accepted_stored_types[position],
+                    ),
+                    None => FinalAccountType::Unknown,
+                };
                 // Combined raw and type resets keep their retirement.
                 // They lose before-publish ordering only when the
                 // final row restores the stored type.
@@ -6877,9 +6898,9 @@ impl Client {
                 for (reset, key) in pending_identity_resets.iter_mut().zip(&reset_keys) {
                     if reset.retire_before_publish
                         && let FinalAccountType::Known(effective) = final_type_for(key)
-                        && let Some(position) = last_by_account.get(key)
+                        && let Some(position) = last_position(key)
                         && !wacore::adv::usync_adv_account_type_changed(
-                            accepted_stored_types[*position],
+                            accepted_stored_types[position],
                             effective,
                         )
                     {
@@ -6890,7 +6911,7 @@ impl Client {
                     if reset.retire_before_publish {
                         for device in &reset.previous.devices {
                             if device.device_id() != 0 {
-                                covered.insert((key.clone(), device.device_id()));
+                                covered.push((key.clone(), device.device_id()));
                             }
                         }
                     }
@@ -6899,13 +6920,13 @@ impl Client {
                 // account, only when the final row really changes
                 // the type. Retained companions survive otherwise.
                 for (key, candidate) in deferred_type_resets {
-                    let accepted = last_by_account.get(&key);
+                    let accepted = last_position(&key);
                     let keep = match accepted {
                         None => true,
                         Some(position) => match final_type_for(&key) {
                             FinalAccountType::Known(effective) => {
                                 wacore::adv::usync_adv_account_type_changed(
-                                    accepted_stored_types[*position],
+                                    accepted_stored_types[position],
                                     effective,
                                 )
                             }
@@ -6915,16 +6936,16 @@ impl Client {
                     if keep {
                         for device in &candidate.previous.devices {
                             if device.device_id() != 0 {
-                                covered.insert((key.clone(), device.device_id()));
+                                covered.push((key.clone(), device.device_id()));
                             }
                         }
                         pending_identity_resets.push(PendingIdentityReset {
                             user: candidate.user,
                             previous: candidate.previous,
-                            replacement: accepted.map(|position| device_records[*position].clone()),
+                            replacement: accepted.map(|position| device_records[position].clone()),
                             invalidate_registry: candidate.invalidate_registry
                                 && accepted.is_none(),
-                            record_position: accepted.copied(),
+                            record_position: accepted,
                             retire_before_publish: true,
                         });
                     }
@@ -6934,25 +6955,28 @@ impl Client {
                 // Keep only the winning row's own removal decisions,
                 // and never a companion a surviving reset already
                 // retires. Source positions index accepted records,
-                // the same domain as last_by_account.
-                let mut canonical_by_user: std::collections::HashMap<
-                    wacore_binary::CompactString,
-                    wacore_binary::CompactString,
-                > = std::collections::HashMap::new();
+                // the same domain as last_by_account, so a removal's
+                // canonical key is the one already resolved for its
+                // source record; no memo map is needed.
+                covered.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
+                covered.dedup();
                 let mut kept_removals = Vec::with_capacity(pending_removals.len());
                 for (source_position, user, device_id, key_index) in pending_removals.drain(..) {
-                    let key = match canonical_by_user.get(&user.user) {
-                        Some(key) => key.clone(),
-                        None => {
-                            let key = self.canonical_device_record_key(&user.user).await;
-                            canonical_by_user.insert(user.user.clone(), key.clone());
-                            key
-                        }
+                    let key = match source_position {
+                        Some(position) => record_keys[position].clone(),
+                        None => self.canonical_device_record_key(&user.user).await,
                     };
-                    let source_wins = source_position.is_none_or(|position| {
-                        !duplicate || last_by_account.get(&key) == Some(&position)
-                    });
-                    if source_wins && !covered.contains(&(key, device_id)) {
+                    let source_wins = source_position
+                        .is_none_or(|position| !duplicate || last_position(&key) == Some(position));
+                    let is_covered = covered
+                        .binary_search_by(|(account, device)| {
+                            account
+                                .as_str()
+                                .cmp(key.as_str())
+                                .then(device.cmp(&device_id))
+                        })
+                        .is_ok();
+                    if source_wins && !is_covered {
                         kept_removals.push((source_position, user, device_id, key_index));
                     }
                 }
