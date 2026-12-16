@@ -1159,6 +1159,7 @@ impl ChatAssignments<'_> {
     // atomically with the cursor inside the backend commit, so nothing
     // durable is written here and a failed cursor commit leaves the stored
     // directory at the state the stored cursor still describes.
+    #[cfg(test)]
     #[inline(never)]
     pub(crate) async fn prepare(
         &self,
