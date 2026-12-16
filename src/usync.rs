@@ -166,13 +166,14 @@ impl GroupAdvRecoveryBudget {
 /// drops, win or lose, returning the per-generation table to the burst
 /// release the retry tables use.
 pub(crate) struct DeviceListFlights {
-    flights: std::sync::Mutex<
-        std::collections::HashMap<
-            u64,
-            std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>,
-        >,
-    >,
+    // One or two connection generations are live at once, so the
+    // outer level is a Vec scanned linearly; only the per-user
+    // inner table needs hashing.
+    flights: std::sync::Mutex<Vec<(u64, FlightGeneration)>>,
 }
+
+/// Flights of one connection generation, keyed by bare user.
+type FlightGeneration = std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>;
 
 struct DeviceListFlight {
     released: async_channel::Receiver<std::convert::Infallible>,
@@ -232,7 +233,7 @@ fn flight_key(user: &Jid) -> std::borrow::Cow<'_, Jid> {
 impl Drop for FlightLeaseInner {
     /// Remove only this lease's entries so a replacement flight for the same
     /// user is never erased, and release the generation table when its
-    /// last flight ends. When the outer map empties, its storage is given
+    /// last flight ends. When the outer Vec empties, its storage is given
     /// back entirely rather than held at burst capacity until the next
     /// shrink threshold. Runs when the last share drops: the leader's,
     /// or the publication worker's if the leader already returned.
@@ -243,30 +244,37 @@ impl Drop for FlightLeaseInner {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let drained = if let Some(by_generation) = flights.get_mut(&self.generation) {
-            for user in self.users.iter() {
-                let key = flight_key(user);
-                if by_generation
-                    .get(key.as_ref())
-                    .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
-                {
-                    by_generation.remove(key.as_ref());
+        let position = flights
+            .iter()
+            .position(|(generation, _)| *generation == self.generation);
+        let drained = match position {
+            Some(index) => {
+                let by_generation = &mut flights[index].1;
+                for user in self.users.iter() {
+                    let key = flight_key(user);
+                    if by_generation
+                        .get(key.as_ref())
+                        .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
+                    {
+                        by_generation.remove(key.as_ref());
+                    }
                 }
+                if !by_generation.is_empty() {
+                    crate::client::release_after_burst_map(by_generation);
+                }
+                by_generation.is_empty()
             }
-            if !by_generation.is_empty() {
-                crate::client::release_after_burst_map(by_generation);
-            }
-            by_generation.is_empty()
-        } else {
-            false
+            None => false,
         };
         if drained {
-            flights.remove(&self.generation);
+            flights.swap_remove(position.expect("drained generation present"));
         }
         if flights.is_empty() {
             flights.shrink_to_fit();
-        } else {
-            crate::client::release_after_burst_map(&mut flights);
+        } else if flights.capacity() > 32 && flights.len() * 4 < flights.capacity() {
+            // Same burst-release threshold as the retry tables.
+            let target = flights.len() * 2;
+            flights.shrink_to(target);
         }
     }
 }
@@ -290,7 +298,7 @@ struct DeviceListClaim {
 impl DeviceListFlights {
     pub(crate) fn new() -> Self {
         Self {
-            flights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            flights: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -319,7 +327,17 @@ impl crate::prekeys::AdvBootstrapRegistry {
         // users registered here, so the caller joins instead of leading.
         // Either way the partition below is consistent with the reading.
         let stale_gap = topology.current() != probe_topology;
-        let by_generation = flights.entry(generation).or_default();
+        let index = match flights
+            .iter()
+            .position(|(existing, _)| *existing == generation)
+        {
+            Some(index) => index,
+            None => {
+                flights.push((generation, FlightGeneration::default()));
+                flights.len() - 1
+            }
+        };
+        let by_generation = &mut flights[index].1;
         let mut uncovered = Vec::new();
         let mut covered = Vec::new();
         let mut wait: Vec<std::sync::Arc<DeviceListFlight>> = Vec::new();
@@ -395,14 +413,9 @@ impl DeviceListFlights {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut bytes = hash_table_bytes(
-            flights.capacity(),
-            size_of::<(
-                u64,
-                std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>,
-            )>(),
-        );
-        for by_generation in flights.values() {
+        // Outer level is a Vec: its backing array, no control bytes.
+        let mut bytes = flights.capacity() * size_of::<(u64, FlightGeneration)>();
+        for (_, by_generation) in flights.iter() {
             bytes += hash_table_bytes(
                 by_generation.capacity(),
                 size_of::<(Jid, std::sync::Arc<DeviceListFlight>)>(),
@@ -434,8 +447,9 @@ impl DeviceListFlights {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         flights
-            .get(&generation)
-            .and_then(|by_generation| by_generation.get(flight_key(user).as_ref()))
+            .iter()
+            .find(|(existing, _)| *existing == generation)
+            .and_then(|(_, by_generation)| by_generation.get(flight_key(user).as_ref()))
             .map_or(0, |flight| {
                 flight.joins.load(std::sync::atomic::Ordering::Relaxed)
             })
@@ -450,8 +464,9 @@ impl DeviceListFlights {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (entries, inner_capacity) =
-            flights.values().fold((0, 0), |(entries, capacity), inner| {
+        let (entries, inner_capacity) = flights
+            .iter()
+            .fold((0, 0), |(entries, capacity), (_, inner)| {
                 (entries + inner.len(), capacity + inner.capacity())
             });
         (entries, inner_capacity + flights.capacity())
