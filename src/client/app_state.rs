@@ -1473,13 +1473,7 @@ fn retry_floor_remaining(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShar
 /// raised during any of those waits is picked up at the next re-read. The
 /// wait holds only the runtime and the shared state, never the client.
 async fn wait_for_retry_floor(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShared) {
-    loop {
-        let remaining = retry_floor_remaining(runtime, shared);
-        if remaining.is_zero() {
-            return;
-        }
-        runtime.sleep(remaining).await;
-    }
+    wait_for_retry_floor_named(runtime, shared, None).await
 }
 
 /// [`wait_for_retry_floor`] for a single-collection task owner: its
@@ -1491,11 +1485,22 @@ async fn wait_for_retry_floor_for(
     shared: &RetrySchedulerShared,
     name: WAPatchName,
 ) {
+    wait_for_retry_floor_named(runtime, shared, Some(name)).await
+}
+
+async fn wait_for_retry_floor_named(
+    runtime: &Arc<dyn Runtime>,
+    shared: &RetrySchedulerShared,
+    name: Option<WAPatchName>,
+) {
     loop {
-        let remaining = shared
-            .not_before_for(name)
-            .map(|deadline| deadline.saturating_duration_since(runtime.monotonic_time()))
-            .unwrap_or(Duration::ZERO);
+        let remaining = match name {
+            Some(name) => shared
+                .not_before_for(name)
+                .map(|deadline| deadline.saturating_duration_since(runtime.monotonic_time()))
+                .unwrap_or(Duration::ZERO),
+            None => retry_floor_remaining(runtime, shared),
+        };
         if remaining.is_zero() {
             return;
         }
@@ -2800,6 +2805,7 @@ impl Client {
     /// Returns whether the outcome was admitted at all. A caller retiring
     /// marks on the assumption that this report registered retry work must
     /// only discharge when this returns true.
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn report_background_attempt_stranded(
         self: &Arc<Self>,
@@ -3030,6 +3036,7 @@ impl Client {
     /// evidence outside this fetch, never from its discarded buckets.
     /// A joined obligation counts the recovery slices into the same
     /// split settlement, so the gate moves only when they resolve.
+    #[inline(never)]
     pub(crate) fn retain_background_retry_quiet_with_obligation(
         self: &Arc<Self>,
         scope: SyncScope,
@@ -3086,14 +3093,11 @@ impl Client {
     /// must not spin this loop at full speed. Returns whether the work
     /// was admitted. A terminal client ends the loop unregistered, as
     /// both callers did inline.
-    pub(crate) async fn retain_until_admitted<Attempt>(
+    pub(crate) async fn retain_until_admitted(
         self: &Arc<Self>,
         scope: SyncScope,
-        mut attempt: Attempt,
-    ) -> bool
-    where
-        Attempt: FnMut(SyncScope) -> bool,
-    {
+        attempt: &mut (dyn FnMut(SyncScope) -> bool + Send),
+    ) -> bool {
         let mut scope = scope;
         // Retained work rides the scheduler, so the attempt deadline
         // must not follow it into admission, first pass included.
@@ -3409,6 +3413,7 @@ impl Client {
     /// that floor: full and incremental tasks never merge, so neither
     /// request is silently downgraded into the other's shape. Production
     /// callers pass no floor yet.
+    #[inline(never)]
     fn schedule_app_state_task_retry_with_delay_floor(
         self: &Arc<Self>,
         name: WAPatchName,
@@ -3487,6 +3492,7 @@ impl Client {
     /// wait. Budgets stay with their owners. Used when a refusal inside
     /// one retry loop earns the hint, so a sibling owner for the same
     /// collection cannot send ahead of it on its local delay.
+    #[inline(never)]
     pub(crate) fn merge_retry_floor_for_collections(&self, names: &[WAPatchName], floor: Duration) {
         if floor.is_zero() {
             return;
@@ -3530,6 +3536,7 @@ impl Client {
 
     /// The latest floor deadline any retry owner claiming `name` carries,
     /// across both claim kinds and both task modes.
+    #[inline(never)]
     fn collection_retry_floor_deadline(&self, name: WAPatchName) -> Option<wacore::time::Instant> {
         let claims = self
             .app_state_syncing
@@ -4193,6 +4200,7 @@ impl Client {
     /// atomically inside that schedule call, before any scheduler
     /// spawns, so the gate can stand down only after the floored
     /// slices and the background slice have all resolved.
+    #[inline(never)]
     pub(crate) fn schedule_refused_critical_floor(
         self: &Arc<Self>,
         refused: Vec<WAPatchName>,
@@ -4235,6 +4243,7 @@ impl Client {
     /// task after this returns and the locks are released. With no late
     /// names, or when terminal, no successor state is allocated and the
     /// pending obligation comes back for the tail to resolve.
+    #[inline(never)]
     fn close_retry_and_prepare_successor(
         &self,
         shared: &RetrySchedulerShared,
@@ -16705,7 +16714,7 @@ mod retry_scheduler_coalescing_tests {
         let attempts2 = Arc::clone(&attempts);
         let registrations2 = Arc::clone(&registrations);
         let admitted = client
-            .retain_until_admitted(initial_scope, |scope| {
+            .retain_until_admitted(initial_scope, &mut |scope| {
                 attempts2.fetch_add(1, Ordering::SeqCst);
                 seen2.lock().expect("seen scopes mutex").push(scope);
                 if bumps.load(Ordering::SeqCst) > 0 {
@@ -16780,7 +16789,7 @@ mod retry_scheduler_coalescing_tests {
         let attempts2 = Arc::clone(&attempts);
         let client2 = Arc::clone(&client);
         let admitted = client
-            .retain_until_admitted(scope, |_| {
+            .retain_until_admitted(scope, &mut |_| {
                 if attempts2.fetch_add(1, Ordering::SeqCst) == 2 {
                     client2.signal_shutdown_sync();
                 }

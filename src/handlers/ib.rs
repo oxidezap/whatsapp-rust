@@ -287,7 +287,7 @@ async fn retain_dirty_work_quietly(
 ) {
     let owed = crate::client::BatchedSyncOutcome::all_retryable(requested);
     if !client
-        .retain_until_admitted(scope, |scope| {
+        .retain_until_admitted(scope, &mut |scope| {
             client.retain_background_retry_quiet(
                 scope,
                 crate::client::SyncSettles::JustTheCollections,

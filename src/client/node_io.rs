@@ -2647,7 +2647,7 @@ impl Client {
                 // retry until registered or terminal.
                 // Boxed: the admission loop's state stays out of this
                 // task's future, whose size is budgeted.
-                let _ = Box::pin(self.retain_until_admitted(live_scope, |scope| {
+                let _ = Box::pin(self.retain_until_admitted(live_scope, &mut |scope| {
                     self.retain_background_retry_quiet_with_obligation(
                         scope,
                         &requested,
