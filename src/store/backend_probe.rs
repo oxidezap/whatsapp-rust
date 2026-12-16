@@ -41,12 +41,7 @@ macro_rules! forward_methods {
                     self.after_gate_exits
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                if self.fail_after_method == Some(stringify!($method))
-                    && self
-                        .fail_after_enabled
-                        .as_ref()
-                        .is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
-                {
+                if self.should_fail_after(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure after commit")));
                 }
                 result
@@ -347,7 +342,6 @@ macro_rules! forward_domains {
                 fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
                 fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
-                fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
                 fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
                 fn group_retirement_intent<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<[u8; 16]>>;
                 fn clear_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<bool>;
@@ -372,6 +366,39 @@ macro_rules! forward_domains {
                 fn delete_pending_inbound_if<'s, 'a>(this: &'s Self, key: PendingInboundKey<'a>, expected: PendingInboundRevision, max_bytes: usize, lease: PendingInboundLease) -> Result<PendingInboundMutation>;
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
+            }
+            fn delete_group_metadata<'s, 'a, 'async_trait>(
+                &'s self,
+                group_jid: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_group_metadata").await;
+                    if self.should_fail_before("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if self
+                        .noop_group_delete
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        Ok(())
+                    } else {
+                        self.backend.delete_group_metadata(group_jid).await
+                    };
+                    self.before_call("after:delete_group_metadata").await;
+                    if self.should_fail_after("delete_group_metadata") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
             fn delete_sender_key_device_rows<'s, 'a, 'b, 'async_trait>(
                 &'s self,

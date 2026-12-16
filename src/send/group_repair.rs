@@ -71,6 +71,15 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) devices: Arc<wacore::send::ResolvedGroupDevices>,
     pub(crate) message_secret: Option<[u8; 32]>,
     pub(crate) addressing_mode: AddressingMode,
+    /// The sending chain this stanza distributed, when it
+    /// distributed at all. A rollback that pends its cold cleanup
+    /// stamps the debt with it, so the retry can tell this chain's
+    /// stale marks from a successor chain's legitimate ones.
+    pub(crate) chain: Option<wacore::send::SenderChainIdentity>,
+    /// Owed-cleanup pend sequence at send time: this stanza's ack
+    /// settles debt pended before it was sent, never a forget
+    /// requested after.
+    pub(crate) pending_seq: u64,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -628,6 +637,8 @@ mod tests {
             devices: Arc::new(wacore::send::ResolvedGroupDevices::new(Vec::new())),
             message_secret: None,
             addressing_mode: AddressingMode::Pn,
+            chain: None,
+            pending_seq: 0,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
@@ -1007,7 +1018,7 @@ mod tests {
                 None
             };
             let repair =
-                client.repair_group_message(&group, "CONTINUITY", sent, None, generation, None);
+                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

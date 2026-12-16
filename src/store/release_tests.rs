@@ -48,6 +48,7 @@ pub(crate) struct ProbeBackend {
     /// attempt has landed its prefix.
     pub(crate) fail_device_lists_after_limit: Option<Arc<AtomicUsize>>,
     pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
+    pub(crate) noop_group_delete: Arc<AtomicBool>,
     pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
     pub(crate) identity_gate_key: Option<[u8; 32]>,
@@ -106,6 +107,7 @@ impl ProbeBackend {
                 fail_device_lists_after: None,
                 fail_device_lists_after_limit: None,
                 fail_after_enabled: None,
+                noop_group_delete: Arc::new(AtomicBool::new(false)),
                 force_no_signal_enumeration: false,
                 detach_identity_writes: false,
                 identity_gate_key: None,
@@ -135,7 +137,22 @@ impl ProbeBackend {
             })
     }
 
+    pub(crate) fn should_fail_after(&self, method: &str) -> bool {
+        self.fail_after_method == Some(method)
+            && self
+                .fail_after_enabled
+                .as_ref()
+                .is_none_or(|enabled| enabled.load(Ordering::Relaxed))
+    }
+
     pub(crate) async fn before_call(&self, method: &str) {
+        assert!(
+            self.gate.is_none()
+                || self.second_gate.is_none()
+                || self.gate_method != self.second_gate_method,
+            "probe gates must park distinct methods, both are {}",
+            self.gate_method
+        );
         self.gate_call(
             method,
             GateCall {
@@ -204,7 +221,7 @@ impl DeviceStore for ProbeBackend {
             )));
         }
         let result = self.backend.save(device).await;
-        if self.fail_after_method == Some("save") {
+        if self.should_fail_after("save") {
             return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
                 "synthetic save failure after commit",
             )));
