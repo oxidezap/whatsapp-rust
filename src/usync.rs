@@ -825,6 +825,18 @@ struct StagedAccount {
     /// account type; a later row in the same batch can supersede
     /// that change back to the stored type, cancelling the debt.
     type_maintenance: bool,
+    /// Stored account type resolved for this address. The outer
+    /// `None` is "not resolved"; the inner one is "no stored type".
+    stored_type: Option<Option<waproto::whatsapp::ADVEncryptionType>>,
+    /// Effective type from rows already staged in this batch, so an
+    /// unsigned flip after a signed HOSTED row is admitted exactly
+    /// as final planning would retire it.
+    running_type: Option<waproto::whatsapp::ADVEncryptionType>,
+    /// Running signed bound from rows already staged in this batch:
+    /// a duplicate row older than an accepted row cannot win
+    /// publication, so it must not cancel maintenance debt or move
+    /// the running type.
+    running_bound: Option<i64>,
 }
 
 impl StagedAccounts {
@@ -844,6 +856,9 @@ impl StagedAccounts {
             empty: false,
             requires_maintenance: false,
             type_maintenance: false,
+            stored_type: None,
+            running_type: None,
+            running_bound: None,
         });
         index
     }
@@ -1590,6 +1605,21 @@ impl PlannedDeviceRecord {
         stored.sort_unstable();
         stored == self.devices
     }
+}
+
+/// Per-canonical-account state from rows already planned in this
+/// batch. One map of these replaces three parallel maps (accepted
+/// users, signed bounds, running types) that each instantiated
+/// hash machinery and rehashed the same canonical key.
+#[derive(Default)]
+struct BatchAccountState {
+    /// An earlier row for this account already won the batch.
+    accepted: bool,
+    /// Signed bound of the accepted row: `(timestamp, raw_id)`.
+    signed_bound: Option<(i64, Option<u32>)>,
+    /// Effective type of the accepted row, for an unsigned row that
+    /// follows a signed one for the same account.
+    running_type: Option<waproto::whatsapp::ADVEncryptionType>,
 }
 
 /// A type-only reset deferred until the final accepted row for its
@@ -4525,26 +4555,19 @@ impl Client {
         let mut stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>> =
             vec![None; response.device_lists.len()];
         // Stored type per account address, for resolving type-only
-        // maintenance against the batch's final accepted type.
-        let mut stored_type_by_user: HashMap<Jid, Option<waproto::whatsapp::ADVEncryptionType>> =
-            HashMap::new();
+        // maintenance against the batch's final accepted type. It
+        // and the running type/bound live on the staged rows: three
+        // parallel Jid-keyed maps would each instantiate hash
+        // machinery and rehash addresses the accounts index holds.
         for (position, list) in response.device_lists.iter().enumerate() {
             let user = list.user.with_device(0);
-            stored_type_by_user.insert(user.clone(), stored_types[position]);
+            let index = accounts.track(&user);
+            accounts.rows[index].stored_type = Some(stored_types[position]);
             if let Some(alias) = alias_for(&user) {
-                stored_type_by_user.insert(alias.clone(), stored_types[position]);
+                let index = accounts.track(alias);
+                accounts.rows[index].stored_type = Some(stored_types[position]);
             }
         }
-        // Effective type per account from rows already staged in
-        // this batch, so an unsigned flip after a signed HOSTED row
-        // is admitted exactly as final planning would retire it.
-        // Metadata-only staging is the only consumer.
-        let mut running_types: HashMap<Jid, waproto::whatsapp::ADVEncryptionType> = HashMap::new();
-        // Per-account running signed bound, mirroring final
-        // planning: a duplicate row older than an accepted row in
-        // this batch cannot win publication, so it must not cancel
-        // maintenance debt or move the running type.
-        let mut running_bounds: HashMap<Jid, i64> = HashMap::new();
         let mut retained = std::collections::HashSet::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
@@ -4570,12 +4593,14 @@ impl Client {
                     continue;
                 }
                 if metadata_only && previous_record.is_some() {
-                    let base_type = running_types
-                        .get(&unsigned_user)
+                    let base_type = accounts
+                        .row(&unsigned_user)
+                        .and_then(|row| row.running_type)
                         .or_else(|| {
-                            alias_for(&unsigned_user).and_then(|alias| running_types.get(alias))
+                            alias_for(&unsigned_user)
+                                .and_then(|alias| accounts.row(alias))
+                                .and_then(|row| row.running_type)
                         })
-                        .copied()
                         .or(stored_types[position]);
                     let account_type_changed =
                         supports_types && unsigned_hosted_flip(base_type, list);
@@ -4595,10 +4620,9 @@ impl Client {
                         for address in
                             std::iter::once(&unsigned_user).chain(alias_for(&unsigned_user))
                         {
-                            running_types.insert(
-                                address.clone(),
-                                waproto::whatsapp::ADVEncryptionType::E2EE,
-                            );
+                            let index = accounts.track(address);
+                            accounts.rows[index].running_type =
+                                Some(waproto::whatsapp::ADVEncryptionType::E2EE);
                         }
                     }
                 }
@@ -4708,10 +4732,14 @@ impl Client {
             // per row below, and a fresh duplicate row for the same
             // account still publishes in either order.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
-            let batch_bound = running_bounds
-                .get(&user)
-                .or_else(|| alias_for(&user).and_then(|alias| running_bounds.get(alias)))
-                .copied();
+            let batch_bound = accounts
+                .row(&user)
+                .and_then(|row| row.running_bound)
+                .or_else(|| {
+                    alias_for(&user)
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.running_bound)
+                });
             let superseded_in_batch = batch_bound.is_some_and(|bound| signed_ts < bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
                 // The fallback renders under the address the prior
@@ -4797,11 +4825,11 @@ impl Client {
             }
             if metadata_only && supports_types && !superseded_in_batch {
                 for address in std::iter::once(&user).chain(alias_for(&user)) {
-                    running_types.insert(
-                        address.clone(),
+                    let index = accounts.track(address);
+                    accounts.rows[index].running_type = Some(
                         wacore::adv::effective_adv_account_type(verified.account_type()),
                     );
-                    running_bounds.insert(address.clone(), signed_ts);
+                    accounts.rows[index].running_bound = Some(signed_ts);
                 }
             }
             proofs[position] = Some(VerifiedDeviceListEnvelope {
@@ -4904,9 +4932,9 @@ impl Client {
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
                     row.type_maintenance = false;
+                    row.running_type = None;
+                    row.running_bound = None;
                 }
-                running_types.clear();
-                running_bounds.clear();
                 let mut records = self
                     .load_device_records_batch_projected_checked(
                         &projection_users,
@@ -4917,14 +4945,18 @@ impl Client {
                 let cleanup_records = records.clone();
                 self.select_durable_records(&mut records).await?;
                 let replan_stored_types = self.stored_account_types_for_records(&records).await?;
-                stored_type_by_user.clear();
+                for row in &mut accounts.rows {
+                    row.stored_type = None;
+                }
                 for (position, list) in response.device_lists.iter().enumerate() {
                     let user = list.user.with_device(0);
-                    stored_type_by_user.insert(user.clone(), replan_stored_types[position]);
+                    let index = accounts.track(&user);
+                    accounts.rows[index].stored_type = Some(replan_stored_types[position]);
                     if let Some(alias) =
                         staged_mapping(&proposed, &user).or_else(|| staged_mapping(&current, &user))
                     {
-                        stored_type_by_user.insert(alias.clone(), replan_stored_types[position]);
+                        let index = accounts.track(alias);
+                        accounts.rows[index].stored_type = Some(replan_stored_types[position]);
                     }
                 }
                 for (position, (((list, proof), previous), cleanup)) in response
@@ -4950,24 +4982,30 @@ impl Client {
                     let alias = staged_mapping(&proposed, &user)
                         .or_else(|| staged_mapping(&current, &user));
                     let superseded_in_batch = signed_ts.is_some_and(|signed_ts| {
-                        running_bounds
-                            .get(&user)
-                            .or_else(|| alias.and_then(|alias| running_bounds.get(alias)))
-                            .is_some_and(|bound| signed_ts < *bound)
+                        accounts
+                            .row(&user)
+                            .and_then(|row| row.running_bound)
+                            .or_else(|| {
+                                alias
+                                    .and_then(|alias| accounts.row(alias))
+                                    .and_then(|row| row.running_bound)
+                            })
+                            .is_some_and(|bound| signed_ts < bound)
                     });
                     if superseded_in_batch {
                         continue;
                     }
                     // Inline rather than `alias_for`: the retain above
                     // mutated `proposed`, which the closure borrows.
-                    let base_type = running_types
-                        .get(&user)
+                    let base_type = accounts
+                        .row(&user)
+                        .and_then(|row| row.running_type)
                         .or_else(|| {
                             staged_mapping(&proposed, &user)
                                 .or_else(|| staged_mapping(&current, &user))
-                                .and_then(|alias| running_types.get(alias))
+                                .and_then(|alias| accounts.row(alias))
+                                .and_then(|row| row.running_type)
                         })
-                        .copied()
                         .or(replan_stored_types[position]);
                     let account_type_changed = supports_types
                         && previous.is_some()
@@ -5016,9 +5054,10 @@ impl Client {
                                 staged_mapping(&proposed, &user)
                                     .or_else(|| staged_mapping(&current, &user)),
                             ) {
-                                running_types.insert(address.clone(), effective);
+                                let index = accounts.track(address);
+                                accounts.rows[index].running_type = Some(effective);
                                 if let Some(signed_ts) = signed_ts {
-                                    running_bounds.insert(address.clone(), signed_ts);
+                                    accounts.rows[index].running_bound = Some(signed_ts);
                                 }
                             }
                         }
@@ -5035,15 +5074,18 @@ impl Client {
                 }
                 let alias = staged_mapping(&proposed, &row.user)
                     .or_else(|| staged_mapping(&current, &row.user));
-                let final_type = running_types
-                    .get(&row.user)
-                    .or_else(|| alias.and_then(|alias| running_types.get(alias)))
-                    .copied();
-                let stored_type = stored_type_by_user
-                    .get(&row.user)
-                    .or_else(|| alias.and_then(|alias| stored_type_by_user.get(alias)))
-                    .copied()
-                    .flatten();
+                let final_type = row.running_type.or_else(|| {
+                    alias
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.running_type)
+                });
+                let stored_type = match row.stored_type {
+                    Some(stored) => stored,
+                    None => alias
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.stored_type)
+                        .flatten(),
+                };
                 final_type != stored_type
             };
             if accounts
@@ -6112,25 +6154,17 @@ impl Client {
                 .device_lists
                 .iter()
                 .any(|list| list.key_index_bytes.is_none());
-        let mut running_types: Option<
-            std::collections::HashMap<
-                wacore_binary::CompactString,
-                waproto::whatsapp::ADVEncryptionType,
-            >,
-        > = None;
-        // Signed bounds and accepted users from earlier rows of this
-        // response, keyed by the canonical account the batch load
-        // already resolved for each row. Duplicate rows for one
-        // account under either valid alias must order against what
-        // this batch already accepted, not only against the
-        // pre-response row.
+        // Accepted users, signed bounds and running types from
+        // earlier rows of this response, keyed by the canonical
+        // account the batch load already resolved for each row.
+        // Duplicate rows for one account under either valid alias
+        // must order against what this batch already accepted, not
+        // only against the pre-response row.
         let track_batch_bounds = response.device_lists.len() > 1;
-        let mut batch_signed_bounds: std::collections::HashMap<
+        let mut batch_accounts: std::collections::HashMap<
             wacore_binary::CompactString,
-            (i64, Option<u32>),
+            BatchAccountState,
         > = Default::default();
-        let mut batch_accepted_users: std::collections::HashSet<wacore_binary::CompactString> =
-            Default::default();
         let mut existing_records = existing_records.into_iter();
 
         for (position, user_list) in response.device_lists.iter().enumerate() {
@@ -6268,8 +6302,9 @@ impl Client {
             // the ordered write over an earlier accepted row.
             let batch_key = track_batch_bounds.then(|| &batch_canonical_keys[position]);
             let batch_bound = batch_key
-                .and_then(|key| batch_signed_bounds.get(key))
-                .map(|(ts, _)| *ts);
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.signed_bound)
+                .map(|(ts, _)| ts);
             let effective_bound = [prior_signed_bound, proof_signed_bound, batch_bound]
                 .into_iter()
                 .flatten()
@@ -6277,7 +6312,9 @@ impl Client {
             if let (Some(signed), Some(bound)) = (signed_ts, effective_bound)
                 && signed < bound
             {
-                if batch_key.is_some_and(|key| batch_accepted_users.contains(key)) {
+                if batch_key
+                    .is_some_and(|key| batch_accounts.get(key).is_some_and(|state| state.accepted))
+                {
                     // An earlier row for this account already won the
                     // batch. Skip the stale duplicate entirely: no
                     // second write, no fallback devices appended after
@@ -6435,11 +6472,10 @@ impl Client {
             } else {
                 None
             };
-            let running_type = canonical_key.as_ref().and_then(|key| {
-                running_types
-                    .as_ref()
-                    .and_then(|types| types.get(key).copied())
-            });
+            let running_type = canonical_key
+                .as_ref()
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.running_type);
             let base_type = running_type.or(stored_type);
             let account_type_changed = supports_types
                 && existing_record.is_some()
@@ -6709,12 +6745,12 @@ impl Client {
             planned_users.push(user_list.user.to_non_ad());
             // An unsigned row that follows a signed row for this
             // account in the same batch inherits its type from that
-            // row (see `running_types` below); it must also carry the
+            // row (see `batch_accounts` below); it must also carry the
             // signed row's timestamp and raw_id, or the final record
             // silently drops the signed ordering bound.
             let running_signed = batch_key
-                .and_then(|key| batch_signed_bounds.get(key))
-                .copied();
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.signed_bound);
             let final_raw_id = if signed_ts.is_some() {
                 raw_id
             } else {
@@ -6747,9 +6783,10 @@ impl Client {
                 raw_id: final_raw_id,
             });
             if let Some(key) = batch_key {
-                batch_accepted_users.insert(key.clone());
+                let state = batch_accounts.entry(key.clone()).or_default();
+                state.accepted = true;
                 if let Some(signed) = signed_ts {
-                    batch_signed_bounds.insert(key.clone(), (signed, raw_id));
+                    state.signed_bound = Some((signed, raw_id));
                 }
             }
             account_type_updates.push(account_type_update);
@@ -6767,7 +6804,7 @@ impl Client {
                         Some(key) => key,
                         None => batch_canonical_keys[position].clone(),
                     };
-                    running_types.get_or_insert_default().insert(key, effective);
+                    batch_accounts.entry(key).or_default().running_type = Some(effective);
                 }
             }
             if track_subjects {
@@ -6988,7 +7025,10 @@ impl Client {
         if !stale_fallbacks.is_empty() {
             let mut returned: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for (canonical, subject, prior) in &stale_fallbacks {
-                if batch_accepted_users.contains(canonical) || !returned.insert(canonical.as_str())
+                if batch_accounts
+                    .get(canonical)
+                    .is_some_and(|state| state.accepted)
+                    || !returned.insert(canonical.as_str())
                 {
                     continue;
                 }
