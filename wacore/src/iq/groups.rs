@@ -1919,7 +1919,11 @@ fn batch_group_result(
             }
             BatchGroupMetadataResult::Full(Box::new(full))
         }
-        BatchGroupShape::Truncated { id, size } => BatchGroupMetadataResult::Truncated { id, size },
+        BatchGroupShape::Truncated { id, size } => BatchGroupMetadataResult::Truncated {
+            id,
+            size,
+            is_parent_group: is_community,
+        },
         BatchGroupShape::Forbidden(id) => BatchGroupMetadataResult::Forbidden(id),
         BatchGroupShape::NotFound(id) => BatchGroupMetadataResult::NotFound(id),
     })
@@ -4177,9 +4181,14 @@ fn batch_group_iq(group_jids: &[Jid]) -> InfoQuery<'static> {
 pub enum BatchGroupMetadataResult {
     Full(Box<GroupMetadataResponse>),
     /// Truncated response (only id and required size available).
+    /// `is_parent_group` carries the container the row arrived in
+    /// (`<communities>` vs `<groups>`): a refetch answers as a regular
+    /// group, so without it a truncated community parent would lose the
+    /// bit a full community row keeps.
     Truncated {
         id: Jid,
         size: u32,
+        is_parent_group: bool,
     },
     Forbidden(Jid),
     NotFound(Jid),
@@ -6105,7 +6114,11 @@ mod tests {
         }
         assert!(matches!(
             &entries[1],
-            BatchGroupMetadataResult::Truncated { size: 42, .. }
+            BatchGroupMetadataResult::Truncated {
+                size: 42,
+                is_parent_group: false,
+                ..
+            }
         ));
 
         // The generic participating parser still folds the truncated entry
@@ -6173,6 +6186,30 @@ mod tests {
             }
             other => panic!("expected Full, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn participating_refresh_truncated_community_keeps_parent_flag() {
+        let response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("communities")
+                .children([NodeBuilder::new("community")
+                    .attr("id", "120363000000000048@g.us")
+                    .attr("truncated", "true")
+                    .attr("size", "42")
+                    .build()])
+                .build()])
+            .build();
+        let entries = GroupParticipatingRefreshIq::new()
+            .parse_response(&response.as_node_ref())
+            .unwrap();
+        assert!(matches!(
+            entries.as_slice(),
+            [BatchGroupMetadataResult::Truncated {
+                size: 42,
+                is_parent_group: true,
+                ..
+            }]
+        ));
     }
 
     #[test]
