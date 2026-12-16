@@ -3614,8 +3614,10 @@ impl Client {
                     if !scope.is_live(&_release) {
                         return;
                     }
-                    match Box::pin(_release.get_user_devices_scoped(&[user_jid.clone()], scope))
-                        .await
+                    match Box::pin(
+                        _release.get_user_devices_scoped(std::slice::from_ref(&user_jid), scope),
+                    )
+                    .await
                     {
                         Ok(_) => return,
                         Err(e)
