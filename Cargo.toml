@@ -126,7 +126,7 @@ hkdf = { version = "0.13.0", default-features = false }
 hmac = { version = "0.13.0", default-features = false }
 itoa = "1"
 # ML-KEM-1024 for PQXDH and ML-KEM-512 for Noise. The portable x86-64
-# PQXDH backend is pinned separately in wacore-libsignal.
+# backends are pinned separately in wacore-libsignal and wacore-noise.
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 log = "0.4"
 metrics = "0.25"
