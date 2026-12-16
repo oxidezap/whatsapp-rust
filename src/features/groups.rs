@@ -115,39 +115,14 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
     }
 }
 
-/// A refetch answer row is publishable only as a full, non-empty roster.
-/// The batch validates every row before publishing any, then re-checks
-/// each row it removes; one copy of the judgement serves both passes.
-#[cold]
-#[inline(never)]
-fn validate_refetch_row(row: Option<&RawBatchResult>) -> Result<(), GroupRefreshError> {
-    match row {
-        Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => Ok(()),
-        Some(RawBatchResult::Full(_)) => Err(GroupRefreshError::Incomplete(
-            "batch refetch carried a group with no participants",
-        )),
-        Some(RawBatchResult::Truncated { .. }) => Err(GroupRefreshError::Incomplete(
-            "batch refetch returned a still-truncated group",
-        )),
-        Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => Err(
-            GroupRefreshError::Incomplete("batch refetch returned a forbidden or missing group"),
-        ),
-        None => Err(GroupRefreshError::Incomplete(
-            "batch refetch omitted a truncated group",
-        )),
-    }
-}
-
 /// Collapse identical duplicate rows to their first occurrence and reject
 /// conflicting rows for one group, before anything publishes. One copy of
-/// the check serves both bulk answers. The first-occurrence index is
-/// returned with the rows so a caller that looks rows up by group
-/// reuses it instead of building a second id map.
+/// the check serves both bulk answers.
 #[inline(never)]
 fn checked_bulk_rows(
     rows: Vec<RawBatchResult>,
     conflict: &'static str,
-) -> Result<(Vec<RawBatchResult>, HashMap<Jid, usize>), GroupRefreshError> {
+) -> Result<Vec<RawBatchResult>, GroupRefreshError> {
     let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -178,7 +153,7 @@ fn checked_bulk_rows(
             }
         }
     }
-    Ok((deduped, first_index))
+    Ok(deduped)
 }
 
 /// Whether two rows for one group agree on everything publication uses:
@@ -197,43 +172,22 @@ fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
             {
                 return false;
             }
-            // Multiset equality by sort: this runs only on the
-            // rare duplicate-row path, so it needs no hash table.
-            // The key carries exactly the fields Jid equality
-            // observes (agent normalized), for participant and
-            // phone alike, so sorted keys compare as outcomes.
-            type ParticipantKey<'a> = (
-                &'a str,
-                wacore_binary::Server,
-                u16,
-                u16,
-                u8,
-                Option<(&'a str, wacore_binary::Server, u16, u16, u8)>,
-            );
-            fn participant_key(participant: &GroupParticipantResponse) -> ParticipantKey<'_> {
-                let jid = &participant.jid;
-                (
-                    jid.user.as_str(),
-                    jid.server,
-                    jid.device,
-                    jid.integrator,
-                    jid.identity_agent(),
-                    participant.phone_number.as_ref().map(|phone| {
-                        (
-                            phone.user.as_str(),
-                            phone.server,
-                            phone.device,
-                            phone.integrator,
-                            phone.identity_agent(),
-                        )
-                    }),
-                )
+            let mut unmatched: HashMap<(&Jid, &Option<Jid>), usize> =
+                HashMap::with_capacity(left.participants.len());
+            for participant in &left.participants {
+                *unmatched
+                    .entry((&participant.jid, &participant.phone_number))
+                    .or_default() += 1;
             }
-            let mut left_keys: Vec<_> = left.participants.iter().map(participant_key).collect();
-            let mut right_keys: Vec<_> = right.participants.iter().map(participant_key).collect();
-            left_keys.sort_unstable();
-            right_keys.sort_unstable();
-            left_keys == right_keys
+            right.participants.iter().all(|participant| {
+                match unmatched.get_mut(&(&participant.jid, &participant.phone_number)) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            })
         }
         (
             RawBatchResult::Truncated {
@@ -4079,7 +4033,7 @@ impl<'a> Groups<'a> {
                 _ => {}
             }
         }
-        let (entries, _) = checked_bulk_rows(
+        let entries = checked_bulk_rows(
             entries,
             "participating answer carried conflicting rows for one group",
         )?;
@@ -4518,43 +4472,79 @@ impl<'a> Groups<'a> {
             )
             .await?;
 
-        let (results, by_id) = checked_bulk_rows(
+        let results = checked_bulk_rows(
             results,
             "batch refetch carried conflicting rows for one group",
         )?;
-        let mut results: Vec<Option<RawBatchResult>> = results.into_iter().map(Some).collect();
+        let mut by_id: HashMap<Jid, RawBatchResult> = HashMap::with_capacity(results.len());
+        for result in results {
+            by_id.insert(bulk_result_id(&result).clone(), result);
+        }
 
         // Every requested row must be a usable full roster before the
         // first one publishes. A reply that omits, truncates, forbids or
         // empties a later row rejects the batch without writing any row.
         for entry in &batch {
-            validate_refetch_row(
-                by_id
-                    .get(&entry.id)
-                    .and_then(|index| results[*index].as_ref()),
-            )?;
+            match by_id.get(&entry.id) {
+                Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => {}
+                Some(RawBatchResult::Full(_)) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch carried a group with no participants",
+                    ));
+                }
+                Some(RawBatchResult::Truncated { .. }) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a still-truncated group",
+                    ));
+                }
+                Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a forbidden or missing group",
+                    ));
+                }
+                None => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch omitted a truncated group",
+                    ));
+                }
+            }
         }
 
         for entry in &batch {
-            let row = by_id
-                .get(&entry.id)
-                .and_then(|index| results[*index].take());
-            validate_refetch_row(row.as_ref())?;
-            let Some(RawBatchResult::Full(mut info)) = row else {
-                return Err(GroupRefreshError::Incomplete(
-                    "batch refetch omitted a truncated group",
-                ));
-            };
-            info.is_parent_group |= entry.is_parent_group;
-            self.publish_refreshed_group(
-                *info,
-                checkpoint,
-                dirty_capture,
-                scope,
-                nscope,
-                published,
-            )
-            .await?;
+            match by_id.remove(&entry.id) {
+                Some(RawBatchResult::Full(mut info)) => {
+                    info.is_parent_group |= entry.is_parent_group;
+                    if info.participants.is_empty() {
+                        return Err(GroupRefreshError::Incomplete(
+                            "batch refetch carried a group with no participants",
+                        ));
+                    }
+                    self.publish_refreshed_group(
+                        *info,
+                        checkpoint,
+                        dirty_capture,
+                        scope,
+                        nscope,
+                        published,
+                    )
+                    .await?;
+                }
+                Some(RawBatchResult::Truncated { .. }) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a still-truncated group",
+                    ));
+                }
+                Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch returned a forbidden or missing group",
+                    ));
+                }
+                None => {
+                    return Err(GroupRefreshError::Incomplete(
+                        "batch refetch omitted a truncated group",
+                    ));
+                }
+            }
         }
         Ok(())
     }
@@ -11200,7 +11190,7 @@ mod tests {
             container("groups", row("group", &participants)),
             container("groups", row("group", &reversed)),
         ]);
-        assert_eq!(checked_bulk_rows(rows, "conflict").unwrap().0.len(), 1);
+        assert_eq!(checked_bulk_rows(rows, "conflict").unwrap().len(), 1);
 
         // The same row as a community disagrees on the parent-group bit
         // publication uses, so it stays a contradiction.
@@ -11260,7 +11250,7 @@ mod tests {
             truncated("communities", "community"),
             truncated("communities", "community"),
         ]);
-        let (deduped, _) = checked_bulk_rows(rows, "conflict").unwrap();
+        let deduped = checked_bulk_rows(rows, "conflict").unwrap();
         assert!(matches!(
             deduped.as_slice(),
             [RawBatchResult::Truncated {
