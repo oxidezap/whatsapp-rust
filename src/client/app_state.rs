@@ -4684,6 +4684,12 @@ impl Client {
                         }
                         !floored
                     });
+                    // Recorded at the partition, not after the fetch:
+                    // a round that ends in a timeout or a retirement
+                    // never reaches outcome processing, and its held
+                    // names are exactly the ones exhaustion must not
+                    // drop.
+                    last_held = held.clone();
                     if pending.is_empty() && !held.is_empty() {
                         let earliest = held
                             .iter()
@@ -5031,7 +5037,7 @@ impl Client {
                         || outcome.skipped.contains(name)
                         || held.contains(name)
                 });
-                last_held = std::mem::take(&mut held);
+                held.clear();
                 // Names this round settled keep no claim on this
                 // scheduler, whether or not siblings remain owed.
                 // Releasing each synced or fatally refused name's claim
