@@ -4017,6 +4017,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     expected += size_of::<std::sync::OnceLock<Box<wasa::WasaRootManager>>>();
     // This checkpoint exists only in test builds and must not raise the production base.
     expected += size_of::<std::sync::Mutex<Option<oneshot::Sender<()>>>>();
+    // The fatal-sync outcome gate is test-only too; charge its cell by
+    // representation rather than raising the fixed base.
+    expected += size_of::<std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()

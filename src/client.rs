@@ -10,10 +10,12 @@ pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
     BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, redact_jid,
+    fingerprint_id, global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
-pub(crate) use app_state::{SyncHolder, batched_sync_outcome_tests::batch_result};
+pub(crate) use app_state::{
+    FatalSyncOutcomeGate, SyncHolder, batched_sync_outcome_tests::batch_result,
+};
 #[cfg(any(feature = "bench-harness", test))]
 mod bench_startup;
 mod builder;
@@ -2259,6 +2261,10 @@ pub struct Client {
     /// Counts entries into the parked publication above.
     #[cfg(test)]
     pub(crate) media_conn_test_in_store: AtomicU32,
+    /// Test gate parked after a fatal sync outcome is classified and
+    /// before its caller decides what to do with it.
+    #[cfg(test)]
+    pub(crate) fatal_sync_outcome_gate: std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>,
 
     #[cfg(feature = "client-lifecycle")]
     pub(crate) login_transition: std::sync::Mutex<()>,

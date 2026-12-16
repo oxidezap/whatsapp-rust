@@ -776,11 +776,39 @@ pub struct InMemoryBackend {
     fail_sender_key_writes: AtomicBool,
     #[cfg(any(test, feature = "test-util"))]
     fail_sender_key_reads: AtomicBool,
-    /// Parks the next `load_signed_prekey` on a barrier. Test hook: lets a
-    /// harness promote a rotated key while a lookup is already in flight,
-    /// which is the window a caller's re-read exists to close.
+    /// Test hooks parking the next `load_signed_prekey` or `get_version`
+    /// on a barrier (one slot each in `TestReadGates`). The signed-prekey
+    /// gate lets a harness promote a rotated key while a lookup is
+    /// already in flight, which is the window a caller's re-read exists
+    /// to close. The version gate lets a harness retire a connection
+    /// while a batch is between its scope check and its send, which is
+    /// the window the bound-send checks exist to close. Both share this
+    /// one boxed slot: arming allocates, but the unarmed hooks cost the
+    /// single mutex the signed-prekey hook already had, so the retained
+    /// layout does not grow.
     #[cfg(any(test, feature = "test-util"))]
-    signed_prekey_read_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    read_gates: std::sync::Mutex<Option<Box<TestReadGates>>>,
+}
+
+/// Armed read gates behind `InMemoryBackend::read_gates`. Allocated only
+/// when a harness arms one, so the unarmed backend carries no gate bytes
+/// beyond the slot pointer inside its mutex.
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct TestReadGates {
+    signed_prekey: Option<Arc<async_lock::Barrier>>,
+    version: Option<TestVersionGate>,
+}
+
+/// A version-read gate. `name` restricts it to one collection. `skips`
+/// lets that many matching reads through first, so a harness can park a
+/// later read (a page-two request construction) instead of the first
+/// matching read it arms behind (page-one application).
+#[cfg(any(test, feature = "test-util"))]
+struct TestVersionGate {
+    name: Option<String>,
+    skips: usize,
+    barrier: Arc<async_lock::Barrier>,
 }
 
 impl InMemoryBackend {
@@ -957,7 +985,7 @@ impl InMemoryBackend {
             #[cfg(any(test, feature = "test-util"))]
             fail_sender_key_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test-util"))]
-            signed_prekey_read_gate: std::sync::Mutex::new(None),
+            read_gates: std::sync::Mutex::new(None),
         }
     }
 
@@ -1013,14 +1041,59 @@ impl InMemoryBackend {
         self.fail_sender_key_reads.store(fail, Ordering::Relaxed);
     }
 
+    #[cfg(any(test, feature = "test-util"))]
+    fn take_read_gate(
+        &self,
+        take: impl FnOnce(&mut TestReadGates) -> Option<Arc<async_lock::Barrier>>,
+    ) -> Option<Arc<async_lock::Barrier>> {
+        let mut slot = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let gates = slot.as_deref_mut()?;
+        let gate = take(gates);
+        if gates.signed_prekey.is_none() && gates.version.is_none() {
+            *slot = None;
+        }
+        gate
+    }
+
     /// Park the next `load_signed_prekey` on `gate`, which it waits on twice:
     /// once to signal it has arrived, once to be released.
     #[cfg(any(test, feature = "test-util"))]
     pub fn gate_next_signed_prekey_read(&self, gate: Arc<async_lock::Barrier>) {
-        *self
-            .signed_prekey_read_gate
+        let mut gates = self
+            .read_gates
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(gate);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().signed_prekey = Some(gate);
+    }
+
+    /// Park the next `get_version` on `gate`, which it waits on twice:
+    /// once to signal it has arrived, once to be released.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_next_version_read(&self, gate: Arc<async_lock::Barrier>) {
+        self.gate_version_read_after(None, 0, gate);
+    }
+
+    /// Park the version read for `name` after `skips` matching reads
+    /// have passed. `None` matches every collection.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn gate_version_read_after(
+        &self,
+        name: Option<&str>,
+        skips: usize,
+        gate: Arc<async_lock::Barrier>,
+    ) {
+        let mut gates = self
+            .read_gates
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        gates.get_or_insert_default().version = Some(TestVersionGate {
+            name: name.map(str::to_owned),
+            skips,
+            barrier: gate,
+        });
     }
 
     /// Lets recovery tests remove only the state needed to trigger a key request.
@@ -1289,18 +1362,9 @@ impl SignalStore for InMemoryBackend {
 
     async fn load_signed_prekey(&self, id: u32) -> Result<Option<Vec<u8>>> {
         #[cfg(any(test, feature = "test-util"))]
-        {
-            // Taken, not borrowed, so the guard never crosses the await and
-            // only the first read after arming is gated.
-            let gate = self
-                .signed_prekey_read_gate
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .take();
-            if let Some(gate) = gate {
-                gate.wait().await;
-                gate.wait().await;
-            }
+        if let Some(gate) = self.take_read_gate(|gates| gates.signed_prekey.take()) {
+            gate.wait().await;
+            gate.wait().await;
         }
         Ok(self
             .state
@@ -1656,6 +1720,21 @@ impl AppSyncStore for InMemoryBackend {
     }
 
     async fn get_version(&self, name: &str) -> Result<Option<HashState>> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = self.take_read_gate(|gates| {
+            let slot = gates
+                .version
+                .as_mut()
+                .filter(|slot| slot.name.as_deref().is_none_or(|n| n == name))?;
+            if slot.skips > 0 {
+                slot.skips -= 1;
+                return None;
+            }
+            gates.version.take().map(|slot| slot.barrier)
+        }) {
+            gate.wait().await;
+            gate.wait().await;
+        }
         Ok(self.state.lock().await.versions.get(name).cloned())
     }
 
@@ -3241,6 +3320,41 @@ fn hb_table_bytes<K, V, S>(map: &HbHashMap<K, V, S>) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn last_read_gate_releases_the_shared_slot() {
+        for version_first in [false, true] {
+            let store = InMemoryBackend::new();
+            let gate = || Arc::new(async_lock::Barrier::new(1));
+            store.gate_next_signed_prekey_read(gate());
+            store.gate_version_read_after(Some("regular"), 1, gate());
+            store.get_version("regular_high").await.unwrap();
+            store.get_version("regular").await.unwrap();
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.version.as_ref().unwrap().skips, 0);
+                assert!(gates.signed_prekey.is_some());
+            }
+            if version_first {
+                store.get_version("regular").await.unwrap();
+            } else {
+                store.load_signed_prekey(1).await.unwrap();
+            }
+            {
+                let slot = store.read_gates.lock().unwrap();
+                let gates = slot.as_ref().unwrap();
+                assert_eq!(gates.signed_prekey.is_some(), version_first);
+                assert_eq!(gates.version.is_some(), !version_first);
+            }
+            if version_first {
+                store.load_signed_prekey(1).await.unwrap();
+            } else {
+                store.get_version("regular").await.unwrap();
+            }
+            assert!(store.read_gates.lock().unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn device_account_type_preserves_on_plain_writes_and_clears_on_delete() {

@@ -2431,9 +2431,13 @@ impl Client {
         // The deadline lets the missing-key fallback recover a late/never-shared
         // key on this connection instead of stalling to the watchdog.
         check_generation!();
+        // Captured before the fetch: a shutdown firing during it can
+        // leave the generation unchanged, and the scope check below
+        // cannot see that retirement.
+        let critical_signal = self.connection_shutdown_signal();
         let critical_scope = self.sync_scope(Some(critical_deadline));
         let result = self
-            .sync_collections_batched(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
+            .sync_collections_batched_attempt(CRITICAL_COLLECTIONS.to_vec(), critical_scope)
             .await;
 
         // Whatever it says, this is the answer the watchdog was waiting
@@ -2468,8 +2472,15 @@ impl Client {
         // this point `set_passive(false)` has already been sent and
         // offline stanzas are being delivered to a consumer that still
         // believes nothing ever connected.
-        let outcome = match result {
-            Ok(outcome) => {
+        // A global refusal carries its classification with it. Flattening
+        // every error into retryable would re-ask a fatal refusal in the
+        // background sync below, and would send that sync immediately behind
+        // a server-directed backoff.
+        let mut critical_retry_floor = Duration::ZERO;
+        let mut refused_on_page: Vec<WAPatchName> = Vec::new();
+        let (outcome, error) = result;
+        let outcome = match error {
+            None => {
                 if !outcome.all_synced() {
                     warn!(
                         target: "Client/AppState",
@@ -2479,12 +2490,55 @@ impl Client {
                 }
                 outcome
             }
-            Err(e) => {
+            Some(e) => {
                 self.log_sync_error("critical app state sync", &e);
-                BatchedSyncOutcome::all_retryable(&CRITICAL_COLLECTIONS)
+                match global_iq_outcome(&e) {
+                    // The attempt outcome already buckets the refused page
+                    // and keeps anything the run finished before it.
+                    Some(app_state::GlobalIqOutcome::Fatal) => outcome,
+                    Some(app_state::GlobalIqOutcome::RetryAfter(floor)) => {
+                        critical_retry_floor = floor;
+                        refused_on_page = e.refused_retryable(&outcome);
+                        outcome
+                    }
+                    None => BatchedSyncOutcome::all_retryable(&CRITICAL_COLLECTIONS),
+                }
             }
         };
         let plan = CriticalSyncPlan::from_outcome(&outcome);
+
+        // Register the floor with any existing owners before the
+        // publication await below. An owner waking during that await
+        // must observe the hint at its admission. This merge creates
+        // no owner and no obligation. The full partition after the
+        // await folds the refused names into their scheduler and
+        // counts the background slice into the split obligation.
+        let refused_floored: Vec<WAPatchName> = if critical_retry_floor.is_zero() {
+            Vec::new()
+        } else {
+            refused_on_page
+                .iter()
+                .filter(|name| CRITICAL_COLLECTIONS.contains(name))
+                .copied()
+                .collect()
+        };
+        // A result from a retired generation must not floor the
+        // surviving owners: their claims outlive cleanup, and the
+        // publication check below cannot take a stored deadline back.
+        // The captured signal covers the retirement the generation
+        // check cannot see; a fired signal also withholds the whole
+        // publication below, so a retired fatal never dispatches and
+        // the unfinished work stays with its surviving claims.
+        if critical_signal.is_fired() {
+            debug!(
+                target: "Client/AppState",
+                "Critical app state sync answered after shutdown; retaining unfinished work"
+            );
+            return;
+        }
+        if !refused_floored.is_empty() && self.scope_is_current(critical_scope) {
+            self.merge_retry_floor_for_collections(&refused_floored, critical_retry_floor);
+        }
 
         if !self
             .finish_critical_bootstrap(critical_scope, &plan, &outcome)
@@ -2493,8 +2547,36 @@ impl Client {
             return;
         }
 
-        let critical_retry = plan.retry;
+        let mut critical_retry = plan.retry;
         let critical_refused = plan.stranded;
+
+        // A directed floor covers only the critical collections the
+        // refusal actually refused. They go to the shared retry
+        // scheduler behind that floor — merging into a concurrent
+        // owner's floor when one already holds them — and settle the
+        // bootstrap through a split obligation together with the
+        // background slice below. Everything else in the background
+        // sync is unrelated first-sync work and goes out immediately
+        // instead of waiting out a detached sleep behind it.
+        let mut settlement = None;
+        let mut routed_refused = false;
+        if !critical_retry_floor.is_zero() {
+            // Only the collections sent on the refused page wait out
+            // the floor. An earlier page's retryable sibling stays on
+            // its ordinary background schedule below.
+            let refused = &refused_floored;
+            if !refused.is_empty() {
+                routed_refused = true;
+                settlement = self.schedule_refused_critical_floor(
+                    refused.clone(),
+                    critical_scope,
+                    critical_retry_floor,
+                    critical_refused,
+                );
+                critical_retry.retain(|name| !refused.contains(name));
+            }
+        }
+        let background_refused = critical_refused || routed_refused;
 
         // Spawn remaining non-critical collections in background
         let sync_client = self.clone();
@@ -2505,7 +2587,8 @@ impl Client {
             .spawn_detached(Box::pin(sync_client.run_background_app_state_sync(
                 sync_generation,
                 critical_retry,
-                critical_refused,
+                background_refused,
+                settlement,
                 #[cfg(feature = "bench-harness")]
                 sync_startup,
             )));
@@ -2516,6 +2599,7 @@ impl Client {
         task_generation: u64,
         critical_retry: Vec<WAPatchName>,
         critical_refused: bool,
+        settlement: Option<app_state::SplitSettlementAttach>,
         #[cfg(feature = "bench-harness")] sync_startup: bench_startup::StartupTask,
     ) {
         #[cfg(feature = "bench-harness")]
@@ -2535,10 +2619,56 @@ impl Client {
         ]);
         let requested = to_sync.clone();
         let scope = self.sync_scope(None);
-        let result = Box::pin(self.sync_collections_batched(to_sync, scope)).await;
+        // Captured before the fetch, like every other attempt path: a
+        // planned retirement fires this signal without moving the scope
+        // generation, so the admission checks below cannot see it.
+        let attempt_signal = self.connection_shutdown_signal();
+        let (outcome, error) =
+            Box::pin(self.sync_collections_batched_attempt(to_sync, scope)).await;
 
-        let complete =
-            !critical_refused && result.as_ref().is_ok_and(|outcome| outcome.all_synced());
+        // The fetch's error path returns a classified refusal without
+        // rechecking its bound guard, and the send can deliver that
+        // answer while this signal is already fired. This socket's
+        // classification and floor prove nothing on the replacement:
+        // retain the owed names quietly there, joining the split
+        // obligation when this slice transfers to the recovery
+        // scheduler, and vote this slice clean into it. A finished
+        // client falls through to the ordinary report below.
+        if attempt_signal.is_fired() && !self.is_terminal() {
+            let complete = !critical_refused && error.is_none() && outcome.all_synced();
+            if settlement.is_none() {
+                self.settle_bootstrap(scope, !complete);
+            }
+            let owed_nonempty = requested.iter().any(|name| !outcome.synced.contains(name));
+            if owed_nonempty {
+                let mut live_scope = scope;
+                live_scope.rebind(self.connection_generation.load(Ordering::SeqCst));
+                // A generation move between the sample above and the
+                // registration check rejects the handoff. Resample and
+                // retry until registered or terminal.
+                // Boxed: the admission loop's state stays out of this
+                // task's future, whose size is budgeted.
+                let _ = Box::pin(self.retain_until_admitted(live_scope, &mut |scope| {
+                    self.retain_background_retry_quiet_with_obligation(
+                        scope,
+                        &requested,
+                        &outcome,
+                        &error,
+                        settlement.clone(),
+                        settlement.is_none() && critical_refused,
+                    )
+                }))
+                .await;
+            }
+            if let Some(obligation) = &settlement
+                && let Some(outstanding) = obligation.report(false, scope.generation())
+            {
+                self.settle_bootstrap(scope, outstanding);
+            }
+            return;
+        }
+
+        let complete = !critical_refused && error.is_none() && outcome.all_synced();
 
         // Settled before the report, because reporting dispatches to
         // consumer handlers synchronously and one of them
@@ -2547,20 +2677,84 @@ impl Client {
         // unarmed, which is the failure this path exists to prevent.
         // `settle_bootstrap` is what makes the "only for this
         // connection" part impossible to forget.
-        self.settle_bootstrap(scope, !complete);
+        //
+        // With routed refused collections, this slice settles through
+        // the split obligation instead: this report is its dirty vote,
+        // and the gate moves only when the floored slice has also
+        // resolved. Until then the gate stays where the critical
+        // bootstrap left it, armed.
+        //
+        // Retryable regulars are not this slice's permanent evidence:
+        // the report below hands them to a recovery scheduler. When
+        // it does, this slice transfers to that scheduler through the
+        // obligation — the partition counts the recovery slices into
+        // the same obligation under the registry lock, and this vote
+        // lands after the report, so no recovery completion can
+        // settle the gate directly ahead of the floored slices.
+        // Permanent evidence here is only a fatal classification or a
+        // fatal/skipped bucket, and it poisons through the vote.
+        let permanent_dirty = error.as_ref().is_some_and(|failure| {
+            matches!(
+                global_iq_outcome(failure),
+                Some(app_state::GlobalIqOutcome::Fatal)
+            )
+        }) || !outcome.fatal.is_empty()
+            || !outcome.skipped.is_empty();
+        let regular_retryable = outcome.retryable.iter().any(|name| {
+            matches!(
+                name,
+                WAPatchName::Regular | WAPatchName::RegularHigh | WAPatchName::RegularLow
+            )
+        });
+        // A critical-only retry left in this slice transfers too, or
+        // its recovery would settle outside the split obligation and
+        // the gate could stand down ahead of it.
+        let critical_retryable = outcome.retryable.iter().any(|name| {
+            matches!(
+                name,
+                WAPatchName::CriticalBlock | WAPatchName::CriticalUnblockLow
+            )
+        });
+        let transfer =
+            settlement.is_some() && (regular_retryable || critical_retryable || error.is_some());
+        let stranded_elsewhere = if settlement.is_some() {
+            false
+        } else {
+            critical_refused
+        };
+        let vote = |dirty: bool| {
+            if let Some(obligation) = &settlement
+                && let Some(outstanding) = obligation.report(dirty, scope.generation())
+            {
+                self.settle_bootstrap(scope, outstanding);
+            }
+        };
+        if settlement.is_none() {
+            self.settle_bootstrap(scope, !complete);
+        } else if !transfer {
+            vote(permanent_dirty);
+        }
 
         // A refused critical collection is not in `requested` and
         // never will be retried, but it is why the bootstrap is
         // unfinished. Handing that to the scheduler keeps a later
         // clean round from standing the gate down on its behalf.
-        self.report_background_sync_stranded(
+        // When the split obligation above carries the routed critical
+        // debt, routing alone is not stranded evidence for the
+        // regular recovery scheduler: it seeds only from what this
+        // outcome itself stranded, so a clean recovery can settle.
+        self.report_background_attempt_stranded(
             "non-critical app state sync",
             scope,
             SyncSettles::InitialSync,
             &requested,
-            critical_refused,
-            result,
+            stranded_elsewhere,
+            if transfer { settlement.clone() } else { None },
+            (outcome, error),
         );
+        if transfer {
+            vote(permanent_dirty);
+        }
     }
 
     /// Ack entry point for callers that already share the node: the waiter
@@ -5194,6 +5388,7 @@ mod tests {
             generation,
             Vec::new(),
             false,
+            None,
             #[cfg(feature = "bench-harness")]
             client.bench_startup.begin(),
         );
@@ -5220,11 +5415,1151 @@ mod tests {
                 generation.wrapping_add(1),
                 vec![WAPatchName::CriticalBlock],
                 true,
+                None,
                 #[cfg(feature = "bench-harness")]
                 client.bench_startup.begin(),
             )
             .await;
         assert_eq!(client.needs_initial_full_sync.is_armed(), armed_before);
+    }
+
+    fn spawn_initial_server(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        first_code: &'static str,
+        first_backoff: Option<&'static str>,
+        hold_first_answer: bool,
+        answers: Arc<tokio::sync::Semaphore>,
+    ) -> tokio::task::JoinHandle<()> {
+        crate::test_utils::spawn_scripted_iq_server(
+            client,
+            transport,
+            vec![
+                crate::test_utils::ScriptStep::Error(first_code, first_backoff),
+                crate::test_utils::ScriptStep::Clean,
+            ],
+            if hold_first_answer { 0 } else { usize::MAX },
+            answers,
+        )
+    }
+
+    async fn asked_collections(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        frame: usize,
+    ) -> Vec<String> {
+        crate::test_utils::asked_collections(transport, frame).await
+    }
+
+    fn prepare_initial_client(client: &Client) {
+        client.set_logged_in_for_test(true, Ordering::Relaxed);
+        client.authenticated_generation.store(
+            client.connection_generation.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        client
+            .initial_app_state_keys_received
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Test clock for the floor-assertion tests. Under instance-clock it
+    /// is a manually advanced virtual clock driving both deadlines and
+    /// sleeps, so a frame's position relative to the floor deadline is
+    /// exact. Otherwise it is the gated sleep runtime, where the floor
+    /// assertions stay behavioral (parked, then released) because real
+    /// elapsed time makes the remaining duration nondeterministic.
+    enum FloorTestClock {
+        #[cfg(feature = "instance-clock")]
+        Clocked(Arc<crate::VirtualClock>),
+        #[cfg(not(feature = "instance-clock"))]
+        Gated(Arc<crate::test_utils::GatedSleepRuntime>),
+    }
+
+    impl FloorTestClock {
+        async fn client() -> (
+            Arc<Client>,
+            Arc<crate::transport::mock::CapturingMockTransport>,
+            Arc<Self>,
+        ) {
+            #[cfg(feature = "instance-clock")]
+            {
+                let clock = Arc::new(
+                    crate::VirtualClock::new(1_700_000_000_000, wacore::time::Instant::ZERO)
+                        .unwrap(),
+                );
+                let backend: Arc<dyn wacore::store::traits::Backend> =
+                    Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
+                let runtime = Arc::new(crate::ClockedRuntime::new(
+                    Arc::new(TokioRuntime),
+                    clock.clone(),
+                ));
+                let (client, transport) =
+                    crate::test_utils::create_iq_test_client_with_runtime(backend, runtime).await;
+                crate::test_utils::wait_for_lid_pn_startup(&client).await;
+                prepare_initial_client(&client);
+                (client, transport, Arc::new(Self::Clocked(clock)))
+            }
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                let runtime = crate::test_utils::GatedSleepRuntime::new();
+                let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+                    create_test_backend().await,
+                    runtime.clone(),
+                )
+                .await;
+                prepare_initial_client(&client);
+                (client, transport, Arc::new(Self::Gated(runtime)))
+            }
+        }
+
+        fn arm_next_sleep(&self) {
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                let Self::Gated(runtime) = self;
+                runtime.arm_next_sleep();
+            }
+            #[cfg(feature = "instance-clock")]
+            let _ = self;
+        }
+
+        #[cfg(not(feature = "instance-clock"))]
+        fn release(&self, count: usize) {
+            let Self::Gated(runtime) = self;
+            runtime.release(count);
+        }
+
+        #[cfg(not(feature = "instance-clock"))]
+        fn recorded(&self) -> Vec<Duration> {
+            let Self::Gated(runtime) = self;
+            runtime.recorded()
+        }
+
+        #[cfg(not(feature = "instance-clock"))]
+        fn recorded_len(&self) -> usize {
+            let Self::Gated(runtime) = self;
+            runtime.recorded_len()
+        }
+
+        /// The floored owner's budget sleep has registered (gated
+        /// runtime) or the frame count alone proves it is parked on
+        /// virtual sleeps that cannot elapse unfrozen (clocked).
+        fn budget_sleep_registered(&self) -> bool {
+            #[cfg(feature = "instance-clock")]
+            return true;
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                self.recorded_len() > 0
+            }
+        }
+
+        /// Let the budget sleep elapse, confirm the retry is parked
+        /// behind the floor with no frame sent, let the floor elapse,
+        /// and wait for the retry frame. `frames` is the sent count
+        /// while parked.
+        async fn advance_past_floor(
+            &self,
+            transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+            frames: usize,
+        ) {
+            #[cfg(feature = "instance-clock")]
+            {
+                use wacore::time::Clock as _;
+                let Self::Clocked(clock) = self;
+                advance_to_floor(
+                    clock,
+                    transport,
+                    clock.monotonic_time() + Duration::from_secs(2),
+                    frames,
+                )
+                .await;
+            }
+            #[cfg(not(feature = "instance-clock"))]
+            {
+                // Gating the budget sleep does not freeze the monotonic
+                // clock the floor deadline reads: if the floor already
+                // expired while the budget sleep was held, the scheduler
+                // registers no second sleep and sends at once. Either
+                // witness — a directed floor sleep, or the retry frame
+                // itself — proves the floor was honored; waiting only
+                // for the sleep would hang on the expired case. Exact
+                // deadline position is asserted under instance-clock.
+                self.arm_next_sleep();
+                self.release(1);
+                crate::test_utils::poll_until(
+                    "the directed floor sleep or the retry frame",
+                    || self.recorded_len() >= 2 || transport.sent().len() > frames,
+                )
+                .await;
+                if transport.sent().len() == frames {
+                    let recorded = self.recorded();
+                    assert!(
+                        recorded[1] > Duration::ZERO,
+                        "a floor sleep registered: {:?}",
+                        recorded
+                    );
+                    assert_eq!(
+                        transport.sent().len(),
+                        frames,
+                        "the critical retry is still floored"
+                    );
+                    self.release(1);
+                }
+            }
+        }
+    }
+
+    /// Advance the virtual clock in bounded steps, asserting no new
+    /// frame appears strictly before `deadline`. Mirrors the helper of
+    /// the same name in the app_state floor tests.
+    #[cfg(feature = "instance-clock")]
+    async fn advance_to_floor(
+        clock: &crate::VirtualClock,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        deadline: wacore::time::Instant,
+        frames: usize,
+    ) {
+        use wacore::time::Clock as _;
+        let hard_cap = deadline + Duration::from_secs(2);
+        while transport.sent().len() == frames {
+            let now = clock.monotonic_time();
+            assert!(
+                now <= hard_cap,
+                "no frame within the grace after the floor deadline {deadline:?}"
+            );
+            if now < deadline {
+                let remaining = deadline.saturating_duration_since(now);
+                clock
+                    .advance(remaining.min(Duration::from_millis(100)))
+                    .unwrap();
+            } else {
+                tokio::task::yield_now().await;
+                if transport.sent().len() > frames {
+                    break;
+                }
+                clock.advance(Duration::from_millis(100)).unwrap();
+            }
+            tokio::task::yield_now().await;
+            if clock.monotonic_time() < deadline {
+                assert_eq!(
+                    transport.sent().len(),
+                    frames,
+                    "a frame left before its floor deadline at {:?}",
+                    clock.monotonic_time()
+                );
+            }
+        }
+    }
+
+    /// A global 400 on the critical sync is fatal for those collections. The
+    /// background sync that follows must not re-ask them, the consumer hears
+    /// the refusal in `fatal`, and the bootstrap gate stays armed.
+    #[tokio::test]
+    async fn initial_global_400_is_fatal_for_critical_and_not_retried_in_background() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        prepare_initial_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+        let server = spawn_initial_server(
+            &client,
+            &transport,
+            "400",
+            None,
+            false,
+            Arc::new(tokio::sync::Semaphore::new(0)),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        #[cfg(feature = "bench-harness")]
+        let startup_task = client.bench_startup.begin();
+        client
+            .run_initial_app_state_sync(
+                generation,
+                false,
+                false,
+                #[cfg(feature = "bench-harness")]
+                &startup_task,
+            )
+            .await;
+
+        crate::test_utils::poll_until("the background frame", || transport.sent().len() >= 2).await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            !asked.iter().any(|name| name.starts_with("critical_")),
+            "fatal critical collections must not be re-asked, asked {asked:?}"
+        );
+        assert!(asked.iter().any(|name| name == "regular_low"));
+
+        crate::test_utils::poll_until("the fatal report", || !recorder.records().is_empty()).await;
+        let records = recorder.records();
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].fatal,
+            vec![
+                "critical_block".to_owned(),
+                "critical_unblock_low".to_owned(),
+            ]
+        );
+        assert!(records[0].retryable.is_empty());
+        // Completion witness: the background round has applied every
+        // collection it asked for and released its reservations. The
+        // reservation guards drop as the fetch returns, and the settle
+        // call follows in the same task slice with no await between,
+        // so a drained registry means the settle has already run. A
+        // scheduling yield alone would prove neither.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut all_applied = true;
+                for name in ["regular_low", "regular_high", "regular"] {
+                    let stored = client
+                        .persistence_manager
+                        .backend()
+                        .get_version(name)
+                        .await
+                        .expect("the test backend should stay readable");
+                    all_applied &= stored.is_some();
+                }
+                if all_applied {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the background round must apply every collection it asked for");
+        crate::test_utils::poll_until("the background round to release its reservations", || {
+            ["regular_low", "regular_high", "regular"]
+                .iter()
+                .all(|name| {
+                    !client
+                        .app_state_syncing
+                        .is_held(name.parse().expect("valid name"))
+                })
+        })
+        .await;
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "a clean background round must not settle a fatally refused critical bootstrap"
+        );
+        server.abort();
+    }
+
+    /// The background round's fatal answer lands after its connection
+    /// signal fired, with no generation change. The refusal belongs to
+    /// the retiring socket: nothing publishes, the gate stays armed,
+    /// and the owed regulars recover quietly on the replacement.
+    #[tokio::test]
+    async fn background_fatal_after_shutdown_signal_is_retained_quietly() {
+        let runtime = crate::test_utils::GatedSleepRuntime::new();
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+            create_test_backend().await,
+            runtime.clone(),
+        )
+        .await;
+        prepare_initial_client(&client);
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+        // The gate parks the background worker after the 400 is
+        // classified and before it decides to report or retain. Firing
+        // retirement while it is parked proves the answer was received
+        // before the signal, with no reliance on task scheduling.
+        let gate = FatalSyncOutcomeGate::new();
+        client.install_fatal_sync_outcome_gate_for_test(Arc::clone(&gate));
+
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = crate::test_utils::spawn_scripted_iq_server(
+            &client,
+            &transport,
+            vec![
+                crate::test_utils::ScriptStep::Clean,
+                crate::test_utils::ScriptStep::Error("400", None),
+            ],
+            0,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_client = Arc::clone(&client);
+        let initial = tokio::spawn(async move {
+            #[cfg(feature = "bench-harness")]
+            let startup_task = initial_client.bench_startup.begin();
+            initial_client
+                .run_initial_app_state_sync(
+                    generation,
+                    false,
+                    false,
+                    #[cfg(feature = "bench-harness")]
+                    &startup_task,
+                )
+                .await;
+        });
+        crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty()).await;
+        answers.add_permits(1);
+        crate::test_utils::poll_until("the background frame", || transport.sent().len() >= 2).await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            asked.iter().any(|name| name == "regular_low"),
+            "the background round asks for the regulars, asked {asked:?}"
+        );
+
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+        tokio::time::timeout(Duration::from_secs(5), gate.wait_until_classified())
+            .await
+            .expect("the background 400 must be classified behind the gate");
+        assert!(
+            recorder.records().is_empty(),
+            "nothing publishes while the caller decision is parked: {:?}",
+            recorder.records()
+        );
+        client.notify_connection_shutdown();
+        gate.release_worker();
+
+        // Completion witness: the retained scheduler's gated budget
+        // sleep registers only once the background round has handed
+        // its owed work over instead of reporting the fatal.
+        crate::test_utils::poll_until("the retained scheduler budget sleep", || {
+            runtime.has_recorded(Duration::from_secs(1))
+        })
+        .await;
+        assert!(
+            recorder.records().is_empty(),
+            "a fatal that lands after shutdown publishes nothing: {:?}",
+            recorder.records()
+        );
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "the bootstrap stays armed while the retained work is owed"
+        );
+
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        client.set_generation_for_test(generation + 1, Ordering::SeqCst);
+        client
+            .authenticated_generation
+            .store(generation + 1, Ordering::SeqCst);
+        client.reset_connection_shutdown();
+        runtime.release(1);
+        crate::test_utils::poll_until("the quietly retained recovery frame", || {
+            transport.sent().len() >= 3
+        })
+        .await;
+        answers.add_permits(1);
+        // The recovery scheduler lost its settle authority when the
+        // generation moved, by design. Its persisted version is the
+        // completion witness that the retained work actually recovered.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let stored = client
+                    .persistence_manager
+                    .backend()
+                    .get_version(WAPatchName::Regular.as_str())
+                    .await
+                    .expect("the test backend should stay readable");
+                if stored.is_some() {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the retained recovery must persist a version");
+        assert!(
+            recorder.records().is_empty(),
+            "quiet retention publishes nothing at any point: {:?}",
+            recorder.records()
+        );
+        initial.abort();
+        server.abort();
+    }
+
+    /// A retryable global answer with a backoff hint floors only the
+    /// refused critical collections, through the shared retry scheduler.
+    /// Unrelated collections in the background sync go out immediately,
+    /// and the bootstrap stands down only once the floored critical
+    /// retry also lands clean.
+    #[tokio::test]
+    async fn initial_global_503_backoff_floors_only_the_refused_critical_collections() {
+        let (client, transport, runtime) = FloorTestClock::client().await;
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = spawn_initial_server(
+            &client,
+            &transport,
+            "503",
+            Some("2"),
+            true,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_client = Arc::clone(&client);
+        let initial = tokio::spawn(async move {
+            #[cfg(feature = "bench-harness")]
+            let startup_task = initial_client.bench_startup.begin();
+            initial_client
+                .run_initial_app_state_sync(
+                    generation,
+                    false,
+                    false,
+                    #[cfg(feature = "bench-harness")]
+                    &startup_task,
+                )
+                .await;
+        });
+
+        crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty()).await;
+        runtime.arm_next_sleep();
+        answers.add_permits(1);
+
+        // The unrelated background collections are not floored: their
+        // frame goes out before any directed sleep is released, and it
+        // does not re-ask the refused critical collections, which the
+        // shared scheduler now owns behind the hint.
+        crate::test_utils::poll_until("the immediate background frame", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            asked.iter().any(|name| name == "regular_low"),
+            "unrelated collections sync immediately, asked {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|name| name.starts_with("critical_")),
+            "refused critical collections stay with the floored scheduler, asked {asked:?}"
+        );
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the floored scheduler to park", || {
+            runtime.budget_sleep_registered()
+        })
+        .await;
+        #[cfg(not(feature = "instance-clock"))]
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+        assert_eq!(
+            transport.sent().len(),
+            2,
+            "no critical retry goes out ahead of the floor"
+        );
+
+        runtime.advance_past_floor(&transport, 2).await;
+        crate::test_utils::poll_until("the floored critical frame", || transport.sent().len() >= 3)
+            .await;
+        let asked = asked_collections(&transport, 2).await;
+        assert!(
+            asked.iter().any(|name| name == "critical_block"),
+            "a retryable critical refusal is retried by the scheduler, asked {asked:?}"
+        );
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the bootstrap to settle on a clean round", || {
+            !client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        initial.abort();
+        server.abort();
+    }
+
+    /// Concurrent-owner cover for the directed floor: when a retry
+    /// scheduler already owns the refused critical collections, the
+    /// floor merges into that owner instead of spawning a detached
+    /// sleep or a second scheduler. No new budget sleep is recorded
+    /// while the existing owner sits parked, the floor wait is the
+    /// existing owner's next sleep, and the retry it eventually sends
+    /// settles the bootstrap together with the background slice.
+    #[tokio::test]
+    async fn initial_global_503_floor_merges_into_an_existing_critical_owner() {
+        let (client, transport, runtime) = FloorTestClock::client().await;
+        let recorder = crate::test_utils::AppStateFailureRecorder::default();
+        let _subscription = recorder.subscribe(&client);
+
+        runtime.arm_next_sleep();
+        let owner_scope = client.sync_scope(None);
+        client.schedule_app_state_retry(
+            vec![WAPatchName::CriticalBlock, WAPatchName::CriticalUnblockLow],
+            owner_scope,
+            SyncSettles::JustTheCollections,
+            false,
+        );
+        crate::test_utils::poll_until("the existing owner budget sleep", || {
+            runtime.budget_sleep_registered()
+        })
+        .await;
+        #[cfg(not(feature = "instance-clock"))]
+        assert_eq!(runtime.recorded(), vec![Duration::from_secs(1)]);
+
+        let answers = Arc::new(tokio::sync::Semaphore::new(0));
+        let server = spawn_initial_server(
+            &client,
+            &transport,
+            "503",
+            Some("2"),
+            true,
+            Arc::clone(&answers),
+        );
+        let generation = client.connection_generation.load(Ordering::SeqCst);
+        let initial_client = Arc::clone(&client);
+        let initial = tokio::spawn(async move {
+            #[cfg(feature = "bench-harness")]
+            let startup_task = initial_client.bench_startup.begin();
+            initial_client
+                .run_initial_app_state_sync(
+                    generation,
+                    false,
+                    false,
+                    #[cfg(feature = "bench-harness")]
+                    &startup_task,
+                )
+                .await;
+        });
+        crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty()).await;
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the immediate background frame", || {
+            transport.sent().len() >= 2
+        })
+        .await;
+        let asked = asked_collections(&transport, 1).await;
+        assert!(
+            asked.iter().any(|name| name == "regular_low"),
+            "unrelated collections sync immediately, asked {asked:?}"
+        );
+        assert!(
+            !asked.iter().any(|name| name.starts_with("critical_")),
+            "refused critical collections stay with the existing owner, asked {asked:?}"
+        );
+        answers.add_permits(1);
+        // Completion witness, not a yield count: the background round
+        // applied its collections and released its reservations, which
+        // is past every point where a detached sleep could register.
+        crate::test_utils::poll_until("the background round to finish", || {
+            ["regular_low", "regular_high", "regular"]
+                .iter()
+                .all(|name| {
+                    !client
+                        .app_state_syncing
+                        .is_held(name.parse().expect("valid name"))
+                })
+        })
+        .await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let mut all_applied = true;
+                for name in ["regular_low", "regular_high", "regular"] {
+                    let stored = client
+                        .persistence_manager
+                        .backend()
+                        .get_version(name)
+                        .await
+                        .expect("the test backend should stay readable");
+                    all_applied &= stored.is_some();
+                }
+                if all_applied {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the background round must apply every collection it asked for");
+        #[cfg(not(feature = "instance-clock"))]
+        assert_eq!(
+            runtime.recorded(),
+            vec![Duration::from_secs(1)],
+            "no second scheduler or detached sleep was registered"
+        );
+
+        runtime.advance_past_floor(&transport, 2).await;
+        crate::test_utils::poll_until("the floored critical frame", || transport.sent().len() >= 3)
+            .await;
+        let asked = asked_collections(&transport, 2).await;
+        assert!(
+            asked.iter().any(|name| name == "critical_block"),
+            "the existing owner retries the refused collections, asked {asked:?}"
+        );
+        answers.add_permits(1);
+
+        crate::test_utils::poll_until("the bootstrap to settle on a clean round", || {
+            !client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        initial.abort();
+        server.abort();
+    }
+
+    /// Two pre-existing critical owners parked on gated budget sleeps,
+    /// an initial critical sync refused with a 2s hint, and the
+    /// background frame already on the wire with its answer held.
+    /// Critical completions are driven one owner at a time, by name.
+    struct TwoCriticalOwners {
+        client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
+        recorder: crate::test_utils::AppStateFailureRecorder,
+        _subscription: crate::types::events::Subscription,
+        answers: Arc<tokio::sync::Semaphore>,
+        initial: tokio::task::JoinHandle<()>,
+        server: tokio::task::JoinHandle<()>,
+        answered: std::sync::Mutex<HashSet<usize>>,
+    }
+
+    impl TwoCriticalOwners {
+        async fn start(
+            first: WAPatchName,
+            second: WAPatchName,
+            background_step: crate::test_utils::ScriptStep,
+        ) -> Self {
+            let runtime = crate::test_utils::GatedSleepRuntime::new();
+            let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime(
+                create_test_backend().await,
+                runtime.clone(),
+            )
+            .await;
+            prepare_initial_client(&client);
+            let recorder = crate::test_utils::AppStateFailureRecorder::default();
+            let _subscription = recorder.subscribe(&client);
+
+            // Owners park on their real budget sleeps; completion order
+            // is chosen by which frame the test answers first, matched
+            // by collection name, never by wake order.
+            client.schedule_app_state_retry(
+                vec![first],
+                client.sync_scope(None),
+                SyncSettles::JustTheCollections,
+                false,
+            );
+            client.schedule_app_state_retry(
+                vec![second],
+                client.sync_scope(None),
+                SyncSettles::JustTheCollections,
+                false,
+            );
+
+            let answers = Arc::new(tokio::sync::Semaphore::new(0));
+            let server = crate::test_utils::spawn_scripted_iq_server(
+                &client,
+                &transport,
+                vec![
+                    crate::test_utils::ScriptStep::Error("503", Some("2")),
+                    background_step,
+                ],
+                0,
+                Arc::clone(&answers),
+            );
+            let generation = client.connection_generation.load(Ordering::SeqCst);
+            let initial_client = Arc::clone(&client);
+            let initial = tokio::spawn(async move {
+                #[cfg(feature = "bench-harness")]
+                let startup_task = initial_client.bench_startup.begin();
+                initial_client
+                    .run_initial_app_state_sync(
+                        generation,
+                        false,
+                        false,
+                        #[cfg(feature = "bench-harness")]
+                        &startup_task,
+                    )
+                    .await;
+            });
+            crate::test_utils::poll_until("the critical frame", || !transport.sent().is_empty())
+                .await;
+            answers.add_permits(1);
+            crate::test_utils::poll_until("the immediate background frame", || {
+                transport.sent().len() >= 2
+            })
+            .await;
+            let asked = asked_collections(&transport, 1).await;
+            assert!(
+                asked.iter().any(|name| name == "regular_low"),
+                "unrelated collections sync immediately, asked {asked:?}"
+            );
+            assert!(
+                !asked.iter().any(|name| name.starts_with("critical_")),
+                "refused critical collections stay with their owners, asked {asked:?}"
+            );
+            Self {
+                client,
+                transport,
+                recorder,
+                _subscription,
+                answers,
+                initial,
+                server,
+                answered: std::sync::Mutex::new(HashSet::new()),
+            }
+        }
+
+        async fn find_unanswered_frame(
+            &self,
+            what: &str,
+            mut wanted: impl FnMut(&[String]) -> bool,
+        ) -> usize {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    for index in 2..self.transport.sent().len() {
+                        let already = self
+                            .answered
+                            .lock()
+                            .expect("answered frames mutex")
+                            .contains(&index);
+                        if already {
+                            continue;
+                        }
+                        if wanted(&asked_collections(&self.transport, index).await) {
+                            return index;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{what} must reach the wire"))
+        }
+
+        fn mark_answered(&self, index: usize) {
+            self.answered
+                .lock()
+                .expect("answered frames mutex")
+                .insert(index);
+        }
+
+        async fn complete_critical(&self, name: &str, fatal: bool) {
+            let frame_index = self
+                .find_unanswered_frame("the floored critical frame", |asked| {
+                    asked == [name.to_owned()]
+                })
+                .await;
+            self.mark_answered(frame_index);
+            let sent = crate::test_utils::decode_sent_iq(&self.transport, frame_index).await;
+            let id = sent
+                .get()
+                .attrs()
+                .optional_string("id")
+                .expect("every IQ carries an id")
+                .into_owned();
+            if fatal {
+                let response = NodeBuilder::new("iq")
+                    .attr("type", "error")
+                    .attr("id", &id)
+                    .attr("from", "s.whatsapp.net")
+                    .children([NodeBuilder::new("error")
+                        .attr("code", "400")
+                        .attr("text", "global")
+                        .build()])
+                    .build();
+                crate::test_utils::answer_iq(&self.client, &id, &response).await;
+                crate::test_utils::poll_until("the fatal dispatch", || {
+                    self.recorder
+                        .records()
+                        .iter()
+                        .any(|record| record.fatal.iter().any(|failed| failed == name))
+                })
+                .await;
+            } else {
+                let response = batch_result(&id, &[(name, None)]);
+                crate::test_utils::answer_iq(&self.client, &id, &response).await;
+                self.wait_version(name).await;
+            }
+        }
+
+        async fn wait_version(&self, name: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let stored = self
+                        .client
+                        .persistence_manager
+                        .backend()
+                        .get_version(name)
+                        .await
+                        .expect("the test backend should stay readable");
+                    if stored.is_some() {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{name} must persist a version"));
+        }
+
+        async fn finish_background_clean(&self) {
+            self.answers.add_permits(1);
+            for name in ["regular_low", "regular_high", "regular"] {
+                self.wait_version(name).await;
+            }
+        }
+
+        fn assert_armed(&self, context: &str) {
+            assert!(
+                self.client.needs_initial_full_sync.is_armed(),
+                "bootstrap gate must stay armed: {context}"
+            );
+        }
+
+        fn abort(self) {
+            self.initial.abort();
+            self.server.abort();
+        }
+    }
+
+    /// Both floored critical owners complete clean while the background
+    /// answer is still held. The gate must not stand down on the
+    /// critical slices alone.
+    #[tokio::test]
+    async fn two_floored_owners_complete_before_regular_gate_stays_armed() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            crate::test_utils::ScriptStep::Clean,
+        )
+        .await;
+        fixture.complete_critical("critical_block", false).await;
+        fixture.assert_armed("one critical owner outstanding");
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        fixture.assert_armed("background slice outstanding");
+        fixture.finish_background_clean().await;
+        crate::test_utils::poll_until("the bootstrap to settle", || {
+            !fixture.client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        fixture.abort();
+    }
+
+    /// Reverse owner order: the unblock owner was scheduled first and
+    /// completes first. The settlement rule is order-independent.
+    #[tokio::test]
+    async fn two_floored_owners_reverse_order_gate_stays_armed() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalUnblockLow,
+            WAPatchName::CriticalBlock,
+            crate::test_utils::ScriptStep::Clean,
+        )
+        .await;
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        fixture.assert_armed("one critical owner outstanding");
+        fixture.complete_critical("critical_block", false).await;
+        fixture.assert_armed("background slice outstanding");
+        fixture.finish_background_clean().await;
+        crate::test_utils::poll_until("the bootstrap to settle", || {
+            !fixture.client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        fixture.abort();
+    }
+
+    /// One floored owner fails fatally. Even with every other slice
+    /// clean, the gate stays armed.
+    #[tokio::test]
+    async fn two_floored_owners_one_failed_gate_stays_armed() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            crate::test_utils::ScriptStep::Clean,
+        )
+        .await;
+        fixture.complete_critical("critical_block", true).await;
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        fixture.assert_armed("background slice outstanding");
+        fixture.finish_background_clean().await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        fixture.assert_armed("a failed floored slice poisons the settlement");
+        fixture.abort();
+    }
+
+    /// Retryable regulars in the background are recovery work, not
+    /// permanent stranded evidence. After the floored criticals and
+    /// the regular recovery all land clean, the gate settles.
+    #[tokio::test]
+    async fn retryable_regular_background_eventually_settles_the_gate() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            crate::test_utils::ScriptStep::Error("503", None),
+        )
+        .await;
+        // The regular recovery lands FIRST, while both critical
+        // owners are still floored. Its clean completion must not
+        // disarm the bootstrap on its own: the background slice was
+        // transferred to it through the obligation, so the gate
+        // settles only when the critical slices resolve too.
+        fixture.answers.add_permits(1);
+        let frame_index = fixture
+            .find_unanswered_frame("the regular recovery frame", |asked| {
+                asked.iter().any(|name| name == "regular_low")
+                    && !asked.iter().any(|name| name.starts_with("critical_"))
+            })
+            .await;
+        fixture.mark_answered(frame_index);
+        let sent = crate::test_utils::decode_sent_iq(&fixture.transport, frame_index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = batch_result(
+            &id,
+            &[
+                ("regular", None),
+                ("regular_high", None),
+                ("regular_low", None),
+            ],
+        );
+        crate::test_utils::answer_iq_if_waiting(&fixture.client, &id, &response).await;
+        fixture.wait_version("regular").await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        fixture.assert_armed("critical slices still floored after regular recovery");
+
+        fixture.complete_critical("critical_block", false).await;
+        fixture.assert_armed("one critical slice outstanding");
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        crate::test_utils::poll_until("the bootstrap to settle after recovery", || {
+            !fixture.client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        fixture.abort();
+    }
+
+    /// Mixed background evidence: a fatal regular sibling plus
+    /// retryable regulars. The fatal evidence stays stranded through
+    /// the transfer, so clean critical and recovery rounds still
+    /// leave the gate armed.
+    #[tokio::test]
+    async fn mixed_fatal_and_retryable_regular_background_stays_armed() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            crate::test_utils::ScriptStep::Clean,
+        )
+        .await;
+        // Answer the background frame manually (its scripted answer is
+        // still held by the gate): one fatal, the rest retryable.
+        let sent = crate::test_utils::decode_sent_iq(&fixture.transport, 1).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = batch_result(
+            &id,
+            &[
+                ("regular", Some("500")),
+                ("regular_high", Some("404")),
+                ("regular_low", Some("500")),
+            ],
+        );
+        crate::test_utils::answer_iq_if_waiting(&fixture.client, &id, &response).await;
+
+        let frame_index = fixture
+            .find_unanswered_frame("the regular recovery frame", |asked| {
+                asked.iter().any(|name| name == "regular_low")
+                    && !asked.iter().any(|name| name.starts_with("critical_"))
+            })
+            .await;
+        fixture.mark_answered(frame_index);
+        let sent = crate::test_utils::decode_sent_iq(&fixture.transport, frame_index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = batch_result(
+            &id,
+            &[
+                ("regular", None),
+                ("regular_high", None),
+                ("regular_low", None),
+            ],
+        );
+        crate::test_utils::answer_iq_if_waiting(&fixture.client, &id, &response).await;
+        fixture.wait_version("regular").await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        fixture.assert_armed("fatal regular evidence is stranded");
+
+        fixture.complete_critical("critical_block", false).await;
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        fixture.assert_armed("mixed fatal evidence poisons the settlement");
+        fixture.abort();
+    }
+
+    /// Unclassified background failure: the report fallback schedules
+    /// everything that was requested. That recovery slice carries the
+    /// transferred background vote, so it cannot disarm the gate
+    /// before the criticals resolve, and clears it after they do.
+    #[tokio::test]
+    async fn unclassified_background_failure_transfers_to_recovery() {
+        let fixture = TwoCriticalOwners::start(
+            WAPatchName::CriticalBlock,
+            WAPatchName::CriticalUnblockLow,
+            crate::test_utils::ScriptStep::Clean,
+        )
+        .await;
+        let sent = crate::test_utils::decode_sent_iq(&fixture.transport, 1).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", &id)
+            .attr("from", "s.whatsapp.net")
+            .build();
+        crate::test_utils::answer_iq_if_waiting(&fixture.client, &id, &response).await;
+
+        let frame_index = fixture
+            .find_unanswered_frame("the regular recovery frame", |asked| {
+                asked.iter().any(|name| name == "regular_low")
+                    && !asked.iter().any(|name| name.starts_with("critical_"))
+            })
+            .await;
+        fixture.mark_answered(frame_index);
+        let sent = crate::test_utils::decode_sent_iq(&fixture.transport, frame_index).await;
+        let id = sent
+            .get()
+            .attrs()
+            .optional_string("id")
+            .expect("every IQ carries an id")
+            .into_owned();
+        let response = batch_result(
+            &id,
+            &[
+                ("regular", None),
+                ("regular_high", None),
+                ("regular_low", None),
+            ],
+        );
+        crate::test_utils::answer_iq_if_waiting(&fixture.client, &id, &response).await;
+        fixture.wait_version("regular").await;
+        for _ in 0..20 {
+            tokio::task::yield_now().await;
+        }
+        fixture.assert_armed("critical slices still floored after recovery");
+
+        fixture.complete_critical("critical_block", false).await;
+        fixture
+            .complete_critical("critical_unblock_low", false)
+            .await;
+        crate::test_utils::poll_until("the bootstrap to settle after recovery", || {
+            !fixture.client.needs_initial_full_sync.is_armed()
+        })
+        .await;
+        fixture.abort();
     }
 
     /// One streaming IQ on a client whose transport is a channel the test
