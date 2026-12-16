@@ -7,7 +7,7 @@ use super::e2e_srtp::{
     crypt_payload_in_place, derive_e2e_keys, derive_e2e_keys_from_raw, derive_srtcp_keys,
     derive_srtcp_keys_from_raw, protect_srtcp, unprotect_srtcp, verify_warp_mi_tag,
 };
-use super::fec::{RTP_PAYLOAD_TYPE_VIDEO_FEC, VideoFecSender};
+use super::fec::{FecHeader, RTP_PAYLOAD_TYPE_VIDEO_FEC, VideoFecSender};
 use super::fec_receive::{InboundFec, InboundFecStats, Released};
 use super::h264::{
     H264_MAX_AU_BYTES, H264Depacketizer, H264DepacketizerStats, PacketizedAu, au_has_idr,
@@ -15,9 +15,10 @@ use super::h264::{
 };
 use super::rtcp::{
     RtcpReceptionReport, RtcpSenderStats, WHATSAPP_RTCP_CNAME_LEN,
-    build_whatsapp_picture_loss_indication, build_whatsapp_rtcp_cname,
-    build_whatsapp_sender_report_with_sdes, build_whatsapp_source_description,
-    parse_rtcp_sender_ssrc,
+    build_whatsapp_multi_receiver_report_with_sdes, build_whatsapp_multi_sender_report_with_sdes,
+    build_whatsapp_picture_loss_indication, build_whatsapp_receiver_report_with_sdes,
+    build_whatsapp_rtcp_cname, build_whatsapp_sender_report_with_sdes,
+    build_whatsapp_source_description, parse_rtcp_sender_ssrc,
 };
 use super::rtp::{
     RTP_FIXED_HEADER_LEN, RtpHeader, RtpStream, VIDEO_CLOCK_RATE, VIDEO_MEDIA_FRAME_INFO_DELTA,
@@ -257,6 +258,12 @@ impl SrtpReplayWindow {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct SrtcpSenderConfig {
+    profile_extension: bool,
+    force_sender_report: bool,
+}
+
 /// Per-stream RTCP Sender-Report state.
 struct SrtcpSender {
     keys: E2eSrtpKeys,
@@ -265,6 +272,18 @@ struct SrtcpSender {
     packets_sent: u32,
     octets_sent: u32,
     profile_extension: bool,
+    /// Always send a Sender Report, even in an interval with no transmission. Web takes this
+    /// from a stream setting (its rtcp config byte 120); no settings source reaches this crate
+    /// yet, so production builds it off. It is not the profile-extension bit, which only marks
+    /// the packet layout.
+    force_sender_report: bool,
+    /// Transmitted packet total as of the last interval whose Sender Report was committed.
+    /// An interval that transmitted anything sends an SR; a silent one sends an RR.
+    last_report_tx_total: u32,
+    /// A Sender Report went out in the current interval. Committing moves the TX total above,
+    /// so several reports in one interval (a group sender's per-participant blocks) all take
+    /// the same form.
+    sender_report_pending: bool,
 }
 
 impl SrtcpSender {
@@ -272,19 +291,19 @@ impl SrtcpSender {
         call_key: &[u8],
         self_lid: &str,
         cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
-        profile_extension: bool,
+        config: SrtcpSenderConfig,
     ) -> Option<Self> {
         Some(Self::from_keys(
             derive_srtcp_keys(call_key, &format_e2e_srtp_participant_id(self_lid))?,
             cname,
-            profile_extension,
+            config,
         ))
     }
 
     fn from_keys(
         keys: E2eSrtpKeys,
         cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
-        profile_extension: bool,
+        config: SrtcpSenderConfig,
     ) -> Self {
         Self {
             keys,
@@ -293,7 +312,10 @@ impl SrtcpSender {
             index: 1,
             packets_sent: 0,
             octets_sent: 0,
-            profile_extension,
+            profile_extension: config.profile_extension,
+            force_sender_report: config.force_sender_report,
+            last_report_tx_total: 0,
+            sender_report_pending: false,
         }
     }
 
@@ -330,7 +352,20 @@ impl SrtcpSender {
         )
     }
 
-    /// Build and SRTCP-protect a Sender Report for `ssrc` at wall-clock `now_ms`.
+    /// Whether this interval takes the Sender Report form. Committing a pending form happens
+    /// once per interval in [`Self::finish_report_interval`], so every packet of a partitioned
+    /// multi-session report in the same interval takes the same form.
+    fn sender_report_form(&mut self) -> bool {
+        let sender_report =
+            self.force_sender_report || self.packets_sent != self.last_report_tx_total;
+        if sender_report {
+            self.sender_report_pending = true;
+        }
+        sender_report
+    }
+
+    /// Build and SRTCP-protect this interval's single-session report for `ssrc` at wall-clock
+    /// `now_ms`. Call [`Self::finish_report_interval`] once the interval's reports are out.
     fn sender_report(
         &mut self,
         ssrc: u32,
@@ -338,20 +373,73 @@ impl SrtcpSender {
         now_ms: u64,
         report: Option<&RtcpReceptionReport>,
     ) -> Vec<u8> {
-        let stats = RtcpSenderStats {
-            packets_sent: self.packets_sent,
-            octets_sent: self.octets_sent,
-            rtp_timestamp,
+        let plain = if self.sender_report_form() {
+            let stats = RtcpSenderStats {
+                packets_sent: self.packets_sent,
+                octets_sent: self.octets_sent,
+                rtp_timestamp,
+            };
+            build_whatsapp_sender_report_with_sdes(
+                ssrc,
+                &stats,
+                now_ms,
+                &self.cname,
+                report,
+                self.profile_extension,
+            )
+        } else {
+            build_whatsapp_receiver_report_with_sdes(
+                ssrc,
+                &self.cname,
+                report,
+                self.profile_extension,
+            )
         };
-        let plain = build_whatsapp_sender_report_with_sdes(
-            ssrc,
-            &stats,
-            now_ms,
-            &self.cname,
-            report,
-            self.profile_extension,
-        );
         self.protect(ssrc, &plain)
+    }
+
+    /// Build and SRTCP-protect one packet of this interval's multi-session report for `ssrc`.
+    /// The caller partitions sessions to the per-packet limit and calls
+    /// [`Self::finish_report_interval`] once every packet of the interval is out.
+    fn multi_sender_report(
+        &mut self,
+        ssrc: u32,
+        rtp_timestamp: u32,
+        now_ms: u64,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let plain = if self.sender_report_form() {
+            let stats = RtcpSenderStats {
+                packets_sent: self.packets_sent,
+                octets_sent: self.octets_sent,
+                rtp_timestamp,
+            };
+            build_whatsapp_multi_sender_report_with_sdes(
+                ssrc,
+                &stats,
+                now_ms,
+                &self.cname,
+                reports,
+                self.profile_extension,
+            )
+        } else {
+            build_whatsapp_multi_receiver_report_with_sdes(
+                ssrc,
+                &self.cname,
+                reports,
+                self.profile_extension,
+            )
+        };
+        self.protect(ssrc, &plain)
+    }
+
+    /// Close the current report interval: a Sender Report sent in it commits the TX total it
+    /// carried, so the next silent interval falls back to Receiver Reports.
+    fn finish_report_interval(&mut self) {
+        if self.sender_report_pending {
+            self.last_report_tx_total = self.packets_sent;
+            self.sender_report_pending = false;
+        }
     }
 }
 
@@ -416,6 +504,21 @@ impl MediaPipeline {
         p: &MediaPipelineParams<'_>,
         rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
     ) -> Option<Self> {
+        Self::new_with_rtcp_cname_and_config(
+            p,
+            rtcp_cname,
+            SrtcpSenderConfig {
+                profile_extension: false,
+                force_sender_report: false,
+            },
+        )
+    }
+
+    pub(crate) fn new_with_rtcp_cname_and_config(
+        p: &MediaPipelineParams<'_>,
+        rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
+        sender_config: SrtcpSenderConfig,
+    ) -> Option<Self> {
         // The WARP MI tag is sliced from the 20-byte HMAC-SHA1 digest; a relay-advertised length
         // above 20 (or zero) would panic on the first packet, so reject it at setup instead.
         if !(1..=20).contains(&p.warp_mi_tag_len) {
@@ -430,7 +533,7 @@ impl MediaPipeline {
             recv_streams: SrtpRecvStreams::default(),
             aux_recv_streams: SrtpRecvStreams::default(),
             video_recv_streams: SrtpRecvStreams::default(),
-            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, false)?,
+            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, sender_config)?,
             audio_clock_anchor: None,
             recv_srtcp_keys: derive_srtcp_keys(
                 p.call_key,
@@ -475,6 +578,25 @@ impl MediaPipeline {
         let timestamp = self.audio_report_timestamp(monotonic_ms, clock_rate);
         self.srtcp
             .sender_report(self.rtp.ssrc, timestamp, wallclock_ms, report)
+    }
+
+    /// One SRTCP-protected packet of the audio stream's multi-session report. The caller
+    /// partitions `reports` to the per-packet limit and closes the interval once all are out.
+    pub(crate) fn audio_sender_report_multi(
+        &mut self,
+        wallclock_ms: u64,
+        monotonic_ms: u64,
+        clock_rate: u32,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let timestamp = self.audio_report_timestamp(monotonic_ms, clock_rate);
+        self.srtcp
+            .multi_sender_report(self.rtp.ssrc, timestamp, wallclock_ms, reports)
+    }
+
+    /// Close the audio report interval after its reports for this tick went out.
+    pub(crate) fn finish_audio_report_interval(&mut self) {
+        self.srtcp.finish_report_interval();
     }
 
     /// Our audio's RTP timestamp at `monotonic_ms`, for [`Self::audio_sender_report`].
@@ -760,6 +882,34 @@ type VideoPacketSplit = (
     usize,
 );
 
+/// A video packet rebuilt from the peer's repair packets, as the recovery ledger needs it. It
+/// never enters reception statistics: the wire arrival that counts is the repair packet itself,
+/// and the rebuilt sequence stays lost until its original arrives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RecoveredVideoPacket {
+    pub ssrc: u32,
+    pub sequence_number: u16,
+    pub timestamp: u32,
+    /// Decrypted payload bytes as the original packet carried them.
+    pub payload_bytes: usize,
+}
+
+/// Record one rebuilt packet for the recovery ledger. Inbound FEC calls this at reconstruction
+/// time, before ordered release places the packet, so a packet still held behind a gap is
+/// recorded when it is rebuilt.
+fn push_recovered_video_packet(recovered: &mut Vec<RecoveredVideoPacket>, packet: &[u8]) {
+    if let Some(header) = parse_rtp_header(packet)
+        && let Some(header_len) = rtp_header_byte_length(packet)
+    {
+        recovered.push(RecoveredVideoPacket {
+            ssrc: header.ssrc,
+            sequence_number: header.sequence_number,
+            timestamp: header.timestamp,
+            payload_bytes: super::rtp::received_payload_len(packet, &packet[header_len..]),
+        });
+    }
+}
+
 /// What inbound reassembly did with authenticated video packets since the last
 /// [`VideoPipeline::take_reassembly_stats`]: the depacketizer's own counters plus the stream
 /// changes that happen before a packet reaches it. Counts only.
@@ -830,6 +980,9 @@ pub struct VideoPipeline {
     inbound_fec: InboundFec,
     /// Audio piggybacked on packets rebuilt from repair packets, not yet taken.
     recovered_audio: Vec<Vec<u8>>,
+    /// Video packets rebuilt since the previous call, for reception stats. Recorded at
+    /// reconstruction time, so a packet still held for ordered release already counts.
+    recovered_video_packets: Vec<RecoveredVideoPacket>,
     pkt_scratch: PacketizedAu,
     srtcp: SrtcpSender,
     /// Forward error correction for our video, once the call turns it on.
@@ -945,6 +1098,21 @@ impl VideoPipeline {
         p: &VideoPipelineParams<'_>,
         rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
     ) -> Option<Self> {
+        Self::new_with_rtcp_cname_and_config(
+            p,
+            rtcp_cname,
+            SrtcpSenderConfig {
+                profile_extension: true,
+                force_sender_report: false,
+            },
+        )
+    }
+
+    pub(crate) fn new_with_rtcp_cname_and_config(
+        p: &VideoPipelineParams<'_>,
+        rtcp_cname: [u8; WHATSAPP_RTCP_CNAME_LEN],
+        sender_config: SrtcpSenderConfig,
+    ) -> Option<Self> {
         // A zero stride would leave every AU at timestamp 0 (an unusable stream); reject it at
         // setup rather than emit a frozen clock.
         if !(1..=20).contains(&p.warp_mi_tag_len) || p.ts_stride == 0 {
@@ -971,8 +1139,9 @@ impl VideoPipeline {
             retired_ssrc_ignored: 0,
             inbound_fec: InboundFec::default(),
             recovered_audio: Vec::new(),
+            recovered_video_packets: Vec::new(),
             pkt_scratch: PacketizedAu::default(),
-            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, true)?,
+            srtcp: SrtcpSender::new(p.call_key, p.self_lid, rtcp_cname, sender_config)?,
             fec: None,
             capture_times: std::collections::VecDeque::new(),
             clock_anchor: None,
@@ -1032,6 +1201,24 @@ impl VideoPipeline {
         let timestamp = self.report_timestamp(monotonic_ms);
         self.srtcp
             .sender_report(self.rtp.ssrc, timestamp, wallclock_ms, report)
+    }
+
+    /// One SRTCP-protected packet of the video stream's multi-session report. The caller
+    /// partitions `reports` to the per-packet limit and closes the interval once all are out.
+    pub(crate) fn video_sender_report_multi(
+        &mut self,
+        wallclock_ms: u64,
+        monotonic_ms: u64,
+        reports: &[RtcpReceptionReport],
+    ) -> Vec<u8> {
+        let timestamp = self.report_timestamp(monotonic_ms);
+        self.srtcp
+            .multi_sender_report(self.rtp.ssrc, timestamp, wallclock_ms, reports)
+    }
+
+    /// Close the video report interval after its reports for this tick went out.
+    pub(crate) fn finish_video_report_interval(&mut self) {
+        self.srtcp.finish_report_interval();
     }
 
     /// Our video's RTP timestamp at `monotonic_ms`, for [`Self::video_sender_report`].
@@ -1156,6 +1343,7 @@ impl VideoPipeline {
     /// would otherwise be completed by fewer stragglers than it takes to earn.
     pub(crate) fn reset_reassembly(&mut self) {
         self.inbound_fec.reset();
+        self.recovered_video_packets.clear();
         self.depacketizer.reset();
         self.frame_orientation = None;
         self.depacketizer_ssrc = None;
@@ -1179,6 +1367,7 @@ impl VideoPipeline {
 
     pub(crate) fn reset_depacketizer(&mut self) {
         self.inbound_fec.reset();
+        self.recovered_video_packets.clear();
         self.depacketizer.reset();
         self.frame_orientation = None;
         self.depacketizer_ssrc = None;
@@ -1404,17 +1593,26 @@ impl VideoPipeline {
     }
 
     /// A decrypted repair packet from the peer's video FEC stream. Returns the pictures that the
-    /// packet it rebuilt, and those held behind it, complete.
+    /// packet it rebuilt, and those held behind it, complete, plus whether the repair was
+    /// accepted under the stream being reassembled. Acceptance is what lets the caller count the
+    /// repair's payload as received bytes; a rebuild counts only in the recovery ledger the
+    /// pipeline records separately.
     pub(crate) fn repair_video(
         &mut self,
         payload: &[u8],
         now_ms: u64,
-    ) -> Vec<TimestampedAccessUnit> {
+    ) -> (Vec<TimestampedAccessUnit>, bool) {
         let Some(ssrc) = self.depacketizer_ssrc else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let ready = self.inbound_fec.repair(now_ms, ssrc, payload);
-        self.reassemble(ready)
+        let accepted =
+            FecHeader::parse(payload).is_some_and(|(header, _)| header.protected_ssrc == ssrc);
+        let inbound_fec = &mut self.inbound_fec;
+        let recovered_packets = &mut self.recovered_video_packets;
+        let ready = inbound_fec.repair_with(now_ms, ssrc, payload, &mut |packet: &[u8]| {
+            push_recovered_video_packet(recovered_packets, packet);
+        });
+        (self.reassemble(ready), accepted)
     }
 
     /// When held video is due to be given up on, if any is held: [`Self::poll_video_hold`] is due
@@ -1433,6 +1631,12 @@ impl VideoPipeline {
     /// received packet's audio goes out on arrival; a rebuilt one's only exists from here.
     pub(crate) fn take_recovered_audio(&mut self) -> Vec<Vec<u8>> {
         std::mem::take(&mut self.recovered_audio)
+    }
+
+    /// Video packets rebuilt from repair packets since the previous call, including packets
+    /// reassembly has not released yet.
+    pub(crate) fn take_recovered_video_packets(&mut self) -> Vec<RecoveredVideoPacket> {
+        std::mem::take(&mut self.recovered_video_packets)
     }
 
     fn unprotect_video_packet_inner(
@@ -1535,9 +1739,16 @@ impl VideoPipeline {
                 let mut plain = Vec::with_capacity(header_len + payload.len() + 64);
                 plain.extend_from_slice(&packet[..header_len]);
                 plain.extend_from_slice(&payload_with_audio);
-                let ready = self
-                    .inbound_fec
-                    .arrive(now_ms, header.sequence_number, plain);
+                let inbound_fec = &mut self.inbound_fec;
+                let recovered_packets = &mut self.recovered_video_packets;
+                let ready = inbound_fec.arrive_with(
+                    now_ms,
+                    header.sequence_number,
+                    plain,
+                    &mut |packet: &[u8]| {
+                        push_recovered_video_packet(recovered_packets, packet);
+                    },
+                );
                 self.reassemble(ready)
             }
         };
@@ -2159,7 +2370,7 @@ mod tests {
         for (now, packet) in (0u64..).zip(&packets) {
             if packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC {
                 let (_, payload) = rx_media.unprotect_auxiliary(packet).unwrap();
-                rebuilt.extend(held.repair_video(&payload, now));
+                rebuilt.extend(held.repair_video(&payload, now).0);
                 continue;
             }
             expected.extend(lossless.unprotect_video_packet_split(packet).unwrap().1);
@@ -2174,6 +2385,129 @@ mod tests {
         let stats = held.take_reassembly_stats().fec;
         assert_eq!(stats.packets_recovered, 1);
         assert_eq!(stats.gaps_skipped, 0);
+    }
+
+    // A packet rebuilt behind a second gap is still held for ordered release, but reception
+    // statistics need its metadata at reconstruction time. Waiting for release makes the next
+    // report count a received packet as lost.
+    #[test]
+    fn recovered_video_metadata_is_available_before_ordered_release() {
+        use crate::voip::fec::encode_fec_payload;
+        use crate::voip::rtp::received_payload_len;
+
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let mut plain_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let packets = tx.protect_video(&video_au(20_000));
+        assert!(packets.len() >= 5, "the AU must span at least five packets");
+        let mut plaintexts = Vec::new();
+        for packet in &packets {
+            let (_, payload) = plain_rx.unprotect_without_picture(packet).unwrap();
+            let header_len = rtp_header_byte_length(packet).unwrap();
+            let mut plain = packet[..header_len].to_vec();
+            plain.extend_from_slice(&payload);
+            plaintexts.push(plain);
+        }
+        let sequence = |index: usize| parse_rtp_header(&packets[index]).unwrap().sequence_number;
+
+        rx.unprotect_video_packet_held(&packets[0], 0).unwrap();
+        // Packets 1 and 2 are missing. Packets 3 and 4 wait behind them.
+        rx.unprotect_video_packet_held(&packets[3], 10).unwrap();
+        rx.unprotect_video_packet_held(&packets[4], 11).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+
+        let repair = encode_fec_payload(&[&plaintexts[2], &plaintexts[3], &plaintexts[4]]).unwrap();
+        let completed = rx.repair_video(&repair, 20).0;
+        assert!(
+            completed.is_empty(),
+            "packet 2 waits behind missing packet 1"
+        );
+
+        let recovered = rx.take_recovered_video_packets();
+        assert_eq!(recovered.len(), 1, "packet 2 counts when it is rebuilt");
+        assert_eq!(recovered[0].sequence_number, sequence(2));
+        assert_eq!(
+            recovered[0].ssrc,
+            parse_rtp_header(&plaintexts[2]).unwrap().ssrc
+        );
+        let header_len = rtp_header_byte_length(&plaintexts[2]).unwrap();
+        assert_eq!(
+            recovered[0].payload_bytes,
+            received_payload_len(&plaintexts[2], &plaintexts[2][header_len..])
+        );
+
+        // Packet 1 arriving releases packets 1 to 4. Packet 2 must not count again.
+        rx.unprotect_video_packet_held(&packets[1], 30).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+        assert_eq!(rx.take_reassembly_stats().fec.packets_recovered, 1);
+    }
+
+    // A repair short of two packets waits in pending. The late original that completes its group
+    // rebuilds the other missing packet during that arrival, and the rebuilt packet still waits
+    // behind packet 1. Its metadata is taken at that reconstruction, not at release.
+    #[test]
+    fn recovered_video_metadata_is_taken_when_a_late_original_enables_a_pending_repair() {
+        use crate::voip::fec::encode_fec_payload;
+        use crate::voip::rtp::received_payload_len;
+
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let mut plain_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let packets = tx.protect_video(&video_au(30_000));
+        assert!(packets.len() >= 6, "the AU must span at least six packets");
+        let mut plaintexts = Vec::new();
+        for packet in &packets {
+            let (_, payload) = plain_rx.unprotect_without_picture(packet).unwrap();
+            let header_len = rtp_header_byte_length(packet).unwrap();
+            let mut plain = packet[..header_len].to_vec();
+            plain.extend_from_slice(&payload);
+            plaintexts.push(plain);
+        }
+        let sequence = |index: usize| parse_rtp_header(&packets[index]).unwrap().sequence_number;
+
+        rx.unprotect_video_packet_held(&packets[0], 0).unwrap();
+        // Packets 1, 2 and 5 are missing. Packets 3 and 4 wait behind them.
+        rx.unprotect_video_packet_held(&packets[3], 10).unwrap();
+        rx.unprotect_video_packet_held(&packets[4], 11).unwrap();
+
+        let repair = encode_fec_payload(&[
+            &plaintexts[2],
+            &plaintexts[3],
+            &plaintexts[4],
+            &plaintexts[5],
+        ])
+        .unwrap();
+        assert!(rx.repair_video(&repair, 20).0.is_empty());
+        assert!(rx.take_recovered_video_packets().is_empty());
+
+        // Packet 5 arriving enables the pending repair to rebuild packet 2.
+        rx.unprotect_video_packet_held(&packets[5], 30).unwrap();
+
+        let recovered = rx.take_recovered_video_packets();
+        assert_eq!(recovered.len(), 1, "packet 2 counts when it is rebuilt");
+        assert_eq!(recovered[0].sequence_number, sequence(2));
+        assert_eq!(
+            recovered[0].ssrc,
+            parse_rtp_header(&plaintexts[2]).unwrap().ssrc
+        );
+        let header_len = rtp_header_byte_length(&plaintexts[2]).unwrap();
+        assert_eq!(
+            recovered[0].payload_bytes,
+            received_payload_len(&plaintexts[2], &plaintexts[2][header_len..])
+        );
+
+        // Packet 1 arriving releases packets 1 to 5. Packet 2 must not count again.
+        rx.unprotect_video_packet_held(&packets[1], 40).unwrap();
+        assert!(rx.take_recovered_video_packets().is_empty());
+        assert_eq!(rx.take_reassembly_stats().fec.packets_recovered, 1);
     }
 
     // Packets of a multi-slice picture arrive out of order -- its marker before slices sent
@@ -2629,6 +2963,161 @@ mod tests {
         let mut au = vec![0, 0, 0, 1, 0x65];
         au.extend((0..nal_len).map(|i| (i % 251) as u8));
         au
+    }
+
+    // The report form follows transmission in the interval: silence sends an RR, any video sent
+    // sends an SR, and forcing sends an SR even in silence. The reception extension rides both
+    // forms at block offsets 24 (bytes) and 44 (rate).
+    #[test]
+    fn report_form_follows_transmission_in_the_interval() {
+        use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
+        use crate::voip::rtcp::{RTCP_PT_RR, RTCP_PT_SR};
+
+        let key: Vec<u8> = (0..32).collect();
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let own_ssrc = tx.send_ssrc();
+        let transport = derive_srtcp_keys(&key, a).unwrap();
+        let report = RtcpReceptionReport {
+            ssrc: 0x1234_5678,
+            fraction_lost: 85,
+            cumulative_lost: 1,
+            extended_highest_sequence: 23,
+            jitter: 0,
+            last_sender_report: 0,
+            delay_since_last_sender_report: 0,
+            bytes_received: 100,
+            receive_rate_bps: 9_940,
+            session_bwe: 6_789,
+        };
+        let plain = |tx: &mut VideoPipeline, at: u64| {
+            let protected = tx.video_sender_report(at, at, Some(&report));
+            unprotect_srtcp(&transport, own_ssrc, &protected).unwrap().0
+        };
+
+        let silent = plain(&mut tx, 1_000);
+        assert_eq!(silent[1], RTCP_PT_RR, "nothing sent yet");
+        assert_eq!(silent.len(), 56 + 32, "RR block plus SDES");
+        assert_eq!(silent[12], 85);
+        assert_eq!(&silent[32..36], &100u32.to_be_bytes());
+        assert_eq!(&silent[52..56], &9_940u32.to_be_bytes());
+        tx.finish_video_report_interval();
+
+        let _ = tx.protect_video(&video_au(100));
+        let active = plain(&mut tx, 2_500);
+        assert_eq!(active[1], RTCP_PT_SR, "video went out in this interval");
+        assert_eq!(active.len(), 76 + 32, "SR block plus SDES");
+        assert_eq!(&active[52..56], &100u32.to_be_bytes());
+        assert_eq!(&active[72..76], &9_940u32.to_be_bytes());
+        tx.finish_video_report_interval();
+
+        let silent_again = plain(&mut tx, 4_000);
+        assert_eq!(silent_again[1], RTCP_PT_RR, "the SR committed its TX total");
+        tx.finish_video_report_interval();
+
+        let mut forced_tx = VideoPipeline::new_with_rtcp_cname_and_config(
+            &video_params(&key, a, b),
+            [0u8; WHATSAPP_RTCP_CNAME_LEN],
+            SrtcpSenderConfig {
+                profile_extension: true,
+                force_sender_report: true,
+            },
+        )
+        .unwrap();
+        let forced = plain(&mut forced_tx, 5_500);
+        assert_eq!(
+            forced[1], RTCP_PT_SR,
+            "forcing overrides the silent interval"
+        );
+    }
+
+    #[test]
+    fn multi_report_form_follows_transmission_in_the_interval() {
+        use crate::voip::e2e_srtp::{derive_srtcp_keys, unprotect_srtcp};
+        use crate::voip::rtcp::{RTCP_PT_RR, RTCP_PT_SR, summarize_rtcp};
+
+        let key: Vec<u8> = (0..32).collect();
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let own_ssrc = tx.send_ssrc();
+        let transport = derive_srtcp_keys(&key, a).unwrap();
+        let reports = [
+            RtcpReceptionReport {
+                ssrc: 0x1234_5678,
+                fraction_lost: 85,
+                cumulative_lost: 1,
+                extended_highest_sequence: 23,
+                jitter: 0,
+                last_sender_report: 0,
+                delay_since_last_sender_report: 0,
+                bytes_received: 100,
+                receive_rate_bps: 9_940,
+                session_bwe: 6_789,
+            },
+            RtcpReceptionReport {
+                ssrc: 0x2345_6789,
+                fraction_lost: 0,
+                cumulative_lost: 0,
+                extended_highest_sequence: 7,
+                jitter: 0,
+                last_sender_report: 0,
+                delay_since_last_sender_report: 0,
+                bytes_received: 200,
+                receive_rate_bps: 19_880,
+                session_bwe: 7_789,
+            },
+        ];
+        let plain = |tx: &mut VideoPipeline, at: u64| {
+            let protected = tx.video_sender_report_multi(at, at, &reports);
+            unprotect_srtcp(&transport, own_ssrc, &protected).unwrap().0
+        };
+
+        let silent = plain(&mut tx, 1_000);
+        assert_eq!(silent[1], RTCP_PT_RR, "nothing sent yet");
+        assert_eq!(silent[0], 0x92, "video profile bit beside a count of two");
+        assert_eq!(silent.len(), 8 + 2 * 32 + 32, "RR blocks plus SDES");
+        assert_eq!(
+            &silent[32..36],
+            &100u32.to_be_bytes(),
+            "first block bytes received"
+        );
+        assert_eq!(
+            &silent[36..40],
+            &6_789u32.to_be_bytes(),
+            "first block session BWE"
+        );
+        assert_eq!(
+            &silent[40..44],
+            &0x2345_6789u32.to_be_bytes(),
+            "second block SSRC"
+        );
+        assert_eq!(&silent[64..68], &200u32.to_be_bytes());
+        assert_eq!(&silent[68..72], &7_789u32.to_be_bytes());
+        let summary = summarize_rtcp(&silent).unwrap();
+        assert_eq!(summary.report_blocks.len(), 2);
+        assert!(
+            summary
+                .report_blocks
+                .iter()
+                .all(|block| block.profile_extension.len() == 8)
+        );
+        tx.finish_video_report_interval();
+
+        let _ = tx.protect_video(&video_au(100));
+        let active = plain(&mut tx, 2_500);
+        assert_eq!(active[1], RTCP_PT_SR, "video went out in this interval");
+        assert_eq!(active[0], 0x92);
+        assert_eq!(active.len(), 28 + 2 * 32 + 32, "SR blocks plus SDES");
+        assert_eq!(&active[52..56], &100u32.to_be_bytes());
+        assert_eq!(&active[56..60], &6_789u32.to_be_bytes());
+        let summary = summarize_rtcp(&active).unwrap();
+        assert_eq!(summary.report_blocks.len(), 2);
+        tx.finish_video_report_interval();
+
+        let silent_again = plain(&mut tx, 4_000);
+        assert_eq!(silent_again[1], RTCP_PT_RR, "the SR committed its TX total");
     }
 
     fn short_offsets(packets: &[Vec<u8>]) -> Vec<i16> {

@@ -1050,6 +1050,12 @@ pub(crate) struct QueuedRetry {
     has_keys: bool,
     receipt: Receipt,
     node: Arc<OwnedNodeRef>,
+    /// Producer account binding captured when the receipt was
+    /// accepted. The drain reparses under whatever account is live
+    /// then; without this, a coalesced successor's contact would be
+    /// queued under a replacement account.
+    account: Option<Jid>,
+    account_revision: u64,
 }
 
 struct PendingRetry {
@@ -1220,6 +1226,11 @@ struct RetryReceiptHead {
     route: RetransmissionRoute,
     processing_key: String,
     device_snapshot: Arc<crate::store::Device>,
+    /// Account binding captured when the receipt was accepted, so
+    /// device-sync admission after the lookup wait cannot assign
+    /// this receipt's contact to a replacement account.
+    account: Option<Jid>,
+    account_revision: u64,
 }
 
 struct PendingRetryGuard {
@@ -1635,6 +1646,8 @@ impl Client {
                     has_keys: head.has_keys,
                     receipt: receipt.clone(),
                     node: Arc::clone(node),
+                    account: head.account.clone(),
+                    account_revision: head.account_revision,
                 },
             );
         let owner = match claim {
@@ -1682,7 +1695,11 @@ impl Client {
                     None => break None,
                     Some(queued) => {
                         match self.parse_retry_receipt_head(&queued.receipt, &queued.node) {
-                            Ok(Some(head)) => break Some((head, Some(queued))),
+                            Ok(Some(mut head)) => {
+                                head.account = queued.account.clone();
+                                head.account_revision = queued.account_revision;
+                                break Some((head, Some(queued)));
+                            }
                             Ok(None) => continue,
                             Err(error) => {
                                 if first_error.is_none() {
@@ -1739,7 +1756,14 @@ impl Client {
         #[cfg(feature = "tracing")]
         tracing::Span::current().record("count", retry_count);
 
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let (device_snapshot, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let account = crate::store::persistence_manager::effective_paired_identity(
+            device_snapshot.pn.as_ref(),
+            device_snapshot.lid.as_ref(),
+        )
+        .map(|jid| jid.to_non_ad());
         let Some(info) = resolve_retry_chat_info(
             receipt,
             nr,
@@ -1786,6 +1810,8 @@ impl Client {
             route,
             processing_key,
             device_snapshot,
+            account,
+            account_revision,
         }))
     }
 
@@ -1804,6 +1830,8 @@ impl Client {
             route,
             processing_key: _,
             device_snapshot,
+            account,
+            account_revision,
         } = head;
 
         // A retry from a device missing from our registry signals a stale device
@@ -1823,8 +1851,13 @@ impl Client {
             } else {
                 "companion"
             });
-            self.schedule_unknown_device_sync(info.requester.to_non_ad(), receipt.offline)
-                .await;
+            self.schedule_unknown_device_sync_bound(
+                info.requester.to_non_ad(),
+                receipt.offline,
+                account,
+                account_revision,
+            )
+            .await;
         }
 
         let Some(admission) = route.device_checked(device_known, keys_node_present) else {
@@ -9037,6 +9070,8 @@ mod tests {
                 has_keys,
                 receipt: make_test_receipt("120363000000000001@g.us"),
                 node: crate::test_utils::node_to_owned_ref(&NodeBuilder::new("receipt").build()),
+                account: None,
+                account_revision: 0,
             }
         }
         let mut pending = PendingRetries::default();

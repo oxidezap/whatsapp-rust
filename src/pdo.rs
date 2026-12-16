@@ -416,6 +416,7 @@ impl wacore::socket::noise_socket::SendObserver for OnDemandHistoryGuard {
             generation: self.entry.scope.connection_generation,
             socket: self.socket.clone(),
             shutdown: self.shutdown.clone(),
+            account_binding: None,
         };
         bound.ensure_current().is_err()
     }
