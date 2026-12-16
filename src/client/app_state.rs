@@ -263,15 +263,10 @@ pub(crate) enum GlobalIqOutcome {
 /// the error stores `backoff`, the mapping reads `errorBackoff`, and the
 /// timer falls back to zero. The one-hour cap bounds the hint.
 pub(crate) fn global_iq_outcome(error: &AppStateSyncFailure) -> Option<GlobalIqOutcome> {
-    let (code, backoff) = match error.kind() {
-        AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError {
-            code, backoff, ..
-        }) => (*code, *backoff),
-        AppStateSyncFailureKind::Iq(crate::request::IqError::Unclassified(
-            wacore::request::IqError::ServerError { code, backoff, .. },
-        )) => (*code, *backoff),
-        _ => return None,
+    let AppStateSyncFailureKind::Iq(iq) = error.kind() else {
+        return None;
     };
+    let (code, backoff) = iq.server_code_backoff()?;
     if matches!(code, 400 | 404 | 405 | 406) {
         return Some(GlobalIqOutcome::Fatal);
     }
@@ -440,21 +435,9 @@ struct AppStateClientPersistence {
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl AppStateMutationPersistence for AppStateClientPersistence {
-    async fn prepare_business_assignments(
-        &self,
-        mutations: &[crate::appstate_sync::Mutation],
-        replace: bool,
-        state: &wacore::appstate::hash::HashState,
-    ) -> wacore::store::error::Result<Option<wacore::appstate_sync::PreparedBusinessAssignments>>
-    {
-        let client = self.client.upgrade().ok_or_else(|| {
-            wacore::store::error::StoreError::Io(std::io::Error::other(
-                "client dropped before assignment preparation",
-            ))
-        })?;
-        Box::pin(client.chat_assignments().prepare(mutations, replace, state)).await
-    }
-
+    // Only the `_at` form is overridden: the processor's sole call site
+    // passes a delivery offset, so the offset-less override was dead code
+    // the linker still had to carry through the trait vtable.
     async fn prepare_business_assignments_at(
         &self,
         mutations: &[crate::appstate_sync::Mutation],

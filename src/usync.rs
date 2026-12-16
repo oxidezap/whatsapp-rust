@@ -166,13 +166,14 @@ impl GroupAdvRecoveryBudget {
 /// drops, win or lose, returning the per-generation table to the burst
 /// release the retry tables use.
 pub(crate) struct DeviceListFlights {
-    flights: std::sync::Mutex<
-        std::collections::HashMap<
-            u64,
-            std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>,
-        >,
-    >,
+    // One or two connection generations are live at once, so the
+    // outer level is a Vec scanned linearly; only the per-user
+    // inner table needs hashing.
+    flights: std::sync::Mutex<Vec<(u64, FlightGeneration)>>,
 }
+
+/// Flights of one connection generation, keyed by bare user.
+type FlightGeneration = std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>;
 
 struct DeviceListFlight {
     released: async_channel::Receiver<std::convert::Infallible>,
@@ -232,7 +233,7 @@ fn flight_key(user: &Jid) -> std::borrow::Cow<'_, Jid> {
 impl Drop for FlightLeaseInner {
     /// Remove only this lease's entries so a replacement flight for the same
     /// user is never erased, and release the generation table when its
-    /// last flight ends. When the outer map empties, its storage is given
+    /// last flight ends. When the outer Vec empties, its storage is given
     /// back entirely rather than held at burst capacity until the next
     /// shrink threshold. Runs when the last share drops: the leader's,
     /// or the publication worker's if the leader already returned.
@@ -243,30 +244,37 @@ impl Drop for FlightLeaseInner {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let drained = if let Some(by_generation) = flights.get_mut(&self.generation) {
-            for user in self.users.iter() {
-                let key = flight_key(user);
-                if by_generation
-                    .get(key.as_ref())
-                    .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
-                {
-                    by_generation.remove(key.as_ref());
+        let position = flights
+            .iter()
+            .position(|(generation, _)| *generation == self.generation);
+        let drained = match position {
+            Some(index) => {
+                let by_generation = &mut flights[index].1;
+                for user in self.users.iter() {
+                    let key = flight_key(user);
+                    if by_generation
+                        .get(key.as_ref())
+                        .is_some_and(|flight| std::sync::Arc::ptr_eq(flight, &self.flight))
+                    {
+                        by_generation.remove(key.as_ref());
+                    }
                 }
+                if !by_generation.is_empty() {
+                    crate::client::release_after_burst_map(by_generation);
+                }
+                by_generation.is_empty()
             }
-            if !by_generation.is_empty() {
-                crate::client::release_after_burst_map(by_generation);
-            }
-            by_generation.is_empty()
-        } else {
-            false
+            None => false,
         };
         if drained {
-            flights.remove(&self.generation);
+            flights.swap_remove(position.expect("drained generation present"));
         }
         if flights.is_empty() {
             flights.shrink_to_fit();
-        } else {
-            crate::client::release_after_burst_map(&mut flights);
+        } else if flights.capacity() > 32 && flights.len() * 4 < flights.capacity() {
+            // Same burst-release threshold as the retry tables.
+            let target = flights.len() * 2;
+            flights.shrink_to(target);
         }
     }
 }
@@ -290,7 +298,7 @@ struct DeviceListClaim {
 impl DeviceListFlights {
     pub(crate) fn new() -> Self {
         Self {
-            flights: std::sync::Mutex::new(std::collections::HashMap::new()),
+            flights: std::sync::Mutex::new(Vec::new()),
         }
     }
 }
@@ -319,7 +327,17 @@ impl crate::prekeys::AdvBootstrapRegistry {
         // users registered here, so the caller joins instead of leading.
         // Either way the partition below is consistent with the reading.
         let stale_gap = topology.current() != probe_topology;
-        let by_generation = flights.entry(generation).or_default();
+        let index = match flights
+            .iter()
+            .position(|(existing, _)| *existing == generation)
+        {
+            Some(index) => index,
+            None => {
+                flights.push((generation, FlightGeneration::default()));
+                flights.len() - 1
+            }
+        };
+        let by_generation = &mut flights[index].1;
         let mut uncovered = Vec::new();
         let mut covered = Vec::new();
         let mut wait: Vec<std::sync::Arc<DeviceListFlight>> = Vec::new();
@@ -395,14 +413,9 @@ impl DeviceListFlights {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut bytes = hash_table_bytes(
-            flights.capacity(),
-            size_of::<(
-                u64,
-                std::collections::HashMap<Jid, std::sync::Arc<DeviceListFlight>>,
-            )>(),
-        );
-        for by_generation in flights.values() {
+        // Outer level is a Vec: its backing array, no control bytes.
+        let mut bytes = flights.capacity() * size_of::<(u64, FlightGeneration)>();
+        for (_, by_generation) in flights.iter() {
             bytes += hash_table_bytes(
                 by_generation.capacity(),
                 size_of::<(Jid, std::sync::Arc<DeviceListFlight>)>(),
@@ -434,8 +447,9 @@ impl DeviceListFlights {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         flights
-            .get(&generation)
-            .and_then(|by_generation| by_generation.get(flight_key(user).as_ref()))
+            .iter()
+            .find(|(existing, _)| *existing == generation)
+            .and_then(|(_, by_generation)| by_generation.get(flight_key(user).as_ref()))
             .map_or(0, |flight| {
                 flight.joins.load(std::sync::atomic::Ordering::Relaxed)
             })
@@ -450,8 +464,9 @@ impl DeviceListFlights {
             .flights
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (entries, inner_capacity) =
-            flights.values().fold((0, 0), |(entries, capacity), inner| {
+        let (entries, inner_capacity) = flights
+            .iter()
+            .fold((0, 0), |(entries, capacity), (_, inner)| {
                 (entries + inner.len(), capacity + inner.capacity())
             });
         (entries, inner_capacity + flights.capacity())
@@ -825,6 +840,18 @@ struct StagedAccount {
     /// account type; a later row in the same batch can supersede
     /// that change back to the stored type, cancelling the debt.
     type_maintenance: bool,
+    /// Stored account type resolved for this address. The outer
+    /// `None` is "not resolved"; the inner one is "no stored type".
+    stored_type: Option<Option<waproto::whatsapp::ADVEncryptionType>>,
+    /// Effective type from rows already staged in this batch, so an
+    /// unsigned flip after a signed HOSTED row is admitted exactly
+    /// as final planning would retire it.
+    running_type: Option<waproto::whatsapp::ADVEncryptionType>,
+    /// Running signed bound from rows already staged in this batch:
+    /// a duplicate row older than an accepted row cannot win
+    /// publication, so it must not cancel maintenance debt or move
+    /// the running type.
+    running_bound: Option<i64>,
 }
 
 impl StagedAccounts {
@@ -844,6 +871,9 @@ impl StagedAccounts {
             empty: false,
             requires_maintenance: false,
             type_maintenance: false,
+            stored_type: None,
+            running_type: None,
+            running_bound: None,
         });
         index
     }
@@ -940,6 +970,7 @@ pub(crate) fn sanitize_wire_phash(phash: Option<&str>) -> Option<Box<str>> {
         .map(Box::<str>::from)
 }
 
+#[inline(never)]
 fn project_adv_devices(
     list: &wacore::usync::UserDeviceList,
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
@@ -982,7 +1013,7 @@ fn device_requires_cleanup(
     previous: &wacore::store::traits::DeviceInfo,
     current: &[wacore::store::traits::DeviceInfo],
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
-    retained: &std::collections::HashSet<u16>,
+    retained: &[u16],
 ) -> bool {
     !retained.contains(&previous.device_id())
         || current.iter().any(|device| {
@@ -1000,7 +1031,7 @@ fn projection_requires_maintenance(
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
     account_type_changed: bool,
     mode: DeviceListApplyMode,
-    retained: &mut std::collections::HashSet<u16>,
+    retained: &mut Vec<u16>,
 ) -> bool {
     let Some(previous) = previous else {
         return false;
@@ -1031,6 +1062,7 @@ fn projection_requires_maintenance(
 /// one. Type-only debt is tracked separately: a later row can
 /// supersede the type change before anything is published.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn note_staged_maintenance(
     row: &mut StagedAccount,
     previous: Option<&wacore::store::traits::DeviceListRecord>,
@@ -1039,7 +1071,7 @@ fn note_staged_maintenance(
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
     account_type_changed: bool,
     mode: DeviceListApplyMode,
-    retained: &mut std::collections::HashSet<u16>,
+    retained: &mut Vec<u16>,
 ) {
     let base = projection_requires_maintenance(previous, devices, decoded, false, mode, retained)
         || cleanup.is_some_and(|cleanup| {
@@ -1592,6 +1624,69 @@ impl PlannedDeviceRecord {
     }
 }
 
+/// Order planned-roster positions by user, batch position breaking
+/// ties so a user's last record sorts last among its duplicates and
+/// wins, as a map insert did.
+///
+/// In-place heapsort, deliberately not `sort_unstable_by`: a fresh
+/// pdqsort instantiation cost 15.6 KiB of `.text` when #1353 added
+/// one, and the Binary Size gate measured this failure-path index
+/// at roughly +18 KiB built that way — more than this series saves
+/// elsewhere. This is a few hundred bytes, monomorphic, and still
+/// O(n log n) on the cold backend-failure path.
+fn sort_planned_order(order: &mut [usize], planned: &[(String, PlannedDeviceRecord)]) {
+    fn before(planned: &[(String, PlannedDeviceRecord)], a: usize, b: usize) -> bool {
+        planned[a].0 < planned[b].0 || (planned[a].0 == planned[b].0 && a < b)
+    }
+    fn sift_down(
+        order: &mut [usize],
+        planned: &[(String, PlannedDeviceRecord)],
+        mut root: usize,
+        end: usize,
+    ) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
+            }
+            if child + 1 < end && before(planned, order[child], order[child + 1]) {
+                child += 1;
+            }
+            if !before(planned, order[root], order[child]) {
+                return;
+            }
+            order.swap(root, child);
+            root = child;
+        }
+    }
+    let len = order.len();
+    if len < 2 {
+        return;
+    }
+    for root in (0..len / 2).rev() {
+        sift_down(order, planned, root, len);
+    }
+    for end in (1..len).rev() {
+        order.swap(0, end);
+        sift_down(order, planned, 0, end);
+    }
+}
+
+/// Per-canonical-account state from rows already planned in this
+/// batch. One map of these replaces three parallel maps (accepted
+/// users, signed bounds, running types) that each instantiated
+/// hash machinery and rehashed the same canonical key.
+#[derive(Default)]
+struct BatchAccountState {
+    /// An earlier row for this account already won the batch.
+    accepted: bool,
+    /// Signed bound of the accepted row: `(timestamp, raw_id)`.
+    signed_bound: Option<(i64, Option<u32>)>,
+    /// Effective type of the accepted row, for an unsigned row that
+    /// follows a signed one for the same account.
+    running_type: Option<waproto::whatsapp::ADVEncryptionType>,
+}
+
 /// A type-only reset deferred until the final accepted row for its
 /// canonical account is known.
 struct DeferredTypeReset<'a> {
@@ -1730,12 +1825,18 @@ fn device_response_units<'a>(
             parent[lid_root] = phone_root;
         }
     }
-    let mut units_by_root: HashMap<usize, Vec<&'a str>> = HashMap::new();
-    for (index, &user) in users.iter().enumerate() {
-        let root = find(&mut parent, index);
-        units_by_root.entry(root).or_default().push(user);
-    }
-    units_by_root.into_values().collect()
+    // Roots are dense indices; grouping by sort replaces a
+    // root-keyed hash map. Unit order was never an outcome.
+    let mut rooted: Vec<(usize, &'a str)> = users
+        .iter()
+        .enumerate()
+        .map(|(index, &user)| (find(&mut parent, index), user))
+        .collect();
+    rooted.sort_unstable_by_key(|(root, _)| *root);
+    rooted
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| group.iter().map(|(_, user)| *user).collect())
+        .collect()
 }
 
 pub use wacore::iq::usync::{
@@ -4525,27 +4626,20 @@ impl Client {
         let mut stale_priors: Vec<Option<(Jid, wacore::store::traits::DeviceListRecord)>> =
             vec![None; response.device_lists.len()];
         // Stored type per account address, for resolving type-only
-        // maintenance against the batch's final accepted type.
-        let mut stored_type_by_user: HashMap<Jid, Option<waproto::whatsapp::ADVEncryptionType>> =
-            HashMap::new();
+        // maintenance against the batch's final accepted type. It
+        // and the running type/bound live on the staged rows: three
+        // parallel Jid-keyed maps would each instantiate hash
+        // machinery and rehash addresses the accounts index holds.
         for (position, list) in response.device_lists.iter().enumerate() {
             let user = list.user.with_device(0);
-            stored_type_by_user.insert(user.clone(), stored_types[position]);
+            let index = accounts.track(&user);
+            accounts.rows[index].stored_type = Some(stored_types[position]);
             if let Some(alias) = alias_for(&user) {
-                stored_type_by_user.insert(alias.clone(), stored_types[position]);
+                let index = accounts.track(alias);
+                accounts.rows[index].stored_type = Some(stored_types[position]);
             }
         }
-        // Effective type per account from rows already staged in
-        // this batch, so an unsigned flip after a signed HOSTED row
-        // is admitted exactly as final planning would retire it.
-        // Metadata-only staging is the only consumer.
-        let mut running_types: HashMap<Jid, waproto::whatsapp::ADVEncryptionType> = HashMap::new();
-        // Per-account running signed bound, mirroring final
-        // planning: a duplicate row older than an accepted row in
-        // this batch cannot win publication, so it must not cancel
-        // maintenance debt or move the running type.
-        let mut running_bounds: HashMap<Jid, i64> = HashMap::new();
-        let mut retained = std::collections::HashSet::new();
+        let mut retained = Vec::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
             let cleanup_record = cleanup_records.next().flatten();
@@ -4570,12 +4664,14 @@ impl Client {
                     continue;
                 }
                 if metadata_only && previous_record.is_some() {
-                    let base_type = running_types
-                        .get(&unsigned_user)
+                    let base_type = accounts
+                        .row(&unsigned_user)
+                        .and_then(|row| row.running_type)
                         .or_else(|| {
-                            alias_for(&unsigned_user).and_then(|alias| running_types.get(alias))
+                            alias_for(&unsigned_user)
+                                .and_then(|alias| accounts.row(alias))
+                                .and_then(|row| row.running_type)
                         })
-                        .copied()
                         .or(stored_types[position]);
                     let account_type_changed =
                         supports_types && unsigned_hosted_flip(base_type, list);
@@ -4595,10 +4691,9 @@ impl Client {
                         for address in
                             std::iter::once(&unsigned_user).chain(alias_for(&unsigned_user))
                         {
-                            running_types.insert(
-                                address.clone(),
-                                waproto::whatsapp::ADVEncryptionType::E2EE,
-                            );
+                            let index = accounts.track(address);
+                            accounts.rows[index].running_type =
+                                Some(waproto::whatsapp::ADVEncryptionType::E2EE);
                         }
                     }
                 }
@@ -4708,10 +4803,14 @@ impl Client {
             // per row below, and a fresh duplicate row for the same
             // account still publishes in either order.
             let prior_bound = previous_record.as_ref().and_then(signed_timestamp_bound);
-            let batch_bound = running_bounds
-                .get(&user)
-                .or_else(|| alias_for(&user).and_then(|alias| running_bounds.get(alias)))
-                .copied();
+            let batch_bound = accounts
+                .row(&user)
+                .and_then(|row| row.running_bound)
+                .or_else(|| {
+                    alias_for(&user)
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.running_bound)
+                });
             let superseded_in_batch = batch_bound.is_some_and(|bound| signed_ts < bound);
             if prior_bound.is_some_and(|bound| signed_ts < bound) {
                 // The fallback renders under the address the prior
@@ -4797,11 +4896,11 @@ impl Client {
             }
             if metadata_only && supports_types && !superseded_in_batch {
                 for address in std::iter::once(&user).chain(alias_for(&user)) {
-                    running_types.insert(
-                        address.clone(),
+                    let index = accounts.track(address);
+                    accounts.rows[index].running_type = Some(
                         wacore::adv::effective_adv_account_type(verified.account_type()),
                     );
-                    running_bounds.insert(address.clone(), signed_ts);
+                    accounts.rows[index].running_bound = Some(signed_ts);
                 }
             }
             proofs[position] = Some(VerifiedDeviceListEnvelope {
@@ -4904,9 +5003,9 @@ impl Client {
                 for row in &mut accounts.rows {
                     row.requires_maintenance = false;
                     row.type_maintenance = false;
+                    row.running_type = None;
+                    row.running_bound = None;
                 }
-                running_types.clear();
-                running_bounds.clear();
                 let mut records = self
                     .load_device_records_batch_projected_checked(
                         &projection_users,
@@ -4917,14 +5016,18 @@ impl Client {
                 let cleanup_records = records.clone();
                 self.select_durable_records(&mut records).await?;
                 let replan_stored_types = self.stored_account_types_for_records(&records).await?;
-                stored_type_by_user.clear();
+                for row in &mut accounts.rows {
+                    row.stored_type = None;
+                }
                 for (position, list) in response.device_lists.iter().enumerate() {
                     let user = list.user.with_device(0);
-                    stored_type_by_user.insert(user.clone(), replan_stored_types[position]);
+                    let index = accounts.track(&user);
+                    accounts.rows[index].stored_type = Some(replan_stored_types[position]);
                     if let Some(alias) =
                         staged_mapping(&proposed, &user).or_else(|| staged_mapping(&current, &user))
                     {
-                        stored_type_by_user.insert(alias.clone(), replan_stored_types[position]);
+                        let index = accounts.track(alias);
+                        accounts.rows[index].stored_type = Some(replan_stored_types[position]);
                     }
                 }
                 for (position, (((list, proof), previous), cleanup)) in response
@@ -4950,24 +5053,30 @@ impl Client {
                     let alias = staged_mapping(&proposed, &user)
                         .or_else(|| staged_mapping(&current, &user));
                     let superseded_in_batch = signed_ts.is_some_and(|signed_ts| {
-                        running_bounds
-                            .get(&user)
-                            .or_else(|| alias.and_then(|alias| running_bounds.get(alias)))
-                            .is_some_and(|bound| signed_ts < *bound)
+                        accounts
+                            .row(&user)
+                            .and_then(|row| row.running_bound)
+                            .or_else(|| {
+                                alias
+                                    .and_then(|alias| accounts.row(alias))
+                                    .and_then(|row| row.running_bound)
+                            })
+                            .is_some_and(|bound| signed_ts < bound)
                     });
                     if superseded_in_batch {
                         continue;
                     }
                     // Inline rather than `alias_for`: the retain above
                     // mutated `proposed`, which the closure borrows.
-                    let base_type = running_types
-                        .get(&user)
+                    let base_type = accounts
+                        .row(&user)
+                        .and_then(|row| row.running_type)
                         .or_else(|| {
                             staged_mapping(&proposed, &user)
                                 .or_else(|| staged_mapping(&current, &user))
-                                .and_then(|alias| running_types.get(alias))
+                                .and_then(|alias| accounts.row(alias))
+                                .and_then(|row| row.running_type)
                         })
-                        .copied()
                         .or(replan_stored_types[position]);
                     let account_type_changed = supports_types
                         && previous.is_some()
@@ -5016,9 +5125,10 @@ impl Client {
                                 staged_mapping(&proposed, &user)
                                     .or_else(|| staged_mapping(&current, &user)),
                             ) {
-                                running_types.insert(address.clone(), effective);
+                                let index = accounts.track(address);
+                                accounts.rows[index].running_type = Some(effective);
                                 if let Some(signed_ts) = signed_ts {
-                                    running_bounds.insert(address.clone(), signed_ts);
+                                    accounts.rows[index].running_bound = Some(signed_ts);
                                 }
                             }
                         }
@@ -5035,15 +5145,18 @@ impl Client {
                 }
                 let alias = staged_mapping(&proposed, &row.user)
                     .or_else(|| staged_mapping(&current, &row.user));
-                let final_type = running_types
-                    .get(&row.user)
-                    .or_else(|| alias.and_then(|alias| running_types.get(alias)))
-                    .copied();
-                let stored_type = stored_type_by_user
-                    .get(&row.user)
-                    .or_else(|| alias.and_then(|alias| stored_type_by_user.get(alias)))
-                    .copied()
-                    .flatten();
+                let final_type = row.running_type.or_else(|| {
+                    alias
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.running_type)
+                });
+                let stored_type = match row.stored_type {
+                    Some(stored) => stored,
+                    None => alias
+                        .and_then(|alias| accounts.row(alias))
+                        .and_then(|row| row.stored_type)
+                        .flatten(),
+                };
                 final_type != stored_type
             };
             if accounts
@@ -5933,6 +6046,7 @@ impl Client {
     /// Unsupported backends issue no reads and report unknown
     /// everywhere. A backend that returns the wrong count fails
     /// before any caller zips the result into writes.
+    #[inline(never)]
     async fn stored_account_types_for_records(
         &self,
         records: &[Option<wacore::store::traits::DeviceListRecord>],
@@ -6015,7 +6129,7 @@ impl Client {
         let mut identity_updates = Vec::new();
         let mut pending_removals = Vec::new();
         let mut planned_users = Vec::new();
-        let mut retained_ids = std::collections::HashSet::new();
+        let mut retained_ids = Vec::new();
 
         // The existing records for the whole response in one alias-aware
         // (LID <-> PN) batch, so a response covering a large group does not
@@ -6034,25 +6148,24 @@ impl Client {
         let type_backend = self.persistence_manager.backend();
         let supports_types = type_backend.supports_device_account_types();
         // Divergent rows only: the cleanup union record plus the
-        // cached device metadata it replaced.
-        let mut cleanup_by_position: std::collections::HashMap<
-            usize,
-            (
+        // cached device metadata it replaced. Positions are dense
+        // row indices, so the per-position state below lives in
+        // index-addressed slots sized lazily on first insert; the
+        // ordinary coherent path keeps all three empty.
+        let mut cleanup_by_position: Vec<
+            Option<(
                 wacore::store::traits::DeviceListRecord,
                 Vec<wacore::store::traits::DeviceInfo>,
-            ),
-        > = std::collections::HashMap::new();
+            )>,
+        > = Vec::new();
         let mut deferred_type_resets: std::collections::HashMap<
             wacore_binary::CompactString,
             DeferredTypeReset<'_>,
         > = std::collections::HashMap::new();
         // Positions whose durable source was selected under a key the
         // reply does not name, and fallback selections by position.
-        // Both stay empty on the ordinary coherent path.
-        let mut backend_selected_positions: std::collections::HashSet<usize> =
-            std::collections::HashSet::new();
-        let mut fallback_selected_user: std::collections::HashMap<usize, std::sync::Arc<str>> =
-            std::collections::HashMap::new();
+        let mut backend_selected_positions: Vec<bool> = Vec::new();
+        let mut fallback_selected_user: Vec<Option<std::sync::Arc<str>>> = Vec::new();
         if supports_types && existing_records.iter().any(Option::is_some) {
             {
                 let record_refs: Vec<Option<&wacore::store::traits::DeviceListRecord>> =
@@ -6062,6 +6175,7 @@ impl Client {
                 // over the canonical durable row. Divergent alias
                 // devices still merge into the cleanup union below.
                 let selection = self.select_durable_rows(&record_refs, true).await?;
+                let record_count = existing_records.len();
                 for (position, slot) in existing_records.iter_mut().enumerate() {
                     let Some(existing) = slot.as_ref() else {
                         continue;
@@ -6074,14 +6188,23 @@ impl Client {
                     // row can replace the cached epoch. The union of
                     // both device sets is kept for cleanup only.
                     if backend_record.user != existing.user {
-                        fallback_selected_user.insert(position, backend_record.user.clone());
+                        if fallback_selected_user.is_empty() {
+                            fallback_selected_user.resize_with(record_count, || None);
+                        }
+                        fallback_selected_user[position] = Some(backend_record.user.clone());
                     }
                     if backend_record.user.as_ref() != users[position].user.as_str() {
-                        backend_selected_positions.insert(position);
+                        if backend_selected_positions.is_empty() {
+                            backend_selected_positions.resize(record_count, false);
+                        }
+                        backend_selected_positions[position] = true;
                     }
                     if !crate::client::same_device_record(existing, backend_record) {
                         let union = crate::client::union_cleanup_record(backend_record, existing);
-                        cleanup_by_position.insert(position, (union, existing.devices.to_vec()));
+                        if cleanup_by_position.is_empty() {
+                            cleanup_by_position.resize_with(record_count, || None);
+                        }
+                        cleanup_by_position[position] = Some((union, existing.devices.to_vec()));
                         *slot = Some(backend_record.clone());
                     }
                 }
@@ -6102,25 +6225,17 @@ impl Client {
                 .device_lists
                 .iter()
                 .any(|list| list.key_index_bytes.is_none());
-        let mut running_types: Option<
-            std::collections::HashMap<
-                wacore_binary::CompactString,
-                waproto::whatsapp::ADVEncryptionType,
-            >,
-        > = None;
-        // Signed bounds and accepted users from earlier rows of this
-        // response, keyed by the canonical account the batch load
-        // already resolved for each row. Duplicate rows for one
-        // account under either valid alias must order against what
-        // this batch already accepted, not only against the
-        // pre-response row.
+        // Accepted users, signed bounds and running types from
+        // earlier rows of this response, keyed by the canonical
+        // account the batch load already resolved for each row.
+        // Duplicate rows for one account under either valid alias
+        // must order against what this batch already accepted, not
+        // only against the pre-response row.
         let track_batch_bounds = response.device_lists.len() > 1;
-        let mut batch_signed_bounds: std::collections::HashMap<
+        let mut batch_accounts: std::collections::HashMap<
             wacore_binary::CompactString,
-            (i64, Option<u32>),
+            BatchAccountState,
         > = Default::default();
-        let mut batch_accepted_users: std::collections::HashSet<wacore_binary::CompactString> =
-            Default::default();
         let mut existing_records = existing_records.into_iter();
 
         for (position, user_list) in response.device_lists.iter().enumerate() {
@@ -6258,8 +6373,9 @@ impl Client {
             // the ordered write over an earlier accepted row.
             let batch_key = track_batch_bounds.then(|| &batch_canonical_keys[position]);
             let batch_bound = batch_key
-                .and_then(|key| batch_signed_bounds.get(key))
-                .map(|(ts, _)| *ts);
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.signed_bound)
+                .map(|(ts, _)| ts);
             let effective_bound = [prior_signed_bound, proof_signed_bound, batch_bound]
                 .into_iter()
                 .flatten()
@@ -6267,7 +6383,9 @@ impl Client {
             if let (Some(signed), Some(bound)) = (signed_ts, effective_bound)
                 && signed < bound
             {
-                if batch_key.is_some_and(|key| batch_accepted_users.contains(key)) {
+                if batch_key
+                    .is_some_and(|key| batch_accounts.get(key).is_some_and(|state| state.accepted))
+                {
                     // An earlier row for this account already won the
                     // batch. Skip the stale duplicate entirely: no
                     // second write, no fallback devices appended after
@@ -6360,7 +6478,8 @@ impl Client {
                                     // The diverged cleanup union replaces the
                                     // backend record as the retirement base.
                                     let mut record = cleanup_by_position
-                                        .remove(&position)
+                                        .get_mut(position)
+                                        .and_then(Option::take)
                                         .map(|(record, _)| record)
                                         .unwrap_or(record);
                                     // A selected registry row is not a complete
@@ -6424,11 +6543,10 @@ impl Client {
             } else {
                 None
             };
-            let running_type = canonical_key.as_ref().and_then(|key| {
-                running_types
-                    .as_ref()
-                    .and_then(|types| types.get(key).copied())
-            });
+            let running_type = canonical_key
+                .as_ref()
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.running_type);
             let base_type = running_type.or(stored_type);
             let account_type_changed = supports_types
                 && existing_record.is_some()
@@ -6471,7 +6589,11 @@ impl Client {
                     if let Some(selected) = stored_type {
                         account_type_update =
                             wacore::store::traits::DeviceAccountTypeUpdate::Store(selected);
-                    } else if backend_selected_positions.contains(&position) {
+                    } else if backend_selected_positions
+                        .get(position)
+                        .copied()
+                        .unwrap_or(false)
+                    {
                         // The selected durable row exists but carries
                         // no type. Clear explicitly so the writer
                         // cannot copy a stale alias type over it.
@@ -6480,10 +6602,11 @@ impl Client {
                 }
             }
 
-            let (mut cleanup_record, cached_devices) = match cleanup_by_position.remove(&position) {
-                Some((record, devices)) => (Some(record), Some(devices)),
-                None => (None, None),
-            };
+            let (mut cleanup_record, cached_devices) =
+                match cleanup_by_position.get_mut(position).and_then(Option::take) {
+                    Some((record, devices)) => (Some(record), Some(devices)),
+                    None => (None, None),
+                };
             let pending_identity_reset = if raw_changed {
                 if let (Some(existing), Some(verified)) = (&existing_record, &verified_key_index)
                     && let Some(stored_raw_id) = existing.raw_id
@@ -6574,18 +6697,6 @@ impl Client {
             {
                 retained_ids.clear();
                 retained_ids.extend(devices.iter().map(|device| device.device_id()));
-                let cached_by_id: std::collections::HashMap<
-                    u16,
-                    &wacore::store::traits::DeviceInfo,
-                > = cached_devices
-                    .as_ref()
-                    .map(|cached| {
-                        cached
-                            .iter()
-                            .map(|device| (device.device_id(), device))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 for device in &previous.devices {
                     // Retained companions retire through the type
                     // reset. Dropped companions are ordinary removals
@@ -6610,7 +6721,14 @@ impl Client {
                     // index or hosting bit that this reply revokes must
                     // still retire the companion once.
                     if !requires_cursor
-                        && let Some(cached_device) = cached_by_id.get(&device.device_id())
+                        && let Some(cached_device) = cached_devices.as_ref().and_then(|cached| {
+                            // Reverse scan: last cached row for an ID
+                            // wins, as the map collect did.
+                            cached
+                                .iter()
+                                .rev()
+                                .find(|cached| cached.device_id() == device.device_id())
+                        })
                     {
                         requires_cursor = device_requires_cleanup(
                             cached_device,
@@ -6693,12 +6811,12 @@ impl Client {
             planned_users.push(user_list.user.to_non_ad());
             // An unsigned row that follows a signed row for this
             // account in the same batch inherits its type from that
-            // row (see `running_types` below); it must also carry the
+            // row (see `batch_accounts` below); it must also carry the
             // signed row's timestamp and raw_id, or the final record
             // silently drops the signed ordering bound.
             let running_signed = batch_key
-                .and_then(|key| batch_signed_bounds.get(key))
-                .copied();
+                .and_then(|key| batch_accounts.get(key))
+                .and_then(|state| state.signed_bound);
             let final_raw_id = if signed_ts.is_some() {
                 raw_id
             } else {
@@ -6708,7 +6826,8 @@ impl Client {
                 signed_ts.is_some() || running_signed.is_some() || prior_signed_bound.is_some();
             device_records.push(wacore::store::traits::DeviceListRecord {
                 user: fallback_selected_user
-                    .remove(&position)
+                    .get_mut(position)
+                    .and_then(Option::take)
                     .unwrap_or_else(|| std::sync::Arc::from(user_list.user.user.as_str())),
                 devices: devices.into_boxed_slice(),
                 // Signed lists stamp the record with their verified
@@ -6730,9 +6849,10 @@ impl Client {
                 raw_id: final_raw_id,
             });
             if let Some(key) = batch_key {
-                batch_accepted_users.insert(key.clone());
+                let state = batch_accounts.entry(key.clone()).or_default();
+                state.accepted = true;
                 if let Some(signed) = signed_ts {
-                    batch_signed_bounds.insert(key.clone(), (signed, raw_id));
+                    state.signed_bound = Some((signed, raw_id));
                 }
             }
             account_type_updates.push(account_type_update);
@@ -6750,7 +6870,7 @@ impl Client {
                         Some(key) => key,
                         None => batch_canonical_keys[position].clone(),
                     };
-                    running_types.get_or_insert_default().insert(key, effective);
+                    batch_accounts.entry(key).or_default().running_type = Some(effective);
                 }
             }
             if track_subjects {
@@ -6778,18 +6898,41 @@ impl Client {
         {
             // Storage and cache keep the last row for each canonical account.
             // Verify every row first, then return exactly that same snapshot.
-            let mut last_by_account =
-                std::collections::HashMap::with_capacity(device_records.len());
-            let mut duplicate = false;
-            for (position, record) in device_records.iter().enumerate() {
-                let key = self.canonical_device_record_key(&record.user).await;
-                if let Some(previous) = last_by_account.insert(key, position) {
-                    if track_subjects {
-                        accepted_subjects[previous] = None;
-                    }
-                    duplicate = true;
-                }
+            // The tail only ever looks accounts up, so the index is a
+            // sorted Vec probed by binary search instead of another
+            // hash table; `record_keys` stays position-aligned for
+            // the removal filter below.
+            let mut record_keys = Vec::with_capacity(device_records.len());
+            for record in &device_records {
+                record_keys.push(self.canonical_device_record_key(&record.user).await);
             }
+            let mut order: Vec<usize> = (0..device_records.len()).collect();
+            order.sort_unstable_by(|a, b| {
+                record_keys[*a]
+                    .as_str()
+                    .cmp(record_keys[*b].as_str())
+                    .then(a.cmp(b))
+            });
+            let mut last_by_account: Vec<(wacore_binary::CompactString, usize)> = Vec::new();
+            let mut duplicate = false;
+            for group in order.chunk_by(|a, b| record_keys[*a] == record_keys[*b]) {
+                let (&last, earlier) = group.split_last().expect("non-empty group");
+                if !earlier.is_empty() {
+                    duplicate = true;
+                    if track_subjects {
+                        for &previous in earlier {
+                            accepted_subjects[previous] = None;
+                        }
+                    }
+                }
+                last_by_account.push((record_keys[last].clone(), last));
+            }
+            let last_position = |key: &wacore_binary::CompactString| {
+                last_by_account
+                    .binary_search_by(|(account, _)| account.as_str().cmp(key.as_str()))
+                    .ok()
+                    .map(|index| last_by_account[index].1)
+            };
             if duplicate {
                 pending_identity_resets.retain(|reset| {
                     reset
@@ -6797,22 +6940,20 @@ impl Client {
                         .is_none_or(|position| accepted_subjects[position].is_some())
                 });
             }
-            let mut covered: std::collections::HashSet<(wacore_binary::CompactString, u16)> =
-                std::collections::HashSet::new();
+            let mut covered: Vec<(wacore_binary::CompactString, u16)> = Vec::new();
             if type_reset_pending || !deferred_type_resets.is_empty() {
                 // Type retirement follows the final accepted row for
                 // each canonical account, in group planning too. The
                 // final row's own update and pre-loop stored type are
                 // the single source for that decision, resolved on
                 // demand from the winning position.
-                let final_type_for =
-                    |key: &wacore_binary::CompactString| match last_by_account.get(key) {
-                        Some(position) => FinalAccountType::resolve(
-                            account_type_updates[*position],
-                            accepted_stored_types[*position],
-                        ),
-                        None => FinalAccountType::Unknown,
-                    };
+                let final_type_for = |key: &wacore_binary::CompactString| match last_position(key) {
+                    Some(position) => FinalAccountType::resolve(
+                        account_type_updates[position],
+                        accepted_stored_types[position],
+                    ),
+                    None => FinalAccountType::Unknown,
+                };
                 // Combined raw and type resets keep their retirement.
                 // They lose before-publish ordering only when the
                 // final row restores the stored type.
@@ -6823,9 +6964,9 @@ impl Client {
                 for (reset, key) in pending_identity_resets.iter_mut().zip(&reset_keys) {
                     if reset.retire_before_publish
                         && let FinalAccountType::Known(effective) = final_type_for(key)
-                        && let Some(position) = last_by_account.get(key)
+                        && let Some(position) = last_position(key)
                         && !wacore::adv::usync_adv_account_type_changed(
-                            accepted_stored_types[*position],
+                            accepted_stored_types[position],
                             effective,
                         )
                     {
@@ -6836,7 +6977,7 @@ impl Client {
                     if reset.retire_before_publish {
                         for device in &reset.previous.devices {
                             if device.device_id() != 0 {
-                                covered.insert((key.clone(), device.device_id()));
+                                covered.push((key.clone(), device.device_id()));
                             }
                         }
                     }
@@ -6845,13 +6986,13 @@ impl Client {
                 // account, only when the final row really changes
                 // the type. Retained companions survive otherwise.
                 for (key, candidate) in deferred_type_resets {
-                    let accepted = last_by_account.get(&key);
+                    let accepted = last_position(&key);
                     let keep = match accepted {
                         None => true,
                         Some(position) => match final_type_for(&key) {
                             FinalAccountType::Known(effective) => {
                                 wacore::adv::usync_adv_account_type_changed(
-                                    accepted_stored_types[*position],
+                                    accepted_stored_types[position],
                                     effective,
                                 )
                             }
@@ -6861,16 +7002,16 @@ impl Client {
                     if keep {
                         for device in &candidate.previous.devices {
                             if device.device_id() != 0 {
-                                covered.insert((key.clone(), device.device_id()));
+                                covered.push((key.clone(), device.device_id()));
                             }
                         }
                         pending_identity_resets.push(PendingIdentityReset {
                             user: candidate.user,
                             previous: candidate.previous,
-                            replacement: accepted.map(|position| device_records[*position].clone()),
+                            replacement: accepted.map(|position| device_records[position].clone()),
                             invalidate_registry: candidate.invalidate_registry
                                 && accepted.is_none(),
-                            record_position: accepted.copied(),
+                            record_position: accepted,
                             retire_before_publish: true,
                         });
                     }
@@ -6880,25 +7021,28 @@ impl Client {
                 // Keep only the winning row's own removal decisions,
                 // and never a companion a surviving reset already
                 // retires. Source positions index accepted records,
-                // the same domain as last_by_account.
-                let mut canonical_by_user: std::collections::HashMap<
-                    wacore_binary::CompactString,
-                    wacore_binary::CompactString,
-                > = std::collections::HashMap::new();
+                // the same domain as last_by_account, so a removal's
+                // canonical key is the one already resolved for its
+                // source record; no memo map is needed.
+                covered.sort_unstable_by(|a, b| a.0.as_str().cmp(b.0.as_str()).then(a.1.cmp(&b.1)));
+                covered.dedup();
                 let mut kept_removals = Vec::with_capacity(pending_removals.len());
                 for (source_position, user, device_id, key_index) in pending_removals.drain(..) {
-                    let key = match canonical_by_user.get(&user.user) {
-                        Some(key) => key.clone(),
-                        None => {
-                            let key = self.canonical_device_record_key(&user.user).await;
-                            canonical_by_user.insert(user.user.clone(), key.clone());
-                            key
-                        }
+                    let key = match source_position {
+                        Some(position) => record_keys[position].clone(),
+                        None => self.canonical_device_record_key(&user.user).await,
                     };
-                    let source_wins = source_position.is_none_or(|position| {
-                        !duplicate || last_by_account.get(&key) == Some(&position)
-                    });
-                    if source_wins && !covered.contains(&(key, device_id)) {
+                    let source_wins = source_position
+                        .is_none_or(|position| !duplicate || last_position(&key) == Some(position));
+                    let is_covered = covered
+                        .binary_search_by(|(account, device)| {
+                            account
+                                .as_str()
+                                .cmp(key.as_str())
+                                .then(device.cmp(&device_id))
+                        })
+                        .is_ok();
+                    if source_wins && !is_covered {
                         kept_removals.push((source_position, user, device_id, key_index));
                     }
                 }
@@ -6971,7 +7115,10 @@ impl Client {
         if !stale_fallbacks.is_empty() {
             let mut returned: std::collections::HashSet<&str> = std::collections::HashSet::new();
             for (canonical, subject, prior) in &stale_fallbacks {
-                if batch_accepted_users.contains(canonical) || !returned.insert(canonical.as_str())
+                if batch_accounts
+                    .get(canonical)
+                    .is_some_and(|state| state.accepted)
+                    || !returned.insert(canonical.as_str())
                 {
                     continue;
                 }
@@ -7121,15 +7268,20 @@ impl Client {
         // Extract the planned records before they move into the
         // publish call. On a backend error the batch may have
         // committed a prefix (the default trait impl loops per row;
-        // SQLite is transactional), and this map is the only record
-        // of what each user's new record was supposed to be.
-        let mut planned_rosters: std::collections::HashMap<String, PlannedDeviceRecord> =
-            std::collections::HashMap::new();
+        // SQLite is transactional), and this list is the only record
+        // of what each user's new record was supposed to be. It is
+        // consulted only on that failure path, which indexes it by
+        // sorted position instead of rebuilding a hash map here.
+        let mut planned_rosters: Vec<(String, PlannedDeviceRecord)> = Vec::new();
         if !pending_removals.is_empty() || !pending_identity_resets.is_empty() {
             for (record, update) in device_records.iter().zip(&account_type_updates) {
                 let mut planned = PlannedDeviceRecord::from_record(record);
                 planned.account_type = *update;
-                planned_rosters.insert(record.user.to_string(), planned);
+                // Duplicates stay: the failure-path index orders them
+                // by batch position, so the last record for a user
+                // wins, as a map insert did, without a quadratic
+                // dedupe on construction.
+                planned_rosters.push((record.user.to_string(), planned));
             }
         }
         // Origin binding for the cache-repair enqueue below, captured
@@ -7380,7 +7532,7 @@ impl Client {
         &self,
         pending_removals: &[(Option<usize>, &Jid, u16, Option<u32>)],
         pending_identity_resets: &[PendingIdentityReset<'_>],
-        planned_rosters: &std::collections::HashMap<String, PlannedDeviceRecord>,
+        planned_rosters: &[(String, PlannedDeviceRecord)],
     ) -> std::collections::HashSet<Jid> {
         // Membership in a set, first-seen order in the vec: a backend
         // batch failing for many distinct users must not rescan the
@@ -7399,6 +7551,15 @@ impl Client {
                 cleanup_users.push(user);
             }
         }
+        // Sorted index over the planned rosters, built once on this
+        // failure path: probing it per cleanup user keeps a large
+        // failed batch from rescanning every planned roster per user
+        // under the registry guard, without reintroducing the hash
+        // map the success path no longer builds. Batch position
+        // breaks key ties, so a user's last record sorts last among
+        // its duplicates and wins, as a map insert did.
+        let mut planned_order: Vec<usize> = (0..planned_rosters.len()).collect();
+        sort_planned_order(&mut planned_order, planned_rosters);
         let mut committed = std::collections::HashSet::new();
         let backend = self.persistence_manager.backend();
         for user in &cleanup_users {
@@ -7409,7 +7570,24 @@ impl Client {
             // canonical row landing must not authorize the other
             // alias's cleanup (its removals are derived from a roster
             // that never landed).
-            let Some(planned) = planned_rosters.get(user.user.as_str()) else {
+            // Last planned record at or below this user in the
+            // sorted index; the equality filter below rejects a
+            // predecessor belonging to another user.
+            let (mut lo, mut hi) = (0, planned_order.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if planned_rosters[planned_order[mid]].0.as_str() <= user.user.as_str() {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let Some(planned) = lo
+                .checked_sub(1)
+                .map(|index| &planned_rosters[planned_order[index]])
+                .filter(|(key, _)| key.as_str() == user.user.as_str())
+                .map(|(_, planned)| planned)
+            else {
                 continue;
             };
             for key in &lookup_keys {
@@ -18889,7 +19067,7 @@ mod tests {
             .unwrap();
         let mut planned = PlannedDeviceRecord::from_record(&record);
         planned.account_type = DeviceAccountTypeUpdate::Store(ADVEncryptionType::HOSTED);
-        let planned_rosters = [(user.user.to_string(), planned)].into_iter().collect();
+        let planned_rosters = vec![(user.user.to_string(), planned)];
         let removals = [(Some(0), &user, 7, Some(7))];
         let committed = client
             .committed_cleanup_users(&removals, &[], &planned_rosters)
@@ -18911,6 +19089,108 @@ mod tests {
         assert!(
             committed.contains(&user),
             "the matching type and roster prove the commit"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// The hand heapsort orders by user with batch position breaking
+    /// ties, so each user's last planned record sorts last among its
+    /// duplicates — the property the failure-path lookup relies on.
+    #[test]
+    fn sort_planned_order_orders_by_user_then_position() {
+        let planned: Vec<(String, PlannedDeviceRecord)> =
+            ["b", "a", "c", "a", "b", "a", "d", "c", "b", "a"]
+                .iter()
+                .map(|user| {
+                    (
+                        user.to_string(),
+                        PlannedDeviceRecord {
+                            devices: Vec::new(),
+                            raw_id: None,
+                            phash: None,
+                            account_type: wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+                        },
+                    )
+                })
+                .collect();
+        let mut order: Vec<usize> = (0..planned.len()).collect();
+        sort_planned_order(&mut order, &planned);
+        assert_eq!(order, [1, 3, 5, 9, 0, 4, 8, 2, 7, 6]);
+        let mut empty: Vec<usize> = Vec::new();
+        sort_planned_order(&mut empty, &[]);
+        let mut single = vec![0];
+        sort_planned_order(&mut single, &planned[..1]);
+        assert_eq!(single, [0]);
+    }
+
+    /// Duplicate planned records for one user resolve last-record-wins
+    /// through the sorted failure-path index, as the map insert they
+    /// replaced did, while another user's own record still proves its
+    /// commit independently.
+    #[tokio::test]
+    async fn pending_device_sync_partial_commit_last_planned_record_wins() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (client, _) = create_iq_test_client().await;
+        let user = Jid::pn("12025551131");
+        let other = Jid::pn("12025551132");
+        let row = |jid: &Jid, raw_id: u32| DeviceListRecord {
+            user: jid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(raw_id),
+        };
+        let backend = client.persistence_manager.backend();
+        for jid in [&user, &other] {
+            backend.update_device_list(row(jid, 1)).await.unwrap();
+        }
+        let removals = [(Some(0), &user, 7, Some(7)), (Some(1), &other, 7, Some(7))];
+        let planned_rosters = vec![
+            (
+                other.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&other, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 2)),
+            ),
+        ];
+        let committed = client
+            .committed_cleanup_users(&removals, &[], &planned_rosters)
+            .await;
+        assert!(
+            !committed.contains(&user),
+            "the last planned record supersedes the matching earlier one"
+        );
+        assert!(
+            committed.contains(&other),
+            "another user's matching record still proves its commit"
+        );
+        let planned_rosters = vec![
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 2)),
+            ),
+            (
+                other.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&other, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 1)),
+            ),
+        ];
+        let committed = client
+            .committed_cleanup_users(&removals, &[], &planned_rosters)
+            .await;
+        assert!(
+            committed.contains(&user) && committed.contains(&other),
+            "a matching last planned record proves the commit"
         );
         client.signal_shutdown_sync();
     }
@@ -18953,12 +19233,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let planned_rosters = [(
+        let planned_rosters = vec![(
             user.user.to_string(),
             PlannedDeviceRecord::from_record(&row(&user)),
-        )]
-        .into_iter()
-        .collect();
+        )];
         let removals = [(Some(0), &user, 7, Some(7))];
         let committed = client
             .committed_cleanup_users(&removals, &[], &planned_rosters)

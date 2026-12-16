@@ -18,6 +18,7 @@ const SIGNAL_NAMESPACE_COUNT: usize = 4;
 /// Typed classification for backend errors in logs. Backend source
 /// text can carry arbitrary application strings, so only the variant
 /// and, for I/O, the OS kind are formatted.
+#[inline(never)]
 pub(crate) fn store_error_classification(error: &wacore::store::error::StoreError) -> String {
     use wacore::store::error::StoreError;
     match error {
@@ -42,9 +43,13 @@ pub(crate) fn merge_cleanup_devices(
     devices: &mut Vec<wacore::store::traits::DeviceInfo>,
     extras: &[wacore::store::traits::DeviceInfo],
 ) {
-    let mut known: HashSet<u16> = devices.iter().map(|device| device.device_id()).collect();
+    // Companion lists are tiny; a linear scan replaces the ID set.
+    // `devices` grows as extras land, so first occurrence still wins.
     for device in extras {
-        if known.insert(device.device_id()) {
+        if !devices
+            .iter()
+            .any(|known| known.device_id() == device.device_id())
+        {
             devices.push(*device);
         }
     }
@@ -2084,7 +2089,10 @@ impl Client {
         if !backend.supports_device_account_types() {
             return Ok(selection);
         }
-        let mut lookups: HashMap<usize, UserLookupKeys> = HashMap::new();
+        // Resolved keys by record position: dense indices, so slots
+        // replace a position-keyed hash map. Sized lazily on first
+        // insert so a batch with nothing to resolve allocates none.
+        let mut lookups: Vec<Option<UserLookupKeys>> = Vec::new();
         if prefer_canonical {
             for (position, slot) in records.iter().enumerate() {
                 if let Some(existing) = slot {
@@ -2092,7 +2100,10 @@ impl Client {
                         (0, Some(given)) => given.clone(),
                         _ => self.resolve_lookup_keys(&existing.user).await,
                     };
-                    lookups.insert(position, lookup);
+                    if lookups.is_empty() {
+                        lookups.resize_with(records.len(), || None);
+                    }
+                    lookups[position] = Some(lookup);
                 }
             }
         }
@@ -2101,7 +2112,8 @@ impl Client {
             // key, so a one-direction lookup still fetches both rows.
             let mut keys: Vec<&str> = Vec::new();
             for key in lookups
-                .values()
+                .iter()
+                .flatten()
                 .flat_map(|lookup| lookup.all_keys())
                 .chain(records.iter().flatten().map(|record| record.user.as_ref()))
             {
@@ -2148,8 +2160,11 @@ impl Client {
                     .collect();
                 let alias_rows = backend.get_devices_batch(&alias_keys).await?;
                 selection.rows.extend(alias_rows);
+                if lookups.is_empty() {
+                    lookups.resize_with(records.len(), || None);
+                }
                 for (position, lookup) in missing_lookups {
-                    lookups.insert(position, lookup);
+                    lookups[position] = Some(lookup);
                 }
             }
         }
@@ -2166,19 +2181,26 @@ impl Client {
             let own = by_user.get(existing.user.as_ref()).copied();
             selection.selected[position] = if prefer_canonical {
                 lookups
-                    .get(&position)
+                    .get(position)
+                    .and_then(Option::as_ref)
                     .and_then(|lookup| by_user.get(lookup.canonical_key()).copied())
                     .or(own)
                     .or_else(|| {
-                        lookups.get(&position).and_then(|lookup| {
-                            lookup.all_keys().find_map(|key| by_user.get(key).copied())
-                        })
+                        lookups
+                            .get(position)
+                            .and_then(Option::as_ref)
+                            .and_then(|lookup| {
+                                lookup.all_keys().find_map(|key| by_user.get(key).copied())
+                            })
                     })
             } else {
                 own.or_else(|| {
-                    lookups.get(&position).and_then(|lookup| {
-                        lookup.all_keys().find_map(|key| by_user.get(key).copied())
-                    })
+                    lookups
+                        .get(position)
+                        .and_then(Option::as_ref)
+                        .and_then(|lookup| {
+                            lookup.all_keys().find_map(|key| by_user.get(key).copied())
+                        })
                 })
             };
         }
@@ -2922,15 +2944,6 @@ impl Client {
                     cleanup_owned = Some(base);
                 }
                 let cleanup_source = cleanup_owned.as_ref().unwrap_or(&record);
-                let cached_by_id: HashMap<u16, &wacore::store::traits::DeviceInfo> = cached_devices
-                    .as_ref()
-                    .map(|cached| {
-                        cached
-                            .iter()
-                            .map(|device| (device.device_id(), device))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 // One batched row deletion for the whole retirement:
                 // per-device calls multiply backend round trips under
                 // the mapping and registry guards for no ordering gain.
@@ -2941,9 +2954,17 @@ impl Client {
                         // A shared ID keeps backend metadata for
                         // projection, but a revoked cached index still
                         // retires the mark.
+                        // Reverse scan: last cached row for an ID
+                        // wins, as the map collect did.
                         let cached_requires = !identity_changed
-                            && cached_by_id
-                                .get(&previous.device_id())
+                            && cached_devices
+                                .as_ref()
+                                .and_then(|cached| {
+                                    cached
+                                        .iter()
+                                        .rev()
+                                        .find(|device| device.device_id() == previous.device_id())
+                                })
                                 .is_some_and(|device| {
                                     !wacore::adv::is_key_index_valid(device.key_index(), decoded)
                                 });

@@ -2100,6 +2100,7 @@ dependencies = [
  "hkdf",
  "libcrux-ml-kem",
  "log",
+ "ml-kem",
  "rand",
  "sha2",
  "thiserror",
