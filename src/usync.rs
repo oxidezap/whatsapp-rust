@@ -3245,9 +3245,14 @@ impl Client {
                 if let Some(devices) = processed? {
                     return Ok(devices);
                 }
-                if scope.is_some() {
-                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
-                }
+                // A topology-conflicted reply retries boundedly scoped
+                // or not: a hash-only device update records a data
+                // touch for its contact while a scoped online refresh
+                // is in flight, and failing stale here would drop that
+                // update with no queue left to retain it. Scope
+                // liveness is rechecked at the top of every attempt
+                // and inside publication, so a retired scope still
+                // fails stale instead of retrying.
                 if !complete {
                     let mut epoch_users: Vec<String> = Vec::new();
                     for mapping in &response.lid_mappings {

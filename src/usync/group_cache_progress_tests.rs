@@ -1663,6 +1663,9 @@ async fn hashed_update_retries_an_inflight_contact_refresh() {
     use crate::handlers::notification::handle_devices_notification;
     use crate::lid_pn_cache::{LearningSource, LidPnEntry};
     let (client, transport) = create_iq_test_client().await;
+    // The online refresh binds a device-refresh scope at schedule
+    // time, which only captures on an authenticated connection.
+    crate::test_utils::authenticate_iq_test_client(&client);
     let phone = Jid::pn("12025550531");
     let lid = Jid::lid("100000000000001");
     client
