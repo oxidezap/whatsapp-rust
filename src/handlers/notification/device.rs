@@ -650,6 +650,10 @@ async fn sync_hashed_contact(client: &Arc<Client>, wire_hash: Option<&str>) {
         .active
         .load(std::sync::atomic::Ordering::Acquire);
     let jid = Jid::new(lid.as_ref(), wacore_binary::Server::Lid);
+    // The resolved contact is the one whose verdicts this update
+    // invalidates. Stamp it before enqueueing the refresh so a late
+    // identity answer sampled before the update cannot record over it.
+    client.record_hashed_device_update(&jid).await;
     client.schedule_unknown_device_sync(jid, is_offline).await;
 }
 
@@ -689,12 +693,17 @@ pub(crate) async fn handle_devices_notification(client: &Arc<Client>, node: &Nod
 
     // A patch can be a no-op for a contact with no record, so drop any
     // remembered verdict explicitly: the next resolve must see this
-    // notification instead of serving the short-lived miss.
-    client
-        .forget_group_identity_miss_for(&notification.from)
-        .await;
-    if let Some(lid) = &notification.lid_user {
-        client.forget_group_identity_miss_for(lid).await;
+    // notification instead of serving the short-lived miss. A hash-only
+    // update names its contact by hash instead, so it forgets only that
+    // resolved contact (inside `sync_hashed_contact`), never the sender.
+    let hash_only_update = matches!(
+        notification.operation.operation_type,
+        wacore::stanza::devices::DeviceNotificationType::Update
+    ) && notification.operation.devices.is_empty();
+    if !hash_only_update {
+        client
+            .forget_group_identity_misses_for(&notification.from, notification.lid_user.as_ref())
+            .await;
     }
 
     // Process the single operation (per WhatsApp Web: one operation per notification).

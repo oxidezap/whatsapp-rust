@@ -286,6 +286,17 @@ impl wacore::stats::HeapSize for DmDevicesMemo {
     }
 }
 
+pub(crate) struct DeviceRegistryProbe {
+    pub(crate) devices: Vec<Jid>,
+    pending: Vec<(Jid, UserLookupKeys)>,
+}
+
+impl DeviceRegistryProbe {
+    pub(crate) fn is_complete(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
 /// Result of resolving a user identifier to lookup keys.
 /// This makes the LID/PN relationship explicit instead of using magic indices.
 #[derive(Debug, Clone)]
@@ -1205,26 +1216,48 @@ impl Client {
     }
 
     /// Replace earlier cached aliases with the identities covered by a network result.
+    #[inline(never)]
     pub(crate) async fn remove_superseded_cached_devices(
         &self,
         cached: &mut Vec<Jid>,
         fetched: &[Jid],
     ) {
+        use std::borrow::Cow;
+
+        fn account_key(device: &Jid) -> (Cow<'_, wacore_binary::CompactString>, Server, u16) {
+            (
+                Cow::Borrowed(&device.user),
+                device.server.user_server(),
+                device.integrator,
+            )
+        }
+
         if cached.is_empty() || fetched.is_empty() {
             return;
         }
         // A response may teach a mapping after the caller's initial cache read.
         // Resolve each fetched identity once against one published mapping view.
         let _mapping_guard = self.lid_pn_cache.lock_mutation().await;
-        let mut refreshed = HashSet::<wacore_binary::CompactString>::new();
+        // Device keys borrow the fetched slice. Only aliases need owned strings.
+        let mut refreshed = HashSet::new();
         for device in fetched {
-            if refreshed.contains(device.user.as_str()) {
+            if !refreshed.insert(account_key(device)) {
                 continue;
             }
-            let lookup = self.resolve_lookup_keys_for_jid(device).await;
-            refreshed.extend(lookup.all_keys().map(wacore_binary::CompactString::from));
+            let account = device.to_user_jid();
+            if matches!(account.server, Server::Pn | Server::Lid)
+                && let Some(alias) = self.device_list_identity_alias(&account).await
+                // Only a reciprocal pair prunes across namespaces: a
+                // stale reverse mapping can name another account.
+                && self
+                    .device_list_identity_alias(&alias)
+                    .await
+                    .is_some_and(|back| back == account)
+            {
+                refreshed.insert((Cow::Owned(alias.user), alias.server, alias.integrator));
+            }
         }
-        cached.retain(|device| !refreshed.contains(device.user.as_str()));
+        cached.retain(|device| !refreshed.contains(&account_key(device)));
     }
 
     /// Owned-key variant of `resolve_lookup_keys`. Test-only: production callers
@@ -1956,7 +1989,9 @@ impl Client {
         let lookup = self.resolve_lookup_keys(user).await;
 
         // Writers invalidate before refetching, so no remembered verdict
-        // for this account may survive into that refetch.
+        // for this account may survive into that refetch. Cache-only
+        // removal here: this path already holds the registry guard, and
+        // the cache invalidations below record the topology touch.
         for key in lookup.all_keys() {
             self.forget_group_identity_miss(&Jid::pn(key));
             self.forget_group_identity_miss(&Jid::lid(key));
@@ -3824,6 +3859,18 @@ impl Client {
         &self,
         jids: Vec<Jid>,
     ) -> (Vec<Jid>, Vec<Jid>) {
+        self.get_devices_from_registry_batch_inner(&jids, None)
+            .await
+    }
+
+    /// Borrowed-subject form of [`Self::get_devices_from_registry_batch`]:
+    /// resolved subjects are not cloned, so a caller that must preserve
+    /// its normalized input list across the probe pays nothing for it on
+    /// the warm path.
+    pub(crate) async fn get_devices_from_registry_batch_ref(
+        &self,
+        jids: &[Jid],
+    ) -> (Vec<Jid>, Vec<Jid>) {
         self.get_devices_from_registry_batch_inner(jids, None).await
     }
 
@@ -3832,16 +3879,22 @@ impl Client {
         jids: Vec<Jid>,
         publication: &DeviceRegistryMutationGuard<'_>,
     ) -> (Vec<Jid>, Vec<Jid>) {
-        self.get_devices_from_registry_batch_inner(jids, Some(publication))
+        self.get_devices_from_registry_batch_inner(&jids, Some(publication))
             .await
     }
 
     /// Resolve cached device sets first and batch the remaining durable lookups under publication ordering.
     async fn get_devices_from_registry_batch_inner(
         &self,
-        jids: Vec<Jid>,
+        jids: &[Jid],
         publication: Option<&DeviceRegistryMutationGuard<'_>>,
     ) -> (Vec<Jid>, Vec<Jid>) {
+        let probe = self.probe_device_registry_cache(jids).await;
+        self.complete_device_registry_probe(probe, publication)
+            .await
+    }
+
+    pub(crate) async fn probe_device_registry_cache(&self, jids: &[Jid]) -> DeviceRegistryProbe {
         let mut devices = Vec::with_capacity(jids.len() * 2);
         let mut pending: Vec<(Jid, UserLookupKeys)> = Vec::new();
         // Keep alias reads for mappings subject to expiry, eviction, or an external store.
@@ -3853,23 +3906,23 @@ impl Client {
                 && let Some(record) = self.device_registry_cache.get(&jid.user).await
                 && !record.devices.is_empty()
             {
-                devices.extend(Self::device_jids(&jid, &record));
+                devices.extend(Self::device_jids(jid, &record));
                 continue;
             }
 
-            let lookup = self.resolve_lookup_keys_for_jid(&jid).await;
+            let lookup = self.resolve_lookup_keys_for_jid(jid).await;
             if lid_first {
                 if let UserLookupKeys::LidWithPn { pn, .. } = &lookup
                     && let Some(record) = self.device_registry_cache.get(pn).await
                     && !record.devices.is_empty()
                 {
-                    devices.extend(Self::device_jids(&jid, &record));
+                    devices.extend(Self::device_jids(jid, &record));
                     continue;
                 }
             } else {
                 for key in lookup.all_keys() {
                     if let Some(record) = self.device_registry_cache.get(key).await {
-                        let found = Self::device_jids(&jid, &record);
+                        let found = Self::device_jids(jid, &record);
                         if found.len() != 0 {
                             devices.extend(found);
                             continue 'users;
@@ -3877,13 +3930,23 @@ impl Client {
                     }
                 }
             }
-            pending.push((jid, lookup));
+            pending.push((jid.clone(), lookup));
         }
+        DeviceRegistryProbe { devices, pending }
+    }
+
+    pub(crate) async fn complete_device_registry_probe(
+        &self,
+        probe: DeviceRegistryProbe,
+        publication: Option<&DeviceRegistryMutationGuard<'_>>,
+    ) -> (Vec<Jid>, Vec<Jid>) {
+        let DeviceRegistryProbe {
+            mut devices,
+            pending,
+        } = probe;
         if pending.is_empty() {
             return (devices, Vec::new());
         }
-        // Distinct users never share a lookup key, so the list needs no
-        // deduplication.
         let keys: Vec<&str> = pending
             .iter()
             .flat_map(|(_, lookup)| lookup.all_keys())
@@ -4718,6 +4781,277 @@ mod tests {
                 .await
                 .is_some(),
             "unmapped PN must resolve via its own record"
+        );
+    }
+
+    #[tokio::test]
+    async fn supersession_allocations_stay_flat_for_more_devices_of_the_same_accounts() {
+        use futures::FutureExt as _;
+
+        let client = create_test_client().await;
+        // Force the heap-backed representation that a normal LID can use on 32-bit targets.
+        let digits = "1".repeat(size_of::<String>() + 1);
+        let lid = Jid::lid(digits.as_str());
+        let phone = Jid::pn(digits.as_str());
+        let measure = |count: u16| {
+            let mut cached: Vec<_> = (0..count)
+                .flat_map(|id| [lid.with_device(id), phone.with_device(id)])
+                .collect();
+            let fetched: Vec<_> = (0..count)
+                .map(|id| lid.with_device_hosting(id, id != 0))
+                .collect();
+            let (heap, result) = crate::test_alloc::heap_sample(|| {
+                client
+                    .remove_superseded_cached_devices(&mut cached, &fetched)
+                    .now_or_never()
+            });
+            result.expect("uncontended local lookups finish in one poll");
+            assert_eq!(cached.len(), usize::from(count));
+            assert!(cached.iter().all(|device| device.server == Server::Pn));
+            heap.allocations
+        };
+        measure(1);
+        let single = measure(1);
+        assert_eq!(measure(64), single);
+    }
+
+    #[tokio::test]
+    async fn supersession_keeps_the_current_phone_when_a_lid_mapping_is_stale() {
+        let client = create_test_client().await;
+        let phone = Jid::pn("12025550131");
+        let old = Jid::lid("100000000000131");
+        let current = Jid::lid("100000000000132");
+        for (time, lid) in [(1, &old), (2, &current)] {
+            client
+                .lid_pn_cache
+                .add(&crate::lid_pn_cache::LidPnEntry::with_timestamp(
+                    lid.user.to_string(),
+                    phone.user.to_string(),
+                    time,
+                    LearningSource::Usync,
+                ))
+                .await;
+        }
+        assert_eq!(
+            client
+                .lid_pn_cache
+                .get_phone_number_compact(&old.user)
+                .await
+                .as_ref(),
+            Some(&phone.user)
+        );
+        let live = [
+            phone.with_device(1),
+            phone.with_device_hosting(2, true),
+            current.with_device(3),
+        ];
+        let mut cached = live.to_vec();
+        cached.push(old.with_device(4));
+        client
+            .remove_superseded_cached_devices(&mut cached, &[old.with_device_hosting(5, true)])
+            .await;
+        assert_eq!(cached, live);
+        client
+            .remove_superseded_cached_devices(&mut cached, &[current.with_device(6)])
+            .await;
+        assert!(cached.is_empty());
+    }
+
+    /// An unmapped PN fetch refreshes only the PN family for its digits. An
+    /// unrelated LID account with the same digits keeps its cached devices.
+    /// The mirror case holds for an unmapped LID fetch.
+    #[tokio::test]
+    async fn remove_superseded_unrelated_pn_and_lid_with_equal_digits_keep_each_other() {
+        let client = create_test_client().await;
+        let digits = "15550109999";
+        let pn_cached = [
+            Jid::pn(digits).with_device(5),
+            Jid::new(digits, Server::Hosted).with_device(6),
+            Jid::lid(digits).with_device(7),
+            Jid::new(digits, Server::HostedLid).with_device(8),
+        ];
+
+        let mut cached = pn_cached.clone().into_iter().collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[Jid::pn(digits).with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn_cached[2].clone(), pn_cached[3].clone()],
+            "a PN fetch removes PN and Hosted rows for its digits only"
+        );
+
+        let mut cached = pn_cached.into_iter().collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[Jid::lid(digits).with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::pn(digits).with_device(5),
+                Jid::new(digits, Server::Hosted).with_device(6),
+            ],
+            "a LID fetch removes LID and HostedLid rows for its digits only"
+        );
+    }
+
+    /// A hosted fetch must not borrow an alias proof from the other family.
+    /// Its digits can equal a known LID or a known PN of an unrelated
+    /// account. Only a mapping in its own family direction crosses over.
+    #[tokio::test]
+    async fn remove_superseded_hosted_does_not_cross_an_unrelated_mapping_on_equal_digits() {
+        let client = create_test_client().await;
+        // The LID digits below belong to an unrelated account mapped to
+        // 15550107777. A Hosted device reads those digits as a phone number.
+        let shared_lid_digits = "100000000000077";
+        let unrelated_pn = "15550107777";
+        setup_lid_pn(&client, shared_lid_digits, unrelated_pn).await;
+        // The PN digits below belong to an unrelated account mapped to
+        // 100000000000066. A HostedLid device reads those digits as a LID.
+        let shared_pn_digits = "15550106666";
+        let unrelated_lid = "100000000000066";
+        setup_lid_pn(&client, unrelated_lid, shared_pn_digits).await;
+
+        let mut cached = [
+            Jid::pn(shared_lid_digits).with_device(5),
+            Jid::new(shared_lid_digits, Server::Hosted).with_device(6),
+            Jid::lid(shared_lid_digits).with_device(7),
+            Jid::new(shared_lid_digits, Server::HostedLid).with_device(8),
+            Jid::pn(unrelated_pn).with_device(9),
+            Jid::new(unrelated_pn, Server::Hosted).with_device(10),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(
+                &mut cached,
+                &[Jid::new(shared_lid_digits, Server::Hosted).with_device(2)],
+            )
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::lid(shared_lid_digits).with_device(7),
+                Jid::new(shared_lid_digits, Server::HostedLid).with_device(8),
+                Jid::pn(unrelated_pn).with_device(9),
+                Jid::new(unrelated_pn, Server::Hosted).with_device(10),
+            ],
+            "a Hosted fetch crosses only a PN to LID proof for its own digits"
+        );
+
+        let mut cached = [
+            Jid::lid(shared_pn_digits).with_device(5),
+            Jid::new(shared_pn_digits, Server::HostedLid).with_device(6),
+            Jid::pn(shared_pn_digits).with_device(7),
+            Jid::new(shared_pn_digits, Server::Hosted).with_device(8),
+            Jid::lid(unrelated_lid).with_device(9),
+            Jid::new(unrelated_lid, Server::HostedLid).with_device(10),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(
+                &mut cached,
+                &[Jid::new(shared_pn_digits, Server::HostedLid).with_device(2)],
+            )
+            .await;
+        assert_eq!(
+            cached,
+            [
+                Jid::pn(shared_pn_digits).with_device(7),
+                Jid::new(shared_pn_digits, Server::Hosted).with_device(8),
+                Jid::lid(unrelated_lid).with_device(9),
+                Jid::new(unrelated_lid, Server::HostedLid).with_device(10),
+            ],
+            "a HostedLid fetch crosses only a LID to PN proof for its own digits"
+        );
+    }
+
+    /// A remapped PN keeps a stale reverse row for its old LID. Absorbing
+    /// that old LID must prune only the old LID family. It must not prune
+    /// the PN family through the stale reverse row, because the PN now
+    /// resolves to a different LID. The reciprocal pair control prunes
+    /// both families as before.
+    #[tokio::test]
+    async fn remove_superseded_stale_reverse_row_keeps_current_pn_family() {
+        let client = create_test_client().await;
+        let pn_digits = "15550108881";
+        let pn = Jid::pn(pn_digits);
+        let new_lid = Jid::lid("100000000000881");
+        let old_lid = Jid::lid("100000000000882");
+        setup_lid_pn(&client, &old_lid.user, pn_digits).await;
+        setup_lid_pn(&client, &new_lid.user, pn_digits).await;
+        assert_eq!(
+            client.device_list_identity_alias(&pn).await,
+            Some(new_lid.clone())
+        );
+        assert_eq!(
+            client.device_list_identity_alias(&old_lid).await,
+            Some(pn.clone())
+        );
+
+        let mut cached = [
+            pn.with_device(5),
+            Jid::new(pn_digits, Server::Hosted).with_device(6),
+            old_lid.with_device(7),
+            old_lid.with_device_hosting(8, true),
+            new_lid.with_device(9),
+            new_lid.with_device_hosting(10, true),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[old_lid.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [
+                pn.with_device(5),
+                Jid::new(pn_digits, Server::Hosted).with_device(6),
+                new_lid.with_device(9),
+                new_lid.with_device_hosting(10, true),
+            ],
+            "absorbing the stale LID prunes only its own family"
+        );
+
+        let control_pn_digits = "15550108882";
+        let control_pn = Jid::pn(control_pn_digits);
+        let control_lid = Jid::lid("100000000000883");
+        setup_lid_pn(&client, &control_lid.user, control_pn_digits).await;
+        let mut cached = [
+            control_pn.with_device(5),
+            Jid::new(control_pn_digits, Server::Hosted).with_device(6),
+            control_lid.with_device(7),
+            control_lid.with_device_hosting(8, true),
+            pn.with_device(3),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[control_lid.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn.with_device(3)],
+            "a reciprocal LID fetch still prunes the PN family"
+        );
+
+        let mut cached = [
+            control_pn.with_device(5),
+            Jid::new(control_pn_digits, Server::Hosted).with_device(6),
+            control_lid.with_device(7),
+            control_lid.with_device_hosting(8, true),
+            pn.with_device(3),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        client
+            .remove_superseded_cached_devices(&mut cached, &[control_pn.with_device(0)])
+            .await;
+        assert_eq!(
+            cached,
+            [pn.with_device(3)],
+            "a reciprocal PN fetch still prunes the LID family"
         );
     }
 

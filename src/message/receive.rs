@@ -3598,12 +3598,36 @@ impl Client {
         self.runtime
             .spawn(Box::pin(async move {
                 let _release = release;
-                if let Some(scope) = &scope
-                    && scope.is_live(&_release)
-                    && let Err(e) =
-                        Box::pin(_release.get_user_devices_scoped(&[user_jid], scope)).await
-                {
-                    log::warn!("Immediate device sync failed: {e:?}");
+                let Some(scope) = &scope else {
+                    return;
+                };
+                // A hash-only device update records a data touch for
+                // its contact while this refresh is in flight, so the
+                // reply loses the topology compare-and-publish and the
+                // scoped fetch fails stale. The offline flush retains
+                // that work in its queue, but this online claim has no
+                // queue behind it: retry boundedly while the scope is
+                // still live, or the update is dropped. A retired
+                // scope fails the liveness check and never retries on
+                // a replacement connection or account.
+                for attempt in 0..crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS {
+                    if !scope.is_live(&_release) {
+                        return;
+                    }
+                    match Box::pin(
+                        _release.get_user_devices_scoped(std::slice::from_ref(&user_jid), scope),
+                    )
+                    .await
+                    {
+                        Ok(_) => return,
+                        Err(e)
+                            if e.is_stale_device_response()
+                                && attempt + 1 < crate::usync::DEVICE_REFRESH_MAX_ATTEMPTS => {}
+                        Err(e) => {
+                            log::warn!("Immediate device sync failed: {e:?}");
+                            return;
+                        }
+                    }
                 }
             }))
             .detach();

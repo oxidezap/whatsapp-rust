@@ -24,6 +24,7 @@ mod context_impl;
 pub(crate) use connection_scope::{AccountBinding, BoundConnection, OwnedBoundConnection};
 mod device_memo_stats;
 mod device_registry;
+pub(crate) use device_registry::DeviceRegistryProbe;
 pub(crate) use device_registry::{merge_cleanup_devices, same_device_record, union_cleanup_record};
 pub(crate) mod device_topology;
 mod durability_probe_id;

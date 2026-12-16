@@ -13,6 +13,7 @@
 //! serving stale data.
 
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Weak};
 
@@ -41,9 +42,41 @@ use super::member_index::{ChangedMembers, MemberIndex};
 /// that never touches a group never writes an entry.
 pub(crate) const TOPOLOGY_LOG_CAPACITY: usize = 4096;
 
+/// Whether a topology entry is a data change or a verdict-only forget.
+/// Forget entries stale miss snapshots through `unchanged_for` but must
+/// not invalidate a group apply's compare-and-publish, whose response
+/// predates the forget by construction.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchKind {
+    Data,
+    Forget,
+}
+
+// Generation zero is the initial snapshot. Its niche lets a data entry keep
+// the same size as (u64, ChangedMembers). A forget names at most four aliases
+// and logs each fingerprint inline under the same generation.
+enum LogEntry {
+    Data(NonZeroU64, ChangedMembers),
+    Forget(NonZeroU64, u64),
+}
+
+impl LogEntry {
+    fn generation(&self) -> u64 {
+        match self {
+            Self::Data(generation, _) | Self::Forget(generation, _) => generation.get(),
+        }
+    }
+
+    fn intersects(&self, members: &MemberIndex) -> bool {
+        match self {
+            Self::Data(_, touched) => touched.intersects(members),
+            Self::Forget(_, fingerprint) => members.contains_fingerprint(*fingerprint),
+        }
+    }
+}
+
 struct TopologyLog {
-    /// (generation, the users that change touched), oldest first.
-    entries: VecDeque<(u64, ChangedMembers)>,
+    entries: VecDeque<LogEntry>,
     /// Fingerprints held across `entries`, the quantity the bound is on.
     fingerprints: usize,
     /// Highest generation evicted from `entries` (0 = nothing evicted).
@@ -63,6 +96,25 @@ struct TopologyLog {
     /// instead of a second mutex, so the topology keeps its
     /// pre-pending size.
     sender_key_pending: Option<Arc<crate::sender_key_device_cache::PendingColdState>>,
+}
+
+impl TopologyLog {
+    fn evict_oldest(&mut self) {
+        let oldest = self.entries.pop_front().expect("nonempty topology log");
+        self.floor = oldest.generation();
+        match oldest {
+            LogEntry::Data(_, touched) => self.fingerprints -= touched.len(),
+            LogEntry::Forget(generation, _) => {
+                self.fingerprints -= 1;
+                // No snapshot can refer to only part of a forget.
+                while matches!(self.entries.front(), Some(LogEntry::Forget(at, _)) if *at == generation)
+                {
+                    self.entries.pop_front();
+                    self.fingerprints -= 1;
+                }
+            }
+        }
+    }
 }
 
 /// Shared tracker: a monotonic generation plus the bounded changed-users log.
@@ -326,13 +378,21 @@ impl DeviceTopology {
     }
 
     fn record_change<'a>(&self, users: impl IntoIterator<Item = &'a str>) {
+        self.record_change_kind(users, TouchKind::Data);
+    }
+
+    fn record_change_kind<'a>(&self, users: impl IntoIterator<Item = &'a str>, kind: TouchKind) {
         // Fingerprinted before taking the lock: a refresh for a large group
         // records hundreds of identifiers in one change, and hashing them is
         // the bulk of the work.
-        self.record_index(MemberIndex::from_users(users));
+        self.record_index_kind(MemberIndex::from_users(users), kind);
     }
 
     pub(crate) fn record_index(&self, touched: MemberIndex) {
+        self.record_index_kind(touched, TouchKind::Data);
+    }
+
+    fn record_index_kind(&self, touched: MemberIndex, kind: TouchKind) {
         if touched.len() > TOPOLOGY_LOG_CAPACITY {
             self.record_global();
             return;
@@ -344,19 +404,36 @@ impl DeviceTopology {
         // no entry; the generation still moves so its writer's snapshot
         // ordering is unchanged.
         if let Some(touched) = touched {
+            let generation = NonZeroU64::new(generation).expect("topology generation exhausted");
+            while log.fingerprints + touched.len() > TOPOLOGY_LOG_CAPACITY {
+                log.evict_oldest();
+            }
             log.fingerprints += touched.len();
-            log.entries.push_back((generation, touched));
-            while log.fingerprints > TOPOLOGY_LOG_CAPACITY
-                && let Some((evicted_gen, evicted)) = log.entries.pop_front()
-            {
-                log.fingerprints -= evicted.len();
-                log.floor = evicted_gen;
+            match kind {
+                TouchKind::Data => log.entries.push_back(LogEntry::Data(generation, touched)),
+                TouchKind::Forget => {
+                    for &fingerprint in touched.fingerprints() {
+                        log.entries
+                            .push_back(LogEntry::Forget(generation, fingerprint));
+                    }
+                }
             }
         }
         // Publish the generation only after the log holds the users, so a
         // reader that observes the new generation can always find (or rule
         // out) the corresponding entries.
         self.generation.store(generation, Ordering::Release);
+    }
+
+    /// Record a verdict-only forget while holding the registry guard.
+    /// Counts for miss-snapshot validity (`unchanged_for`) but is
+    /// invisible to apply-time partitioning (`touched_since`).
+    pub(crate) fn record_forget_registry<'a>(
+        &self,
+        _guard: &DeviceRegistryMutationGuard<'_>,
+        users: impl IntoIterator<Item = &'a str>,
+    ) {
+        self.record_change_kind(users, TouchKind::Forget);
     }
 
     /// Record a registry mutation while holding its serialization guard, so a
@@ -398,13 +475,15 @@ impl DeviceTopology {
             return None;
         }
         let mut touched_fingerprints = Vec::new();
-        for (_, touched) in log
+        for entry in log
             .entries
             .iter()
             .rev()
-            .take_while(|(generation, _)| *generation > since)
+            .take_while(|entry| entry.generation() > since)
         {
-            touched_fingerprints.extend_from_slice(touched.fingerprints());
+            if let LogEntry::Data(_, touched) = entry {
+                touched_fingerprints.extend_from_slice(touched.fingerprints());
+            }
         }
         let touched = MemberIndex::from_fingerprints(touched_fingerprints);
         Some(
@@ -432,8 +511,8 @@ impl DeviceTopology {
             log.entries
                 .iter()
                 .rev()
-                .take_while(|(generation, _)| *generation > since)
-                .filter(|(_, touched)| touched.intersects(members))
+                .take_while(|entry| entry.generation() > since)
+                .filter(|entry| entry.intersects(members))
                 .count(),
         )
     }
@@ -451,8 +530,8 @@ impl DeviceTopology {
         log.entries
             .iter()
             .rev()
-            .take_while(|(generation, _)| *generation > since)
-            .all(|(_, touched)| !touched.intersects(members))
+            .take_while(|entry| entry.generation() > since)
+            .all(|entry| !entry.intersects(members))
     }
 }
 
@@ -999,6 +1078,42 @@ mod tests {
         MemberIndex::from_users(users.iter().copied())
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn topology_entries_fit_the_original_generation_and_member_index() {
+        let topology = DeviceTopology::new();
+        topology.record(["a"]);
+        let log = topology.log.lock().unwrap();
+        let entry = log.entries.front().unwrap();
+        assert_eq!(
+            size_of_val(entry),
+            size_of::<(u64, super::ChangedMembers)>()
+        );
+    }
+
+    #[tokio::test]
+    async fn forgetting_aliases_stales_snapshots_but_does_not_reject_group_data() {
+        let topology = DeviceTopology::new();
+        let guard = topology.lock_registry().await;
+        let before = topology.current();
+        topology.record_forget_registry(&guard, ["a", "alias", "a"]);
+        let after = topology.current();
+        assert_eq!(after, before + 1);
+        let users = [members(&["a"]), members(&["alias"]), members(&["b"])];
+        for user in &users[..2] {
+            assert!(!topology.unchanged_for(before, user));
+            assert!(topology.unchanged_for(after, user));
+        }
+        assert!(topology.unchanged_for(before, &users[2]));
+        assert_eq!(topology.touched_since(before, &users).unwrap(), [false; 3]);
+        topology.record(["alias"]);
+        assert_eq!(
+            topology.touched_since(before, &users).unwrap(),
+            [false, true, false]
+        );
+        assert_eq!(topology.log.lock().unwrap().fingerprints, 3);
+    }
+
     /// The whole point of the log: a memo whose generation went stale proves
     /// none of the changed users are in its group and re-stamps itself.
     #[test]
@@ -1012,6 +1127,28 @@ mod tests {
         assert!(
             !topology.unchanged_for(stamped, &members(&["someone-else"])),
             "a change touching a member cannot be proven clean"
+        );
+    }
+
+    #[tokio::test]
+    async fn evicting_a_forget_discards_all_its_aliases_at_one_floor() {
+        let topology = DeviceTopology::new();
+        let guard = topology.lock_registry().await;
+        topology.record_forget_registry(&guard, ["a", "b", "c", "d"]);
+        let forgotten = topology.current();
+        for _ in 0..TOPOLOGY_LOG_CAPACITY - 3 {
+            topology.record(["newer"]);
+        }
+        let log = topology.log.lock().unwrap();
+        assert_eq!(log.floor, forgotten);
+        assert_eq!(log.fingerprints, TOPOLOGY_LOG_CAPACITY - 3);
+        assert!(log.entries.front().unwrap().generation() > forgotten);
+        drop(log);
+        let candidates = [members(&["a"]), members(&["newer"])];
+        assert!(topology.touched_since(forgotten - 1, &candidates).is_none());
+        assert_eq!(
+            topology.touched_since(forgotten, &candidates).unwrap(),
+            [false, true]
         );
     }
 

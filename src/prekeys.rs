@@ -284,6 +284,9 @@ pub(crate) struct AdvBootstrapRegistry {
     /// its alias) since the batch, or the TTL, discards them.
     parked: std::sync::Mutex<std::collections::HashMap<Jid, ParkedIdentityKey>>,
     group_misses: std::sync::OnceLock<Box<GroupIdentityMisses>>,
+    /// Keep device-list queries in the lazy registry so clients that
+    /// only attach ACK delivery need no discovery state.
+    pub(crate) device_list_flights: crate::usync::DeviceListFlights,
     /// Cold PN-to-LID lookups in flight from the DM send path, keyed by
     /// (connection generation, own PN, own LID, bare peer PN). An entry
     /// exists only while its leader fetches; the lease removes it on
@@ -307,7 +310,7 @@ pub(crate) struct LidFlightKey {
     pub(crate) peer: Jid,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct GroupIdentityMiss {
     generation: u64,
     primary_epoch: u64,
@@ -335,6 +338,7 @@ impl Default for AdvBootstrapRegistry {
             queries: async_lock::Semaphore::new(ADV_BOOTSTRAP_CONCURRENCY),
             parked: Default::default(),
             group_misses: Default::default(),
+            device_list_flights: crate::usync::DeviceListFlights::new(),
             lid_flights: Default::default(),
         }
     }
@@ -490,6 +494,7 @@ impl AdvBootstrapRegistry {
                         + 2 * size_of::<usize>()
                 })
                 .sum::<usize>()
+            + self.device_list_flights.retained_bytes()
     }
 
     fn park_identity_keys(
@@ -947,18 +952,28 @@ impl Client {
         generation: u64,
         answered_absent_only: bool,
     ) -> bool {
-        let Some(registry) = self.adv_bootstrap_if_initialized() else {
-            return false;
-        };
-        let Some(miss) = registry
+        self.group_identity_miss_snapshot(primary, generation, answered_absent_only)
+            .await
+            .is_some()
+    }
+
+    /// The still-valid miss for one primary, with the member index the
+    /// validity check just built from its resolved alias. The batch
+    /// check reuses both for its final synchronous recheck instead of
+    /// resolving aliases a second time.
+    async fn group_identity_miss_snapshot(
+        &self,
+        primary: &Jid,
+        generation: u64,
+        answered_absent_only: bool,
+    ) -> Option<(GroupIdentityMiss, crate::client::member_index::MemberIndex)> {
+        let registry = self.adv_bootstrap_if_initialized()?;
+        let miss = registry
             .group_misses
             .get()
-            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))
-        else {
-            return false;
-        };
+            .and_then(|cache| cache.with(|entries| entries.get(primary).copied()))?;
         if answered_absent_only && !miss.answered_absent {
-            return false;
+            return None;
         }
         let alias = self.device_list_identity_alias(primary).await;
         let target = alias.as_ref().filter(|jid| jid.is_lid()).unwrap_or(primary);
@@ -967,10 +982,11 @@ impl Client {
         if let Some(alias) = &alias {
             members.insert(alias.user.as_str());
         }
+        let members = members.build();
         let users = || {
             std::iter::once(primary.user.as_str()).chain(alias.iter().map(|jid| jid.user.as_str()))
         };
-        miss.generation == generation
+        (miss.generation == generation
             && self
                 .lid_pn_cache
                 .identity_continuity
@@ -981,10 +997,11 @@ impl Client {
                 .unchanged_primary_for(Some(miss.primary_epoch), users())
             && self
                 .device_topology
-                .unchanged_for(miss.topology_generation, &members.build())
+                .unchanged_for(miss.topology_generation, &members)
             && registry
                 .parked_identity_epoch(target, generation, self.runtime.monotonic_time())
-                .is_none()
+                .is_none())
+        .then_some((miss, members))
     }
 
     /// Whether any verdict is remembered, without allocating the cache
@@ -1003,8 +1020,15 @@ impl Client {
     /// interleave. Hosted and other namespaces keep the unmodified
     /// fetch, which preserves their fallback filtering. Any member
     /// that still needs a query, or any doubt, returns false. The
-    /// sampled generation is rechecked live at the end.
-    pub(crate) async fn group_absent_confirmed(&self, users: &[Jid], generation: u64) -> bool {
+    /// verdicts are rechecked synchronously at the end, so a forget
+    /// landing while a later member reads still fails the batch
+    /// closed. The sampled generation is rechecked live at the end.
+    pub(crate) async fn group_absent_confirmed(
+        &self,
+        users: &[Jid],
+        generation: u64,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
         if users.iter().any(|user| {
             !matches!(
                 user.server,
@@ -1028,35 +1052,63 @@ impl Client {
                 return false;
             }
         }
-        let Ok((_sessions, _mapping)) = self
-            .device_list_identity_guards(
-                users,
-                #[cfg(feature = "metrics")]
-                None,
-            )
-            .await
-        else {
-            return false;
-        };
-        for user in users {
-            let primary = wacore::types::jid::adv_account_jid(user);
-            match self.device_list_account_identity(&primary).await {
-                Ok(None) => {}
-                _ => return false,
-            }
-            if !self
-                .group_identity_missing(&primary, generation, true)
+        // Race the whole read-only check against the caller's captured
+        // shutdown, guard acquisition and identity reads alike.
+        // Subscribing afresh at the end would miss a shutdown that fired
+        // while this check was parked on a session lock or a backend
+        // identity read, and dropping the raced future releases the
+        // guards it holds.
+        let check = async {
+            let Ok((_sessions, _mapping)) = self
+                .device_list_identity_guards(
+                    users,
+                    #[cfg(feature = "metrics")]
+                    None,
+                )
                 .await
-            {
+            else {
                 return false;
+            };
+            let mut checked: Vec<(
+                Jid,
+                GroupIdentityMiss,
+                crate::client::member_index::MemberIndex,
+            )> = Vec::with_capacity(users.len());
+            for user in users {
+                let primary = wacore::types::jid::adv_account_jid(user);
+                match self.device_list_account_identity(&primary).await {
+                    Ok(None) => {}
+                    _ => return false,
+                }
+                let Some((miss, members)) = self
+                    .group_identity_miss_snapshot(&primary, generation, true)
+                    .await
+                else {
+                    return false;
+                };
+                checked.push((primary, miss, members));
             }
-        }
-        ensure_adv_bootstrap_scope(
-            &self.connection_generation,
-            generation,
-            &self.connection_shutdown_signal(),
-        )
-        .is_ok()
+            // A forget needs no session or mapping guard, so it can
+            // land while a later member above is still reading. Recheck
+            // every verdict and topology stamp synchronously, with the
+            // member indexes the snapshots already built. An unrelated
+            // touch does not intersect a member index and keeps the
+            // skip, and no registry guard is held across reads.
+            checked.iter().all(|(primary, miss, members)| {
+                cache.with(|entries| entries.get(primary).copied()) == Some(*miss)
+                    && self
+                        .device_topology
+                        .unchanged_for(miss.topology_generation, members)
+            })
+        };
+        use futures::FutureExt as _;
+        futures::pin_mut!(check);
+        let confirmed = futures::select_biased! {
+            _ = wacore::runtime::wait_for_shutdown(shutdown).fuse() => return false,
+            confirmed = check.fuse() => confirmed,
+        };
+        confirmed
+            && ensure_adv_bootstrap_scope(&self.connection_generation, generation, shutdown).is_ok()
     }
 
     fn remember_group_identity_miss(&self, primary: &Jid, miss: GroupIdentityMiss) {
@@ -1078,27 +1130,80 @@ impl Client {
             });
     }
 
-    /// Drop a remembered verdict without allocating the cache for a
-    /// contact that was never refused.
+    /// Drop any remembered verdict for this contact. Synchronous and
+    /// allocation-free when cold discovery was never attached, so
+    /// guarded writers that already hold the registry lock can call it
+    /// inline; their own registry recording is the topology touch.
     pub(crate) fn forget_group_identity_miss(&self, primary: &Jid) {
         if let Some(cache) = self
             .adv_bootstrap_if_initialized()
             .and_then(|registry| registry.group_misses.get())
         {
-            cache.with(|entries| entries.remove(primary));
+            cache.with(|entries| {
+                entries.remove(primary);
+            });
         }
     }
 
-    /// Drop the verdicts for a primary and its known alias, for writers
-    /// that learned something new about the account out of band.
-    pub(crate) async fn forget_group_identity_miss_for(&self, primary: &Jid) {
-        if !self.has_remembered_group_miss() {
-            return;
-        }
+    /// Forget a primary, its known alias, and an already-known counterpart
+    /// (with its alias), deduplicated. Aliases resolve before the guard;
+    /// removals and the single topology touch then happen synchronously
+    /// under it, so cancellation cannot split them. The touch stales
+    /// in-flight miss snapshots for these contacts even when no verdict
+    /// or registry record existed yet, and log overflow fails closed
+    /// the same way. No per-contact state is retained.
+    #[inline(never)]
+    pub(crate) async fn forget_group_identity_misses_for(
+        &self,
+        primary: &Jid,
+        known_alias: Option<&Jid>,
+    ) {
+        self.forget_group_identity_misses_inner(primary, known_alias, false)
+            .await;
+    }
+
+    pub(crate) async fn record_hashed_device_update(&self, primary: &Jid) {
+        self.forget_group_identity_misses_inner(primary, None, true)
+            .await;
+    }
+
+    async fn forget_group_identity_misses_inner(
+        &self,
+        primary: &Jid,
+        known_alias: Option<&Jid>,
+        device_update: bool,
+    ) {
         let primary = primary.to_non_ad();
-        self.forget_group_identity_miss(&primary);
-        if let Some(alias) = self.device_list_identity_alias(&primary).await {
-            self.forget_group_identity_miss(&alias);
+        let known_alias = known_alias.map(|known| known.to_non_ad());
+        let mut subjects: [Option<Jid>; 4] = [Some(primary), None, known_alias, None];
+        for index in [0usize, 2] {
+            if let Some(subject) = &subjects[index] {
+                let resolved = self.device_list_identity_alias(subject).await;
+                subjects[index + 1] = resolved;
+            }
+        }
+        for index in 1..subjects.len() {
+            if let Some(candidate) = &subjects[index]
+                && subjects[..index]
+                    .iter()
+                    .flatten()
+                    .any(|seen| seen == candidate)
+            {
+                subjects[index] = None;
+            }
+        }
+        let guard = self.device_topology.lock_registry().await;
+        for subject in subjects.iter().flatten() {
+            self.forget_group_identity_miss(subject);
+        }
+        let users = subjects
+            .iter()
+            .flatten()
+            .map(|subject| subject.user.as_str());
+        if device_update {
+            self.device_topology.record_registry(&guard, users);
+        } else {
+            self.device_topology.record_forget_registry(&guard, users);
         }
     }
 
