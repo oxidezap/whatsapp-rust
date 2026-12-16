@@ -4,7 +4,7 @@
 //! keygen-v2 epoch is then derived with the authenticated sender's device id;
 //! keys are never tried across participants.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use subtle::ConstantTimeEq;
 use wacore_binary::Jid;
@@ -153,7 +153,11 @@ pub struct GroupMediaRegistry {
     roster_transaction: Option<u32>,
     /// Connected remote devices the current roster named without a PID. Only these may gain a
     /// receiver from a same-transaction update; see [`Self::completes_pids`].
-    pidless_devices: std::collections::HashSet<String>,
+    pidless_devices: HashSet<String>,
+    /// Whether the applied roster puts the audio sender in the multi-session report form.
+    audio_multi_forced: bool,
+    /// Whether the applied roster puts the video sender in the multi-session report form.
+    video_multi_forced: bool,
     receivers: HashMap<String, ParticipantReceiver>,
     audio_routes: HashMap<u32, String>,
     video_routes: HashMap<u32, String>,
@@ -184,7 +188,9 @@ impl GroupMediaRegistry {
             warp_mi_tag_len,
             video_ts_stride,
             roster_transaction: None,
-            pidless_devices: std::collections::HashSet::new(),
+            pidless_devices: HashSet::new(),
+            audio_multi_forced: false,
+            video_multi_forced: false,
             receivers: HashMap::new(),
             audio_routes: HashMap::new(),
             video_routes: HashMap::new(),
@@ -266,6 +272,18 @@ impl GroupMediaRegistry {
         ids
     }
 
+    /// Whether the last applied roster had more than two allocated participants, the state
+    /// the audio sender's group flag carries into its report-form choice.
+    pub(crate) fn audio_multi_forced(&self) -> bool {
+        self.audio_multi_forced
+    }
+
+    /// Whether the last applied roster had more than two connected participants, the count
+    /// the video sender's report-form choice follows.
+    pub(crate) fn video_multi_forced(&self) -> bool {
+        self.video_multi_forced
+    }
+
     pub(crate) fn active_pids(&self) -> Vec<u32> {
         let mut pids = self
             .receivers
@@ -327,6 +345,7 @@ impl GroupMediaRegistry {
         }) {
             return Ok(GroupRosterApply::Stale);
         }
+        let (audio_multi_forced, video_multi_forced) = roster_multi_forced(update);
 
         let active = active_devices(update, &self.self_device);
         if active.is_empty() {
@@ -336,6 +355,8 @@ impl GroupMediaRegistry {
             self.receivers.clear();
             self.rebuild_routes()?;
             self.roster_transaction = Some(update.transaction_id);
+            self.audio_multi_forced = audio_multi_forced;
+            self.video_multi_forced = video_multi_forced;
             self.pidless_devices = pidless_devices(update, &self.self_device);
             self.install_best_pending_epoch()?;
             return Ok(GroupRosterApply::Applied);
@@ -407,6 +428,8 @@ impl GroupMediaRegistry {
         }
         self.receivers = next;
         self.roster_transaction = Some(update.transaction_id);
+        self.audio_multi_forced = audio_multi_forced;
+        self.video_multi_forced = video_multi_forced;
         self.pidless_devices = pidless_devices(update, &self.self_device);
         self.install_best_pending_epoch()?;
         self.rebuild_routes()?;
@@ -864,11 +887,28 @@ pub(crate) fn validate_group_media_snapshot(
 
 pub(crate) use crate::voip_control::group::group_device_is_local;
 
+/// Whether `update` puts each sender in its multi-session report form, counted per
+/// participant user rather than per device. The audio side counts allocated participants,
+/// so an invited user counts before connecting. The video side counts connected
+/// participants only. A disconnected entry counts for neither.
+fn roster_multi_forced(update: &GroupCallUpdate) -> (bool, bool) {
+    let mut allocated: HashSet<Jid> = HashSet::new();
+    let mut connected: HashSet<Jid> = HashSet::new();
+    for participant in &update.participants {
+        if participant.state.as_deref() == Some("disconnected") {
+            continue;
+        }
+        let user = participant.jid.to_non_ad();
+        allocated.insert(user.clone());
+        if participant.is_connected() {
+            connected.insert(user);
+        }
+    }
+    (allocated.len() > 2, connected.len() > 2)
+}
+
 /// Participant ids of the connected remote devices `update` names without a PID.
-fn pidless_devices(
-    update: &GroupCallUpdate,
-    local_device: &Jid,
-) -> std::collections::HashSet<String> {
+fn pidless_devices(update: &GroupCallUpdate, local_device: &Jid) -> HashSet<String> {
     update
         .participants
         .iter()

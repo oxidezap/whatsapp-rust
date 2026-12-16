@@ -127,9 +127,14 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
     sqlite_migration!("20261204000000", "2026-12-04-000000_add_kyber_prekeys"),
     sqlite_migration!("20261205000000", "2026-12-05-000000_add_kyber_set_plan"),
     sqlite_migration!("20261206000000", "2026-12-06-000000_add_wasa_active_roots"),
+    sqlite_migration!("20261212000000", "2026-12-12-000000_business_directory"),
     sqlite_migration!(
         "20261213000000",
         "2026-12-13-000000_add_device_registry_adv_account_type"
+    ),
+    sqlite_migration!(
+        "20261214000000",
+        "2026-12-14-000000_business_directory_column"
     ),
 ];
 
@@ -258,6 +263,83 @@ mod tests {
 
         run_pending(&mut candidate).unwrap();
         assert_eq!(ledger_versions(&mut candidate), expected);
+    }
+
+    #[test]
+    fn business_directory_column_migration_copies_the_table_row() {
+        let mut connection = SqliteConnection::establish(":memory:").unwrap();
+        // Minimal pre-upgrade fixture holding only the two tables this
+        // migration touches. Apply just this migration's SQL, in both
+        // directions, so the test stays valid as later migrations land.
+        connection
+            .batch_execute(
+                "CREATE TABLE device (id INTEGER PRIMARY KEY);
+                 CREATE TABLE business_directory (
+                     device_id INTEGER PRIMARY KEY REFERENCES device(id) ON DELETE CASCADE,
+                     data BLOB NOT NULL
+                 );
+                 INSERT INTO device (id) VALUES (1), (2);
+                 INSERT INTO business_directory (device_id, data) VALUES (1, X'0A0B');",
+            )
+            .unwrap();
+
+        #[derive(diesel::QueryableByName)]
+        struct DirectoryRow {
+            #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
+            data: Option<Vec<u8>>,
+        }
+        fn directory_row(connection: &mut SqliteConnection, id: i32) -> Option<Vec<u8>> {
+            diesel::sql_query("SELECT business_directory AS data FROM device WHERE id = ?")
+                .bind::<diesel::sql_types::Integer, _>(id)
+                .get_result::<DirectoryRow>(connection)
+                .unwrap()
+                .data
+        }
+        fn table_count(connection: &mut SqliteConnection) -> i64 {
+            diesel::sql_query(
+                "SELECT COUNT(*) AS count FROM sqlite_master WHERE type = 'table' AND name = 'business_directory'",
+            )
+            .get_result::<Count>(connection)
+            .unwrap()
+            .count
+        }
+
+        connection
+            .batch_execute(include_str!(
+                "../migrations/2026-12-14-000000_business_directory_column/up.sql"
+            ))
+            .unwrap();
+        assert_eq!(
+            directory_row(&mut connection, 1).as_deref(),
+            Some([0x0A, 0x0B].as_slice())
+        );
+        assert_eq!(
+            directory_row(&mut connection, 2),
+            None,
+            "device without a row stays NULL"
+        );
+        assert_eq!(
+            table_count(&mut connection),
+            0,
+            "the standalone table is dropped"
+        );
+
+        connection
+            .batch_execute(include_str!(
+                "../migrations/2026-12-14-000000_business_directory_column/down.sql"
+            ))
+            .unwrap();
+        assert_eq!(table_count(&mut connection), 1, "down restores the table");
+        #[derive(diesel::QueryableByName)]
+        struct TableRow {
+            #[diesel(sql_type = diesel::sql_types::Binary)]
+            data: Vec<u8>,
+        }
+        let restored: TableRow =
+            diesel::sql_query("SELECT data FROM business_directory WHERE device_id = 1")
+                .get_result(&mut connection)
+                .unwrap();
+        assert_eq!(restored.data, [0x0A, 0x0B]);
     }
 
     #[test]

@@ -74,6 +74,8 @@ pub(crate) enum RetryPrepareError {
     HistoryBundleExpired,
     #[error("connection changed while preparing history retransmission")]
     HistoryConnectionChanged,
+    #[error("timed out waiting for group routing during history retransmission")]
+    HistoryRoutingTimeout,
     #[error("cannot retransmit status without a device LID")]
     StatusMissingDeviceLid,
     #[error("cannot retransmit a status to the sending device itself")]
@@ -717,6 +719,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
     fn sent(&self) {}
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedRetransmission {
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
     pub(crate) route: RetransmissionRoute,
@@ -724,7 +727,9 @@ pub(crate) struct PreparedRetransmission {
     pub(crate) chat: Jid,
     pub(crate) wire_requester: Jid,
     pub(crate) encryption_jid: Jid,
-    pub(crate) message: wa::Message,
+    /// Shared so the deferred-continuation clone of the whole
+    /// request stays a refcount bump, not a message deep clone.
+    pub(crate) message: Arc<wa::Message>,
     pub(crate) message_id: String,
     pub(crate) retry_count: u8,
     pub(crate) recipient: Option<Jid>,
@@ -1045,6 +1050,12 @@ pub(crate) struct QueuedRetry {
     has_keys: bool,
     receipt: Receipt,
     node: Arc<OwnedNodeRef>,
+    /// Producer account binding captured when the receipt was
+    /// accepted. The drain reparses under whatever account is live
+    /// then; without this, a coalesced successor's contact would be
+    /// queued under a replacement account.
+    account: Option<Jid>,
+    account_revision: u64,
 }
 
 struct PendingRetry {
@@ -1070,6 +1081,15 @@ pub(crate) struct PendingRetries {
     // only the owner counter (the connected-retention gate measures this).
     #[allow(clippy::box_collection)]
     entries: Option<Box<std::collections::HashMap<String, PendingRetry>>>,
+    /// Detached continuations (lane-timeout deferrals) by processing
+    /// key, with their owner token. One per key: a second deferral
+    /// for the same receipt coalesces into the running one instead
+    /// of accumulating retained requests behind a stalled lane.
+    // Boxed lazily and dropped when empty, like `entries`: an idle
+    // client retains no deferred table (the connected-retention
+    // gate measures this).
+    #[allow(clippy::box_collection)]
+    deferred: Option<Box<std::collections::HashMap<String, u64>>>,
     next_owner: u64,
 }
 
@@ -1083,11 +1103,39 @@ pub(crate) enum RetryClaim {
 
 impl PendingRetries {
     pub(crate) fn len(&self) -> usize {
+        // Deferred continuations retain their request behind the
+        // lane after the receipt handler returns, so they count
+        // as pending work in the memory report too.
         self.entries.as_ref().map_or(0, |entries| entries.len())
+            + self.deferred.as_ref().map_or(0, |deferred| deferred.len())
     }
 
     pub(crate) fn clear(&mut self) {
         self.entries = None;
+        self.deferred = None;
+    }
+
+    /// Register a detached continuation for `key`; `None` when one
+    /// is already running for it (the caller drops its duplicate).
+    fn claim_deferred(&mut self, key: &str) -> Option<u64> {
+        let deferred = self.deferred.get_or_insert_default();
+        if deferred.contains_key(key) {
+            return None;
+        }
+        self.next_owner += 1;
+        deferred.insert(key.to_owned(), self.next_owner);
+        Some(self.next_owner)
+    }
+
+    fn release_deferred(&mut self, key: &str, owner: u64) {
+        if let Some(deferred) = &mut self.deferred
+            && deferred.get(key) == Some(&owner)
+        {
+            deferred.remove(key);
+            if deferred.is_empty() {
+                self.deferred = None;
+            }
+        }
     }
 
     fn entries_mut(&mut self) -> &mut std::collections::HashMap<String, PendingRetry> {
@@ -1178,6 +1226,11 @@ struct RetryReceiptHead {
     route: RetransmissionRoute,
     processing_key: String,
     device_snapshot: Arc<crate::store::Device>,
+    /// Account binding captured when the receipt was accepted, so
+    /// device-sync admission after the lookup wait cannot assign
+    /// this receipt's contact to a replacement account.
+    account: Option<Jid>,
+    account_revision: u64,
 }
 
 struct PendingRetryGuard {
@@ -1510,7 +1563,10 @@ impl Client {
         let group_info = if matches!(route, RetransmissionRoute::Group) {
             Some(
                 self.groups()
-                    .routing_info_with_freshness(&request.chat, request.group_metadata_freshness)
+                    .routing_info_with_freshness_bounded(
+                        &request.chat,
+                        request.group_metadata_freshness,
+                    )
                     .await?,
             )
         } else {
@@ -1548,7 +1604,7 @@ impl Client {
             wire_requester,
             encryption_jid,
             chat,
-            message,
+            message: Arc::new(message),
             message_id,
             retry_count,
             recipient,
@@ -1590,6 +1646,8 @@ impl Client {
                     has_keys: head.has_keys,
                     receipt: receipt.clone(),
                     node: Arc::clone(node),
+                    account: head.account.clone(),
+                    account_revision: head.account_revision,
                 },
             );
         let owner = match claim {
@@ -1637,7 +1695,11 @@ impl Client {
                     None => break None,
                     Some(queued) => {
                         match self.parse_retry_receipt_head(&queued.receipt, &queued.node) {
-                            Ok(Some(head)) => break Some((head, Some(queued))),
+                            Ok(Some(mut head)) => {
+                                head.account = queued.account.clone();
+                                head.account_revision = queued.account_revision;
+                                break Some((head, Some(queued)));
+                            }
                             Ok(None) => continue,
                             Err(error) => {
                                 if first_error.is_none() {
@@ -1694,7 +1756,14 @@ impl Client {
         #[cfg(feature = "tracing")]
         tracing::Span::current().record("count", retry_count);
 
-        let device_snapshot = self.persistence_manager.get_device_snapshot();
+        let (device_snapshot, account_revision) = self
+            .persistence_manager
+            .get_device_snapshot_and_account_revision();
+        let account = crate::store::persistence_manager::effective_paired_identity(
+            device_snapshot.pn.as_ref(),
+            device_snapshot.lid.as_ref(),
+        )
+        .map(|jid| jid.to_non_ad());
         let Some(info) = resolve_retry_chat_info(
             receipt,
             nr,
@@ -1741,6 +1810,8 @@ impl Client {
             route,
             processing_key,
             device_snapshot,
+            account,
+            account_revision,
         }))
     }
 
@@ -1759,6 +1830,8 @@ impl Client {
             route,
             processing_key: _,
             device_snapshot,
+            account,
+            account_revision,
         } = head;
 
         // A retry from a device missing from our registry signals a stale device
@@ -1778,8 +1851,13 @@ impl Client {
             } else {
                 "companion"
             });
-            self.schedule_unknown_device_sync(info.requester.to_non_ad(), receipt.offline)
-                .await;
+            self.schedule_unknown_device_sync_bound(
+                info.requester.to_non_ad(),
+                receipt.offline,
+                account,
+                account_revision,
+            )
+            .await;
         }
 
         let Some(admission) = route.device_checked(device_known, keys_node_present) else {
@@ -2115,7 +2193,7 @@ impl Client {
             chat: info.chat,
             wire_requester,
             encryption_jid: resolved_jid,
-            message: original_msg,
+            message: Arc::new(original_msg),
             message_id,
             retry_count,
             recipient: info.recipient,
@@ -2172,11 +2250,25 @@ impl Client {
                 })?;
             let routing = match prepared_routing {
                 Some(routing) => routing,
-                None => {
-                    groups
-                        .routing_info_with_freshness(chat, crate::cache::Freshness::Refresh)
-                        .await?
-                }
+                None => match groups
+                    .routing_info_with_freshness_bounded(chat, crate::cache::Freshness::Refresh)
+                    .await
+                {
+                    Ok(routing) => routing,
+                    Err(crate::GroupError::Internal(source))
+                        if source
+                            .downcast_ref::<crate::send::SendInternalError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error,
+                                    crate::send::SendInternalError::GroupDistributionLockTimeout
+                                )
+                            }) =>
+                    {
+                        return Err(RetryPrepareError::HistoryRoutingTimeout.into());
+                    }
+                    Err(error) => return Err(error.into()),
+                },
             };
             let deadline = match provenance.kind {
                 HistoryPayloadKind::Bundle => {
@@ -2218,6 +2310,100 @@ impl Client {
     }
 
     pub(crate) async fn retransmit_message_prepared(
+        &self,
+        request: PreparedRetransmission,
+    ) -> Result<(), SendError> {
+        // An automatic history retry whose routing refresh times out
+        // on the group lane is not dropped: the caller wait stays
+        // bounded and a detached continuation re-runs the whole
+        // preparation, rechecking authorization and bundle expiry
+        // before it sends.
+        let continuation = request.clone();
+        match self.retransmit_message_prepared_inner(request).await {
+            Err(error)
+                if matches!(
+                    &error,
+                    SendError::Internal(source)
+                        if source
+                            .downcast_ref::<RetryPrepareError>()
+                            .is_some_and(|error| {
+                                matches!(error, RetryPrepareError::HistoryRoutingTimeout)
+                            })
+                ) =>
+            {
+                let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+                    return Err(error);
+                };
+                let key = build_retry_processing_key(
+                    &continuation.chat,
+                    &continuation.message_id,
+                    &continuation.wire_requester,
+                );
+                let Some(owner) = self
+                    .pending_retries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_deferred(&key)
+                else {
+                    return Ok(());
+                };
+                let generation = self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let shutdown = self.connection_shutdown_signal();
+                let runtime = Arc::clone(&self.runtime);
+                runtime.spawn_detached(Box::pin(async move {
+                    // Each iteration already waits out the bounded
+                    // lane timeout; a reconnect or shutdown ends the
+                    // deferral instead of retrying a stale preparation
+                    // or pinning the deferred entry past teardown.
+                    while !shutdown.is_fired()
+                        && client
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == generation
+                    {
+                        match client
+                            .retransmit_message_prepared_inner(continuation.clone())
+                            .await
+                        {
+                            Err(error)
+                                if matches!(
+                                    &error,
+                                    SendError::Internal(source)
+                                        if source
+                                            .downcast_ref::<RetryPrepareError>()
+                                            .is_some_and(|error| {
+                                                matches!(
+                                                    error,
+                                                    RetryPrepareError::HistoryRoutingTimeout
+                                                )
+                                            })
+                                ) =>
+                            {
+                                continue;
+                            }
+                            Err(error) => {
+                                log::warn!("deferred history retransmission failed: {error}");
+                                break;
+                            }
+                            Ok(()) => break,
+                        }
+                    }
+                    client
+                        .pending_retries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .release_deferred(&key, owner);
+                }));
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    #[inline(never)]
+    async fn retransmit_message_prepared_inner(
         &self,
         request: PreparedRetransmission,
     ) -> Result<(), SendError> {
@@ -2486,9 +2672,97 @@ impl Client {
         &self,
         chat: Jid,
         requester: Jid,
-        message: wa::Message,
+        message: Arc<wa::Message>,
         message_id: String,
         pre_encoded: Option<&[u8]>,
+    ) -> Result<(), SendError> {
+        // The receipt handler does not reschedule a failed retry, so
+        // a lane timeout here must not drop it: the caller wait stays
+        // bounded, and a detached continuation takes the lane when it
+        // frees and runs the same retransmission.
+        match self.group_distribution_lock_bounded(&chat).await {
+            Ok(guard) => {
+                self.retransmit_status_message_locked(
+                    chat,
+                    requester,
+                    message,
+                    message_id,
+                    pre_encoded,
+                    guard,
+                )
+                .await
+            }
+            Err(error) => {
+                let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+                    return Err(error);
+                };
+                let key = build_retry_processing_key(&chat, &message_id, &requester);
+                let Some(owner) = self
+                    .pending_retries
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .claim_deferred(&key)
+                else {
+                    return Ok(());
+                };
+                let pre_encoded = pre_encoded.map(<[u8]>::to_vec);
+                let generation = self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire);
+                let runtime = Arc::clone(&self.runtime);
+                let shutdown = self.connection_shutdown_signal();
+                runtime.spawn_detached(Box::pin(async move {
+                    // Bounded lane waits, rechecked against the
+                    // connection generation, so a stuck lane or a
+                    // reconnect releases the deferred slot instead
+                    // of parking it forever. The locked path reads
+                    // the current account and socket, so a stale
+                    // retry must stop instead of sending through
+                    // the replacement connection.
+                    let Some(guard) = client
+                        .wait_distribution_lane_bounded(&chat, &shutdown, generation)
+                        .await
+                    else {
+                        client
+                            .pending_retries
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .release_deferred(&key, owner);
+                        return;
+                    };
+                    if let Err(error) = client
+                        .retransmit_status_message_locked(
+                            chat,
+                            requester,
+                            message,
+                            message_id,
+                            pre_encoded.as_deref(),
+                            guard,
+                        )
+                        .await
+                    {
+                        log::warn!("deferred status retry retransmission failed: {error}");
+                    }
+                    client
+                        .pending_retries
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .release_deferred(&key, owner);
+                }));
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(never)]
+    async fn retransmit_status_message_locked(
+        &self,
+        chat: Jid,
+        requester: Jid,
+        message: Arc<wa::Message>,
+        message_id: String,
+        pre_encoded: Option<&[u8]>,
+        distribution_guard: async_lock::MutexGuardArc<()>,
     ) -> Result<(), SendError> {
         let snapshot = self.persistence_manager.get_device_snapshot();
         let own_pn = snapshot
@@ -2507,7 +2781,6 @@ impl Client {
         }
 
         let chat_key = chat.to_string();
-        let distribution_guard = self.group_distribution_lock(&chat).await;
         // A targeted retry may create the chain for the requester alone, so
         // only after tracking is cleared: warm rows left by a retired chain
         // would otherwise validate against the new one on the next send.
@@ -2583,11 +2856,14 @@ impl Client {
             wacore::session_engine::publication::PreparedSignal::new(prepared.node).begin_commit(),
         )
         .await?;
-        self.update_sender_key_devices(
+        let mut distribution_guard = Some(distribution_guard);
+        self.update_sender_key_devices_guarded(
             &chat_key,
             &prepared.skdm_devices,
             topology_generation,
-            Some(&group_info),
+            Some(Arc::new(group_info.clone())),
+            Some(own_lid),
+            &mut distribution_guard,
         )
         .await;
         drop(distribution_guard);
@@ -5948,7 +6224,7 @@ mod tests {
             chat: group.clone(),
             wire_requester: requester.clone(),
             encryption_jid: requester.clone(),
-            message,
+            message: Arc::new(message),
             message_id: message_id.to_owned(),
             retry_count: 1,
             recipient: None,
@@ -8682,7 +8958,7 @@ mod tests {
             .retransmit_status_message(
                 chat.clone(),
                 requester.clone(),
-                wa::Message::text("status retry"),
+                Arc::new(wa::Message::text("status retry")),
                 "STATUS-RETRY-CLEAR-1".to_string(),
                 None,
             )
@@ -8715,7 +8991,7 @@ mod tests {
             .retransmit_status_message(
                 chat.clone(),
                 requester.clone(),
-                wa::Message::text("status retry"),
+                Arc::new(wa::Message::text("status retry")),
                 "STATUS-RETRY-CLEAR-2".to_string(),
                 None,
             )
@@ -8777,6 +9053,16 @@ mod tests {
     }
 
     #[test]
+    fn pending_retries_include_deferred_continuations_in_count() {
+        let mut retries = PendingRetries::default();
+        assert_eq!(retries.len(), 0);
+        let owner = retries.claim_deferred("synthetic-retry").unwrap();
+        assert_eq!(retries.len(), 1);
+        retries.release_deferred("synthetic-retry", owner);
+        assert_eq!(retries.len(), 0);
+    }
+
+    #[test]
     fn pending_retries_coalesce_to_the_highest_count_across_iterations() {
         fn queued(retry_count: u8, has_keys: bool) -> QueuedRetry {
             QueuedRetry {
@@ -8784,6 +9070,8 @@ mod tests {
                 has_keys,
                 receipt: make_test_receipt("120363000000000001@g.us"),
                 node: crate::test_utils::node_to_owned_ref(&NodeBuilder::new("receipt").build()),
+                account: None,
+                account_revision: 0,
             }
         }
         let mut pending = PendingRetries::default();

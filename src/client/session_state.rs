@@ -398,22 +398,30 @@ impl Client {
     }
 
     pub(super) fn advance_session_generation(&self) -> u64 {
-        let mut state = self
-            .session_state
-            .lifecycle_state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = state
-            .advance_worker_generation()
-            .expect("worker generation exhausted");
-        self.connection_generation
-            .store(state.snapshot().generation().get(), Ordering::SeqCst);
-        #[cfg(feature = "mobile-core")]
-        self.session_state
-            .status
-            .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
-        self.session_state.publish(&state, Ordering::SeqCst);
-        previous.get()
+        let previous = {
+            let mut state = self
+                .session_state
+                .lifecycle_state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let previous = state
+                .advance_worker_generation()
+                .expect("worker generation exhausted");
+            self.connection_generation
+                .store(state.snapshot().generation().get(), Ordering::SeqCst);
+            #[cfg(feature = "mobile-core")]
+            self.session_state
+                .status
+                .fetch_and(!SessionState::PRIMARY_APP_STATE_FAILURE, Ordering::Relaxed);
+            self.session_state.publish(&state, Ordering::SeqCst);
+            previous.get()
+        };
+        // Rollback waiters of the retired generation can never fire;
+        // dropping them here releases the settler (and the wire it
+        // retains) even when no later send touches the group. The
+        // owed devices themselves survive for the next send.
+        self.device_topology.retire_sender_key_waiters();
+        previous
     }
 
     #[cfg(test)]

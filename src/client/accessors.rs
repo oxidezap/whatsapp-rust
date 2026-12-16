@@ -629,7 +629,11 @@ impl Client {
             lid_pn_persisted_entries: lid_pn.persisted,
             recent_messages,
             blocklist_cache,
-            sender_key_device_cache: self.sender_key_device_cache.memory_stats().await,
+            sender_key_device_cache: {
+                let mut stats = self.sender_key_device_cache.memory_stats().await;
+                stats.bytes += self.device_topology.sender_key_pending_bytes();
+                stats
+            },
             group_devices_memo,
             dm_devices_memo,
             message_retry_counts: self.message_retry_counts.entry_count_async().await,

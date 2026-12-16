@@ -491,6 +491,18 @@ impl LidPnCache {
         }
     }
 
+    /// Current mapping write generation, folded into the already
+    /// allocated identity-continuity counter: guarded writes that
+    /// change a direction (and `clear`) increment it before any
+    /// direction becomes visible. This is only a coarse hint for
+    /// multi-lookup readers; freshness comes from re-resolving the
+    /// mappings they read, because capacity or TTL eviction inside
+    /// the maps does not bump it. Unavailable continuity reports a
+    /// constant maximum, leaving re-resolution as the only signal.
+    pub(crate) fn mapping_generation(&self) -> u64 {
+        self.identity_continuity.write_generation()
+    }
+
     pub(crate) fn try_lock_mutation(&self) -> Option<LidPnMutationGuard<'_>> {
         self.mutation
             .try_lock()
@@ -505,7 +517,15 @@ impl LidPnCache {
     #[cfg(test)]
     pub(crate) async fn evict_reverse_for_tests(&self, lid: &str) {
         let _guard = self.lock_mutation().await;
+        let _change = self.identity_continuity.changing([lid]);
         self.lid_to_entry.invalidate(lid).await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn evict_forward_for_tests(&self, pn: &str) {
+        let _guard = self.lock_mutation().await;
+        let _change = self.identity_continuity.changing([pn]);
+        self.pn_to_entry.invalidate(pn).await;
     }
 
     /// Test-only clones of the backing custom stores, one per direction map.
@@ -1291,6 +1311,28 @@ mod tests {
             cache
                 .identity_continuity
                 .unchanged_for(sent, ["15550000003"])
+        );
+    }
+
+    #[tokio::test]
+    async fn mapping_generation_bumps_only_on_direction_changes() {
+        let cache = LidPnCache::new();
+        let entry = LidPnEntry::new("100000000000001", "15550000001", LearningSource::Usync);
+        let before = cache.mapping_generation();
+        cache.add(&entry).await;
+        let after_add = cache.mapping_generation();
+        assert_ne!(after_add, before, "new mapping bumps the generation");
+        cache.add(&entry).await;
+        assert_eq!(
+            cache.mapping_generation(),
+            after_add,
+            "re-adding the same pair changes no direction"
+        );
+        cache.clear().await;
+        assert_ne!(
+            cache.mapping_generation(),
+            after_add,
+            "clear bumps the generation"
         );
     }
 

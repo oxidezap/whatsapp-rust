@@ -2119,6 +2119,19 @@ pub(crate) enum PatchableSnapshot {
     RecoveryFailed { token: Option<[u8; 16]> },
 }
 
+/// How thoroughly [`GroupMetadataGuard::try_invalidate_scoped`] must
+/// confirm that a persisted blob is gone before reporting success.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvalidateMode {
+    /// Trust the delete result without a readback.
+    Fast,
+    /// Require a readback showing the blob absent.
+    Absence,
+    /// Require a readback, but a surviving or unverifiable blob counts
+    /// as cleaned up once it is quarantined for unconditional reload.
+    AbsenceOrQuarantine,
+}
+
 impl GroupMetadataGuard<'_> {
     /// The `groups_dirty` drain turn for one group. Invalidates unless the
     /// registry holds proof that a full server answer for this group
@@ -2867,7 +2880,10 @@ impl GroupMetadataGuard<'_> {
                 return Ok(PatchableSnapshot::RecoveryFailed { token: None });
             }
         }
-        match self.try_invalidate_scoped(Some(scope), true).await {
+        match self
+            .try_invalidate_scoped(Some(scope), InvalidateMode::Absence)
+            .await
+        {
             Ok(()) => Ok(PatchableSnapshot::Invalidated),
             Err(GroupMetadataStoreError::StaleScope) => Err(GroupMetadataStoreError::StaleScope),
             Err(_) => Ok(PatchableSnapshot::RecoveryFailed { token: None }),
@@ -2881,7 +2897,8 @@ impl GroupMetadataGuard<'_> {
         &self,
         scope: crate::client::NotificationScope<'_>,
     ) -> Result<(), GroupMetadataStoreError> {
-        self.try_invalidate_scoped(Some(scope), true).await
+        self.try_invalidate_scoped(Some(scope), InvalidateMode::Absence)
+            .await
     }
 
     /// Load the snapshot a participant notification may patch in place.
@@ -2947,24 +2964,46 @@ impl GroupMetadataGuard<'_> {
     /// readable a concurrent send can encrypt to a participant set the group no
     /// longer has — and the persisted delete is an `await` on storage, which is
     /// exactly the pause that would let one through.
-    pub(crate) async fn invalidate(&self) {
-        self.invalidate_scoped(None).await;
+    #[inline(never)]
+    pub(crate) async fn invalidate(&self) -> bool {
+        self.invalidate_scoped(None).await
     }
 
+    /// True only when the snapshot cannot be served again: the cache
+    /// eviction landed and the persisted blob is either deleted or
+    /// quarantined for unconditional reload.
     pub(crate) async fn invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
-    ) {
+    ) -> bool {
         if !self.note_membership_mutation(scope) {
-            return;
+            return false;
         }
-        let _ = self.try_invalidate_scoped(scope, false).await;
+        self.try_invalidate_scoped(scope, InvalidateMode::Fast)
+            .await
+            .is_ok()
     }
 
+    /// Like [`Self::invalidate`], but confirms the persisted blob is
+    /// actually gone afterwards. A delete that reports Ok while the
+    /// blob survives, which the trait default permits, quarantines the
+    /// blob for unconditional reload instead of forgetting it, and that
+    /// quarantine qualifies as confirmed cleanup.
+    #[inline(never)]
+    pub(crate) async fn invalidate_verified(&self) -> bool {
+        if !self.note_membership_mutation(None) {
+            return false;
+        }
+        self.try_invalidate_scoped(None, InvalidateMode::AbsenceOrQuarantine)
+            .await
+            .is_ok()
+    }
+
+    #[inline(never)]
     async fn try_invalidate_scoped(
         &self,
         scope: Option<crate::client::NotificationScope<'_>>,
-        confirm_absence: bool,
+        mode: InvalidateMode,
     ) -> Result<(), GroupMetadataStoreError> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return Err(GroupMetadataStoreError::StaleScope);
@@ -2998,45 +3037,93 @@ impl GroupMetadataGuard<'_> {
             .await
         {
             Ok(()) => {
-                if confirm_absence {
-                    match self
-                        .client
-                        .persistence_manager
-                        .backend()
-                        .get_group_metadata(&self.jid.to_string())
-                        .await
-                    {
-                        Ok(None) => {
-                            recovery_state::blob_forget(self.client, self.jid);
-                            Ok(())
-                        }
-                        Ok(Some(_)) => {
-                            log::warn!(
-                                "Persisted group metadata survived deletion for {}",
-                                self.jid.observe()
-                            );
-                            recovery_state::blob_remember(self.client, self.jid);
-                            Err(GroupMetadataStoreError::Store(
-                                wacore::store::error::StoreError::Io(std::io::Error::other(
-                                    "group metadata survived deletion",
-                                )),
-                            ))
-                        }
-                        Err(error) => {
-                            self.warn_blob_delete_failed("confirm deletion of", &error);
-                            recovery_state::blob_remember(self.client, self.jid);
-                            Err(error.into())
-                        }
-                    }
-                } else {
+                // A blob quarantined by an earlier failed delete verifies
+                // on the ordinary path too: an unverified no-op delete
+                // must not clear the mark while the blob survives.
+                // Unmarked blobs keep the read-free Fast path.
+                if mode == InvalidateMode::Fast
+                    && !recovery_state::blob_contains(self.client, self.jid)
+                {
                     recovery_state::blob_forget(self.client, self.jid);
                     Ok(())
+                } else {
+                    self.verify_blob_deleted(mode).await
                 }
             }
             Err(error) => {
                 self.warn_blob_delete_failed("invalidate persisted", &error);
                 recovery_state::blob_remember(self.client, self.jid);
-                Err(error.into())
+                if mode == InvalidateMode::AbsenceOrQuarantine {
+                    Ok(())
+                } else {
+                    Err(error.into())
+                }
+            }
+        }
+    }
+
+    /// Confirm a reported delete with one bounded readback. The caller
+    /// holds the group lane, so expiry quarantines exactly like a read
+    /// failure instead of stalling the lane. Only `Absence` reports a
+    /// surviving or unverifiable blob as an error; the other modes
+    /// count the quarantine as confirmed cleanup.
+    #[inline(never)]
+    async fn verify_blob_deleted(
+        &self,
+        mode: InvalidateMode,
+    ) -> Result<(), GroupMetadataStoreError> {
+        let backend = self.client.persistence_manager.backend();
+        let readback = wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            backend.get_group_metadata(&self.jid.to_string()),
+        )
+        .await;
+        match readback {
+            Ok(Ok(None)) => {
+                recovery_state::blob_forget(self.client, self.jid);
+                Ok(())
+            }
+            Ok(Ok(Some(_))) => {
+                log::warn!(
+                    "Persisted group metadata survived deletion for {}",
+                    self.jid.observe()
+                );
+                recovery_state::blob_remember(self.client, self.jid);
+                if mode == InvalidateMode::Absence {
+                    Err(GroupMetadataStoreError::Store(
+                        wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "group metadata survived deletion",
+                        )),
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            Ok(Err(error)) => {
+                self.warn_blob_delete_failed("confirm deletion of", &error);
+                recovery_state::blob_remember(self.client, self.jid);
+                if mode == InvalidateMode::Absence {
+                    Err(error.into())
+                } else {
+                    Ok(())
+                }
+            }
+            Err(_) => {
+                log::warn!(
+                    "Timed out verifying group metadata deletion for {}; quarantining the blob",
+                    self.jid.observe()
+                );
+                recovery_state::blob_remember(self.client, self.jid);
+                if mode == InvalidateMode::Absence {
+                    Err(GroupMetadataStoreError::Store(
+                        wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "timed out verifying group metadata deletion",
+                        )),
+                    ))
+                } else {
+                    Ok(())
+                }
             }
         }
     }
@@ -3368,6 +3455,30 @@ impl<'a> Groups<'a> {
         jid: &Jid,
         freshness: crate::cache::Freshness,
     ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
+        self.routing_info_inner(jid, freshness, false).await
+    }
+
+    /// Send-path routing: the per-group lane acquisitions inside the slow
+    /// path are bounded by the shared owned-marking deadline, so a send
+    /// parked behind a stalled marking operation fails closed instead of
+    /// hanging forever. Only acquisition waits are bounded; the group IQ
+    /// and any admitted metadata write run to completion as before.
+    #[inline(never)]
+    pub(crate) async fn routing_info_with_freshness_bounded(
+        &self,
+        jid: &Jid,
+        freshness: crate::cache::Freshness,
+    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
+        self.routing_info_inner(jid, freshness, true).await
+    }
+
+    #[inline(never)]
+    async fn routing_info_inner(
+        &self,
+        jid: &Jid,
+        freshness: crate::cache::Freshness,
+        bound_metadata_lock: bool,
+    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
         let cache = self.client.get_group_cache();
         let mut cached = cache.get(jid).await;
         // A warm entry that survived a failed eviction of a rejected roster
@@ -3386,7 +3497,38 @@ impl<'a> Groups<'a> {
 
         // Cache hits must not reserve the network/storage state machine in
         // every caller's future. Allocate that phase only on a miss/refresh.
-        Box::pin(self.routing_info_from_source(jid, cached)).await
+        Box::pin(self.routing_info_from_source(jid, cached, bound_metadata_lock)).await
+    }
+
+    /// Acquire the group metadata lane, optionally bounded. The bounded
+    /// form shares the send path's distribution-lock deadline and error.
+    async fn metadata_guard<'g>(
+        &self,
+        jid: &'g Jid,
+        bound: bool,
+    ) -> Result<GroupMetadataGuard<'g>, GroupError>
+    where
+        'a: 'g,
+    {
+        if !bound {
+            return Ok(self.client.lock_group_metadata(jid).await);
+        }
+        match wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            self.client.group_distribution_lock(jid),
+        )
+        .await
+        {
+            Ok(guard) => Ok(GroupMetadataGuard {
+                client: self.client,
+                jid,
+                _guard: guard,
+            }),
+            Err(_) => Err(GroupError::Internal(Box::new(
+                crate::send::SendInternalError::GroupDistributionLockTimeout,
+            ))),
+        }
     }
 
     #[expect(
@@ -3397,6 +3539,7 @@ impl<'a> Groups<'a> {
         &'b self,
         jid: &'b Jid,
         mut cached: Option<Arc<GroupRoutingInfo>>,
+        bound_metadata_lock: bool,
     ) -> impl Future<Output = Result<Arc<GroupRoutingInfo>, GroupError>> + 'b {
         // Keep the large, network-bound state machine shared between refresh
         // and cache-miss callers. The cache-hit fast path stays in
@@ -3415,7 +3558,7 @@ impl<'a> Groups<'a> {
                 let (persisted, mut cold_metadata) = if cached.is_some() {
                     (None, None)
                 } else {
-                    let metadata = self.client.lock_group_metadata(jid).await;
+                    let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
                     if let Some(current) = metadata.current().await {
                         cached = Some(current);
                         drop(metadata);
@@ -3481,7 +3624,7 @@ impl<'a> Groups<'a> {
                         // Participant mutations use the same per-group lane, so the
                         // snapshot and its persisted blob cannot change between this
                         // check and the decision below.
-                        let metadata = self.client.lock_group_metadata(jid).await;
+                        let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
                         if let Some(current) = metadata.current().await {
                             // A warm snapshot can predate mappings learned since
                             // it was published; enrich a copy rather than serve
@@ -3538,7 +3681,7 @@ impl<'a> Groups<'a> {
                 let metadata = match cold_metadata {
                     Some(metadata) => metadata,
                     None => {
-                        let metadata = self.client.lock_group_metadata(jid).await;
+                        let metadata = self.metadata_guard(jid, bound_metadata_lock).await?;
                         let current = metadata.current().await;
                         let unchanged = matches!(
                             (cached.as_ref(), current.as_ref()),
@@ -9076,6 +9219,492 @@ mod tests {
                 .is_none(),
             "invalidation must delete the persisted blob"
         );
+    }
+
+    #[tokio::test]
+    async fn invalidate_reports_failed_cache_eviction() {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ToggleStore {
+            entries: Mutex<HashMap<(String, String), Vec<u8>>>,
+            fail_delete: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::cache_store::CacheStore for ToggleStore {
+            async fn get(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+                Ok(self
+                    .entries
+                    .lock()
+                    .unwrap()
+                    .get(&(namespace.to_owned(), key.to_owned()))
+                    .cloned())
+            }
+            async fn set(
+                &self,
+                namespace: &str,
+                key: &str,
+                value: &[u8],
+                _ttl: Option<std::time::Duration>,
+            ) -> crate::cache_store::CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .insert((namespace.to_owned(), key.to_owned()), value.to_vec());
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                namespace: &str,
+                key: &str,
+            ) -> crate::cache_store::CacheResult<()> {
+                if self.fail_delete.load(Ordering::Relaxed) {
+                    return Err(wacore::store::cache::CacheError::new(
+                        std::io::Error::other("synthetic cache delete failure"),
+                    ));
+                }
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .remove(&(namespace.to_owned(), key.to_owned()));
+                Ok(())
+            }
+            async fn clear(&self, namespace: &str) -> crate::cache_store::CacheResult<()> {
+                self.entries
+                    .lock()
+                    .unwrap()
+                    .retain(|(ns, _), _| ns != namespace);
+                Ok(())
+            }
+        }
+
+        let fail_delete = Arc::new(AtomicBool::new(true));
+        let store = ToggleStore {
+            entries: Mutex::new(HashMap::new()),
+            fail_delete: Arc::clone(&fail_delete),
+        };
+        let config = crate::cache_config::CacheConfig {
+            cache_stores: crate::cache_config::CacheStores {
+                group_cache: Some(Arc::new(store)),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let client = crate::test_utils::create_test_client_with_config(
+            "group_metadata_eviction",
+            Arc::new(crate::test_utils::MockHttpClient),
+            config,
+        )
+        .await;
+        let group_jid: Jid = "123456789@g.us".parse().unwrap();
+        let participant: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group_jid.clone(),
+                Arc::new(GroupRoutingInfo::new(vec![participant], AddressingMode::Pn)),
+            )
+            .await;
+        let guard = client.lock_group_metadata(&group_jid).await;
+        assert!(
+            !guard.invalidate().await,
+            "a failed cache eviction cannot qualify as confirmed invalidation"
+        );
+        assert!(
+            client.get_group_cache().get(&group_jid).await.is_some(),
+            "the stale cache entry survives a failed eviction"
+        );
+
+        fail_delete.store(false, Ordering::Relaxed);
+        assert!(guard.invalidate().await);
+        assert!(client.get_group_cache().get(&group_jid).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn verified_invalidation_quarantines_a_surviving_blob() {
+        use crate::store::release::tests::ProbeBackend;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        probe.noop_group_delete = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000978@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+
+        let guard = client.lock_group_metadata(&group).await;
+        assert!(
+            guard.invalidate_verified().await,
+            "quarantine for unconditional reload qualifies as confirmed"
+        );
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "the surviving blob is quarantined"
+        );
+        assert!(
+            guard.current_or_persisted().await.unwrap().is_none(),
+            "the surviving blob is not served"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_some(),
+            "the no-op delete left the blob behind"
+        );
+        recovery_state::blob_forget(&client, &group);
+    }
+
+    /// A blob quarantined by a verified no-op delete stays quarantined
+    /// across ordinary invalidations. The ordinary path verifies marked
+    /// blobs too, so a later no-op delete cannot clear the mark and
+    /// resurrect the stale addressing mode. Only a verified absence
+    /// clears it. A readback timeout and a read failure both keep it.
+    #[tokio::test]
+    async fn quarantined_blob_survives_ordinary_invalidation_until_verified_gone() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let noop_delete = Arc::new(AtomicBool::new(true));
+        let read_fail = Arc::new(AtomicBool::new(false));
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let gate_toggle = Arc::new(AtomicBool::new(false));
+        probe.noop_group_delete = Arc::clone(&noop_delete);
+        probe.fail_before_method = Some(("get_group_metadata", Arc::clone(&read_fail)));
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(Arc::clone(&gate_toggle));
+        probe.gate = Some(parked);
+        probe.entered = Some(entered_tx);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000979@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000102")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+
+        let guard = client.lock_group_metadata(&group).await;
+        assert!(
+            guard.invalidate_verified().await,
+            "the surviving blob quarantines on the verified path"
+        );
+        assert!(recovery_state::blob_contains(&client, &group));
+        assert!(guard.invalidate().await, "cache eviction still lands");
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "an ordinary no-op delete must not clear the quarantine"
+        );
+        assert!(
+            guard.current_or_persisted().await.unwrap().is_none(),
+            "the stale addressing mode is never served again"
+        );
+
+        read_fail.store(true, Ordering::Relaxed);
+        assert!(guard.invalidate().await);
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "a readback failure keeps the quarantine"
+        );
+        read_fail.store(false, Ordering::Relaxed);
+        drop(guard);
+
+        tokio::time::pause();
+        gate_toggle.store(true, Ordering::Relaxed);
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = group.clone();
+            async move {
+                let guard = client.lock_group_metadata(&group).await;
+                guard.invalidate().await
+            }
+        });
+        let mut reached_gate = false;
+        for _ in 0..50 {
+            if matches!(entered.try_recv(), Ok(())) {
+                reached_gate = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(reached_gate, "the marked readback must reach the gate");
+        for _ in 0..12 {
+            if task.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "the lane must progress on the bounded readback despite the stalled read"
+        );
+        assert!(task.await.expect("invalidation task must not panic"));
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "a timed-out readback keeps the quarantine"
+        );
+        tokio::time::resume();
+        let _ = unpark.try_send(());
+
+        noop_delete.store(false, Ordering::Relaxed);
+        let guard = client.lock_group_metadata(&group).await;
+        assert!(guard.invalidate().await);
+        assert!(
+            !recovery_state::blob_contains(&client, &group),
+            "verified absence clears the quarantine"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "the real delete removed the blob"
+        );
+    }
+
+    /// A verification readback that stalls after a successful delete must
+    /// not hold the metadata lane forever. The read alone is bounded: on
+    /// expiry the blob is quarantined like any other read failure, the
+    /// lane frees, and the deleted blob does not come back.
+    #[tokio::test]
+    async fn verified_invalidation_bounds_the_readback_and_quarantines() {
+        use crate::store::release::tests::ProbeBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let (mut probe, _dropped) = ProbeBackend::new();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let gate_toggle = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(gate_toggle.clone());
+        probe.gate = Some(parked);
+        probe.entered = Some(entered_tx);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000978@g.us".parse().unwrap();
+        let persisted =
+            GroupRoutingInfo::new(vec![Jid::lid("100000000000101")], AddressingMode::Pn);
+        client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&persisted).unwrap())
+            .await
+            .unwrap();
+        client
+            .get_group_cache()
+            .insert(group.clone(), Arc::new(persisted))
+            .await;
+
+        tokio::time::pause();
+        gate_toggle.store(true, Ordering::Relaxed);
+        let task = tokio::spawn({
+            let client = Arc::clone(&client);
+            let group = group.clone();
+            async move {
+                let guard = client.lock_group_metadata(&group).await;
+                guard.invalidate_verified().await
+            }
+        });
+        let mut reached_gate = false;
+        for _ in 0..50 {
+            if matches!(entered.try_recv(), Ok(())) {
+                reached_gate = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(reached_gate, "the verification read must reach the gate");
+        for _ in 0..12 {
+            if task.is_finished() {
+                break;
+            }
+            tokio::time::advance(Duration::from_secs(5)).await;
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            task.is_finished(),
+            "the lane must progress on the bounded readback despite the stalled read"
+        );
+        assert!(
+            task.await.expect("invalidation task must not panic"),
+            "eviction plus quarantine still qualifies as confirmed"
+        );
+        assert!(
+            recovery_state::blob_contains(&client, &group),
+            "a timed-out readback quarantines like a read failure"
+        );
+        assert!(
+            client
+                .persistence_manager
+                .backend()
+                .get_group_metadata(&group.to_string())
+                .await
+                .unwrap()
+                .is_none(),
+            "the successful delete stands; nothing resurrects the blob"
+        );
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .current_or_persisted()
+                .await
+                .unwrap()
+                .is_none(),
+            "the quarantined blob is not served"
+        );
+        tokio::time::resume();
+        let _ = unpark.try_send(());
+        recovery_state::blob_forget(&client, &group);
+    }
+
+    /// Hot routing paths: a Refresh query whose lane acquisition after the
+    /// IQ answer is bounded on send paths. Both the not-modified recheck
+    /// and the full-response publish acquisition fail closed with the
+    /// distribution-lock error, no second IQ goes out, and the same query
+    /// succeeds once the lane frees.
+    #[tokio::test]
+    async fn bounded_routing_times_out_on_hot_metadata_acquisition() {
+        use std::time::Duration;
+        use wacore_binary::builder::NodeBuilder;
+
+        for full in [false, true] {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let group = description_test_group();
+            let participants = vec![Jid::pn("15555550101"), Jid::pn("15555550102")];
+            client
+                .get_group_cache()
+                .insert(
+                    group.clone(),
+                    Arc::new(GroupRoutingInfo::new(
+                        participants.clone(),
+                        AddressingMode::Pn,
+                    )),
+                )
+                .await;
+            let held = client.lock_group_metadata(&group).await;
+
+            tokio::time::pause();
+            let query = tokio::spawn({
+                let client = Arc::clone(&client);
+                let group = group.clone();
+                async move {
+                    client
+                        .groups()
+                        .routing_info_with_freshness_bounded(
+                            &group,
+                            crate::cache::Freshness::Refresh,
+                        )
+                        .await
+                }
+            });
+            let full_answer = |id: &str| {
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", id)
+                    .attr("from", group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Test Group")
+                        .children(
+                            participants
+                                .iter()
+                                .map(|participant| {
+                                    NodeBuilder::new("participant")
+                                        .attr("jid", participant.to_string())
+                                        .build()
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                        .build()])
+                    .build()
+            };
+            let id = pending_group_query(&transport, 0).await;
+            let answer = if full {
+                full_answer(&id)
+            } else {
+                iq_result(&id, &group)
+            };
+            crate::test_utils::answer_iq(&client, &id, &answer).await;
+            for _ in 0..12 {
+                if query.is_finished() {
+                    break;
+                }
+                tokio::time::advance(Duration::from_secs(5)).await;
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                query.is_finished(),
+                "hot routing acquisition must fail on the bounded wait (full={full})"
+            );
+            match query.await.expect("routing task must not panic") {
+                Err(GroupError::Internal(error)) => {
+                    assert!(
+                        error.to_string().contains("distribution lock"),
+                        "unexpected hot routing error: {error}"
+                    );
+                }
+                other => panic!("hot routing must fail closed, got: {other:?}"),
+            }
+            assert_eq!(
+                transport.sent_count(),
+                1,
+                "a timed-out hot routing attempt sends no second query"
+            );
+            drop(held);
+            tokio::time::resume();
+
+            let query = tokio::spawn({
+                let client = Arc::clone(&client);
+                let group = group.clone();
+                async move {
+                    client
+                        .groups()
+                        .routing_info_with_freshness_bounded(
+                            &group,
+                            crate::cache::Freshness::Refresh,
+                        )
+                        .await
+                }
+            });
+            let id = pending_group_query(&transport, 1).await;
+            let answer = if full {
+                full_answer(&id)
+            } else {
+                iq_result(&id, &group)
+            };
+            crate::test_utils::answer_iq(&client, &id, &answer).await;
+            let info = tokio::time::timeout(Duration::from_secs(10), query)
+                .await
+                .expect("recovered routing query must finish")
+                .expect("routing task must not panic")
+                .expect("routing must succeed after the lane frees");
+            assert_eq!(info.participants, participants);
+        }
     }
 
     // Protocol-level tests (node building, parsing, validation) are in wacore/src/iq/groups.rs
