@@ -54,6 +54,20 @@ fn pref_socket_weak(handle: &PrefSocketHandle) -> &std::sync::Weak<crate::socket
     handle
 }
 
+/// Lazy per-client slots grouped behind one allocation header: idle
+/// clients pay a single empty `OnceLock` inline instead of one per
+/// subsystem. Each inner slot initializes independently, so using or
+/// clearing one subsystem never allocates or disturbs another.
+#[derive(Default)]
+struct LazySlots {
+    business_directory: std::sync::OnceLock<Box<Mutex<crate::features::assignments::LiveSlot>>>,
+    /// Accepted unschedule results, lazily allocated on the first one.
+    /// Uninitialized on an idle client. See `Scheduled::unschedule`.
+    scheduled_cancels: std::sync::OnceLock<
+        Box<std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>>,
+    >,
+}
+
 /// Managed device mutations publish a cached snapshot and schedule persistence.
 /// Reading a snapshot does not give access to the manager's writable lock:
 ///
@@ -63,6 +77,7 @@ fn pref_socket_weak(handle: &PrefSocketHandle) -> &std::sync::Weak<crate::socket
 /// }
 /// ```
 pub struct PersistenceManager {
+    lazy_slots: std::sync::OnceLock<Box<LazySlots>>,
     #[cfg(feature = "mobile-core")]
     mobile_primary_operation: Mutex<()>,
     device: Arc<RwLock<Device>>,
@@ -103,11 +118,6 @@ pub struct PersistenceManager {
     /// reaches it through its own weak upgrade, so no shared allocation
     /// is retained for this flag alone.
     saver_halted: AtomicBool,
-    /// Accepted unschedule results, lazily allocated on the first one.
-    /// Uninitialized on an idle client. See `Scheduled::unschedule`.
-    pub(crate) scheduled_cancels: std::sync::OnceLock<
-        Box<std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>>,
-    >,
     #[cfg(test)]
     fail_sender_key_device_clears: AtomicBool,
     #[cfg(test)]
@@ -637,6 +647,7 @@ impl PersistenceManager {
             #[cfg(feature = "mobile-core")]
             mobile_primary_operation: Mutex::new(()),
             device: Arc::new(RwLock::new(device)),
+            lazy_slots: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
             account_revision: AtomicU32::new(0),
             backend: BackendLease::new(backend),
@@ -646,7 +657,6 @@ impl PersistenceManager {
             pending_save: Mutex::new(None),
             save_notify: Event::new(),
             saver_halted: AtomicBool::new(false),
-            scheduled_cancels: std::sync::OnceLock::new(),
             #[cfg(test)]
             fail_sender_key_device_clears: AtomicBool::new(false),
             #[cfg(test)]
@@ -654,6 +664,49 @@ impl PersistenceManager {
             #[cfg(test)]
             read_receipts_publish_waiters: AtomicU64::new(0),
         }
+    }
+
+    fn lazy_slots(&self) -> &LazySlots {
+        self.lazy_slots
+            .get_or_init(|| Box::new(LazySlots::default()))
+    }
+
+    fn lazy_slots_existing(&self) -> Option<&LazySlots> {
+        self.lazy_slots.get().map(|slots| &**slots)
+    }
+
+    pub(crate) fn business_directory_slot(&self) -> &Mutex<crate::features::assignments::LiveSlot> {
+        self.lazy_slots()
+            .business_directory
+            .get_or_init(|| Box::new(Mutex::new(crate::features::assignments::LiveSlot::default())))
+    }
+
+    pub(crate) fn business_directory_existing(
+        &self,
+    ) -> Option<&Mutex<crate::features::assignments::LiveSlot>> {
+        self.lazy_slots_existing()?
+            .business_directory
+            .get()
+            .map(|slot| &**slot)
+    }
+
+    pub(crate) fn scheduled_cancels_slot(
+        &self,
+    ) -> &std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords> {
+        self.lazy_slots().scheduled_cancels.get_or_init(|| {
+            Box::new(std::sync::Mutex::new(
+                crate::features::scheduled::ScheduledCancelRecords::default(),
+            ))
+        })
+    }
+
+    pub(crate) fn scheduled_cancels_existing(
+        &self,
+    ) -> Option<&std::sync::Mutex<crate::features::scheduled::ScheduledCancelRecords>> {
+        self.lazy_slots_existing()?
+            .scheduled_cancels
+            .get()
+            .map(|records| &**records)
     }
 
     /// Durably initialize a dedicated mobile namespace without generating replacement keys.

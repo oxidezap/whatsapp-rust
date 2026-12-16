@@ -174,6 +174,117 @@ macro_rules! forward_domains {
                 fn read_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
                 fn read_all_chat_labels<'s>(this: &'s Self) -> Result<wacore::types::labels::ChatLabelsView>;
             }
+            fn commit_app_state_with_directory<'s, 'a, 'b, 'c, 'async_trait>(
+                &'s self,
+                name: &'a str,
+                state: HashState,
+                commit: wacore::store::traits::AppStateCommit<'b>,
+                label_commit: Option<wacore::types::labels::LabelCommit<'c>>,
+                directory: Option<Vec<u8>>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                'c: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("commit_app_state_with_directory").await;
+                    if self.should_fail_before("commit_app_state_with_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    // Legacy modelling: cursor and labels advance, the
+                    // directory payload is discarded. The leased commit
+                    // reaches this method through the trait default.
+                    let directory = if self
+                        .drop_directory
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        None
+                    } else {
+                        directory
+                    };
+                    let result = self
+                        .backend
+                        .commit_app_state_with_directory(name, state, commit, label_commit, directory)
+                        .await;
+                    self.before_call("after:commit_app_state_with_directory")
+                        .await;
+                    if self.fail_after_method == Some("commit_app_state_with_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn read_business_directory<'s, 'async_trait>(
+                &'s self,
+            ) -> BoxFuture<'async_trait, Result<Option<Vec<u8>>>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("read_business_directory").await;
+                    if self.should_fail_before("read_business_directory") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self
+                        .fail_before_reads
+                        .as_ref()
+                        .is_some_and(|failing| failing.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before directory read",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    self.backend.read_business_directory().await
+                })
+            }
+            fn replace_business_directory_if_match<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                expected: &'a [u8],
+                replacement: &'b [u8],
+            ) -> BoxFuture<'async_trait, Result<bool>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("replace_business_directory_if_match").await;
+                    if self.should_fail_before("replace_business_directory_if_match") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if self.drop_directory.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    let result = self
+                        .backend
+                        .replace_business_directory_if_match(expected, replacement)
+                        .await;
+                    self.before_call("after:replace_business_directory_if_match")
+                        .await;
+                    if self.fail_after_method == Some("replace_business_directory_if_match") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
         }
         impl ProtocolStore for $owner {
             #[cfg(feature = "instance-clock")]

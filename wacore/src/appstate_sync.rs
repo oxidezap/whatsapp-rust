@@ -13,7 +13,7 @@ use crate::appstate::hash::generate_index_mac;
 use crate::appstate::keys::ExpandedAppStateKeys;
 use crate::appstate::patch_decode::{CollectionSyncError, PatchList, PatchSnapshot, WAPatchName};
 use crate::appstate::processor::AppStateMutationMAC;
-use crate::store::traits::{Backend, WasaAppStateRevision};
+use crate::store::traits::{AppStateCommit, Backend, WasaAppStateRevision};
 use crate::types::labels::{ChatLabel, ChatLabelMembership, LabelCommit, LabelMutationOp};
 use waproto::whatsapp as wa;
 
@@ -113,6 +113,94 @@ fn committed_mutations_error(
     }
 }
 
+/// Ownership token for one prepared directory commit. The last
+/// strong clone dropping fires completion, including clones held
+/// by a backend worker that outlives a cancelled caller future
+/// (for example a SQLite `spawn_blocking` write admitted before
+/// the cancellation). Holders that detach the write must clone
+/// this into the worker; the processor holds one clone for the
+/// whole commit future, so dropping the lease before submission
+/// or on failure is always safe and releases waiters promptly.
+#[derive(Clone)]
+pub struct DirectoryCommitLease {
+    inner: Arc<DirectoryCommitLeaseInner>,
+}
+
+struct DirectoryCommitLeaseInner {
+    done: event_listener::Event,
+}
+
+impl DirectoryCommitLease {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(DirectoryCommitLeaseInner {
+                done: event_listener::Event::new(),
+            }),
+        }
+    }
+
+    pub fn downgrade(&self) -> DirectoryCommitLeaseWeak {
+        DirectoryCommitLeaseWeak {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+}
+
+impl Default for DirectoryCommitLease {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DirectoryCommitLeaseInner {
+    fn drop(&mut self) {
+        self.done.notify(usize::MAX);
+    }
+}
+
+/// Weak view of a [`DirectoryCommitLease`] for slot-side tracking:
+/// active while any prepared-write owner still holds the lease.
+#[derive(Clone)]
+pub struct DirectoryCommitLeaseWeak {
+    inner: std::sync::Weak<DirectoryCommitLeaseInner>,
+}
+
+impl DirectoryCommitLeaseWeak {
+    pub fn is_active(&self) -> bool {
+        self.inner.strong_count() > 0
+    }
+
+    pub fn is_same(&self, other: &Self) -> bool {
+        std::sync::Weak::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Wait until the last strong lease holder drops.
+    pub async fn wait(&self) {
+        let Some(lease) = self.inner.upgrade() else {
+            return;
+        };
+        // Register first, then release our own strong clone: held
+        // over the await it would be the last owner preventing the
+        // very drop that fires completion. Any later drop of the
+        // last other owner notifies the registered listener.
+        let listener = lease.done.listen();
+        drop(lease);
+        listener.await;
+    }
+}
+
+/// A prepared business directory and the attempt identity its preparation
+/// opened. The processor publishes exactly this attempt after the commit
+/// carrying `bytes` succeeds, so a delayed completion from a retired sync
+/// task cannot publish over a newer attempt. `lease` is held by the
+/// prepared write until its backend worker drops it.
+pub struct PreparedBusinessAssignments {
+    pub bytes: Vec<u8>,
+    pub attempt: u64,
+    pub replace: bool,
+    pub lease: Option<DirectoryCommitLease>,
+}
+
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 /// Persists mutation-derived state that must not lag its app-state cursor.
@@ -120,7 +208,56 @@ fn committed_mutations_error(
 /// The processor calls this hook before committing the cursor for a patch,
 /// snapshot, or snapshot recovery. A hook error leaves that cursor unchanged
 /// so the mutation can be replayed.
+///
+/// The business directory hook only prepares bytes. The processor passes
+/// them into the same backend commit as the cursor itself (see
+/// `AppSyncStore::commit_app_state_with_directory`), so a failed cursor
+/// commit cannot leave an unreadable-as-committed or ahead-of-cursor
+/// directory behind, and a later unrelated patch cannot strand it.
 pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
+    /// Materialize verified business assignments for the commit that
+    /// follows. `None` means this batch does not touch the directory.
+    /// `state` is the cursor state the prepared directory belongs to.
+    async fn prepare_business_assignments(
+        &self,
+        _mutations: &[Mutation],
+        _replace: bool,
+        _state: &HashState,
+    ) -> crate::store::error::Result<Option<PreparedBusinessAssignments>> {
+        Ok(None)
+    }
+
+    /// Like [`Self::prepare_business_assignments`], plus the number of
+    /// mutations already committed ahead of this segment in the combined
+    /// batch the caller will dispatch. A snapshot followed by patches
+    /// dispatches as one batch, so resolutions prepared for this segment
+    /// belong at `delivery_offset` plus their segment-local positions.
+    /// The default drops the offset, preserving the single-segment
+    /// contract for adapters that keep no dispatch-time proof.
+    async fn prepare_business_assignments_at(
+        &self,
+        mutations: &[Mutation],
+        replace: bool,
+        state: &HashState,
+        _delivery_offset: u32,
+    ) -> crate::store::error::Result<Option<PreparedBusinessAssignments>> {
+        self.prepare_business_assignments(mutations, replace, state)
+            .await
+    }
+
+    /// Advance the dispatch-time proof identity to the committed prefix
+    /// `(version, total)`. The processor calls this after a segment commit
+    /// succeeds, for every segment once a batch has prepared a directory,
+    /// including segments that prepare none themselves. A segment whose
+    /// preparation or commit failed is never confirmed, so an error
+    /// dispatch still answers at the last confirmed prefix.
+    async fn confirm_business_assignments(&self, _version: u64, _total: u32) {}
+
+    /// Publish a replacement prepared by [`Self::prepare_business_assignments`]
+    /// once the regular cursor has committed. `attempt` is the identity the
+    /// preparation returned; only that attempt may publish.
+    async fn publish_business_replacement(&self, _attempt: u64) {}
+
     /// Persist the complete status privacy action, including unknown modes.
     async fn persist_status_privacy(
         &self,
@@ -580,6 +717,10 @@ struct PatchListProgress {
     state: HashState,
     committed_state: HashState,
     new_mutations: Vec<Mutation>,
+    /// A segment of this list prepared a business directory. From then
+    /// on every committed segment confirms the batch prefix identity,
+    /// including segments that prepare no directory themselves.
+    business_batch_active: bool,
 }
 
 /// Validate collection metadata before admitting external downloads.
@@ -1021,12 +1162,14 @@ impl AppStateProcessor {
 
     async fn persist_mutation_effects(
         &self,
+        replace: bool,
         collection: &str,
-        version: u64,
+        state: &HashState,
         mutations: &[Mutation],
-    ) -> Result<(), crate::store::error::StoreError> {
+        delivery_offset: u32,
+    ) -> Result<Option<PreparedBusinessAssignments>, crate::store::error::StoreError> {
         let Some(persistence) = self.mutation_persistence.as_ref() else {
-            return Ok(());
+            return Ok(None);
         };
         if let Some(action) = mutations.iter().rev().find_map(status_privacy_action) {
             persistence.persist_status_privacy(action).await?;
@@ -1039,13 +1182,104 @@ impl AppStateProcessor {
         if !mappings.is_empty() {
             persistence.persist_lid_pn_mappings(mappings).await?;
         }
+        let directory = if collection == WAPatchName::Regular.as_str()
+            && (replace
+                || mutations.iter().any(|m| {
+                    m.index.first().is_some_and(|k| {
+                        k == crate::appstate::schemas::AGENT.name
+                            || k == crate::appstate::schemas::CHAT_ASSIGNMENT.name
+                    })
+                })) {
+            persistence
+                .prepare_business_assignments_at(mutations, replace, state, delivery_offset)
+                .await?
+        } else {
+            None
+        };
         if collection == WAPatchName::RegularHigh.as_str() {
-            let updates = ordered_wasa_root_mutations(mutations, version);
+            let updates = ordered_wasa_root_mutations(mutations, state.version);
             if !updates.is_empty() {
                 persistence.persist_wasa_root_secrets(updates).await?;
             }
         }
-        Ok(())
+        Ok(directory)
+    }
+
+    /// Confirm one committed segment as the dispatchable business prefix.
+    /// Only called once a batch prepared a directory, so collections and
+    /// batches without assignments pay nothing here.
+    async fn confirm_business_prefix(&self, version: u64, total: usize) {
+        if let Some(persistence) = self.mutation_persistence.as_ref() {
+            persistence
+                .confirm_business_assignments(version, u32::try_from(total).unwrap_or(u32::MAX))
+                .await;
+        }
+    }
+
+    /// Commit one cursor change. With a prepared business directory the
+    /// backend writes it in the same atomic unit; without one the existing
+    /// commit futures run unchanged, with no extra allocation.
+    fn commit_with_directory<'a>(
+        &'a self,
+        name: &'a str,
+        state: HashState,
+        commit: AppStateCommit<'a>,
+        label_commit: Option<LabelCommit<'a>>,
+        directory: Option<PreparedBusinessAssignments>,
+    ) -> crate::runtime::BoxFuture<'a, Result<(), crate::store::error::StoreError>> {
+        match directory {
+            Some(prepared) => Box::pin(async move {
+                let result = self
+                    .backend
+                    .commit_app_state_with_directory_and_lease(
+                        name,
+                        state,
+                        commit,
+                        label_commit,
+                        Some(crate::store::traits::DirectoryWrite {
+                            bytes: prepared.bytes,
+                            lease: prepared.lease,
+                        }),
+                    )
+                    .await;
+                // No reconcile on error here: a failed commit may follow
+                // an earlier successful one whose mutations are still
+                // owed ordered dispatch, and reloading the live view
+                // now would advance its dispatch watermark past them
+                // and suppress their events. The client layer
+                // reconciles after that dispatch completes (or, when
+                // no dispatch is owed, before propagating).
+                if result.is_ok()
+                    && prepared.replace
+                    && let Some(persistence) = self.mutation_persistence.as_ref()
+                {
+                    persistence
+                        .publish_business_replacement(prepared.attempt)
+                        .await;
+                }
+                result
+            }),
+            None => match commit {
+                AppStateCommit::Patch {
+                    removed_index_macs,
+                    added,
+                } => self.backend.commit_patch_with_labels(
+                    name,
+                    state,
+                    removed_index_macs,
+                    added,
+                    label_commit,
+                ),
+                AppStateCommit::Snapshot { mutation_macs } => {
+                    self.backend
+                        .commit_snapshot_batch(name, state, mutation_macs, label_commit)
+                }
+                AppStateCommit::Version => {
+                    self.backend
+                        .set_version_with_labels(name, state, label_commit)
+                }
+            },
+        }
     }
 
     /// How long one outstanding request suppresses another for the same
@@ -1610,25 +1844,43 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(name, version, &mutations)
+        let state = HashState {
+            version,
+            hash,
+            bootstrapped: true,
+            // The snapshot that could not be validated is the reason we
+            // are here; the collection the primary just handed over is
+            // not in that state.
+            mac_mismatch_fatal: false,
+            ..Default::default()
+        };
+        let directory = self
+            .persist_mutation_effects(true, name, &state, &mutations, 0)
             .await?;
-        self.backend
-            .commit_snapshot_batch(
-                name,
-                HashState {
-                    version,
-                    hash,
-                    bootstrapped: true,
-                    // The snapshot that could not be validated is the reason we
-                    // are here; the collection the primary just handed over is
-                    // not in that state.
-                    mac_mismatch_fatal: false,
-                    ..Default::default()
-                },
-                &mut macs,
-                regular_label_commit(name, true, &label_ops),
-            )
-            .await?;
+        let business_directory = directory.is_some();
+        let recovery_version = state.version;
+        // The directory preparation above awaits store reads, so the check
+        // before it can be stale by a disconnect and a newer sync. Ask again
+        // immediately before the directory and cursor commit. Effects from
+        // persist_mutation_effects may already be persisted by now; that is
+        // the pre-existing hook order and is unchanged.
+        if !still_current() {
+            return Ok(RecoveryOutcome::Retired);
+        }
+        self.commit_with_directory(
+            name,
+            state,
+            AppStateCommit::Snapshot {
+                mutation_macs: &mut macs,
+            },
+            regular_label_commit(name, true, &label_ops),
+            directory,
+        )
+        .await?;
+        if business_directory {
+            self.confirm_business_prefix(recovery_version, mutations.len())
+                .await;
+        }
 
         Ok(RecoveryOutcome::Applied(mutations))
     }
@@ -1977,6 +2229,7 @@ impl AppStateProcessor {
             committed_state: state.clone(),
             state,
             new_mutations: Vec::new(),
+            business_batch_active: false,
         });
         if snapshot_fresh && let Some(snapshot) = pl.snapshot.take() {
             Box::pin(self.apply_patch_list_snapshot(
@@ -2123,13 +2376,32 @@ impl AppStateProcessor {
             // ends here, and has nothing to record.
             let empty_genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
             progress.state.bootstrapped = true;
-            self.backend
-                .set_version_with_labels(
+            let directory = if empty_genesis {
+                self.persist_mutation_effects(
+                    true,
                     collection_name,
-                    progress.state.clone(),
-                    regular_label_commit(collection_name, empty_genesis, &[]),
+                    &progress.state,
+                    &[],
+                    u32::try_from(progress.new_mutations.len()).unwrap_or(u32::MAX),
                 )
-                .await?;
+                .await?
+            } else {
+                None
+            };
+            let business_batch = progress.business_batch_active || directory.is_some();
+            self.commit_with_directory(
+                collection_name,
+                progress.state.clone(),
+                AppStateCommit::Version,
+                regular_label_commit(collection_name, empty_genesis, &[]),
+                directory,
+            )
+            .await?;
+            if business_batch {
+                progress.business_batch_active = true;
+                self.confirm_business_prefix(progress.state.version, progress.new_mutations.len())
+                    .await;
+            }
             if empty_genesis && let Some(established) = baseline_established {
                 *established = true;
             }
@@ -2278,20 +2550,26 @@ impl AppStateProcessor {
         // Only mark bootstrapped on the snapshot itself when no patches remain in this response;
         // otherwise the last trailing patch commits completeness after all patches land.
         progress.state.bootstrapped |= !pl.has_more_patches && pl.patches.is_empty();
-        self.persist_mutation_effects(
-            collection_name,
-            progress.state.version,
-            &snapshot_result.mutations,
-        )
-        .await?;
-        self.backend
-            .commit_snapshot_batch(
+        let directory = self
+            .persist_mutation_effects(
+                true,
                 collection_name,
-                progress.state.clone(),
-                &mut snapshot_result.mutation_macs,
-                regular_label_commit(collection_name, true, &label_ops),
+                &progress.state,
+                &snapshot_result.mutations,
+                u32::try_from(progress.new_mutations.len()).unwrap_or(u32::MAX),
             )
             .await?;
+        let business_batch = progress.business_batch_active || directory.is_some();
+        self.commit_with_directory(
+            collection_name,
+            progress.state.clone(),
+            AppStateCommit::Snapshot {
+                mutation_macs: &mut snapshot_result.mutation_macs,
+            },
+            regular_label_commit(collection_name, true, &label_ops),
+            directory,
+        )
+        .await?;
         // Snapshot owns the whole collection: move its Vec into the empty
         // accumulator rather than extend, which would allocate + copy a second
         // collection-sized buffer at the memory peak. is_empty falls back to extend.
@@ -2301,6 +2579,11 @@ impl AppStateProcessor {
             progress.new_mutations.extend(snapshot_result.mutations);
         }
         progress.committed_state = progress.state.clone();
+        if business_batch {
+            progress.business_batch_active = true;
+            self.confirm_business_prefix(progress.state.version, progress.new_mutations.len())
+                .await;
+        }
         Ok(())
     }
 
@@ -2355,27 +2638,42 @@ impl AppStateProcessor {
         } else {
             Vec::new()
         };
-        self.persist_mutation_effects(
-            collection_name,
-            prepared.result().state.version,
-            &prepared.result().mutations,
-        )
-        .await?;
-        self.backend
-            .commit_patch_with_labels(
+        // A patch over the empty state starts a new baseline, as a snapshot does.
+        let genesis = progress.state.version == 0 && progress.state.hash == [0u8; 128];
+        let directory = self
+            .persist_mutation_effects(
+                genesis,
                 collection_name,
-                prepared.result().state.clone(),
-                &prepared.result().removed_index_macs,
-                &prepared.result().added_macs,
-                regular_label_commit(collection_name, false, &label_ops),
+                &prepared.result().state,
+                &prepared.result().mutations,
+                u32::try_from(progress.new_mutations.len()).unwrap_or(u32::MAX),
             )
             .await?;
-        Ok(preparation::publish_patch(
+        let business_batch = progress.business_batch_active || directory.is_some();
+        let committed_version = prepared.result().state.version;
+        self.commit_with_directory(
+            collection_name,
+            prepared.result().state.clone(),
+            AppStateCommit::Patch {
+                removed_index_macs: &prepared.result().removed_index_macs,
+                added: &prepared.result().added_macs,
+            },
+            regular_label_commit(collection_name, false, &label_ops),
+            directory,
+        )
+        .await?;
+        let patch = preparation::publish_patch(
             prepared,
             &mut progress.state,
             &mut progress.committed_state,
             &mut progress.new_mutations,
-        ))
+        );
+        if business_batch {
+            progress.business_batch_active = true;
+            self.confirm_business_prefix(committed_version, progress.new_mutations.len())
+                .await;
+        }
+        Ok(patch)
     }
 
     /// Inline the patch list's external blobs, then report which referenced decode keys
@@ -2743,6 +3041,7 @@ mod future_layout_tests {
             state: HashState::default(),
             committed_state: HashState::default(),
             new_mutations: Vec::new(),
+            business_batch_active: false,
         };
         let snapshot = {
             let future = processor.apply_patch_list_snapshot(

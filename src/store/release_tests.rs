@@ -34,6 +34,11 @@ pub(crate) struct ProbeBackend {
     pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
+    /// When true, directory reads report no row and rewrites report
+    /// no match, modelling trait-default backends that drop the
+    /// directory bytes entirely.
+    pub(crate) drop_directory: Arc<AtomicBool>,
     pub(crate) fail_sender_key_delete_for: Option<(String, Arc<AtomicBool>)>,
     pub(crate) fail_delete_devices_for: Option<(String, Arc<AtomicBool>)>,
     pub(crate) fail_after_method: Option<&'static str>,
@@ -93,6 +98,8 @@ impl ProbeBackend {
                 second_gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
+                fail_before_reads: None,
+                drop_directory: Arc::new(AtomicBool::new(false)),
                 fail_sender_key_delete_for: None,
                 fail_delete_devices_for: None,
                 fail_after_method: None,

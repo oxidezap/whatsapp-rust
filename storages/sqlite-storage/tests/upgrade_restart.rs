@@ -666,10 +666,15 @@ async fn device_registry_account_type_upgrades_reopens_and_downgrades() {
         );
     }
 
-    // One downgrade step drops only the adv column and keeps the rows.
+    // Revert in ledger order through the adv migration and keep the rows.
     {
         let mut conn = SqliteConnection::establish(fixture.url()).unwrap();
-        conn.revert_last_migration(MIGRATIONS).unwrap();
+        loop {
+            let reverted = conn.revert_last_migration(MIGRATIONS).unwrap();
+            if reverted.to_string() == ADV {
+                break;
+            }
+        }
         #[derive(QueryableByName)]
         struct ColumnName {
             #[diesel(sql_type = Text)]

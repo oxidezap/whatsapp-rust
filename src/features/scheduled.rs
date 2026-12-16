@@ -176,7 +176,7 @@ impl crate::store::persistence_manager::PersistenceManager {
         &self,
         key: &ScheduledCancelKey,
     ) -> Option<UnscheduledSendResult> {
-        self.scheduled_cancels.get().and_then(|records| {
+        self.scheduled_cancels_existing().and_then(|records| {
             records
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -185,9 +185,7 @@ impl crate::store::persistence_manager::PersistenceManager {
     }
 
     fn record_scheduled_cancel(&self, key: ScheduledCancelKey, result: UnscheduledSendResult) {
-        let records = self
-            .scheduled_cancels
-            .get_or_init(|| Box::new(std::sync::Mutex::new(ScheduledCancelRecords::default())));
+        let records = self.scheduled_cancels_slot();
         records
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -195,7 +193,7 @@ impl crate::store::persistence_manager::PersistenceManager {
     }
 
     pub(crate) fn scheduled_cancel_record_count(&self) -> usize {
-        self.scheduled_cancels.get().map_or(0, |records| {
+        self.scheduled_cancels_existing().map_or(0, |records| {
             records
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -1178,7 +1176,7 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         let manager = &client.persistence_manager;
         let key = dummy_cancel_key("rkid-0");
-        assert!(manager.scheduled_cancels.get().is_none());
+        assert!(manager.scheduled_cancels_existing().is_none());
         assert!(manager.scheduled_cancel_result(&key).is_none());
 
         manager.record_scheduled_cancel(key.clone(), dummy_cancel_result("FIRST1"));
