@@ -5,18 +5,29 @@
 //! - `Noise_XXkem-FS_25519_MLKEM512_AESGCM_SHA256`
 //! - `Noise_IKkem-FS+X25519+MLKEM512+AESGCM256+SHA256`
 //! - `Noise_XXkem-FSfallback_25519_MLKEM512_AESGCM_SHA256`
+//!
+//! ML-KEM-512 backend selection mirrors PQXDH: on x86-64, libcrux AVX2
+//! directly when available and RustCrypto otherwise, so the portable libcrux
+//! instantiation never links next to AVX2; other targets keep libcrux's
+//! native dispatch. The RustCrypto fallback has no independent audit, the
+//! same tradeoff PQXDH already accepts. An ephemeral decapsulation key is
+//! kept as its 64-byte FIPS 203 seed `d || z` and expanded when needed; the
+//! expansion is deterministic, so the seed alone reproduces the public key
+//! and every shared secret.
 
 use crate::handshake::{
     ChainAcceptance, HandshakeError, HandshakeUtils, IkHandshakeOutcome, NoiseCertPolicy,
     NoiseHandshake, Result, VerifiedServerCertChain,
 };
 use crate::state::NoiseCipher;
-use libcrux_ml_kem::mlkem512;
-#[cfg(not(miri))]
-use libcrux_ml_kem::mlkem512 as kem;
-// Miri cannot execute the x86 runtime feature detection in libcrux.
-#[cfg(miri)]
-use libcrux_ml_kem::mlkem512::portable as kem;
+#[cfg(all(not(libcrux_avx2), not(miri)))]
+use libcrux_ml_kem::mlkem512 as native;
+// Miri cannot execute the runtime feature detection in libcrux dispatch.
+#[cfg(libcrux_avx2)]
+use libcrux_ml_kem::mlkem512::avx2 as native;
+#[cfg(all(not(libcrux_avx2), miri))]
+use libcrux_ml_kem::mlkem512::portable as native;
+use libcrux_ml_kem::mlkem512::{MlKem512Ciphertext, MlKem512PrivateKey, MlKem512PublicKey};
 use rand::RngExt;
 use wacore_libsignal::protocol::KeyPair;
 use waproto::protobuf::MessageField;
@@ -29,6 +40,80 @@ pub const MLKEM512_PUBLIC_KEY_LEN: usize = 800;
 pub const MLKEM512_CIPHERTEXT_LEN: usize = 768;
 /// FIPS 203 ML-KEM-512 shared secret length in bytes.
 pub const MLKEM512_SHARED_SECRET_LEN: usize = 32;
+/// FIPS 203 ML-KEM-512 decapsulation-key seed (`d || z`) length in bytes.
+const MLKEM512_SEED_LEN: usize = 64;
+
+#[cfg(target_arch = "x86_64")]
+mod portable {
+    use super::{
+        HandshakeError, MLKEM512_CIPHERTEXT_LEN, MLKEM512_PUBLIC_KEY_LEN, MLKEM512_SEED_LEN,
+        MLKEM512_SHARED_SECRET_LEN, Result,
+    };
+    use ml_kem::{
+        Decapsulate, KeyExport,
+        ml_kem_512::{DecapsulationKey, EncapsulationKey},
+    };
+    use rand::RngExt;
+    use zeroize::Zeroizing;
+
+    pub(super) fn required() -> bool {
+        // libcrux's direct AVX2 functions assume the caller checked CPU and OS support.
+        cfg!(miri) || !cfg!(libcrux_avx2) || !std::is_x86_feature_detected!("avx2")
+    }
+
+    pub(super) fn public_key(seed: &[u8; MLKEM512_SEED_LEN]) -> [u8; MLKEM512_PUBLIC_KEY_LEN] {
+        let private = DecapsulationKey::from_seed((*seed).into());
+        private.encapsulation_key().to_bytes().into()
+    }
+
+    pub(super) fn encapsulate(
+        public: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+    ) -> Result<(
+        [u8; MLKEM512_CIPHERTEXT_LEN],
+        Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
+    )> {
+        let key = EncapsulationKey::new(public.into()).map_err(|_| invalid_public_key())?;
+        // Supply fresh coins only after validating the key.
+        let mut randomness = Zeroizing::new([0u8; MLKEM512_SHARED_SECRET_LEN]);
+        rand::rng().fill(&mut *randomness);
+        Ok(encapsulate_with_coins(&key, *randomness))
+    }
+
+    #[cfg(test)]
+    pub(super) fn encapsulate_with_randomness(
+        public: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+        randomness: [u8; MLKEM512_SHARED_SECRET_LEN],
+    ) -> Result<(
+        [u8; MLKEM512_CIPHERTEXT_LEN],
+        Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
+    )> {
+        let key = EncapsulationKey::new(public.into()).map_err(|_| invalid_public_key())?;
+        Ok(encapsulate_with_coins(&key, randomness))
+    }
+
+    fn encapsulate_with_coins(
+        key: &EncapsulationKey,
+        randomness: [u8; MLKEM512_SHARED_SECRET_LEN],
+    ) -> (
+        [u8; MLKEM512_CIPHERTEXT_LEN],
+        Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
+    ) {
+        let (ciphertext, shared) = key.encapsulate_deterministic((&randomness).into());
+        (ciphertext.into(), Zeroizing::new(shared.into()))
+    }
+
+    pub(super) fn decapsulate(
+        seed: &[u8; MLKEM512_SEED_LEN],
+        ciphertext: &[u8; MLKEM512_CIPHERTEXT_LEN],
+    ) -> Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]> {
+        let private = DecapsulationKey::from_seed((*seed).into());
+        Zeroizing::new(private.decapsulate(ciphertext.into()).into())
+    }
+
+    fn invalid_public_key() -> HandshakeError {
+        HandshakeError::Crypto("Invalid ML-KEM-512 encapsulation key".into())
+    }
+}
 
 const TLV_TAG_KEM_NAME: u8 = 0x01;
 const TLV_TAG_KEM_PUBLIC_KEY: u8 = 0x02;
@@ -147,11 +232,19 @@ fn encapsulate_mlkem512(
     [u8; MLKEM512_CIPHERTEXT_LEN],
     Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
 )> {
+    #[cfg(target_arch = "x86_64")]
+    if portable::required() {
+        return portable::encapsulate(raw_public_key);
+    }
+    let pk = validated_public_key(raw_public_key)?;
+    // Supply fresh coins only after validating the key.
     let mut randomness = Zeroizing::new([0u8; MLKEM512_SHARED_SECRET_LEN]);
     rand::rng().fill(&mut *randomness);
-    encapsulate_mlkem512_with_randomness(raw_public_key, *randomness)
+    let (ct, ss) = native::encapsulate(&pk, *randomness);
+    Ok((*ct.as_slice(), Zeroizing::new(ss)))
 }
 
+#[cfg(test)]
 fn encapsulate_mlkem512_with_randomness(
     raw_public_key: &[u8; MLKEM512_PUBLIC_KEY_LEN],
     randomness: [u8; MLKEM512_SHARED_SECRET_LEN],
@@ -159,47 +252,99 @@ fn encapsulate_mlkem512_with_randomness(
     [u8; MLKEM512_CIPHERTEXT_LEN],
     Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]>,
 )> {
-    let pk = mlkem512::MlKem512PublicKey::from(raw_public_key);
-    if !kem::validate_public_key(&pk) {
+    #[cfg(target_arch = "x86_64")]
+    if portable::required() {
+        return portable::encapsulate_with_randomness(raw_public_key, randomness);
+    }
+    let pk = validated_public_key(raw_public_key)?;
+    let (ct, ss) = native::encapsulate(&pk, randomness);
+    Ok((*ct.as_slice(), Zeroizing::new(ss)))
+}
+
+fn validated_public_key(
+    raw_public_key: &[u8; MLKEM512_PUBLIC_KEY_LEN],
+) -> Result<MlKem512PublicKey> {
+    let pk = MlKem512PublicKey::from(raw_public_key);
+    if !native::validate_public_key(&pk) {
         return Err(HandshakeError::Crypto(
             "Invalid ML-KEM-512 encapsulation key".into(),
         ));
     }
-    let (ct, ss) = kem::encapsulate(&pk, randomness);
-    Ok((*ct.as_slice(), Zeroizing::new(ss)))
+    Ok(pk)
 }
 
-struct EphemeralKemPrivateKey(mlkem512::MlKem512PrivateKey);
+struct ExpandedPrivateKey(MlKem512PrivateKey);
+
+impl Drop for ExpandedPrivateKey {
+    fn drop(&mut self) {
+        self.0[0..MlKem512PrivateKey::len()].zeroize();
+    }
+}
+
+fn expand(seed: &[u8; MLKEM512_SEED_LEN]) -> (ExpandedPrivateKey, MlKem512PublicKey) {
+    let (private, public) = native::generate_key_pair(*seed).into_parts();
+    (ExpandedPrivateKey(private), public)
+}
+
+enum EphemeralKemPrivateKey {
+    Seed(Zeroizing<[u8; MLKEM512_SEED_LEN]>),
+    // The pinned reference fixtures carry expanded decapsulation keys, whose
+    // seed is unrecoverable; production keys are always seeds.
+    #[cfg(test)]
+    Expanded(Box<ExpandedPrivateKey>),
+}
 
 impl EphemeralKemPrivateKey {
     fn decapsulate(
         &self,
         ciphertext: &[u8; MLKEM512_CIPHERTEXT_LEN],
     ) -> Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]> {
-        Zeroizing::new(kem::decapsulate(
-            &self.0,
-            &mlkem512::MlKem512Ciphertext::from(ciphertext),
-        ))
+        match self {
+            Self::Seed(seed) => decapsulate_mlkem512(seed, ciphertext),
+            #[cfg(test)]
+            Self::Expanded(private) => {
+                Zeroizing::new(libcrux_ml_kem::mlkem512::portable::decapsulate(
+                    &private.0,
+                    &MlKem512Ciphertext::from(ciphertext),
+                ))
+            }
+        }
     }
 }
 
-impl Drop for EphemeralKemPrivateKey {
-    fn drop(&mut self) {
-        self.0[0..mlkem512::MlKem512PrivateKey::len()].zeroize();
+fn decapsulate_mlkem512(
+    seed: &[u8; MLKEM512_SEED_LEN],
+    ciphertext: &[u8; MLKEM512_CIPHERTEXT_LEN],
+) -> Zeroizing<[u8; MLKEM512_SHARED_SECRET_LEN]> {
+    #[cfg(target_arch = "x86_64")]
+    if portable::required() {
+        return portable::decapsulate(seed, ciphertext);
     }
+    let (private, _) = expand(seed);
+    Zeroizing::new(native::decapsulate(
+        &private.0,
+        &MlKem512Ciphertext::from(ciphertext),
+    ))
 }
 
 fn generate_ephemeral_mlkem512() -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
-    let mut seed = Zeroizing::new([0u8; 64]);
+    let mut seed = Zeroizing::new([0u8; MLKEM512_SEED_LEN]);
     rand::rng().fill(&mut *seed);
     generate_ephemeral_mlkem512_from_seed(*seed)
 }
 
 fn generate_ephemeral_mlkem512_from_seed(
-    seed: [u8; 64],
+    seed: [u8; MLKEM512_SEED_LEN],
 ) -> (EphemeralKemPrivateKey, [u8; MLKEM512_PUBLIC_KEY_LEN]) {
-    let (priv_key, pub_key) = kem::generate_key_pair(seed).into_parts();
-    (EphemeralKemPrivateKey(priv_key), *pub_key.as_slice())
+    #[cfg(target_arch = "x86_64")]
+    let public = if portable::required() {
+        portable::public_key(&seed)
+    } else {
+        *expand(&seed).1.as_slice()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let public = *expand(&seed).1.as_slice();
+    (EphemeralKemPrivateKey::Seed(Zeroizing::new(seed)), public)
 }
 
 /// Completed PQ `XXkem-FS` or `XXkem-FSfallback` handshake outcome.
@@ -1314,8 +1459,7 @@ mod tests {
     // (`DecapsulationKey::from_seed`, `encapsulate_deterministic`), generated
     // with seed bytes 0x00..0x3f and encapsulation randomness [0x07; 32].
     // Hashes pin the 800-byte public key and 768-byte ciphertext without
-    // embedding either in full. libcrux-platform dispatches SIMD via x86
-    // cpuid inline asm, which Miri cannot interpret, hence the ignore.
+    // embedding either in full.
     #[test]
     fn mlkem512_matches_independent_fips203_vectors() {
         use sha2::{Digest, Sha256};
@@ -1355,6 +1499,62 @@ mod tests {
             ][..],
             "ML-KEM-512 shared secret must match the independent vector"
         );
+    }
+
+    // The selected backend and the RustCrypto fallback must agree byte for
+    // byte with libcrux portable (test-only reference), including implicit
+    // rejection of a tampered ciphertext.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn portable_and_native_agree_on_keys_ciphertexts_and_implicit_rejection() {
+        use libcrux_ml_kem::mlkem512::portable as reference;
+
+        for case in 0..16u8 {
+            let seed: [u8; MLKEM512_SEED_LEN] =
+                std::array::from_fn(|i| case.wrapping_add((i as u8).wrapping_mul(53)));
+            let (private, public) = reference::generate_key_pair(seed).into_parts();
+            let private = ExpandedPrivateKey(private);
+            let (ephemeral, selected_public) = generate_ephemeral_mlkem512_from_seed(seed);
+            assert_eq!(selected_public, *public.as_slice());
+            assert_eq!(portable::public_key(&seed), selected_public);
+
+            let coins = [case.wrapping_mul(29); MLKEM512_SHARED_SECRET_LEN];
+            let (ciphertext, expected) = reference::encapsulate(&public, coins);
+            let (selected, sent) =
+                encapsulate_mlkem512_with_randomness(&selected_public, coins).unwrap();
+            let (fallback, shared) =
+                portable::encapsulate_with_randomness(&selected_public, coins).unwrap();
+            assert_eq!(selected, *ciphertext.as_slice());
+            assert_eq!(fallback, selected);
+            assert!(*sent == expected && *shared == expected);
+            assert!(*ephemeral.decapsulate(&fallback) == expected);
+            assert!(*portable::decapsulate(&seed, ciphertext.as_slice()) == expected);
+
+            let mut changed = *ciphertext.as_slice();
+            changed[usize::from(case) * (MLKEM512_CIPHERTEXT_LEN - 1) / 15] ^= 1 << (case % 8);
+            let rejected = reference::decapsulate(&private.0, &MlKem512Ciphertext::from(&changed));
+            assert!(rejected != expected);
+            assert!(*ephemeral.decapsulate(&changed) == rejected);
+            assert!(*portable::decapsulate(&seed, &changed) == rejected);
+        }
+    }
+
+    #[test]
+    fn invalid_public_key_is_rejected_before_encapsulation() {
+        let mut key = [0u8; MLKEM512_PUBLIC_KEY_LEN];
+        // First 12-bit coefficient is q, then q - 1.
+        key[..2].copy_from_slice(&3329u16.to_le_bytes());
+        assert!(matches!(
+            encapsulate_mlkem512(&key),
+            Err(HandshakeError::Crypto(_))
+        ));
+        #[cfg(target_arch = "x86_64")]
+        assert!(matches!(
+            portable::encapsulate(&key),
+            Err(HandshakeError::Crypto(_))
+        ));
+        key[0] -= 1;
+        assert!(encapsulate_mlkem512(&key).is_ok());
     }
 
     #[test]
@@ -1419,10 +1619,9 @@ mod tests {
     }
 
     fn kem_priv_from_fixture(bytes: &[u8]) -> EphemeralKemPrivateKey {
-        EphemeralKemPrivateKey(
-            mlkem512::MlKem512PrivateKey::try_from(bytes)
-                .expect("fixture ML-KEM-512 private key length"),
-        )
+        EphemeralKemPrivateKey::Expanded(Box::new(ExpandedPrivateKey(
+            MlKem512PrivateKey::try_from(bytes).expect("fixture ML-KEM-512 private key length"),
+        )))
     }
 
     #[test]
