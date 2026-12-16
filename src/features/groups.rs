@@ -143,25 +143,49 @@ fn checked_bulk_rows(
 
 /// Whether two rows for one group agree on everything publication uses:
 /// variant, roster with wire phone numbers, addressing mode, and the
-/// announcement-group flag. Anything else is a contradiction the refresh
-/// must not guess between.
+/// announcement/parent-group flags. Participant order is not part of the
+/// outcome: duplicate containers owe no ordering stability, so the roster
+/// compares as a multiset and only a true contradiction fails the refresh.
 #[inline(never)]
 fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
     match (left, right) {
         (RawBatchResult::Full(left), RawBatchResult::Full(right)) => {
-            left.addressing_mode == right.addressing_mode
-                && left.is_default_sub_group == right.is_default_sub_group
-                && left.participants.len() == right.participants.len()
-                && left
-                    .participants
-                    .iter()
-                    .zip(&right.participants)
-                    .all(|(p, q)| p.jid == q.jid && p.phone_number == q.phone_number)
+            if left.addressing_mode != right.addressing_mode
+                || left.is_default_sub_group != right.is_default_sub_group
+                || left.is_parent_group != right.is_parent_group
+                || left.participants.len() != right.participants.len()
+            {
+                return false;
+            }
+            let mut unmatched: HashMap<(&Jid, &Option<Jid>), usize> =
+                HashMap::with_capacity(left.participants.len());
+            for participant in &left.participants {
+                *unmatched
+                    .entry((&participant.jid, &participant.phone_number))
+                    .or_default() += 1;
+            }
+            right.participants.iter().all(|participant| {
+                match unmatched.get_mut(&(&participant.jid, &participant.phone_number)) {
+                    Some(count) if *count > 0 => {
+                        *count -= 1;
+                        true
+                    }
+                    _ => false,
+                }
+            })
         }
         (
-            RawBatchResult::Truncated { size: left, .. },
-            RawBatchResult::Truncated { size: right, .. },
-        ) => left == right,
+            RawBatchResult::Truncated {
+                size: left_size,
+                is_parent_group: left_parent,
+                ..
+            },
+            RawBatchResult::Truncated {
+                size: right_size,
+                is_parent_group: right_parent,
+                ..
+            },
+        ) => left_size == right_size && left_parent == right_parent,
         (RawBatchResult::Forbidden(left), RawBatchResult::Forbidden(right))
         | (RawBatchResult::NotFound(left), RawBatchResult::NotFound(right)) => left == right,
         _ => false,
@@ -172,23 +196,33 @@ fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
 /// matching WA Web `WAWebQueryAndUpdateGroupMetadataJob` (5e4).
 const TRUNCATED_REFETCH_PARTICIPANT_BUDGET: u32 = 50_000;
 
+/// One truncated row awaiting refetch, with the parent-group bit its
+/// container carried: the refetch answers as a regular group, so the bit
+/// travels with the entry and is re-applied before publishing.
+struct TruncatedRefetch {
+    id: Jid,
+    size: u32,
+    is_parent_group: bool,
+}
+
 /// Split truncated entries into sequential refetch batches bounded by both
 /// cumulative participant count and [`BATCH_GROUP_INFO_LIMIT`] groups.
 #[inline(never)]
-fn truncated_refetch_batches(truncated: Vec<(Jid, u32)>) -> Vec<Vec<Jid>> {
+fn truncated_refetch_batches(truncated: Vec<TruncatedRefetch>) -> Vec<Vec<TruncatedRefetch>> {
     let mut batches = Vec::new();
-    let mut batch: Vec<Jid> = Vec::new();
+    let mut batch: Vec<TruncatedRefetch> = Vec::new();
     let mut participants_in_batch: u32 = 0;
-    for (jid, size) in truncated {
+    for entry in truncated {
         if !batch.is_empty()
-            && (participants_in_batch.saturating_add(size) > TRUNCATED_REFETCH_PARTICIPANT_BUDGET
+            && (participants_in_batch.saturating_add(entry.size)
+                > TRUNCATED_REFETCH_PARTICIPANT_BUDGET
                 || batch.len() >= wacore::iq::groups::BATCH_GROUP_INFO_LIMIT)
         {
             batches.push(std::mem::take(&mut batch));
             participants_in_batch = 0;
         }
-        participants_in_batch = participants_in_batch.saturating_add(size);
-        batch.push(jid);
+        participants_in_batch = participants_in_batch.saturating_add(entry.size);
+        batch.push(entry);
     }
     if !batch.is_empty() {
         batches.push(batch);
@@ -3987,7 +4021,7 @@ impl<'a> Groups<'a> {
         )?;
 
         let mut published: Vec<(Jid, Arc<GroupRoutingInfo>)> = Vec::new();
-        let mut truncated: Vec<(Jid, u32)> = Vec::new();
+        let mut truncated: Vec<TruncatedRefetch> = Vec::new();
         for entry in entries {
             match entry {
                 RawBatchResult::Full(info) => {
@@ -4001,8 +4035,16 @@ impl<'a> Groups<'a> {
                     )
                     .await?;
                 }
-                RawBatchResult::Truncated { id, size } => {
-                    truncated.push((id, size));
+                RawBatchResult::Truncated {
+                    id,
+                    size,
+                    is_parent_group,
+                } => {
+                    truncated.push(TruncatedRefetch {
+                        id,
+                        size,
+                        is_parent_group,
+                    });
                 }
                 RawBatchResult::Forbidden(_) | RawBatchResult::NotFound(_) => {
                     return Err(GroupRefreshError::Incomplete(
@@ -4386,7 +4428,7 @@ impl<'a> Groups<'a> {
     #[inline(never)]
     async fn refetch_truncated_batch(
         &self,
-        batch: Vec<Jid>,
+        batch: Vec<TruncatedRefetch>,
         scope: wacore::sync_engine::app_state::SyncScope,
         shutdown: &wacore::runtime::ShutdownSignal,
         bound: &Option<crate::client::OwnedBoundConnection>,
@@ -4399,7 +4441,17 @@ impl<'a> Groups<'a> {
         let checkpoint = self.client.group_metadata_inflight.bulk_checkpoint();
         let dirty_capture = self.client.groups_dirty_notice_seq();
         let results = self
-            .execute_bound_iq(BatchGetGroupInfoIq::new(&batch), bound, scope, nscope)
+            .execute_bound_iq(
+                BatchGetGroupInfoIq::new(
+                    &batch
+                        .iter()
+                        .map(|entry| entry.id.clone())
+                        .collect::<Vec<_>>(),
+                ),
+                bound,
+                scope,
+                nscope,
+            )
             .await?;
 
         let results = checked_bulk_rows(
@@ -4414,8 +4466,8 @@ impl<'a> Groups<'a> {
         // Every requested row must be a usable full roster before the
         // first one publishes. A reply that omits, truncates, forbids or
         // empties a later row rejects the batch without writing any row.
-        for jid in &batch {
-            match by_id.get(jid) {
+        for entry in &batch {
+            match by_id.get(&entry.id) {
                 Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => {}
                 Some(RawBatchResult::Full(_)) => {
                     return Err(GroupRefreshError::Incomplete(
@@ -4440,9 +4492,10 @@ impl<'a> Groups<'a> {
             }
         }
 
-        for jid in &batch {
-            match by_id.remove(jid) {
-                Some(RawBatchResult::Full(info)) => {
+        for entry in &batch {
+            match by_id.remove(&entry.id) {
+                Some(RawBatchResult::Full(mut info)) => {
+                    info.is_parent_group |= entry.is_parent_group;
                     if info.participants.is_empty() {
                         return Err(GroupRefreshError::Incomplete(
                             "batch refetch carried a group with no participants",
@@ -6264,7 +6317,7 @@ impl<'a> Groups<'a> {
                 RawBatchResult::Full(info) => {
                     GroupMetadataResult::Found(Box::new(GroupMetadata::from(*info)))
                 }
-                RawBatchResult::Truncated { id, size } => GroupMetadataResult::Truncated {
+                RawBatchResult::Truncated { id, size, .. } => GroupMetadataResult::Truncated {
                     id,
                     participant_count: size,
                 },
@@ -11051,28 +11104,31 @@ mod tests {
     #[test]
     fn truncated_refetch_batches_respect_participant_and_count_budgets() {
         let group = |n: u64| Jid::group(n.to_string());
+        let entry = |n: u64, size: u32| TruncatedRefetch {
+            id: group(n),
+            size,
+            is_parent_group: false,
+        };
         // Three groups whose sizes cross the participant budget split after
         // the second: 30,000 + 20,000 fits exactly, the next starts a batch.
         let batches =
-            truncated_refetch_batches(vec![(group(1), 30_000), (group(2), 20_000), (group(3), 1)]);
+            truncated_refetch_batches(vec![entry(1, 30_000), entry(2, 20_000), entry(3, 1)]);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), 2);
-        assert_eq!(batches[1], vec![group(3)]);
+        assert_eq!(batches[1][0].id, group(3));
 
         // Sizes just under the per-group participant limit still split on
         // the cumulative budget, never inside one entry.
-        let batches = truncated_refetch_batches(vec![
-            (group(1), 19_999),
-            (group(2), 19_999),
-            (group(3), 19_999),
-        ]);
+        let batches =
+            truncated_refetch_batches(vec![entry(1, 19_999), entry(2, 19_999), entry(3, 19_999)]);
         assert_eq!(batches.len(), 2);
         assert_eq!(batches[0].len(), 2);
-        assert_eq!(batches[1], vec![group(3)]);
+        assert_eq!(batches[1][0].id, group(3));
 
         // The count cap splits even when sizes are tiny.
-        let many: Vec<(Jid, u32)> = (0..wacore::iq::groups::BATCH_GROUP_INFO_LIMIT as u64 + 1)
-            .map(|n| (group(100 + n), 1))
+        let many: Vec<TruncatedRefetch> = (0..wacore::iq::groups::BATCH_GROUP_INFO_LIMIT as u64
+            + 1)
+            .map(|n| entry(100 + n, 1))
             .collect();
         let batches = truncated_refetch_batches(many);
         assert_eq!(batches.len(), 2);
@@ -11080,6 +11136,81 @@ mod tests {
         assert_eq!(batches[1].len(), 1);
 
         assert!(truncated_refetch_batches(vec![]).is_empty());
+    }
+
+    #[test]
+    fn checked_bulk_rows_ignore_participant_order_but_not_parent_flag() {
+        use wacore::iq::spec::IqSpec;
+        use wacore_binary::builder::NodeBuilder;
+
+        let parse = |containers: Vec<wacore_binary::Node>| {
+            let response = NodeBuilder::new("iq").children(containers).build();
+            GroupParticipatingRefreshIq::new()
+                .parse_response(&response.as_node_ref())
+                .unwrap()
+        };
+        let row = |tag: &'static str, participants: &[&str]| {
+            NodeBuilder::new(tag)
+                .attr("id", "120363000000000060@g.us")
+                .attr("subject", "Synthetic")
+                .children(
+                    participants
+                        .iter()
+                        .map(|jid| NodeBuilder::new("participant").attr("jid", *jid).build())
+                        .collect::<Vec<_>>(),
+                )
+                .build()
+        };
+        let container = |tag: &'static str, row: wacore_binary::Node| {
+            NodeBuilder::new(tag).children([row]).build()
+        };
+        let participants = ["1555000061@s.whatsapp.net", "1555000062@s.whatsapp.net"];
+        let reversed = ["1555000062@s.whatsapp.net", "1555000061@s.whatsapp.net"];
+
+        // Same roster in another order is the same outcome, not a conflict.
+        let rows = parse(vec![
+            container("groups", row("group", &participants)),
+            container("groups", row("group", &reversed)),
+        ]);
+        assert_eq!(checked_bulk_rows(rows, "conflict").unwrap().len(), 1);
+
+        // The same row as a community disagrees on the parent-group bit
+        // publication uses, so it stays a contradiction.
+        let rows = parse(vec![
+            container("groups", row("group", &participants)),
+            container("communities", row("community", &participants)),
+        ]);
+        assert!(checked_bulk_rows(rows, "conflict").is_err());
+
+        // Truncated duplicates likewise: order-free size agreement, but a
+        // community row and a group row for one id contradict.
+        let truncated = |tag: &'static str, item: &'static str| {
+            container(
+                tag,
+                NodeBuilder::new(item)
+                    .attr("id", "120363000000000060@g.us")
+                    .attr("truncated", "true")
+                    .attr("size", "42")
+                    .build(),
+            )
+        };
+        let rows = parse(vec![
+            truncated("communities", "community"),
+            truncated("communities", "community"),
+        ]);
+        let deduped = checked_bulk_rows(rows, "conflict").unwrap();
+        assert!(matches!(
+            deduped.as_slice(),
+            [RawBatchResult::Truncated {
+                is_parent_group: true,
+                ..
+            }]
+        ));
+        let rows = parse(vec![
+            truncated("groups", "group"),
+            truncated("communities", "community"),
+        ]);
+        assert!(checked_bulk_rows(rows, "conflict").is_err());
     }
 
     fn bulk_full_group_node(group: &Jid, participants: &[Jid]) -> wacore_binary::Node {
