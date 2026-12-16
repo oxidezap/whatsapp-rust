@@ -92,6 +92,8 @@ impl Client {
         self.fetch_props_inner().await
     }
 
+    #[cold]
+    #[inline(never)]
     async fn fetch_props_inner(&self) -> Result<(), crate::request::IqError> {
         use wacore::iq::props::PropsSpec;
         use wacore::store::commands::DeviceCommand;
@@ -200,6 +202,8 @@ impl Client {
     /// captured by the caller when its task started. Publication
     /// re-checks it against the live generation on the locked device, so
     /// a superseded connection cannot publish.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn refresh_privacy_settings(
         self: &Arc<Self>,
         generation: u64,
@@ -217,6 +221,8 @@ impl Client {
     /// Scoped privacy fetch for work bound to one connection. The
     /// scope checks generation, socket, and shutdown before enqueue,
     /// so a retired connection sends nothing.
+    #[cold]
+    #[inline(never)]
     async fn fetch_privacy_settings_bound(
         &self,
         bound: &OwnedBoundConnection,
@@ -234,6 +240,8 @@ impl Client {
     }
 
     /// Fetch settings and publish them under an already-admitted ticket.
+    #[cold]
+    #[inline(never)]
     async fn fetch_and_publish_read_receipts(
         self: &Arc<Self>,
         ticket: crate::store::persistence_manager::ReadReceiptsPrefTicket,
@@ -298,6 +306,8 @@ impl Client {
     /// success or failure, with one more flush. The loop rechecks
     /// dirty after each flush, so a mutation that landed during a
     /// parked save is driven afterward.
+    #[cold]
+    #[inline(never)]
     fn drive_read_receipts_save(&self) {
         if !self
             .persistence_manager
@@ -338,6 +348,8 @@ impl Client {
     /// refresh under the manager slot lock. The leader fetches and
     /// publishes off the dispatch lane through the scoped send, then
     /// claims the trailing ticket if a later notification queued one.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn schedule_account_sync_refresh(
         self: &Arc<Self>,
         bound: OwnedBoundConnection,
@@ -389,6 +401,8 @@ impl Client {
     /// the ticket reserved at the decision under the original scope
     /// generation and identity. Stops when the scope retires or a
     /// confirmed set intervenes.
+    #[cold]
+    #[inline(never)]
     fn spawn_read_receipts_retry(self: &Arc<Self>, episode: ReadReceiptsRetryEpisode) {
         let ReadReceiptsRetryEpisode {
             token,
@@ -444,6 +458,8 @@ impl Client {
         }));
     }
 
+    #[cold]
+    #[inline(never)]
     fn store_error_class(e: &crate::store::error::StoreError) -> String {
         use crate::store::error::StoreError;
 
@@ -477,6 +493,8 @@ impl Client {
     /// use wacore::iq::privacy::{PrivacyCategory, PrivacyValue};
     /// client.set_privacy_setting(PrivacyCategory::Last, PrivacyValue::Contacts).await?;
     /// ```
+    #[cold]
+    #[inline(never)]
     pub async fn set_privacy_setting(
         &self,
         category: wacore::iq::privacy::PrivacyCategory,
@@ -687,6 +705,8 @@ impl Client {
 /// there is no `ephemeral_setting` field. Timestamp is unix seconds. Mirrors
 /// WA Web's `MsgChatActionUtils` (`disappearingModeInitiator: ChangedInChat`,
 /// `disappearingModeTrigger: Unknown`).
+#[cold]
+#[inline(never)]
 fn build_ephemeral_setting_message(duration: u32, now_secs: i64) -> waproto::whatsapp::Message {
     use waproto::whatsapp as wa;
     {
