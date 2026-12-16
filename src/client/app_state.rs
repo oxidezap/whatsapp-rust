@@ -263,15 +263,10 @@ pub(crate) enum GlobalIqOutcome {
 /// the error stores `backoff`, the mapping reads `errorBackoff`, and the
 /// timer falls back to zero. The one-hour cap bounds the hint.
 pub(crate) fn global_iq_outcome(error: &AppStateSyncFailure) -> Option<GlobalIqOutcome> {
-    let (code, backoff) = match error.kind() {
-        AppStateSyncFailureKind::Iq(crate::request::IqError::ServerError {
-            code, backoff, ..
-        }) => (*code, *backoff),
-        AppStateSyncFailureKind::Iq(crate::request::IqError::Unclassified(
-            wacore::request::IqError::ServerError { code, backoff, .. },
-        )) => (*code, *backoff),
-        _ => return None,
+    let AppStateSyncFailureKind::Iq(iq) = error.kind() else {
+        return None;
     };
+    let (code, backoff) = iq.server_code_backoff()?;
     if matches!(code, 400 | 404 | 405 | 406) {
         return Some(GlobalIqOutcome::Fatal);
     }
