@@ -1290,6 +1290,9 @@ impl ProtocolNode for GroupMetadataResponse {
 
         let membership_approval = node
             .get_optional_child_by_tag(&["membership_approval_mode", "group_join"])
+            .or_else(|| {
+                node.get_optional_child_by_tag(&["membership_approval_mode", "community_join"])
+            })
             .and_then(|n| n.attrs().optional_string("state"))
             .is_some_and(|s| s == "on");
 
@@ -2605,6 +2608,55 @@ fn build_participant_action_iq(
     )
 }
 
+/// IQ specification for leaving a community.
+///
+/// Not the same as deleting it (`delete_parent`, owner only), and not the same
+/// as `LeaveGroupIq`: the request goes to the generic group server, with the
+/// community named inside the `<leave/>` node.
+///
+/// Wire format:
+/// ```xml
+/// <iq type="set" xmlns="w:g2" to="@g.us">
+///   <leave>
+///     <community id="{community_jid}"/>
+///   </leave>
+/// </iq>
+/// ```
+#[derive(Debug, Clone)]
+pub struct LeaveCommunityIq {
+    pub community_jid: Jid,
+}
+
+impl LeaveCommunityIq {
+    pub fn new(community_jid: &Jid) -> Self {
+        Self {
+            community_jid: community_jid.clone(),
+        }
+    }
+}
+
+impl IqSpec for LeaveCommunityIq {
+    type Response = ();
+    type Error = std::convert::Infallible;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let community_node = NodeBuilder::new("community")
+            .attr("id", &self.community_jid)
+            .build();
+        InfoQuery::set(
+            GROUP_IQ_NAMESPACE,
+            Jid::new("", Server::Group),
+            Some(NodeContent::Nodes(vec![
+                NodeBuilder::new("leave").children([community_node]).build(),
+            ])),
+        )
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(())
+    }
+}
+
 /// Macro to generate group participant IQ specs that share the same structure:
 /// a `set` IQ to `{group_jid}` with `<{action}><participant jid="..."/>...</{action}>`.
 macro_rules! define_group_participant_iq {
@@ -2858,6 +2910,56 @@ impl IqSpec for GetGroupInviteLinkIq {
     }
 }
 
+/// IQ specification for revoking a V4 invite, the one attached to a
+/// `GroupInviteMessage` rather than the shared link.
+///
+/// The same `w:g2` request serves groups and communities; only the target JID
+/// changes. Not to be confused with `GetGroupInviteLinkIq { reset: true }`,
+/// which rotates the link for everybody: that one sends an empty `<revoke/>`,
+/// this one names the person whose invite dies.
+///
+/// Wire format:
+/// ```xml
+/// <iq type="set" xmlns="w:g2" to="{jid}">
+///   <revoke>
+///     <participant jid="{invited_jid}"/>
+///   </revoke>
+/// </iq>
+/// ```
+#[derive(Debug, Clone)]
+pub struct RevokeInviteV4Iq {
+    pub jid: Jid,
+    pub invited_jid: Jid,
+}
+
+impl RevokeInviteV4Iq {
+    pub fn new(jid: &Jid, invited_jid: &Jid) -> Self {
+        Self {
+            jid: jid.clone(),
+            invited_jid: invited_jid.clone(),
+        }
+    }
+}
+
+impl IqSpec for RevokeInviteV4Iq {
+    type Response = ();
+    type Error = std::convert::Infallible;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let participant = NodeBuilder::new("participant")
+            .attr("jid", self.invited_jid.to_string())
+            .build();
+        let content = Some(NodeContent::Nodes(vec![
+            NodeBuilder::new("revoke").children([participant]).build(),
+        ]));
+        InfoQuery::set_ref(GROUP_IQ_NAMESPACE, &self.jid, content)
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Group property setters (SetProperty RPC)
 // ---------------------------------------------------------------------------
@@ -3065,6 +3167,8 @@ impl IqSpec for SetGroupEphemeralIq {
 /// IQ specification for setting the membership approval mode on a group.
 ///
 /// When enabled, new members must be approved by an admin before joining.
+/// Communities use `SetCommunityMembershipApprovalIq`: same container, different
+/// child tag.
 ///
 /// Wire format:
 /// ```xml
@@ -3102,6 +3206,57 @@ impl IqSpec for SetGroupMembershipApprovalIq {
         InfoQuery::set_ref(
             GROUP_IQ_NAMESPACE,
             &self.group_jid,
+            Some(NodeContent::Nodes(vec![node])),
+        )
+    }
+
+    fn parse_response(&self, _response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
+        Ok(())
+    }
+}
+
+/// IQ specification for setting the membership approval mode on a community.
+///
+/// Same container as the group variant, different child tag. Communities read
+/// `<community_join/>`; sending `<group_join/>` is acknowledged by the server
+/// without applying the setting, so the two cannot share one builder.
+///
+/// Wire format:
+/// ```xml
+/// <iq type="set" xmlns="w:g2" to="{community_jid}">
+///   <membership_approval_mode>
+///     <community_join state="on"/>
+///   </membership_approval_mode>
+/// </iq>
+/// ```
+#[derive(Debug, Clone)]
+pub struct SetCommunityMembershipApprovalIq {
+    pub community_jid: Jid,
+    pub mode: MembershipApprovalMode,
+}
+
+impl SetCommunityMembershipApprovalIq {
+    pub fn new(community_jid: &Jid, mode: MembershipApprovalMode) -> Self {
+        Self {
+            community_jid: community_jid.clone(),
+            mode,
+        }
+    }
+}
+
+impl IqSpec for SetCommunityMembershipApprovalIq {
+    type Response = ();
+    type Error = std::convert::Infallible;
+
+    fn build_iq(&self) -> InfoQuery<'static> {
+        let node = NodeBuilder::new("membership_approval_mode")
+            .children([NodeBuilder::new("community_join")
+                .attr("state", self.mode.as_str())
+                .build()])
+            .build();
+        InfoQuery::set_ref(
+            GROUP_IQ_NAMESPACE,
+            &self.community_jid,
             Some(NodeContent::Nodes(vec![node])),
         )
     }
@@ -5857,6 +6012,78 @@ mod tests {
         assert!(
             nodes[0].attrs().optional_string("trigger").is_none(),
             "out-of-range trigger must be dropped on the wire"
+        );
+    }
+
+    /// A community must be told `<community_join/>`; with `<group_join/>` the
+    /// server acknowledges the request and silently does nothing.
+    #[test]
+    fn test_set_community_membership_approval_iq_uses_community_tag() {
+        let community: Jid = "120363000000000001@g.us".parse().unwrap();
+
+        let iq = SetCommunityMembershipApprovalIq::new(&community, MembershipApprovalMode::On)
+            .build_iq();
+        let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+            panic!("expected nodes content");
+        };
+        assert_eq!(nodes[0].tag, "membership_approval_mode");
+        assert!(
+            nodes[0]
+                .get_children_by_tag("community_join")
+                .next()
+                .is_some_and(|n| n.attrs.get("state").is_some_and(|v| v == "on")),
+            "community approval must be sent as <community_join state=\"on\"/>"
+        );
+        assert!(
+            nodes[0].get_children_by_tag("group_join").next().is_none(),
+            "the group tag must not appear in a community request"
+        );
+    }
+
+    /// Revoking a V4 invite names the person; rotating the link does not.
+    #[test]
+    fn test_revoke_invite_v4_iq_shape() {
+        let jid: Jid = "120363000000000042@g.us".parse().unwrap();
+        let invited: Jid = "5511999887766@s.whatsapp.net".parse().unwrap();
+
+        let iq = RevokeInviteV4Iq::new(&jid, &invited).build_iq();
+
+        assert_eq!(iq.to, jid);
+        let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+            panic!("expected nodes content");
+        };
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].tag, "revoke");
+        let children = nodes[0]
+            .children()
+            .expect("revoke must carry a participant");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].tag, "participant");
+        assert_eq!(
+            children[0].attrs().optional_string("jid").as_deref(),
+            Some("5511999887766@s.whatsapp.net"),
+        );
+    }
+
+    /// Leaving a community addresses the generic group server and names the
+    /// community inside `<leave/>`, unlike leaving a group.
+    #[test]
+    fn test_leave_community_iq_shape() {
+        let community: Jid = "120363000000000001@g.us".parse().unwrap();
+
+        let iq = LeaveCommunityIq::new(&community).build_iq();
+
+        assert_eq!(iq.to, Jid::new("", Server::Group));
+        let Some(NodeContent::Nodes(nodes)) = &iq.content else {
+            panic!("expected nodes content");
+        };
+        assert_eq!(nodes[0].tag, "leave");
+        let children = nodes[0].children().expect("leave must carry a community");
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].tag, "community");
+        assert_eq!(
+            children[0].attrs().optional_string("id").as_deref(),
+            Some("120363000000000001@g.us"),
         );
     }
 
