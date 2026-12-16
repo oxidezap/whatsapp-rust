@@ -42,9 +42,13 @@ pub(crate) fn merge_cleanup_devices(
     devices: &mut Vec<wacore::store::traits::DeviceInfo>,
     extras: &[wacore::store::traits::DeviceInfo],
 ) {
-    let mut known: HashSet<u16> = devices.iter().map(|device| device.device_id()).collect();
+    // Companion lists are tiny; a linear scan replaces the ID set.
+    // `devices` grows as extras land, so first occurrence still wins.
     for device in extras {
-        if known.insert(device.device_id()) {
+        if !devices
+            .iter()
+            .any(|known| known.device_id() == device.device_id())
+        {
             devices.push(*device);
         }
     }
@@ -2939,15 +2943,6 @@ impl Client {
                     cleanup_owned = Some(base);
                 }
                 let cleanup_source = cleanup_owned.as_ref().unwrap_or(&record);
-                let cached_by_id: HashMap<u16, &wacore::store::traits::DeviceInfo> = cached_devices
-                    .as_ref()
-                    .map(|cached| {
-                        cached
-                            .iter()
-                            .map(|device| (device.device_id(), device))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 // One batched row deletion for the whole retirement:
                 // per-device calls multiply backend round trips under
                 // the mapping and registry guards for no ordering gain.
@@ -2958,9 +2953,17 @@ impl Client {
                         // A shared ID keeps backend metadata for
                         // projection, but a revoked cached index still
                         // retires the mark.
+                        // Reverse scan: last cached row for an ID
+                        // wins, as the map collect did.
                         let cached_requires = !identity_changed
-                            && cached_by_id
-                                .get(&previous.device_id())
+                            && cached_devices
+                                .as_ref()
+                                .and_then(|cached| {
+                                    cached
+                                        .iter()
+                                        .rev()
+                                        .find(|device| device.device_id() == previous.device_id())
+                                })
                                 .is_some_and(|device| {
                                     !wacore::adv::is_key_index_valid(device.key_index(), decoded)
                                 });
