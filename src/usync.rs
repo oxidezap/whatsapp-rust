@@ -7222,16 +7222,17 @@ impl Client {
         // committed a prefix (the default trait impl loops per row;
         // SQLite is transactional), and this list is the only record
         // of what each user's new record was supposed to be. It is
-        // consulted only on that failure path, per cleanup user, so
-        // a linear scan replaces a hash map here.
+        // consulted only on that failure path, which indexes it by
+        // sorted position instead of rebuilding a hash map here.
         let mut planned_rosters: Vec<(String, PlannedDeviceRecord)> = Vec::new();
         if !pending_removals.is_empty() || !pending_identity_resets.is_empty() {
             for (record, update) in device_records.iter().zip(&account_type_updates) {
                 let mut planned = PlannedDeviceRecord::from_record(record);
                 planned.account_type = *update;
-                // Duplicates stay: lookup scans in reverse, so the
-                // last record for a user wins, as a map insert did,
-                // without a quadratic dedupe on construction.
+                // Duplicates stay: the failure-path index orders them
+                // by batch position, so the last record for a user
+                // wins, as a map insert did, without a quadratic
+                // dedupe on construction.
                 planned_rosters.push((record.user.to_string(), planned));
             }
         }
@@ -7502,6 +7503,20 @@ impl Client {
                 cleanup_users.push(user);
             }
         }
+        // Sorted index over the planned rosters, built once on this
+        // failure path: probing it per cleanup user keeps a large
+        // failed batch from rescanning every planned roster per user
+        // under the registry guard, without reintroducing the hash
+        // map the success path no longer builds. Batch position
+        // breaks key ties, so a user's last record sorts last among
+        // its duplicates and wins, as a map insert did.
+        let mut planned_order: Vec<usize> = (0..planned_rosters.len()).collect();
+        planned_order.sort_unstable_by(|a, b| {
+            planned_rosters[*a]
+                .0
+                .cmp(&planned_rosters[*b].0)
+                .then(a.cmp(b))
+        });
         let mut committed = std::collections::HashSet::new();
         let backend = self.persistence_manager.backend();
         for user in &cleanup_users {
@@ -7512,10 +7527,11 @@ impl Client {
             // canonical row landing must not authorize the other
             // alias's cleanup (its removals are derived from a roster
             // that never landed).
-            let Some(planned) = planned_rosters
-                .iter()
-                .rev()
-                .find(|(key, _)| key == user.user.as_str())
+            let Some(planned) = planned_order
+                .partition_point(|&index| planned_rosters[index].0.as_str() <= user.user.as_str())
+                .checked_sub(1)
+                .map(|index| &planned_rosters[planned_order[index]])
+                .filter(|(key, _)| key.as_str() == user.user.as_str())
                 .map(|(_, planned)| planned)
             else {
                 continue;
@@ -19019,6 +19035,78 @@ mod tests {
         assert!(
             committed.contains(&user),
             "the matching type and roster prove the commit"
+        );
+        client.signal_shutdown_sync();
+    }
+
+    /// Duplicate planned records for one user resolve last-record-wins
+    /// through the sorted failure-path index, as the map insert they
+    /// replaced did, while another user's own record still proves its
+    /// commit independently.
+    #[tokio::test]
+    async fn pending_device_sync_partial_commit_last_planned_record_wins() {
+        use wacore::store::traits::{DeviceInfo, DeviceListRecord};
+
+        let (client, _) = create_iq_test_client().await;
+        let user = Jid::pn("12025551131");
+        let other = Jid::pn("12025551132");
+        let row = |jid: &Jid, raw_id: u32| DeviceListRecord {
+            user: jid.user.as_str().into(),
+            devices: [DeviceInfo::new(0, None), DeviceInfo::new(7, Some(7))].into(),
+            timestamp: 100,
+            phash: None,
+            raw_id: Some(raw_id),
+        };
+        let backend = client.persistence_manager.backend();
+        for jid in [&user, &other] {
+            backend.update_device_list(row(jid, 1)).await.unwrap();
+        }
+        let removals = [(Some(0), &user, 7, Some(7)), (Some(1), &other, 7, Some(7))];
+        let planned_rosters = vec![
+            (
+                other.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&other, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 2)),
+            ),
+        ];
+        let committed = client
+            .committed_cleanup_users(&removals, &[], &planned_rosters)
+            .await;
+        assert!(
+            !committed.contains(&user),
+            "the last planned record supersedes the matching earlier one"
+        );
+        assert!(
+            committed.contains(&other),
+            "another user's matching record still proves its commit"
+        );
+        let planned_rosters = vec![
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 2)),
+            ),
+            (
+                other.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&other, 1)),
+            ),
+            (
+                user.user.to_string(),
+                PlannedDeviceRecord::from_record(&row(&user, 1)),
+            ),
+        ];
+        let committed = client
+            .committed_cleanup_users(&removals, &[], &planned_rosters)
+            .await;
+        assert!(
+            committed.contains(&user) && committed.contains(&other),
+            "a matching last planned record proves the commit"
         );
         client.signal_shutdown_sync();
     }
