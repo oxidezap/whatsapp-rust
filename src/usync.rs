@@ -1624,6 +1624,54 @@ impl PlannedDeviceRecord {
     }
 }
 
+/// Order planned-roster positions by user, batch position breaking
+/// ties so a user's last record sorts last among its duplicates and
+/// wins, as a map insert did.
+///
+/// In-place heapsort, deliberately not `sort_unstable_by`: a fresh
+/// pdqsort instantiation cost 15.6 KiB of `.text` when #1353 added
+/// one, and the Binary Size gate measured this failure-path index
+/// at roughly +18 KiB built that way — more than this series saves
+/// elsewhere. This is a few hundred bytes, monomorphic, and still
+/// O(n log n) on the cold backend-failure path.
+fn sort_planned_order(order: &mut [usize], planned: &[(String, PlannedDeviceRecord)]) {
+    fn before(planned: &[(String, PlannedDeviceRecord)], a: usize, b: usize) -> bool {
+        planned[a].0 < planned[b].0 || (planned[a].0 == planned[b].0 && a < b)
+    }
+    fn sift_down(
+        order: &mut [usize],
+        planned: &[(String, PlannedDeviceRecord)],
+        mut root: usize,
+        end: usize,
+    ) {
+        loop {
+            let mut child = 2 * root + 1;
+            if child >= end {
+                return;
+            }
+            if child + 1 < end && before(planned, order[child], order[child + 1]) {
+                child += 1;
+            }
+            if !before(planned, order[root], order[child]) {
+                return;
+            }
+            order.swap(root, child);
+            root = child;
+        }
+    }
+    let len = order.len();
+    if len < 2 {
+        return;
+    }
+    for root in (0..len / 2).rev() {
+        sift_down(order, planned, root, len);
+    }
+    for end in (1..len).rev() {
+        order.swap(0, end);
+        sift_down(order, planned, 0, end);
+    }
+}
+
 /// Per-canonical-account state from rows already planned in this
 /// batch. One map of these replaces three parallel maps (accepted
 /// users, signed bounds, running types) that each instantiated
@@ -7511,12 +7559,7 @@ impl Client {
         // breaks key ties, so a user's last record sorts last among
         // its duplicates and wins, as a map insert did.
         let mut planned_order: Vec<usize> = (0..planned_rosters.len()).collect();
-        planned_order.sort_unstable_by(|a, b| {
-            planned_rosters[*a]
-                .0
-                .cmp(&planned_rosters[*b].0)
-                .then(a.cmp(b))
-        });
+        sort_planned_order(&mut planned_order, planned_rosters);
         let mut committed = std::collections::HashSet::new();
         let backend = self.persistence_manager.backend();
         for user in &cleanup_users {
@@ -7527,8 +7570,19 @@ impl Client {
             // canonical row landing must not authorize the other
             // alias's cleanup (its removals are derived from a roster
             // that never landed).
-            let Some(planned) = planned_order
-                .partition_point(|&index| planned_rosters[index].0.as_str() <= user.user.as_str())
+            // Last planned record at or below this user in the
+            // sorted index; the equality filter below rejects a
+            // predecessor belonging to another user.
+            let (mut lo, mut hi) = (0, planned_order.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                if planned_rosters[planned_order[mid]].0.as_str() <= user.user.as_str() {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            let Some(planned) = lo
                 .checked_sub(1)
                 .map(|index| &planned_rosters[planned_order[index]])
                 .filter(|(key, _)| key.as_str() == user.user.as_str())
@@ -19037,6 +19091,36 @@ mod tests {
             "the matching type and roster prove the commit"
         );
         client.signal_shutdown_sync();
+    }
+
+    /// The hand heapsort orders by user with batch position breaking
+    /// ties, so each user's last planned record sorts last among its
+    /// duplicates — the property the failure-path lookup relies on.
+    #[test]
+    fn sort_planned_order_orders_by_user_then_position() {
+        let planned: Vec<(String, PlannedDeviceRecord)> =
+            ["b", "a", "c", "a", "b", "a", "d", "c", "b", "a"]
+                .iter()
+                .map(|user| {
+                    (
+                        user.to_string(),
+                        PlannedDeviceRecord {
+                            devices: Vec::new(),
+                            raw_id: None,
+                            phash: None,
+                            account_type: wacore::store::traits::DeviceAccountTypeUpdate::Preserve,
+                        },
+                    )
+                })
+                .collect();
+        let mut order: Vec<usize> = (0..planned.len()).collect();
+        sort_planned_order(&mut order, &planned);
+        assert_eq!(order, [1, 3, 5, 9, 0, 4, 8, 2, 7, 6]);
+        let mut empty: Vec<usize> = Vec::new();
+        sort_planned_order(&mut empty, &[]);
+        let mut single = vec![0];
+        sort_planned_order(&mut single, &planned[..1]);
+        assert_eq!(single, [0]);
     }
 
     /// Duplicate planned records for one user resolve last-record-wins
