@@ -2677,46 +2677,26 @@ impl Client {
                     .connection_generation
                     .load(std::sync::atomic::Ordering::Acquire);
                 let runtime = Arc::clone(&self.runtime);
+                let shutdown = self.connection_shutdown_signal();
                 runtime.spawn_detached(Box::pin(async move {
                     // Bounded lane waits, rechecked against the
                     // connection generation, so a stuck lane or a
                     // reconnect releases the deferred slot instead
-                    // of parking it forever.
-                    let guard = loop {
-                        if client
-                            .connection_generation
-                            .load(std::sync::atomic::Ordering::Acquire)
-                            != generation
-                        {
-                            client
-                                .pending_retries
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .release_deferred(&key, owner);
-                            return;
-                        }
-                        match client.group_distribution_lock_bounded(&chat).await {
-                            Ok(guard) => break guard,
-                            Err(_) => continue,
-                        }
-                    };
-                    // The connection may have rotated while the
-                    // lane wait was parked: the locked path reads
+                    // of parking it forever. The locked path reads
                     // the current account and socket, so a stale
                     // retry must stop instead of sending through
                     // the replacement connection.
-                    if client
-                        .connection_generation
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        != generation
-                    {
+                    let Some(guard) = client
+                        .wait_distribution_lane_bounded(&chat, &shutdown, generation)
+                        .await
+                    else {
                         client
                             .pending_retries
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .release_deferred(&key, owner);
                         return;
-                    }
+                    };
                     if let Err(error) = client
                         .retransmit_status_message_locked(
                             chat,

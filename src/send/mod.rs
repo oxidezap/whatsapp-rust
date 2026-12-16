@@ -519,18 +519,8 @@ impl Drop for MarkingRevalidateGuard<'_> {
                 }
             };
             if _distribution_guard.is_none() {
-                client.pend_sender_key_cold(
-                    &group_jid,
-                    &devices,
-                    client
-                        .connection_generation
-                        .load(std::sync::atomic::Ordering::Acquire),
-                    None,
-                    chain,
-                );
                 client
-                    .sender_key_device_cache
-                    .mark_forgotten(&group_jid, devices.iter())
+                    .pend_sender_key_cold_and_forget(&group_jid, &devices, chain)
                     .await;
                 return;
             }
@@ -549,18 +539,8 @@ impl Drop for MarkingRevalidateGuard<'_> {
                             "sender-key chain lookup failed for {}: {error:?}",
                             ObservedJid::from(&group_jid)
                         );
-                        client.pend_sender_key_cold(
-                            &group_jid,
-                            &devices,
-                            client
-                                .connection_generation
-                                .load(std::sync::atomic::Ordering::Acquire),
-                            None,
-                            Some(chain),
-                        );
                         client
-                            .sender_key_device_cache
-                            .mark_forgotten(&group_jid, devices.iter())
+                            .pend_sender_key_cold_and_forget(&group_jid, &devices, Some(chain))
                             .await;
                         return;
                     }
@@ -3648,6 +3628,42 @@ impl Client {
         {
             Ok(guard) => Ok(guard),
             Err(_) => Err(SendInternalError::GroupDistributionLockTimeout.into()),
+        }
+    }
+
+    /// Wait for the distribution lane in bounded attempts until
+    /// shutdown fires or the connection generation moves, then
+    /// recheck once more under the guard: a rotation during the
+    /// wait must not let the stale continuation act under the
+    /// replacement connection. `None` means the caller stands
+    /// down (its debt stays pended for a later send).
+    #[inline(never)]
+    pub(crate) async fn wait_distribution_lane_bounded(
+        &self,
+        group: &Jid,
+        shutdown: &wacore::runtime::ShutdownSignal,
+        generation: u64,
+    ) -> Option<async_lock::MutexGuardArc<()>> {
+        loop {
+            if shutdown.is_fired()
+                || self
+                    .connection_generation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    != generation
+            {
+                return None;
+            }
+            if let Ok(guard) = self.group_distribution_lock_bounded(group).await {
+                if shutdown.is_fired()
+                    || self
+                        .connection_generation
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != generation
+                {
+                    return None;
+                }
+                return Some(guard);
+            }
         }
     }
 

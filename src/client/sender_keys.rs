@@ -84,6 +84,29 @@ impl Client {
 
     /// Register devices whose warm marking write is in flight, so
     /// warm reads treat them as cold until the pass reconciles.
+    /// Pend cold cleanup and flip the cached map cold in one
+    /// step, for continuations that owe both after a failed or
+    /// unconfirmable marking write.
+    #[inline(never)]
+    pub(crate) async fn pend_sender_key_cold_and_forget(
+        &self,
+        group_jid: &str,
+        devices: &[Jid],
+        chain: Option<wacore::send::SenderChainIdentity>,
+    ) {
+        self.pend_sender_key_cold(
+            group_jid,
+            devices,
+            self.connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+            None,
+            chain,
+        );
+        self.sender_key_device_cache
+            .mark_forgotten(group_jid, devices.iter())
+            .await;
+    }
+
     #[inline(never)]
     pub(crate) fn pend_sender_key_reconciling(
         &self,
@@ -298,32 +321,12 @@ impl Client {
                             // client it holds) past teardown. The
                             // owed debt itself stays pended, so a
                             // later send still redistributes.
-                            let _guard = loop {
-                                if shutdown.is_fired()
-                                    || client
-                                        .connection_generation
-                                        .load(std::sync::atomic::Ordering::Acquire)
-                                        != generation
-                                {
-                                    return;
-                                }
-                                match client.group_distribution_lock_bounded(&group).await {
-                                    Ok(guard) => break guard,
-                                    Err(_) => continue,
-                                }
-                            };
-                            // Recheck after the wait: a rotation
-                            // during it must not let the stale
-                            // continuation write under the new
-                            // connection. The debt stays pended.
-                            if shutdown.is_fired()
-                                || client
-                                    .connection_generation
-                                    .load(std::sync::atomic::Ordering::Acquire)
-                                    != generation
-                            {
+                            let Some(_guard) = client
+                                .wait_distribution_lane_bounded(&group, &shutdown, generation)
+                                .await
+                            else {
                                 return;
-                            }
+                            };
                             // A newer send may have redistributed and
                             // settled this debt while the continuation
                             // queued: only devices still owed get the
