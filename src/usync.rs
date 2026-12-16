@@ -86,7 +86,7 @@ mod ordinary_recovery_tests;
 /// An authoritative refresh retries when a newer registry mutation wins while
 /// its IQ is in flight. Bound retries so a continuously changing account never
 /// turns one send into an unbounded request loop.
-const DEVICE_REFRESH_MAX_ATTEMPTS: usize = 3;
+pub(crate) const DEVICE_REFRESH_MAX_ATTEMPTS: usize = 3;
 
 /// Largest user list one device-list query may carry. The binary
 /// encoder rejects list lengths above `u16::MAX`, and the query content
@@ -1125,6 +1125,10 @@ impl DeviceSyncError {
 
     fn is_adv_error(&self) -> bool {
         matches!(self.kind(), DeviceSyncErrorKind::AdvVerification(_))
+    }
+
+    pub(crate) fn is_stale_device_response(&self) -> bool {
+        matches!(self.kind(), DeviceSyncErrorKind::StaleDeviceResponse)
     }
 
     pub(crate) fn into_adv_error(self) -> Result<DeviceListAdvError, Self> {
@@ -3245,14 +3249,9 @@ impl Client {
                 if let Some(devices) = processed? {
                     return Ok(devices);
                 }
-                // A topology-conflicted reply retries boundedly scoped
-                // or not: a hash-only device update records a data
-                // touch for its contact while a scoped online refresh
-                // is in flight, and failing stale here would drop that
-                // update with no queue left to retain it. Scope
-                // liveness is rechecked at the top of every attempt
-                // and inside publication, so a retired scope still
-                // fails stale instead of retrying.
+                if scope.is_some() {
+                    return Err(DeviceSyncErrorKind::StaleDeviceResponse.into());
+                }
                 if !complete {
                     let mut epoch_users: Vec<String> = Vec::new();
                     for mapping in &response.lid_mappings {
