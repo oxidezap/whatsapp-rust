@@ -39,6 +39,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
         if self.connection_generation.load(Ordering::Acquire) != generation
             || self.authenticated_generation.load(Ordering::SeqCst) != generation
@@ -47,7 +48,7 @@ impl Client {
             return Err(ClientError::StaleConnectionGeneration);
         }
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
-        self.send_plaintext_on_socket_accepted(plaintext.into(), None, socket, accepted)
+        self.send_plaintext_on_socket_accepted(plaintext.into(), None, socket, accepted, admission)
             .await
     }
 
@@ -61,8 +62,59 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
-        let receiver = socket.enqueue_send_observed(plaintext, observer).await?;
+        // Account-bound admission is decided at queue insertion,
+        // not in a separate poll: each poll rechecks the binding
+        // inside the published-snapshot read guard (which fences
+        // paired-identity publication) and the pending-sync queue
+        // lock (which fences epoch advances), then polls the
+        // enqueue future once. Capacity waits happen outside both
+        // fences; the retirement future only supplies the wakeup
+        // when the account changes while the queue is full. A grant
+        // that lands under the live binding is admitted, and a
+        // frame whose account changed while it waited never enters
+        // the queue.
+        let receiver = match admission {
+            Some(admission) if admission.account_binding.is_some() => {
+                use std::future::Future as _;
+                use std::task::Poll;
+                let epoch = admission
+                    .account_binding
+                    .as_ref()
+                    .expect("binding checked present")
+                    .epoch;
+                let enqueue = socket.enqueue_send_observed(plaintext, observer);
+                let retired = admission.wait_account_binding_retired();
+                futures::pin_mut!(enqueue, retired);
+                futures::future::poll_fn(|cx| {
+                    if retired.as_mut().poll(cx).is_ready() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                    }
+                    // The capacity wait can span a same-account
+                    // reconnect: binding retirement never fires, but
+                    // the captured socket/generation is dead. Recheck
+                    // liveness per poll so the frame is refused here
+                    // instead of enqueued to a retired socket.
+                    if admission.ensure_current().is_err() {
+                        return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                    }
+                    let admitted = self.pending_device_sync.admit_under_epoch(epoch, || {
+                        let snapshot = self.persistence_manager.lock_published_snapshot();
+                        if !admission.account_binding_matches(&snapshot) {
+                            return Poll::Ready(Err(ClientError::StaleConnectionGeneration));
+                        }
+                        enqueue
+                            .as_mut()
+                            .poll(cx)
+                            .map(|result| result.map_err(ClientError::from))
+                    });
+                    admitted.unwrap_or(Poll::Ready(Err(ClientError::StaleConnectionGeneration)))
+                })
+                .await?
+            }
+            _ => socket.enqueue_send_observed(plaintext, observer).await?,
+        };
         if let Some(accepted) = accepted {
             accepted.store(true, Ordering::Release);
         }
@@ -193,7 +245,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
-        self.send_node_observed_in_scope_accepted(node, observer, generation, socket, None)
+        self.send_node_observed_in_scope_accepted(node, observer, generation, socket, None, None)
             .await
     }
 
@@ -208,6 +260,7 @@ impl Client {
         generation: u64,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
         if self.connection_generation.load(Ordering::Acquire) != generation
             || self.authenticated_generation.load(Ordering::SeqCst) != generation
@@ -215,7 +268,7 @@ impl Client {
         {
             return Err(ClientError::StaleConnectionGeneration);
         }
-        self.send_node_on_socket_observed_accepted(node, observer, socket, accepted)
+        self.send_node_on_socket_observed_accepted(node, observer, socket, accepted, admission)
             .await
     }
 
@@ -225,7 +278,7 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
     ) -> Result<(), ClientError> {
-        self.send_node_on_socket_observed_accepted(node, observer, socket, None)
+        self.send_node_on_socket_observed_accepted(node, observer, socket, None, None)
             .await
     }
 
@@ -235,11 +288,18 @@ impl Client {
         observer: Option<Box<dyn wacore::socket::noise_socket::SendObserver>>,
         socket: Arc<NoiseSocket>,
         accepted: Option<&AtomicBool>,
+        admission: Option<&BoundConnection<'_>>,
     ) -> Result<(), ClientError> {
         let plaintext = self.marshal_node_for_send(node)?;
         wacore_binary::util::check_plain_payload(&plaintext).map_err(SocketError::Marshal)?;
-        self.send_plaintext_on_socket_accepted(plaintext.into(), observer, socket, accepted)
-            .await
+        self.send_plaintext_on_socket_accepted(
+            plaintext.into(),
+            observer,
+            socket,
+            accepted,
+            admission,
+        )
+        .await
     }
 
     pub(crate) fn sent_node_observed(&self) -> bool {

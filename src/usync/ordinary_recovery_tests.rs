@@ -2707,6 +2707,7 @@ async fn adv_review_round8_busy_after_mapping_ack_keeps_the_original_generation(
                     DeviceListAuthentication {
                         prepared: Vec::new(),
                         primary_epoch: epoch,
+                        scope: None,
                     },
                     None,
                 )
@@ -2798,6 +2799,7 @@ async fn adv_review_round7_unavailable_request_epoch_cannot_publish_a_hosted_lis
                 None,
                 None,
                 epoch,
+                None,
             )
             .await;
         assert_eq!(result.is_ok(), available);
@@ -2934,7 +2936,7 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
         let users = vec![ordinary.clone(), hosted.clone()];
         tokio::spawn(async move {
             client
-                .fetch_user_devices_once(users, Freshness::CachePreferred)
+                .fetch_user_devices_once(users, Freshness::CachePreferred, None)
                 .await
         })
     };
@@ -2952,7 +2954,11 @@ async fn adv_review_round7_recovery_cannot_refresh_another_hosted_rows_epoch() {
     assert_eq!(client.device_topology.current(), generation);
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+        tokio::spawn(async move {
+            client
+                .recover_ordinary_adv_identity(failure.into(), None)
+                .await
+        })
     };
     let iq = decode_sent_iq(&transport, 1).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -4882,7 +4888,7 @@ async fn offline_recovery_admits_processing_before_primary_locks() {
     owns_permit.recv().await.unwrap();
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(error).await })
+        tokio::spawn(async move { client.recover_ordinary_adv_identity(error, None).await })
     };
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -4977,7 +4983,7 @@ async fn ordinary_recovery_rejects_an_alias_restored_after_its_lock_snapshot() {
     let primary_lock = client
         .session_lock_for(phone.to_protocol_address().as_str())
         .await;
-    let mut recovery = client.recover_ordinary_adv_identity(error.into());
+    let mut recovery = client.recover_ordinary_adv_identity(error.into(), None);
     assert!(futures::poll!(recovery.as_mut()).is_pending());
     assert!(wacore::types::jid::cmp_for_lock_order(&phone, &lid).is_lt());
     assert!(
@@ -5473,7 +5479,7 @@ async fn ordinary_recovery_holds_both_primary_locks_through_identity_publication
         .unwrap_err();
     let mut caller = Some({
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(error).await })
+        tokio::spawn(async move { client.recover_ordinary_adv_identity(error, None).await })
     });
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -5776,7 +5782,7 @@ async fn ordinary_list_ignores_envelope_key_without_rotating_trust() {
             let user = user.clone();
             tokio::spawn(async move {
                 client
-                    .fetch_user_devices_with_freshness(vec![user], freshness)
+                    .fetch_user_devices_with_freshness(vec![user], freshness, None)
                     .await
             })
         };
@@ -5908,7 +5914,7 @@ async fn ordinary_rotation_recovers_only_with_a_fresh_authenticated_primary() {
                         let user = user.clone();
                         tokio::spawn(async move {
                             client
-                                .fetch_user_devices_with_freshness(vec![user], freshness)
+                                .fetch_user_devices_with_freshness(vec![user], freshness, None)
                                 .await
                         })
                     };
@@ -6072,7 +6078,7 @@ async fn prepared_primary_survives_known_namespace_migration() {
             lid_mappings: vec![],
         };
         let anchors = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh)
+            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh, None)
             .await
             .unwrap();
         let prepared = client.cached_adv_account_identity(&pn).await.unwrap();
@@ -6097,6 +6103,7 @@ async fn prepared_primary_survives_known_namespace_migration() {
                     prepared: &anchors,
                     recovered: None,
                     publication_started: None,
+                    refresh_scope: None,
                     authentication_epoch: None,
                     reactions: None,
                 },
@@ -6145,7 +6152,7 @@ async fn prepared_primary_rejects_missing_changed_and_conflicting_identity() {
         let response = migration_response(&pn);
         crate::test_utils::seed_adv_primary(&client, &pn).await;
         let prepared = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh)
+            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh, None)
             .await
             .unwrap();
         if case == "unknown-alias" {
@@ -6179,6 +6186,7 @@ async fn prepared_primary_rejects_missing_changed_and_conflicting_identity() {
                         prepared: &prepared,
                         recovered: None,
                         publication_started: None,
+                        refresh_scope: None,
                         authentication_epoch: None,
                         reactions: None,
                     },
@@ -6340,6 +6348,7 @@ async fn stale_reverse_alias_cannot_supply_an_adv_primary() {
         .prepare_device_list_identities(
             &migration_response(&old_lid),
             DeviceListApplyMode::StrictRefresh,
+            None,
         )
         .await
         .err()
@@ -6471,8 +6480,11 @@ async fn group_refresh_reuses_only_a_definitive_missing_identity() {
     let cold = Jid::lid("100000000000410");
     let response = migration_response(&cold);
     for _ in 0..2 {
-        let prepare = client
-            .prepare_device_list_identities(&response, DeviceListApplyMode::StrictGroupRefresh);
+        let prepare = client.prepare_device_list_identities(
+            &response,
+            DeviceListApplyMode::StrictGroupRefresh,
+            None,
+        );
         tokio::pin!(prepare);
         loop {
             tokio::select! {
@@ -6648,6 +6660,7 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
                             } else {
                                 DeviceListApplyMode::StrictRefresh
                             },
+                            None,
                         )
                         .await
                         .unwrap(),
@@ -6701,6 +6714,7 @@ async fn group_identity_conflicts_retain_only_the_affected_contact() {
                             prepared,
                             recovered: None,
                             publication_started: None,
+                            refresh_scope: None,
                             authentication_epoch: None,
                             reactions: None,
                         },
@@ -7023,7 +7037,7 @@ async fn group_identity_storage_failure_is_not_partial_success() {
         .device_lists
         .extend(migration_response(&users[1]).device_lists);
     let prepared = client
-        .prepare_device_list_identities(&response, DeviceListApplyMode::GroupRefresh)
+        .prepare_device_list_identities(&response, DeviceListApplyMode::GroupRefresh, None)
         .await
         .unwrap();
     client.signal_cache.clear().await;
@@ -7047,6 +7061,7 @@ async fn group_identity_storage_failure_is_not_partial_success() {
                 prepared: &prepared,
                 recovered: None,
                 publication_started: None,
+                refresh_scope: None,
                 authentication_epoch: None,
                 reactions: None,
             },
@@ -7111,9 +7126,11 @@ async fn migrated_primary_cancellation_releases_adv_guards() {
         .await;
     let blocked = second.lock_arc().await;
     let response = migration_response(&pn);
-    let mut preparation = Box::pin(
-        client.prepare_device_list_identities(&response, DeviceListApplyMode::StrictRefresh),
-    );
+    let mut preparation = Box::pin(client.prepare_device_list_identities(
+        &response,
+        DeviceListApplyMode::StrictRefresh,
+        None,
+    ));
     assert!(futures::poll!(preparation.as_mut()).is_pending());
     assert!(first.try_lock().is_none());
     drop(preparation);
@@ -7314,9 +7331,10 @@ async fn migrated_primary_registry_failure_preserves_anchor_and_allows_retry() {
             .to_string()
             .contains("synthetic failure before commit")
     }));
-    // Existing registry semantics publish the already-verified cache row before
-    // the durable write; distinguish that from a committed backend record.
-    assert!(client.load_device_record_for_jid(&pn).await.is_some());
+    // The publish reconciles every cache position on backend failure, so
+    // the optimistic cache row is evicted again: no record is visible
+    // from cache or backend until the retry lands one.
+    assert!(client.load_device_record_for_jid(&pn).await.is_none());
     for user in [&pn, &lid] {
         assert!(
             client
@@ -8147,7 +8165,7 @@ async fn ordinary_rotation_recovers_with_its_first_response_mapping() {
             let phone = phone.clone();
             tokio::spawn(async move {
                 client
-                    .fetch_user_devices_with_freshness(vec![phone], Freshness::Refresh)
+                    .fetch_user_devices_with_freshness(vec![phone], Freshness::Refresh, None)
                     .await
             })
         };
@@ -8299,7 +8317,11 @@ async fn adv_review_round4_mapping_free_recovery_rechecks_durable_ownership() {
         failure.response.lid_mappings.clear();
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(failure.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         if foreign_owner {
@@ -8399,7 +8421,11 @@ async fn adv_review_round4_recovery_rejects_primary_aba_during_authentication() 
         let failure = first_mapping_failure(&client, &phone, &lid, &replacement);
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(failure.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         if retired {
@@ -8595,6 +8621,7 @@ async fn adv_review_round4_retirement_during_preflight_cannot_publish_mapping() 
                 prepared: &[],
                 recovered: Some(&recovered),
                 publication_started: None,
+                refresh_scope: None,
                 authentication_epoch: recovered.snapshot.primary_epoch,
                 reactions: Some(&reactions),
             },
@@ -8736,7 +8763,11 @@ async fn first_mapping_recovery_rejects_changes_during_authentication() {
         let error = first_mapping_failure(&client, &phone, &lid, &replacement);
         let recovery = {
             let client = client.clone();
-            tokio::spawn(async move { client.recover_ordinary_adv_identity(error.into()).await })
+            tokio::spawn(async move {
+                client
+                    .recover_ordinary_adv_identity(error.into(), None)
+                    .await
+            })
         };
         let iq = decode_sent_iq(&transport, 0).await;
         assert!(client.device_list_identity_alias(&phone).await.is_none());
@@ -8946,7 +8977,7 @@ async fn first_mapping_recovery_rejects_ineligible_candidates_before_iq() {
         let owner_guard = owner_lock.lock_arc().await;
         tokio::time::timeout(
             Duration::from_secs(5),
-            client.recover_ordinary_adv_identity(failure.into()),
+            client.recover_ordinary_adv_identity(failure.into(), None),
         )
         .await
         .expect("reject before waiting for an IQ")
@@ -9171,7 +9202,11 @@ async fn adv_review_paired_ownership_waits_through_recovery_persistence() {
     let failure = first_mapping_failure(&client, &phone, &lid, &signer);
     let recovery = {
         let client = client.clone();
-        tokio::spawn(async move { client.recover_ordinary_adv_identity(failure.into()).await })
+        tokio::spawn(async move {
+            client
+                .recover_ordinary_adv_identity(failure.into(), None)
+                .await
+        })
     };
     let iq = decode_sent_iq(&transport, 0).await;
     let id = iq.get().attrs().optional_string("id").unwrap().into_owned();
@@ -10601,6 +10636,7 @@ async fn adv_review_round2_registry_io_does_not_publish_unadmitted_mapping() {
                         prepared: &prepared,
                         recovered: None,
                         publication_started: None,
+                        refresh_scope: None,
                         authentication_epoch: None,
                         reactions: None,
                     },
@@ -10876,7 +10912,9 @@ async fn adv_review_equal_timestamp_history_preserves_authenticated_rotation() {
                 let recovery = {
                     let client = client.clone();
                     tokio::spawn(async move {
-                        client.recover_ordinary_adv_identity(failure.into()).await
+                        client
+                            .recover_ordinary_adv_identity(failure.into(), None)
+                            .await
                     })
                 };
                 let iq = decode_sent_iq(&transport, 0).await;

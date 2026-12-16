@@ -110,7 +110,9 @@ pub struct PersistenceManager {
     /// releases the driver lock but retains the future, including a backend's
     /// spawned I/O, so the next caller resumes it before writing a newer snapshot.
     pending_save: Mutex<Option<PendingDeviceSave>>,
-    save_notify: Arc<Event>,
+    // Inline: listeners own the shared inner state through their own
+    // Arc, so no outer allocation is retained for the manager alone.
+    save_notify: Event,
     /// Set to true when the background saver halts due to repeated flush failures.
     /// Inline: every access goes through the manager, and the saver task
     /// reaches it through its own weak upgrade, so no shared allocation
@@ -484,6 +486,41 @@ impl PublishedSnapshot<'_> {
     }
 }
 
+/// Effective paired identity: PN when known, else LID. Learning the
+/// non-effective pairing (the LID under a known PN, or a PN-side
+/// detail change under a known PN) names the same bound account, so
+/// it must not advance the revision and retire queued or claimed
+/// work. Borrowed, so callers compare without cloning.
+pub(crate) fn effective_paired_identity<'a>(
+    pn: Option<&'a wacore_binary::Jid>,
+    lid: Option<&'a wacore_binary::Jid>,
+) -> Option<&'a wacore_binary::Jid> {
+    pn.or(lid)
+}
+
+/// Effective-identity equality for the account-revision bump. Unlike
+/// [`paired_identity_matches`], which also requires the non-effective
+/// pairing to stay put, this ignores learning the non-effective
+/// PN/LID pairing, so work bound to the effective account keeps its
+/// revision across that learning.
+fn effective_identity_matches(
+    a_pn: Option<&wacore_binary::Jid>,
+    a_lid: Option<&wacore_binary::Jid>,
+    b_pn: Option<&wacore_binary::Jid>,
+    b_lid: Option<&wacore_binary::Jid>,
+) -> bool {
+    match (
+        effective_paired_identity(a_pn, a_lid),
+        effective_paired_identity(b_pn, b_lid),
+    ) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            a.user == b.user && a.server == b.server && a.integrator == b.integrator
+        }
+        _ => false,
+    }
+}
+
 /// Paired identity equality on non-addressing fields only (user, server,
 /// integrator, Some or None), matching `to_non_ad` semantics with no
 /// clones. Shared by publication and scope validation.
@@ -538,7 +575,7 @@ impl Drop for DeviceMutation<'_> {
                 _ => true,
             };
             if account_changed
-                || !paired_identity_matches(
+                || !effective_identity_matches(
                     published.pn.as_ref(),
                     published.lid.as_ref(),
                     snapshot.pn.as_ref(),
@@ -618,7 +655,7 @@ impl PersistenceManager {
             read_receipts_pref: std::sync::Mutex::new(None),
             read_receipts_save_drive: std::sync::Mutex::new(SaveDriveState::Idle),
             pending_save: Mutex::new(None),
-            save_notify: Arc::new(Event::new()),
+            save_notify: Event::new(),
             saver_halted: AtomicBool::new(false),
             #[cfg(test)]
             fail_sender_key_device_clears: AtomicBool::new(false),
@@ -965,11 +1002,10 @@ impl PersistenceManager {
     fn is_dirty(&self) -> bool {
         self.device_save_state() != DeviceSaveState::Clean
     }
-
     /// Fires on every device snapshot publication beside the saver's own
     /// wakeup. Register a listener before reading the snapshot so a
     /// publication between the read and the park cannot be missed.
-    pub(crate) fn save_notification(&self) -> &Arc<Event> {
+    pub(crate) fn save_notification(&self) -> &Event {
         &self.save_notify
     }
 
@@ -2347,6 +2383,133 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn account_revision_advances_only_on_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+        assert_eq!(revision(&pm), 0);
+
+        let account_a = wacore_binary::Jid::pn("12025550121");
+        let account_b = wacore_binary::Jid::pn("12025550122");
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first identity binds");
+
+        pm.process_command(DeviceCommand::SetPushName("synthetic".into()))
+            .await;
+        assert_eq!(revision(&pm), 1, "ordinary state change keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "same-account rewrite keeps revision");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "account change advances");
+
+        pm.process_command(DeviceCommand::SetId(Some(account_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "returning to A advances again instead of reusing the first A revision"
+        );
+    }
+
+    #[tokio::test]
+    async fn account_revision_ignores_device_only_identity_change() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let pn = wacore_binary::Jid::pn("12025550131");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1);
+
+        // Same bare account, different device id. The bound account
+        // identity is the non-AD form, so this is not an account change
+        // and must not retire work claimed under it.
+        pm.process_command(DeviceCommand::SetId(Some(pn.with_device(5))))
+            .await;
+        assert_eq!(revision(&pm), 1, "device-only PN change keeps the revision");
+
+        let lid = wacore_binary::Jid::lid("100000000000131");
+        pm.process_command(DeviceCommand::SetLid(Some(lid.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "learning the LID under a known PN keeps the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid.with_device(3))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "device-only LID change keeps the revision"
+        );
+
+        let other_pn = wacore_binary::Jid::pn("12025550132");
+        pm.process_command(DeviceCommand::SetId(Some(other_pn)))
+            .await;
+        assert_eq!(revision(&pm), 2, "a different bare PN advances");
+    }
+
+    #[tokio::test]
+    async fn account_revision_tracks_effective_identity_switches() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let device = Device::new(backend.clone());
+        let pm = PersistenceManager::with_device(backend, device);
+        let revision = |pm: &PersistenceManager| pm.get_device_snapshot_and_account_revision().1;
+
+        let lid_a = wacore_binary::Jid::lid("100000000000141");
+        let lid_b = wacore_binary::Jid::lid("100000000000142");
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(revision(&pm), 1, "first LID-only identity binds");
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.with_device(4))))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            1,
+            "device-only LID change under a LID-only account keeps the revision"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_b.clone())))
+            .await;
+        assert_eq!(revision(&pm), 2, "LID-only switch advances");
+
+        let pn = wacore_binary::Jid::pn("12025550141");
+        pm.process_command(DeviceCommand::SetId(Some(pn.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "PN arrival switches the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetLid(Some(lid_a.clone())))
+            .await;
+        assert_eq!(
+            revision(&pm),
+            3,
+            "learning a different LID under a known PN keeps the effective identity"
+        );
+
+        pm.process_command(DeviceCommand::SetId(None)).await;
+        assert_eq!(
+            revision(&pm),
+            4,
+            "clearing the PN falls back to the LID as the effective identity"
+        );
+    }
+
+    #[tokio::test]
     async fn adv_review_round4_ownership_fence_keeps_pending_save_and_allows_unrelated_commands() {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let device = Device::new(backend.clone());
@@ -3316,6 +3479,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         for cycle in 0..2 {
@@ -3453,6 +3617,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
@@ -3521,6 +3686,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown: shutdown.clone(),
+            account_binding: None,
         };
 
         let (fetch_ticket, token) = pm
@@ -3575,6 +3741,7 @@ mod tests {
             generation: 0,
             socket: socket.clone(),
             shutdown,
+            account_binding: None,
         };
         let (ticket, token) = pm
             .claim_account_sync_refresh(0, &generation, &bound, &None, &None, || true)

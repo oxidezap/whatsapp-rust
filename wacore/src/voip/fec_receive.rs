@@ -137,9 +137,25 @@ impl InboundFec {
 
     /// One video packet arrived. Returns the packets reassembly may take now, in order.
     pub fn arrive(&mut self, now: u64, sequence: u16, packet: Vec<u8>) -> Vec<Released> {
+        self.arrive_with(now, sequence, packet, &mut |_packet: &[u8]| {})
+    }
+
+    /// [`Self::arrive`] with `on_recovered` called on each packet rebuilt from a repair packet,
+    /// after reconstruction and before ordered release places it. A rebuilt packet may stay held
+    /// behind an earlier gap, so reception counting belongs here rather than at release.
+    pub(crate) fn arrive_with<F>(
+        &mut self,
+        now: u64,
+        sequence: u16,
+        packet: Vec<u8>,
+        on_recovered: &mut F,
+    ) -> Vec<Released>
+    where
+        F: FnMut(&[u8]),
+    {
         let mut ready = Vec::new();
         self.place(now, sequence, packet, false, &mut ready);
-        self.retry_pending(now, &mut ready);
+        self.retry_pending(now, &mut ready, on_recovered);
         self.expire(now, &mut ready);
         ready
     }
@@ -147,12 +163,27 @@ impl InboundFec {
     /// One repair packet arrived, already decrypted, for the stream `ssrc`. Returns the packets
     /// reassembly may take now, the rebuilt one among them.
     pub fn repair(&mut self, now: u64, ssrc: u32, payload: &[u8]) -> Vec<Released> {
+        self.repair_with(now, ssrc, payload, &mut |_packet: &[u8]| {})
+    }
+
+    /// [`Self::repair`] with `on_recovered` called on each packet rebuilt from a repair packet,
+    /// after reconstruction and before ordered release places it.
+    pub(crate) fn repair_with<F>(
+        &mut self,
+        now: u64,
+        ssrc: u32,
+        payload: &[u8],
+        on_recovered: &mut F,
+    ) -> Vec<Released>
+    where
+        F: FnMut(&[u8]),
+    {
         let mut ready = Vec::new();
         if let Some((header, _)) = FecHeader::parse(payload)
             && header.protected_ssrc == ssrc
         {
             self.stats.repairs_received = self.stats.repairs_received.saturating_add(1);
-            if let Attempt::Short = self.attempt(now, payload, true, &mut ready) {
+            if let Attempt::Short = self.attempt(now, payload, true, &mut ready, on_recovered) {
                 if self.pending.len() == PENDING_MAX {
                     self.pending.pop_front();
                     self.stats.repairs_insufficient =
@@ -160,7 +191,7 @@ impl InboundFec {
                 }
                 self.pending.push_back((now, payload.to_vec()));
             }
-            self.retry_pending(now, &mut ready);
+            self.retry_pending(now, &mut ready, on_recovered);
         }
         self.expire(now, &mut ready);
         ready
@@ -230,13 +261,17 @@ impl InboundFec {
 
     /// Rebuild from a repair packet if exactly one of its group is missing. `first` is its
     /// arrival; later attempts are retries of one already counted.
-    fn attempt(
+    fn attempt<F>(
         &mut self,
         now: u64,
         payload: &[u8],
         first: bool,
         ready: &mut Vec<Released>,
-    ) -> Attempt {
+        on_recovered: &mut F,
+    ) -> Attempt
+    where
+        F: FnMut(&[u8]),
+    {
         let Some((header, _)) = FecHeader::parse(payload) else {
             return Attempt::Done;
         };
@@ -279,6 +314,7 @@ impl InboundFec {
                     Some(packet) => {
                         self.stats.packets_recovered =
                             self.stats.packets_recovered.saturating_add(1);
+                        on_recovered(&packet);
                         self.place(now, lost, packet, true, ready);
                     }
                     None => {
@@ -297,13 +333,16 @@ impl InboundFec {
     }
 
     /// Try the waiting repair packets again, until none rebuilds anything more.
-    fn retry_pending(&mut self, now: u64, ready: &mut Vec<Released>) {
+    fn retry_pending<F>(&mut self, now: u64, ready: &mut Vec<Released>, on_recovered: &mut F)
+    where
+        F: FnMut(&[u8]),
+    {
         loop {
             let recovered = self.stats.packets_recovered;
             let mut index = 0;
             while index < self.pending.len() {
                 let payload = std::mem::take(&mut self.pending[index].1);
-                if let Attempt::Short = self.attempt(now, &payload, false, ready) {
+                if let Attempt::Short = self.attempt(now, &payload, false, ready, on_recovered) {
                     self.pending[index].1 = payload;
                     index += 1;
                 } else {
@@ -555,6 +594,31 @@ mod tests {
         assert_eq!(
             (stats.packets_recovered, stats.repairs_insufficient),
             (1, 0)
+        );
+    }
+
+    // One late original can complete two pending repairs in turn. The rebuilt packet from the
+    // first completes the group of the second, so a single arrival rebuilds two packets.
+    #[test]
+    fn a_late_original_can_rebuild_two_pending_repairs_in_one_arrival() {
+        let packets: Vec<_> = (100..106).map(|s| packet(s, &[s as u8; 4])).collect();
+        let mut fec = InboundFec::default();
+        fec.arrive(0, 100, packets[0].clone());
+        fec.arrive(1, 104, packets[4].clone());
+        fec.arrive(2, 105, packets[5].clone());
+        assert!(fec.repair(3, SSRC, &repair_of(&packets[2..5])).is_empty());
+        assert!(fec.repair(4, SSRC, &repair_of(&packets[1..4])).is_empty());
+
+        let mut rebuilt = Vec::new();
+        let ready = fec.arrive_with(5, 102, packets[2].clone(), &mut |packet: &[u8]| {
+            rebuilt.push(u16::from_be_bytes([packet[2], packet[3]]));
+        });
+        assert_eq!(sequences(&ready), vec![101, 102, 103, 104, 105]);
+        assert_eq!(rebuilt, vec![103, 101]);
+        let stats = fec.take_stats();
+        assert_eq!(
+            (stats.packets_recovered, stats.repairs_insufficient),
+            (2, 0)
         );
     }
 

@@ -330,7 +330,6 @@ macro_rules! forward_domains {
                 fn get_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Vec<(String, bool)>>;
                 fn set_sender_key_status<'s, 'a, 'b, 'c>(this: &'s Self, group_jid: &'a str, entries: &'b [(&'c str, bool)]) -> Result<()>;
                 fn clear_sender_key_devices<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
-                fn delete_sender_key_device_rows<'s, 'a, 'b>(this: &'s Self, device_jids: &'a [&'b str]) -> Result<()>;
                 fn clear_all_sender_key_devices<'s>(this: &'s Self) -> Result<()>;
                 fn get_lid_mapping<'s, 'a>(this: &'s Self, lid: &'a str) -> Result<Option<LidPnMappingEntry>>;
                 fn get_pn_mapping<'s, 'a>(this: &'s Self, phone: &'a str) -> Result<Option<LidPnMappingEntry>>;
@@ -342,14 +341,11 @@ macro_rules! forward_domains {
                 fn delete_base_key<'s, 'a, 'b>(this: &'s Self, address: &'a str, message_id: &'b str) -> Result<()>;
                 fn delete_expired_base_keys<'s>(this: &'s Self, cutoff_timestamp: i64) -> Result<u32>;
                 fn update_device_list<'s>(this: &'s Self, record: DeviceListRecord) -> Result<()>;
-                fn update_device_lists<'s>(this: &'s Self, records: Vec<DeviceListRecord>) -> Result<()>;
                 fn get_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<DeviceListRecord>>;
                 fn get_devices_batch<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<DeviceListRecord>>;
                 fn get_device_account_type<'s, 'a>(this: &'s Self, user: &'a str) -> Result<Option<waproto::whatsapp::ADVEncryptionType>>;
                 fn get_device_account_types<'s, 'a, 'b>(this: &'s Self, users: &'a [&'b str]) -> Result<Vec<Option<waproto::whatsapp::ADVEncryptionType>>>;
                 fn update_device_list_with_account_type<'s>(this: &'s Self, record: DeviceListRecord, update: DeviceAccountTypeUpdate) -> Result<()>;
-                fn update_device_lists_with_account_types<'s>(this: &'s Self, records: Vec<DeviceListRecord>, updates: Vec<DeviceAccountTypeUpdate>) -> Result<()>;
-                fn delete_devices<'s, 'a>(this: &'s Self, user: &'a str) -> Result<()>;
                 fn get_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<Option<Vec<u8>>>;
                 fn delete_group_metadata<'s, 'a>(this: &'s Self, group_jid: &'a str) -> Result<()>;
                 fn put_group_retirement_intent<'s, 'a, 'b>(this: &'s Self, group_jid: &'a str, token: &'b [u8; 16]) -> Result<()>;
@@ -376,6 +372,200 @@ macro_rules! forward_domains {
                 fn delete_pending_inbound_if<'s, 'a>(this: &'s Self, key: PendingInboundKey<'a>, expected: PendingInboundRevision, max_bytes: usize, lease: PendingInboundLease) -> Result<PendingInboundMutation>;
                 fn store_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, rows: &'a [PendingInboundRow<'b>]) -> Result<()>;
                 fn delete_pending_inbound_batch<'s, 'a, 'b>(this: &'s Self, keys: &'a [PendingInboundKey<'b>]) -> Result<()>;
+            }
+            fn delete_sender_key_device_rows<'s, 'a, 'b, 'async_trait>(
+                &'s self,
+                device_jids: &'a [&'b str],
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                'b: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_sender_key_device_rows").await;
+                    if self.should_fail_before("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_sender_key_delete_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && device_jids.iter().any(|jid| jid.contains(needle.as_str()))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_sender_key_device_rows(device_jids).await;
+                    self.before_call("after:delete_sender_key_device_rows").await;
+                    if self.fail_after_method == Some("delete_sender_key_device_rows") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn delete_devices<'s, 'a, 'async_trait>(
+                &'s self,
+                user: &'a str,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                'a: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    self.before_call("delete_devices").await;
+                    if self.should_fail_before("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    if let Some((needle, failing)) = &self.fail_delete_devices_for
+                        && failing.load(std::sync::atomic::Ordering::Relaxed)
+                        && user.contains(needle.as_str())
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = self.backend.delete_devices(user).await;
+                    self.before_call("after:delete_devices").await;
+                    if self.fail_after_method == Some("delete_devices") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn update_device_lists<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    let after = self
+                        .fail_device_lists_after_limit
+                        .as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    // One marker and fail-before shape for both branches,
+                    // once per call rather than per record, so gated
+                    // probes park once here exactly as in the direct
+                    // branch and the partial prefix still lands. The
+                    // after marker below fires on the injected-failure
+                    // exit too, since the loop captures its result
+                    // instead of returning early.
+
+                    self.before_call("update_device_lists").await;
+                    if self.should_fail_before("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let result = if let Some(after) = after {
+                        let mut result = Ok(());
+                        for (index, record) in records.into_iter().enumerate() {
+                            if index == after {
+                                result = Err(wacore::store::error::StoreError::Io(
+                                    std::io::Error::other("synthetic partial device-list failure"),
+                                ));
+                                break;
+                            }
+                            if let Err(error) = self.backend.update_device_list(record).await {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        self.backend.update_device_lists(records).await
+                    };
+                    self.before_call("after:update_device_lists").await;
+                    if self.gate_method == "after:update_device_lists" {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if self.fail_after_method == Some("update_device_lists") {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
+            }
+            fn update_device_lists_with_account_types<'s, 'async_trait>(
+                &'s self,
+                records: Vec<DeviceListRecord>,
+                updates: Vec<DeviceAccountTypeUpdate>,
+            ) -> BoxFuture<'async_trait, Result<()>>
+            where
+                's: 'async_trait,
+                Self: 'async_trait,
+            {
+                Box::pin(async move {
+                    if self.force_no_device_account_types {
+                        self.typed_account_type_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return Err(wacore::store::error::StoreError::Validation(
+                            "typed account-type call on unsupported backend probe".into(),
+                        ));
+                    }
+                    if records.len() != updates.len() {
+                        return Err(wacore::store::error::StoreError::Validation(format!(
+                            "device list and account type counts differ (records: {}, updates: {})",
+                            records.len(), updates.len()
+                        )));
+                    }
+                    self.before_call("update_device_lists").await;
+                    self.before_call("update_device_lists_with_account_types").await;
+                    if self.should_fail_before("update_device_lists")
+                        || self.should_fail_before("update_device_lists_with_account_types")
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure before commit",
+                        )));
+                    }
+                    let after = self.fail_device_lists_after_limit.as_ref()
+                        .map(|limit| limit.load(std::sync::atomic::Ordering::SeqCst))
+                        .or(self.fail_device_lists_after);
+                    let result = if let Some(after) = after {
+                        let mut result = Ok(());
+                        for (index, (record, update)) in records.into_iter().zip(updates).enumerate() {
+                            if index == after {
+                                result = Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                                    "synthetic partial device-list failure",
+                                )));
+                                break;
+                            }
+                            if let Err(error) = self.backend.update_device_list_with_account_type(record, update).await {
+                                result = Err(error);
+                                break;
+                            }
+                        }
+                        result
+                    } else {
+                        self.backend.update_device_lists_with_account_types(records, updates).await
+                    };
+                    self.before_call("after:update_device_lists").await;
+                    self.before_call("after:update_device_lists_with_account_types").await;
+                    if matches!(self.gate_method, "after:update_device_lists" | "after:update_device_lists_with_account_types") {
+                        self.after_gate_exits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    if matches!(self.fail_after_method, Some("update_device_lists" | "update_device_lists_with_account_types"))
+                        && self.fail_after_enabled.as_ref().is_none_or(|enabled| enabled.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        return Err(wacore::store::error::StoreError::Io(std::io::Error::other(
+                            "synthetic failure after commit",
+                        )));
+                    }
+                    result
+                })
             }
         }
         impl MsgSecretStore for $owner {

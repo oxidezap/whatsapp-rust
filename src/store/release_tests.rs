@@ -35,11 +35,18 @@ pub(crate) struct ProbeBackend {
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
-    pub(crate) fail_after_method: Option<&'static str>,
     /// When true, directory reads report no row and rewrites report
     /// no match, modelling trait-default backends that drop the
     /// directory bytes entirely.
     pub(crate) drop_directory: Arc<AtomicBool>,
+    pub(crate) fail_sender_key_delete_for: Option<(String, Arc<AtomicBool>)>,
+    pub(crate) fail_delete_devices_for: Option<(String, Arc<AtomicBool>)>,
+    pub(crate) fail_after_method: Option<&'static str>,
+    pub(crate) fail_device_lists_after: Option<usize>,
+    /// Toggleable variant of `fail_device_lists_after`: tests that
+    /// retry after a partial commit raise the limit once the first
+    /// attempt has landed its prefix.
+    pub(crate) fail_device_lists_after_limit: Option<Arc<AtomicUsize>>,
     pub(crate) fail_after_enabled: Option<Arc<AtomicBool>>,
     pub(crate) force_no_signal_enumeration: bool,
     pub(crate) detach_identity_writes: bool,
@@ -92,8 +99,12 @@ impl ProbeBackend {
                 fail_before_method: None,
                 fail_before_method_2: None,
                 fail_before_reads: None,
-                fail_after_method: None,
                 drop_directory: Arc::new(AtomicBool::new(false)),
+                fail_sender_key_delete_for: None,
+                fail_delete_devices_for: None,
+                fail_after_method: None,
+                fail_device_lists_after: None,
+                fail_device_lists_after_limit: None,
                 fail_after_enabled: None,
                 force_no_signal_enumeration: false,
                 detach_identity_writes: false,
