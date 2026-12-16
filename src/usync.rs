@@ -997,7 +997,7 @@ fn device_requires_cleanup(
     previous: &wacore::store::traits::DeviceInfo,
     current: &[wacore::store::traits::DeviceInfo],
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
-    retained: &std::collections::HashSet<u16>,
+    retained: &[u16],
 ) -> bool {
     !retained.contains(&previous.device_id())
         || current.iter().any(|device| {
@@ -1015,7 +1015,7 @@ fn projection_requires_maintenance(
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
     account_type_changed: bool,
     mode: DeviceListApplyMode,
-    retained: &mut std::collections::HashSet<u16>,
+    retained: &mut Vec<u16>,
 ) -> bool {
     let Some(previous) = previous else {
         return false;
@@ -1054,7 +1054,7 @@ fn note_staged_maintenance(
     decoded: Option<&wacore::adv::DecodedKeyIndex>,
     account_type_changed: bool,
     mode: DeviceListApplyMode,
-    retained: &mut std::collections::HashSet<u16>,
+    retained: &mut Vec<u16>,
 ) {
     let base = projection_requires_maintenance(previous, devices, decoded, false, mode, retained)
         || cleanup.is_some_and(|cleanup| {
@@ -1760,12 +1760,18 @@ fn device_response_units<'a>(
             parent[lid_root] = phone_root;
         }
     }
-    let mut units_by_root: HashMap<usize, Vec<&'a str>> = HashMap::new();
-    for (index, &user) in users.iter().enumerate() {
-        let root = find(&mut parent, index);
-        units_by_root.entry(root).or_default().push(user);
-    }
-    units_by_root.into_values().collect()
+    // Roots are dense indices; grouping by sort replaces a
+    // root-keyed hash map. Unit order was never an outcome.
+    let mut rooted: Vec<(usize, &'a str)> = users
+        .iter()
+        .enumerate()
+        .map(|(index, &user)| (find(&mut parent, index), user))
+        .collect();
+    rooted.sort_unstable_by_key(|(root, _)| *root);
+    rooted
+        .chunk_by(|a, b| a.0 == b.0)
+        .map(|group| group.iter().map(|(_, user)| *user).collect())
+        .collect()
 }
 
 pub use wacore::iq::usync::{
@@ -4568,7 +4574,7 @@ impl Client {
                 accounts.rows[index].stored_type = Some(stored_types[position]);
             }
         }
-        let mut retained = std::collections::HashSet::new();
+        let mut retained = Vec::new();
         for (position, list) in response.device_lists.iter().enumerate() {
             let previous_record = projection_records.next().flatten();
             let cleanup_record = cleanup_records.next().flatten();
@@ -6058,7 +6064,7 @@ impl Client {
         let mut identity_updates = Vec::new();
         let mut pending_removals = Vec::new();
         let mut planned_users = Vec::new();
-        let mut retained_ids = std::collections::HashSet::new();
+        let mut retained_ids = Vec::new();
 
         // The existing records for the whole response in one alias-aware
         // (LID <-> PN) batch, so a response covering a large group does not
@@ -6626,18 +6632,6 @@ impl Client {
             {
                 retained_ids.clear();
                 retained_ids.extend(devices.iter().map(|device| device.device_id()));
-                let cached_by_id: std::collections::HashMap<
-                    u16,
-                    &wacore::store::traits::DeviceInfo,
-                > = cached_devices
-                    .as_ref()
-                    .map(|cached| {
-                        cached
-                            .iter()
-                            .map(|device| (device.device_id(), device))
-                            .collect()
-                    })
-                    .unwrap_or_default();
                 for device in &previous.devices {
                     // Retained companions retire through the type
                     // reset. Dropped companions are ordinary removals
@@ -6662,7 +6656,14 @@ impl Client {
                     // index or hosting bit that this reply revokes must
                     // still retire the companion once.
                     if !requires_cursor
-                        && let Some(cached_device) = cached_by_id.get(&device.device_id())
+                        && let Some(cached_device) = cached_devices.as_ref().and_then(|cached| {
+                            // Reverse scan: last cached row for an ID
+                            // wins, as the map collect did.
+                            cached
+                                .iter()
+                                .rev()
+                                .find(|cached| cached.device_id() == device.device_id())
+                        })
                     {
                         requires_cursor = device_requires_cleanup(
                             cached_device,
