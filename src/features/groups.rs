@@ -126,6 +126,21 @@ fn checked_bulk_rows(
     let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
     for row in rows {
+        // A roster mapping one participant to two phone numbers is
+        // contradicted state on its own: publishing would keep whichever
+        // entry came last, so order would pick the mapping.
+        if let RawBatchResult::Full(info) = &row {
+            let mut phone_by_user: HashMap<&wacore_binary::CompactString, &Jid> = HashMap::new();
+            for participant in &info.participants {
+                if let Some(phone) = &participant.phone_number
+                    && phone_by_user
+                        .insert(&participant.jid.user, phone)
+                        .is_some_and(|previous| previous != phone)
+                {
+                    return Err(GroupRefreshError::Incomplete(conflict));
+                }
+            }
+        }
         match first_index.get(bulk_result_id(&row)) {
             Some(&first) => {
                 if !same_bulk_outcome(&deduped[first], &row) {
@@ -11180,6 +11195,40 @@ mod tests {
             container("groups", row("group", &participants)),
             container("communities", row("community", &participants)),
         ]);
+        assert!(checked_bulk_rows(rows, "conflict").is_err());
+
+        // One participant mapped to two phone numbers is contradicted
+        // state: reversed duplicates must not dedupe into whichever phone
+        // publication would keep last, and a lone row rejects too.
+        let phone_row = |phones: [&str; 2]| {
+            container(
+                "groups",
+                NodeBuilder::new("group")
+                    .attr("id", "120363000000000060@g.us")
+                    .attr("subject", "Synthetic")
+                    .children(
+                        phones
+                            .iter()
+                            .map(|phone| {
+                                NodeBuilder::new("participant")
+                                    .attr("jid", "100000000000061@lid")
+                                    .attr("phone_number", *phone)
+                                    .build()
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                    .build(),
+            )
+        };
+        let rows = parse(vec![
+            phone_row(["1555000061@s.whatsapp.net", "1555000062@s.whatsapp.net"]),
+            phone_row(["1555000062@s.whatsapp.net", "1555000061@s.whatsapp.net"]),
+        ]);
+        assert!(checked_bulk_rows(rows, "conflict").is_err());
+        let rows = parse(vec![phone_row([
+            "1555000061@s.whatsapp.net",
+            "1555000062@s.whatsapp.net",
+        ])]);
         assert!(checked_bulk_rows(rows, "conflict").is_err());
 
         // Truncated duplicates likewise: order-free size agreement, but a
