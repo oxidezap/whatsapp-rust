@@ -72,6 +72,8 @@ impl WasaRootManager {
         self.resync_attempted.store(false, Ordering::Release);
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn memory_counts(&self) -> (usize, usize, usize, usize) {
         let roots = self.roots.read().unwrap_or_else(|p| p.into_inner());
         let mut pending = 0;
@@ -92,6 +94,8 @@ impl WasaRootManager {
 
     /// Return the per-bot async mutex serializing backend WASA root operations
     /// with cache updates. Reclaims idle lock entries so the map stays bounded.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn bot_lock(&self, bot_jid: &str) -> Arc<AsyncMutex<()>> {
         let mut guard = self.locks.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(existing) = guard.get(bot_jid).and_then(Weak::upgrade) {
@@ -151,6 +155,8 @@ impl WasaRootManager {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     async fn commit_pending(
         &self,
         backend: &dyn Backend,
@@ -176,6 +182,8 @@ impl WasaRootManager {
     /// when `!backend.supports_wasa_active_root()`) under the per-bot lock.
     ///
     /// On backend error, records the DB failure and never revives stale cache.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn apply_update(
         &self,
         backend: &dyn Backend,
@@ -232,6 +240,8 @@ impl WasaRootManager {
     /// Resolve the active WASA root and validated `MessageSecret` for outbound
     /// encryption, using the warm cache when populated and hydrating both
     /// together from the backend on a cold send.
+    #[cold]
+    #[inline(never)]
     pub(crate) async fn resolve_active_for_send(
         &self,
         backend: &dyn Backend,
@@ -276,6 +286,8 @@ impl WasaRootManager {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn selected_root(
     bot: &Jid,
     hydrated: &WasaHydratedRoot,
