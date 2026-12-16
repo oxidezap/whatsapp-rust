@@ -312,6 +312,7 @@ impl std::fmt::Debug for GroupError {
 /// Typed category for a store failure, safe to log. Backend message text
 /// never reaches the log through this. I/O errors keep their kind and OS
 /// code through [`wacore::diagnostics::ErrorSummary`].
+#[inline(never)]
 pub(crate) fn store_failure_reason(error: &wacore::store::error::StoreError) -> String {
     use wacore::store::error::StoreError;
 
@@ -333,6 +334,7 @@ pub(crate) fn store_failure_reason(error: &wacore::store::error::StoreError) -> 
 /// alongside an observed JID. The raw error can carry the snapshot JID,
 /// whose legacy form embeds a creator phone number, and arbitrary backend
 /// validation text, so neither is ever formatted here.
+#[inline(never)]
 pub(crate) fn publish_failure_reason(error: &GroupMetadataStoreError) -> String {
     match error {
         GroupMetadataStoreError::StaleScope => "stale scope".into(),
@@ -345,6 +347,7 @@ pub(crate) fn publish_failure_reason(error: &GroupMetadataStoreError) -> String 
 
 /// Typed category for a sender-key retirement failure, safe to log
 /// alongside an observed JID. Raw backend text never reaches the log.
+#[inline(never)]
 pub(crate) fn sender_key_failure_reason(error: &crate::client::SenderKeyResetError) -> String {
     use crate::client::SenderKeyResetError;
 

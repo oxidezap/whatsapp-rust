@@ -18,6 +18,7 @@ const SIGNAL_NAMESPACE_COUNT: usize = 4;
 /// Typed classification for backend errors in logs. Backend source
 /// text can carry arbitrary application strings, so only the variant
 /// and, for I/O, the OS kind are formatted.
+#[inline(never)]
 pub(crate) fn store_error_classification(error: &wacore::store::error::StoreError) -> String {
     use wacore::store::error::StoreError;
     match error {
