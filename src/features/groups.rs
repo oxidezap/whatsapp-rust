@@ -117,12 +117,14 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
 
 /// Collapse identical duplicate rows to their first occurrence and reject
 /// conflicting rows for one group, before anything publishes. One copy of
-/// the check serves both bulk answers.
+/// the check serves both bulk answers. The first-occurrence index is
+/// returned with the rows so a caller that looks rows up by group
+/// reuses it instead of building a second id map.
 #[inline(never)]
 fn checked_bulk_rows(
     rows: Vec<RawBatchResult>,
     conflict: &'static str,
-) -> Result<Vec<RawBatchResult>, GroupRefreshError> {
+) -> Result<(Vec<RawBatchResult>, HashMap<Jid, usize>), GroupRefreshError> {
     let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -153,7 +155,7 @@ fn checked_bulk_rows(
             }
         }
     }
-    Ok(deduped)
+    Ok((deduped, first_index))
 }
 
 /// Whether two rows for one group agree on everything publication uses:
@@ -172,22 +174,44 @@ fn same_bulk_outcome(left: &RawBatchResult, right: &RawBatchResult) -> bool {
             {
                 return false;
             }
-            let mut unmatched: HashMap<(&Jid, &Option<Jid>), usize> =
-                HashMap::with_capacity(left.participants.len());
-            for participant in &left.participants {
-                *unmatched
-                    .entry((&participant.jid, &participant.phone_number))
-                    .or_default() += 1;
+            // Multiset equality by sort: this runs only on the
+            // rare duplicate-row path, so it needs no hash table.
+            // The key carries exactly the fields Jid equality
+            // observes (agent normalized), for participant and
+            // phone alike, so sorted keys compare as outcomes.
+            fn participant_key(
+                participant: &GroupParticipantResponse,
+            ) -> (
+                &str,
+                wacore_binary::Server,
+                u16,
+                u16,
+                u8,
+                Option<(&str, wacore_binary::Server, u16, u16, u8)>,
+            ) {
+                let jid = &participant.jid;
+                (
+                    jid.user.as_str(),
+                    jid.server,
+                    jid.device,
+                    jid.integrator,
+                    jid.identity_agent(),
+                    participant.phone_number.as_ref().map(|phone| {
+                        (
+                            phone.user.as_str(),
+                            phone.server,
+                            phone.device,
+                            phone.integrator,
+                            phone.identity_agent(),
+                        )
+                    }),
+                )
             }
-            right.participants.iter().all(|participant| {
-                match unmatched.get_mut(&(&participant.jid, &participant.phone_number)) {
-                    Some(count) if *count > 0 => {
-                        *count -= 1;
-                        true
-                    }
-                    _ => false,
-                }
-            })
+            let mut left_keys: Vec<_> = left.participants.iter().map(participant_key).collect();
+            let mut right_keys: Vec<_> = right.participants.iter().map(participant_key).collect();
+            left_keys.sort_unstable();
+            right_keys.sort_unstable();
+            left_keys == right_keys
         }
         (
             RawBatchResult::Truncated {
@@ -4030,7 +4054,7 @@ impl<'a> Groups<'a> {
                 _ => {}
             }
         }
-        let entries = checked_bulk_rows(
+        let (entries, _) = checked_bulk_rows(
             entries,
             "participating answer carried conflicting rows for one group",
         )?;
@@ -4469,20 +4493,20 @@ impl<'a> Groups<'a> {
             )
             .await?;
 
-        let results = checked_bulk_rows(
+        let (results, by_id) = checked_bulk_rows(
             results,
             "batch refetch carried conflicting rows for one group",
         )?;
-        let mut by_id: HashMap<Jid, RawBatchResult> = HashMap::with_capacity(results.len());
-        for result in results {
-            by_id.insert(bulk_result_id(&result).clone(), result);
-        }
+        let mut results: Vec<Option<RawBatchResult>> = results.into_iter().map(Some).collect();
 
         // Every requested row must be a usable full roster before the
         // first one publishes. A reply that omits, truncates, forbids or
         // empties a later row rejects the batch without writing any row.
         for entry in &batch {
-            match by_id.get(&entry.id) {
+            match by_id
+                .get(&entry.id)
+                .and_then(|index| results[*index].as_ref())
+            {
                 Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => {}
                 Some(RawBatchResult::Full(_)) => {
                     return Err(GroupRefreshError::Incomplete(
@@ -4508,7 +4532,10 @@ impl<'a> Groups<'a> {
         }
 
         for entry in &batch {
-            match by_id.remove(&entry.id) {
+            match by_id
+                .get(&entry.id)
+                .and_then(|index| results[*index].take())
+            {
                 Some(RawBatchResult::Full(mut info)) => {
                     info.is_parent_group |= entry.is_parent_group;
                     if info.participants.is_empty() {
@@ -11187,7 +11214,7 @@ mod tests {
             container("groups", row("group", &participants)),
             container("groups", row("group", &reversed)),
         ]);
-        assert_eq!(checked_bulk_rows(rows, "conflict").unwrap().len(), 1);
+        assert_eq!(checked_bulk_rows(rows, "conflict").unwrap().0.len(), 1);
 
         // The same row as a community disagrees on the parent-group bit
         // publication uses, so it stays a contradiction.
@@ -11247,7 +11274,7 @@ mod tests {
             truncated("communities", "community"),
             truncated("communities", "community"),
         ]);
-        let deduped = checked_bulk_rows(rows, "conflict").unwrap();
+        let (deduped, _) = checked_bulk_rows(rows, "conflict").unwrap();
         assert!(matches!(
             deduped.as_slice(),
             [RawBatchResult::Truncated {
