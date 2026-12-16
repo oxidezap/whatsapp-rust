@@ -115,6 +115,29 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
     }
 }
 
+/// A refetch answer row is publishable only as a full, non-empty roster.
+/// The batch validates every row before publishing any, then re-checks
+/// each row it removes; one copy of the judgement serves both passes.
+#[cold]
+#[inline(never)]
+fn validate_refetch_row(row: Option<&RawBatchResult>) -> Result<(), GroupRefreshError> {
+    match row {
+        Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => Ok(()),
+        Some(RawBatchResult::Full(_)) => Err(GroupRefreshError::Incomplete(
+            "batch refetch carried a group with no participants",
+        )),
+        Some(RawBatchResult::Truncated { .. }) => Err(GroupRefreshError::Incomplete(
+            "batch refetch returned a still-truncated group",
+        )),
+        Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => Err(
+            GroupRefreshError::Incomplete("batch refetch returned a forbidden or missing group"),
+        ),
+        None => Err(GroupRefreshError::Incomplete(
+            "batch refetch omitted a truncated group",
+        )),
+    }
+}
+
 /// Collapse identical duplicate rows to their first occurrence and reject
 /// conflicting rows for one group, before anything publishes. One copy of
 /// the check serves both bulk answers. The first-occurrence index is
@@ -4506,72 +4529,33 @@ impl<'a> Groups<'a> {
         // first one publishes. A reply that omits, truncates, forbids or
         // empties a later row rejects the batch without writing any row.
         for entry in &batch {
-            match by_id
-                .get(&entry.id)
-                .and_then(|index| results[*index].as_ref())
-            {
-                Some(RawBatchResult::Full(info)) if !info.participants.is_empty() => {}
-                Some(RawBatchResult::Full(_)) => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch carried a group with no participants",
-                    ));
-                }
-                Some(RawBatchResult::Truncated { .. }) => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch returned a still-truncated group",
-                    ));
-                }
-                Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch returned a forbidden or missing group",
-                    ));
-                }
-                None => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch omitted a truncated group",
-                    ));
-                }
-            }
+            validate_refetch_row(
+                by_id
+                    .get(&entry.id)
+                    .and_then(|index| results[*index].as_ref()),
+            )?;
         }
 
         for entry in &batch {
-            match by_id
+            let row = by_id
                 .get(&entry.id)
-                .and_then(|index| results[*index].take())
-            {
-                Some(RawBatchResult::Full(mut info)) => {
-                    info.is_parent_group |= entry.is_parent_group;
-                    if info.participants.is_empty() {
-                        return Err(GroupRefreshError::Incomplete(
-                            "batch refetch carried a group with no participants",
-                        ));
-                    }
-                    self.publish_refreshed_group(
-                        *info,
-                        checkpoint,
-                        dirty_capture,
-                        scope,
-                        nscope,
-                        published,
-                    )
-                    .await?;
-                }
-                Some(RawBatchResult::Truncated { .. }) => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch returned a still-truncated group",
-                    ));
-                }
-                Some(RawBatchResult::Forbidden(_)) | Some(RawBatchResult::NotFound(_)) => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch returned a forbidden or missing group",
-                    ));
-                }
-                None => {
-                    return Err(GroupRefreshError::Incomplete(
-                        "batch refetch omitted a truncated group",
-                    ));
-                }
-            }
+                .and_then(|index| results[*index].take());
+            validate_refetch_row(row.as_ref())?;
+            let Some(RawBatchResult::Full(mut info)) = row else {
+                return Err(GroupRefreshError::Incomplete(
+                    "batch refetch omitted a truncated group",
+                ));
+            };
+            info.is_parent_group |= entry.is_parent_group;
+            self.publish_refreshed_group(
+                *info,
+                checkpoint,
+                dirty_capture,
+                scope,
+                nscope,
+                published,
+            )
+            .await?;
         }
         Ok(())
     }
