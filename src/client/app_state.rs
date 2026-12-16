@@ -4642,6 +4642,8 @@ impl Client {
             // every partition and after every fetch, so outcome
             // processing always sees the whole owed set.
             let mut held: Vec<WAPatchName> = Vec::new();
+            // Names the most recent round held out of its fetch.
+            let mut last_held: Vec<WAPatchName> = Vec::new();
             // Attempts and rounds are counted separately. A round spent waiting
             // for a socket never reached the server, and the reconnect backoff
             // runs far longer than these delays do, so charging it as an attempt
@@ -5029,7 +5031,7 @@ impl Client {
                         || outcome.skipped.contains(name)
                         || held.contains(name)
                 });
-                held.clear();
+                last_held = std::mem::take(&mut held);
                 // Names this round settled keep no claim on this
                 // scheduler, whether or not siblings remain owed.
                 // Releasing each synced or fatally refused name's claim
@@ -5145,19 +5147,23 @@ impl Client {
             if !remerged.is_empty() {
                 shared.merge(&remerged, None, None, None);
             }
-            // A name still held behind its own server floor never got
-            // an attempt after that floor landed; the sibling rounds
-            // that exhausted this budget were not its rounds. Hand it
-            // to the successor closure with the late names -- the
-            // closure transfers the floors with it -- instead of
-            // reporting it exhausted and dropping its retry.
+            // A name the last round held behind its own server floor
+            // never got an attempt after that floor landed; the
+            // sibling rounds that exhausted this budget were not its
+            // rounds. Hand it to the successor closure with the late
+            // names -- the closure transfers the floors with it --
+            // instead of reporting it exhausted and dropping its
+            // retry. A name the last fetch itself refused is not
+            // held: it spent the final attempt, and handing it over
+            // would renew the budget on every repeated refusal.
             let now = runtime.monotonic_time();
             let floored: Vec<WAPatchName> = pending
                 .iter()
                 .filter(|name| {
-                    shared
-                        .not_before_for(**name)
-                        .is_some_and(|deadline| deadline > now)
+                    last_held.contains(name)
+                        && shared
+                            .not_before_for(**name)
+                            .is_some_and(|deadline| deadline > now)
                 })
                 .copied()
                 .collect();
