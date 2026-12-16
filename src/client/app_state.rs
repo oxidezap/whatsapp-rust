@@ -1465,6 +1465,14 @@ fn retry_floor_remaining(runtime: &Arc<dyn Runtime>, shared: &RetrySchedulerShar
         .unwrap_or(Duration::ZERO)
 }
 
+/// Registration attempt handed to `retain_until_admitted`, with the
+/// target-correct thread bound like `wacore::runtime::BoxFuture`:
+/// `Send` on native, none on wasm32 where the client is not `Send`.
+#[cfg(not(target_arch = "wasm32"))]
+type RetainAttempt<'a> = dyn FnMut(SyncScope) -> bool + Send + 'a;
+#[cfg(target_arch = "wasm32")]
+type RetainAttempt<'a> = dyn FnMut(SyncScope) -> bool + 'a;
+
 /// Wait the merged floor out, re-reading it after every sleep.
 ///
 /// A duplicate can only push the floor deadline out, never pull it in, so
@@ -3096,7 +3104,7 @@ impl Client {
     pub(crate) async fn retain_until_admitted(
         self: &Arc<Self>,
         scope: SyncScope,
-        attempt: &mut (dyn FnMut(SyncScope) -> bool + Send),
+        attempt: &mut RetainAttempt<'_>,
     ) -> bool {
         let mut scope = scope;
         // Retained work rides the scheduler, so the attempt deadline
