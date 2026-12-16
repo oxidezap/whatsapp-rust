@@ -633,6 +633,17 @@ impl ChatAssignments<'_> {
         self.0.persistence_manager.business_directory_slot()
     }
 
+    /// Lock the directory slot only if it already exists. Observation and
+    /// settlement paths must not initialize assignments state a client
+    /// never used, so they share this outlined prologue instead of
+    /// restating it per caller.
+    #[cold]
+    #[inline(never)]
+    async fn existing_slot(&self) -> Option<async_lock::MutexGuard<'_, LiveSlot>> {
+        let slot = self.0.persistence_manager.business_directory_existing()?;
+        Some(slot.lock().await)
+    }
+
     fn describe(&self, id: &str, a: &Agent) -> BusinessAgent {
         let me = self.0.persistence_manager.get_device_snapshot();
         let name = if a.device_id == Some(0) && !me.push_name.is_empty() {
@@ -896,10 +907,9 @@ impl ChatAssignments<'_> {
         // it: an unrelated sync owes no assignments state at all. A live
         // view still awaiting a retry reconciliation keeps the marker
         // armed, so disarming here cannot erase that recovery.
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         if !slot.live.as_ref().is_some_and(|live| live.retry_reconcile)
             && slot
                 .commit_in_flight
@@ -1408,10 +1418,9 @@ impl ChatAssignments<'_> {
     /// mark for the next flush. No-op when nothing was pruned.
     #[inline(never)]
     pub(crate) async fn flush_pending_prune(&self) {
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         let Some(current) = slot.live.as_mut() else {
             return;
         };
@@ -1425,10 +1434,9 @@ impl ChatAssignments<'_> {
     /// assignments state pays nothing here.
     #[inline(never)]
     pub(crate) async fn confirm_business_commit(&self, version: u64, total: u32) {
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         if let Some(stash) = slot
             .live
             .as_mut()
@@ -1448,10 +1456,9 @@ impl ChatAssignments<'_> {
     /// pays nothing here.
     #[inline(never)]
     pub(crate) async fn clear_committed_alternates(&self, version: u64, total: u32) {
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         if let Some(live) = slot.live.as_mut()
             && live
                 .committed_alternates
@@ -1595,10 +1602,9 @@ impl ChatAssignments<'_> {
     /// directory support, and never-written state otherwise.
     #[inline(never)]
     pub(crate) async fn reconcile_business_assignments(&self) {
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         if slot.live.is_none() {
             return;
         }
@@ -1621,10 +1627,9 @@ impl ChatAssignments<'_> {
     // pending attempt and cannot wipe the newer live view.
     #[inline(never)]
     pub(crate) async fn publish_replacement(&self, attempt: u64) {
-        let Some(slot_mutex) = self.0.persistence_manager.business_directory_existing() else {
+        let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        let mut slot = slot_mutex.lock().await;
         // Only a proven owner settles the witness: a stale publish
         // must not disarm the newer attempt's in-flight commit.
         let proven = slot.live.as_ref().is_some_and(|live| {
@@ -1706,10 +1711,7 @@ impl ChatAssignments<'_> {
     }
 
     pub(crate) async fn snapshot_attempt(&self) -> Option<u64> {
-        // Observation only: a client that never ran a regular operation
-        // must not allocate the slot (or touch storage) to answer this.
-        let slot_mutex = self.0.persistence_manager.business_directory_existing()?;
-        let slot = slot_mutex.lock().await;
+        let slot = self.existing_slot().await?;
         slot.live.as_ref().and_then(|live| live.finalize_generation)
     }
 
