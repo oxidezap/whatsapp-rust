@@ -331,6 +331,9 @@ pub enum EventKind {
     NoteEditUpdate,
     DeviceAgentUpdate,
     ChatAssignmentUpdate,
+    UsernameSet,
+    UsernameDelete,
+    OwnUsernameUpdate,
     // Append new kinds here. The list and capacity guard are generated/derived.
 }
 }
@@ -1362,6 +1365,19 @@ pub enum Event {
     NoteEditUpdate(NoteEditUpdate),
     DeviceAgentUpdate(DeviceAgentUpdate),
     ChatAssignmentUpdate(ChatAssignmentUpdate),
+
+    /// Another account set or changed its username (`UsernameSetNotification`).
+    /// The raw [`Event::MexNotification`] is also delivered.
+    UsernameSet(UsernameSet),
+
+    /// Another account removed its username (`UsernameDeleteNotification`).
+    /// The raw [`Event::MexNotification`] is also delivered.
+    UsernameDelete(UsernameDelete),
+
+    /// This account's own username, key or state changed, for example from
+    /// another device (`AccountSyncUsernameNotification`). The raw
+    /// [`Event::MexNotification`] is also delivered.
+    OwnUsernameUpdate(OwnUsernameUpdate),
 }
 
 /// A linked WhatsApp Business agent.
@@ -1505,6 +1521,83 @@ pub struct MexNotification {
 /// normalizing the server's deadline or inventing defaults.
 pub use crate::iq::mex_operations::fetch_reachout_timelock::Xwa2FetchAccountReachoutTimelock as ReachoutTimelock;
 
+/// Payload for [`Event::UsernameSet`].
+///
+/// From `data.xwa2_notify_username_on_change`, as
+/// `WAWebMexUsernameUpdateNotificationHandler.mexHandleUsernameChange` reads it.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct UsernameSet {
+    /// The account whose username changed.
+    pub lid: Jid,
+    /// The new username, without the display-only `@`.
+    pub username: String,
+    /// Source of the notification, if present.
+    pub from: Option<Jid>,
+    /// Transport stanza ID, if present.
+    pub stanza_id: Option<String>,
+    /// Verbatim backlog marker, if present.
+    pub offline: Option<String>,
+}
+
+/// Payload for [`Event::UsernameDelete`].
+///
+/// From `data.xwa2_notify_username_delete`, as
+/// `WAWebMexUsernameUpdateNotificationHandler.mexHandleUsernameDelete` reads it.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct UsernameDelete {
+    /// The account that removed its username.
+    pub lid: Jid,
+    /// The name WhatsApp shows for the account now that it has no username,
+    /// when the server sent one.
+    pub display_name: Option<String>,
+    /// Source of the notification, if present.
+    pub from: Option<Jid>,
+    /// Transport stanza ID, if present.
+    pub stanza_id: Option<String>,
+    /// Verbatim backlog marker, if present.
+    pub offline: Option<String>,
+}
+
+/// This account's username settings, as an account-sync notification
+/// carries them. A `None` username or key means it was removed.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize, bon::Builder)]
+#[non_exhaustive]
+pub struct OwnUsernameInfo {
+    /// The handle, without the display-only `@`.
+    pub username: Option<String>,
+    /// `ACTIVE` or `RESERVED`.
+    pub state: Option<String>,
+    /// The username key that guards lookups of this account by handle.
+    #[serde(rename = "pin")]
+    pub key: Option<String>,
+    /// Why the settings changed. WhatsApp Web treats `REVOKED` as the server
+    /// taking the username away.
+    pub context: Option<String>,
+}
+
+/// Payload for [`Event::OwnUsernameUpdate`].
+///
+/// From `data.xwa2_notify_wa_user`. Emitted only when its `lid_jid` is this
+/// account's own LID, the check
+/// `WAWebMexUsernameAccountSyncNotificationHandler` makes before applying it.
+#[derive(Debug, Clone, Serialize, bon::Builder)]
+#[non_exhaustive]
+pub struct OwnUsernameUpdate {
+    /// This account's LID, as the notification named it.
+    pub lid: Jid,
+    /// The new settings. `None` when the server left them out: WhatsApp Web
+    /// then fetches them, which `client.mex().get_username()` does here.
+    pub info: Option<OwnUsernameInfo>,
+    /// Source of the notification, if present.
+    pub from: Option<Jid>,
+    /// Transport stanza ID, if present.
+    pub stanza_id: Option<String>,
+    /// Verbatim backlog marker, if present.
+    pub offline: Option<String>,
+}
+
 /// Payload for [`Event::ReachoutTimelockUpdate`].
 ///
 /// Emitted for `NotificationUserReachoutTimelockUpdate`, before its raw MEX
@@ -1617,6 +1710,9 @@ impl Event {
             Event::NoteEditUpdate(_) => EventKind::NoteEditUpdate,
             Event::DeviceAgentUpdate(_) => EventKind::DeviceAgentUpdate,
             Event::ChatAssignmentUpdate(_) => EventKind::ChatAssignmentUpdate,
+            Event::UsernameSet(_) => EventKind::UsernameSet,
+            Event::UsernameDelete(_) => EventKind::UsernameDelete,
+            Event::OwnUsernameUpdate(_) => EventKind::OwnUsernameUpdate,
         }
     }
 
@@ -3504,15 +3600,15 @@ mod tests {
         assert_eq!(EventKind::NoteEditUpdate as u8, 85);
         assert_eq!(EventKind::DeviceAgentUpdate as u8, 86);
         assert_eq!(EventKind::ChatAssignmentUpdate as u8, 87);
+        assert_eq!(EventKind::UsernameSet as u8, 88);
+        assert_eq!(EventKind::UsernameDelete as u8, 89);
+        assert_eq!(EventKind::OwnUsernameUpdate as u8, 90);
     }
 
     #[test]
     fn event_kind_list_is_discriminant_ordered() {
-        assert_eq!(EventKind::ALL.len(), 88);
-        assert_eq!(
-            EventKind::ALL.last(),
-            Some(&EventKind::ChatAssignmentUpdate)
-        );
+        assert_eq!(EventKind::ALL.len(), 91);
+        assert_eq!(EventKind::ALL.last(), Some(&EventKind::OwnUsernameUpdate));
         assert!(EventKind::ALL.len() <= EventKind::CAPACITY as usize);
         for (i, &kind) in EventKind::ALL.iter().enumerate() {
             assert_eq!(kind as u8 as usize, i);

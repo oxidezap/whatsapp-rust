@@ -1526,6 +1526,16 @@ pub(crate) fn handle_mex_notification(client: &Arc<Client>, node: &NodeRef<'_>) 
             }
         }
     }
+    super::username::dispatch(
+        client,
+        &op_name,
+        &payload,
+        super::username::MexSource {
+            from: &from,
+            stanza_id: &stanza_id,
+            offline: &offline,
+        },
+    );
     client
         .core
         .event_bus

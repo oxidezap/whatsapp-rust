@@ -91,7 +91,10 @@ fn disposition(kind: EventKind) -> Option<bool> {
         | ChatThemeUpdate
         | NoteEditUpdate
         | DeviceAgentUpdate
-        | ChatAssignmentUpdate => Some(false),
+        | ChatAssignmentUpdate
+        | UsernameSet
+        | UsernameDelete
+        | OwnUsernameUpdate => Some(false),
         _ => None,
     }
 }
