@@ -89,13 +89,17 @@ mod tests {
     }
 
     #[test]
-    fn chat_theme_message_classifies_as_text_without_meta_and_hides_decrypt_fail() {
-        // No appdata/meta evidence exists for this protocol message, so it
-        // rides the plain protocol-message classification: stanza type
-        // "text", no <meta>, and decrypt-fail="hide" like the other
-        // infrastructure protocol messages.
+    fn chat_theme_message_goes_out_like_the_phone_sends_it() {
+        // Captured from an Android phone setting a group theme (Dec 2026):
+        // type="media" with mediatype="chat_theme" on the <enc>. Sent as
+        // "text", or as "media" without a mediatype, the server accepts it and
+        // no member ever sees the theme change.
         let msg = build_chat_theme_message(&ChatTheme::color_scheme("Emerald"), 1).unwrap();
-        assert_eq!(stanza_type_from_message(&msg), "text");
+        assert_eq!(stanza_type_from_message(&msg), "media");
+        assert_eq!(media_type_from_message(&msg), Some("chat_theme"));
+        let clear = build_clear_chat_theme_message(1);
+        assert_eq!(stanza_type_from_message(&clear), "media");
+        assert_eq!(media_type_from_message(&clear), Some("chat_theme"));
         assert!(message_meta_from_message(&msg).is_none());
         assert!(should_hide_decrypt_fail(&msg));
         assert!(should_hide_decrypt_fail(&build_clear_chat_theme_message(1)));

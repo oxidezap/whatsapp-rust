@@ -122,6 +122,15 @@ pub(crate) fn unwrap_message(mut msg: &wa::Message) -> &wa::Message {
     }
 }
 
+/// The phone sends a shared chat theme as `type="media"` with
+/// `mediatype="chat_theme"`; any other envelope is accepted by the server and
+/// never applied by the members.
+fn is_chat_theme_setting(msg: &wa::Message) -> bool {
+    msg.protocol_message
+        .as_option()
+        .is_some_and(|p| p.r#type == Some(wa::message::protocol_message::Type::ChatThemeSetting))
+}
+
 /// Matches WAWebE2EProtoUtils.typeAttributeFromProtobuf.
 pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
     let msg = unwrap_message(msg);
@@ -150,6 +159,9 @@ pub fn stanza_type_from_message(msg: &wa::Message) -> &'static str {
         || msg.poll_update_message.is_set()
     {
         return stanza::MSG_TYPE_POLL;
+    }
+    if is_chat_theme_setting(msg) {
+        return stanza::MSG_TYPE_MEDIA;
     }
     if msg.conversation.is_some()
         || msg.protocol_message.is_set()
@@ -361,6 +373,9 @@ pub fn media_type_from_message(msg: &wa::Message) -> Option<&'static str> {
 
     let msg = unwrap_message(msg);
 
+    if is_chat_theme_setting(msg) {
+        return Some("chat_theme");
+    }
     if msg.image_message.is_set() {
         return Some("image");
     }
