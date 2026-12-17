@@ -104,8 +104,10 @@ pub(super) fn dispatch(client: &Arc<Client>, op_name: &str, payload: &Value, src
                 }
                 Some(info) => match OwnUsernameInfo::deserialize(info) {
                     Ok(info) => Some(info),
+                    // The serde message quotes the rejected value, which
+                    // can be the username key, so log only its category.
                     Err(e) => {
-                        warn!(target: "Client/Mex", "mex notification op={op_name} invalid username_info: {e}");
+                        warn!(target: "Client/Mex", "mex notification op={op_name} invalid username_info: {:?}", e.classify());
                         return;
                     }
                 },
