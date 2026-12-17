@@ -538,7 +538,8 @@ pub struct MessageInfo {
 
 /// Usernames named on a `<message>` envelope. Each is the bare handle,
 /// without the display-only `@`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, bon::Builder)]
+#[non_exhaustive]
 pub struct MessageUsernames {
     /// Username of [`MessageSource::sender`]: `username` on a one-to-one or
     /// Status message, `participant_username` on a group or broadcast-list
@@ -558,7 +559,14 @@ impl MessageUsernames {
         sender: Option<CompactString>,
         recipient: Option<CompactString>,
     ) -> Option<Box<Self>> {
-        (sender.is_some() || recipient.is_some()).then(|| Box::new(Self { sender, recipient }))
+        (sender.is_some() || recipient.is_some()).then(|| {
+            Box::new(
+                Self::builder()
+                    .maybe_sender(sender)
+                    .maybe_recipient(recipient)
+                    .build(),
+            )
+        })
     }
 }
 
