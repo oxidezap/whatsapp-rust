@@ -1408,6 +1408,9 @@ message_attrs! {
     VerifiedLevel => "verified_level",
     VerifiedName => "verified_name",
     PeerRecipientPn => "peer_recipient_pn",
+    Username => "username",
+    ParticipantUsername => "participant_username",
+    PeerRecipientUsername => "peer_recipient_username",
     Notify => "notify",
     Timestamp => "t",
     Edit => "edit",
@@ -1460,6 +1463,13 @@ impl<'a> MessageAttrs<'a> {
 
     fn optional_string(&self, attr: MessageAttr) -> Option<std::borrow::Cow<'a, str>> {
         self.get(attr).map(|value| value.as_str())
+    }
+
+    /// An empty value names nothing, so it reads as absent.
+    fn optional_compact(&self, attr: MessageAttr) -> Option<CompactString> {
+        self.optional_string(attr)
+            .filter(|value| !value.is_empty())
+            .map(|value| CompactString::from(value.as_ref()))
     }
 
     fn required_string(
@@ -1558,8 +1568,8 @@ pub fn parse_message_info(
     own_lid: Option<&wacore_binary::Jid>,
 ) -> Result<crate::types::message::MessageInfo, MessageInfoError> {
     use crate::types::message::{
-        AddressingMode, EditAttribute, MessageCategory, MessageInfo, MessageSource, PollType,
-        ReportingBytes, StanzaMessageType,
+        AddressingMode, EditAttribute, MessageCategory, MessageInfo, MessageSource,
+        MessageUsernames, PollType, ReportingBytes, StanzaMessageType,
     };
     use wacore_binary::{JidExt as _, STATUS_BROADCAST_USER, Server};
 
@@ -1671,6 +1681,27 @@ pub fn parse_message_info(
     };
 
     source.addressing_mode = addressing_mode;
+
+    // The attribute naming the sender's username depends on the message type,
+    // as in WAWebLearnUsernamesFromIncomingMsg: `participant_username` for a
+    // group or a broadcast list, `username` for a DM or Status. WA Web also
+    // parses `recipient_username`, but only `peer_recipient_username` names
+    // the peer of our own synced DM in its username store.
+    let sender_username_attr = if from.is_group()
+        || (from.server == Server::Broadcast && from.user != STATUS_BROADCAST_USER)
+    {
+        MessageAttr::ParticipantUsername
+    } else {
+        MessageAttr::Username
+    };
+    let usernames = MessageUsernames::boxed(
+        attrs.optional_compact(sender_username_attr),
+        source
+            .recipient
+            .is_some()
+            .then(|| attrs.optional_compact(MessageAttr::PeerRecipientUsername))
+            .flatten(),
+    );
 
     // Broadcast/status only: collect <participants><to jid> so the receive path
     // can validate a deviceSentMessage.phash (WA Web validateBclHash). Group
@@ -1862,6 +1893,7 @@ pub fn parse_message_info(
         meta_info,
         bot_info,
         bcl_participants,
+        usernames,
         ..Default::default()
     })
 }
@@ -2324,6 +2356,91 @@ mod parse_message_info_tests {
             assert_eq!(info.source.chat, from.to_non_ad());
             assert_eq!(info.source.sender, from);
         }
+    }
+
+    /// Each envelope names the sender's username in the attribute
+    /// `WAWebLearnUsernamesFromIncomingMsg` reads for its message type; the
+    /// other attribute on the same stanza is not the sender's.
+    #[test]
+    fn usernames_come_from_the_attribute_of_each_message_type() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let both = [
+            ("username", "synthetic.user"),
+            ("participant_username", "synthetic.participant"),
+            ("peer_recipient_username", "synthetic.peer"),
+            ("recipient_username", "synthetic.recipient"),
+        ];
+        for (from, participant, recipient, sender_username, recipient_username) in [
+            // Incoming DM.
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                Some("synthetic.user"),
+                None,
+            ),
+            // Group.
+            (
+                "120363000000000001@g.us",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.participant"),
+                None,
+            ),
+            // Status is read like a DM.
+            (
+                "status@broadcast",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.user"),
+                None,
+            ),
+            // Someone else's broadcast list.
+            (
+                "1700000000@broadcast",
+                Some("100000000000002:3@lid"),
+                None,
+                Some("synthetic.participant"),
+                None,
+            ),
+            // Our own DM synced from another device names the peer.
+            (
+                "100000000000001:2@lid",
+                None,
+                Some("100000000000002@lid"),
+                Some("synthetic.user"),
+                Some("synthetic.peer"),
+            ),
+        ] {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "USERNAMES")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000");
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            if let Some(recipient) = recipient {
+                node = node.attr("recipient", recipient);
+            }
+            for (key, value) in both {
+                node = node.attr(key, value);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            assert_eq!(info.sender_username(), sender_username, "{from}");
+            assert_eq!(info.recipient_username(), recipient_username, "{from}");
+        }
+
+        let node = NodeBuilder::new("message")
+            .attr("id", "EMPTY-USERNAME")
+            .attr("from", "100000000000002:3@lid")
+            .attr("username", "")
+            .attr("t", "1700000000")
+            .build();
+        let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+        assert_eq!(info.usernames, None);
     }
 
     #[test]
