@@ -158,7 +158,7 @@ const MAX_CACHED_BLOCKLIST_BYTES: u64 = 1 << 20;
 
 /// Checked retained size of one payload allocation: the `Arc` header,
 /// the payload struct, the `Vec` capacity (not just its length), and
-/// each JID’s heap beyond inline storage. Hash and owner heap strings
+/// each JID’s and username’s heap beyond inline storage. Hash and owner heap strings
 /// are not payload bytes. They are charged only while the pair sits in
 /// the cache slot, which the bound check and the report add separately.
 /// Computed once when a mismatch arrives.
@@ -174,7 +174,9 @@ fn blocklist_payload_estimate(entries: &[BlocklistEntry], capacity: usize) -> u6
         .saturating_add(widen(size_of::<BlocklistPayload>()))
         .saturating_add(widen(capacity).saturating_mul(widen(size_of::<BlocklistEntry>())));
     for entry in entries {
-        total = total.saturating_add(widen(entry.jid.heap_bytes()));
+        total = total
+            .saturating_add(widen(entry.jid.heap_bytes()))
+            .saturating_add(widen(entry.username.as_ref().map_or(0, |u| u.heap_bytes())));
     }
     total
 }
@@ -1720,6 +1722,7 @@ mod tests {
         let entry = BlocklistEntry {
             jid: Jid::pn("15555550100"),
             timestamp: None,
+            username: None,
         };
         let entries = [entry];
         let small = blocklist_payload_estimate(&entries, entries.len());
@@ -1743,9 +1746,16 @@ mod tests {
         let long_user = BlocklistEntry {
             jid: Jid::pn("1".repeat(100)),
             timestamp: None,
+            username: None,
         };
         let with_long = blocklist_payload_estimate(std::slice::from_ref(&long_user), 1);
         assert!(with_long > small);
+        let long_username = BlocklistEntry {
+            jid: Jid::pn("15555550100"),
+            timestamp: None,
+            username: Some("u".repeat(100).into()),
+        };
+        assert!(blocklist_payload_estimate(std::slice::from_ref(&long_username), 1) > small);
         let long_owner = (Some(Jid::pn("1".repeat(100))), None);
         assert!(blocklist_owner_heap(&long_owner) > blocklist_owner_heap(&(None, None)));
     }
@@ -2089,6 +2099,7 @@ mod tests {
         let entries = Arc::new(BlocklistPayload::new(vec![BlocklistEntry {
             jid: blocked.clone(),
             timestamp: None,
+            username: None,
         }]));
         assert_eq!(
             client.admit_blocklist_mismatch(
