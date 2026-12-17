@@ -2678,6 +2678,7 @@ impl Client {
             verified_name_serial: None,
             peer_recipient_pn: None,
             bcl_participants: Vec::new(),
+            usernames: None,
         })
     }
 

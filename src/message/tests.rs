@@ -6141,6 +6141,7 @@ fn create_test_message_info(chat: &str, msg_id: &str, sender: &str) -> MessageIn
         verified_name_serial: None,
         peer_recipient_pn: None,
         bcl_participants: Vec::new(),
+        usernames: None,
     }
 }
 
