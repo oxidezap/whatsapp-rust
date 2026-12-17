@@ -26,7 +26,14 @@ pub(super) struct MexSource<'a> {
 /// `WAWebWidFactory.createUserLidOrThrow`: a full `…@lid` user JID with no
 /// device. Anything else is dropped there, so no typed event is built from it.
 fn user_lid(raw: Option<&Value>) -> Option<Jid> {
-    let jid: Jid = raw?.as_str()?.parse().ok()?;
+    let raw = raw?.as_str()?;
+    // The JID parser reads a malformed or overflowing device suffix as device
+    // 0, so `…:abc@lid` would pass the device check below. A user LID carries
+    // no device part at all, so any `:` already rules it out.
+    if raw.contains(':') {
+        return None;
+    }
+    let jid: Jid = raw.parse().ok()?;
     (jid.server == Server::Lid && jid.device == 0 && !jid.user.is_empty()).then_some(jid)
 }
 
@@ -89,6 +96,12 @@ pub(super) fn dispatch(client: &Arc<Client>, op_name: &str, payload: &Value, src
             }
             let info = match body.and_then(|body| body.get("username_info")) {
                 None | Some(Value::Null) => None,
+                // Serde also reads a struct from a positional array, which
+                // would turn `[null, null, null, null]` into removed settings.
+                Some(info) if !info.is_object() => {
+                    warn!(target: "Client/Mex", "mex notification op={op_name} username_info is not an object");
+                    return;
+                }
                 Some(info) => match OwnUsernameInfo::deserialize(info) {
                     Ok(info) => Some(info),
                     Err(e) => {

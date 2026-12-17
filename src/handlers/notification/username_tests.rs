@@ -169,6 +169,15 @@ async fn invalid_or_foreign_username_notifications_stay_raw() {
             "AccountSyncUsernameNotification",
             json!({"data": {"xwa2_notify_wa_user": {"lid_jid": OWN_LID, "username_info": []}}}),
         ),
+        // Serde would read this positionally as four null fields.
+        (
+            "AccountSyncUsernameNotification",
+            json!({"data": {"xwa2_notify_wa_user": {"lid_jid": OWN_LID, "username_info": [null, null, null, null]}}}),
+        ),
+        (
+            "AccountSyncUsernameNotification",
+            json!({"data": {"xwa2_notify_wa_user": {"lid_jid": OWN_LID, "username_info": "synthetic"}}}),
+        ),
         (
             "UsernameSetNotification",
             json!({"data": {"xwa2_notify_username_on_change": {"lid": "100000000000002", "username": "u"}}}),
@@ -176,6 +185,27 @@ async fn invalid_or_foreign_username_notifications_stay_raw() {
         (
             "UsernameSetNotification",
             json!({"data": {"xwa2_notify_username_on_change": {"lid": "100000000000002:3@lid", "username": "u"}}}),
+        ),
+        // The JID parser reads these device suffixes as device 0.
+        (
+            "UsernameSetNotification",
+            json!({"data": {"xwa2_notify_username_on_change": {"lid": "100000000000002:abc@lid", "username": "u"}}}),
+        ),
+        (
+            "UsernameSetNotification",
+            json!({"data": {"xwa2_notify_username_on_change": {"lid": "100000000000002:99999999999@lid", "username": "u"}}}),
+        ),
+        (
+            "UsernameSetNotification",
+            json!({"data": {"xwa2_notify_username_on_change": {"lid": "100000000000002:0@lid", "username": "u"}}}),
+        ),
+        (
+            "UsernameDeleteNotification",
+            json!({"data": {"xwa2_notify_username_delete": {"lid": "100000000000002:abc@lid"}}}),
+        ),
+        (
+            "AccountSyncUsernameNotification",
+            json!({"data": {"xwa2_notify_wa_user": {"lid_jid": "100000000000001:abc@lid", "username_info": null}}}),
         ),
         (
             "UsernameSetNotification",
