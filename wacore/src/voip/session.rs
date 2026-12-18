@@ -1409,6 +1409,17 @@ impl VideoPipeline {
         now_ms: u64,
         captured_ms: Option<u64>,
     ) -> Vec<Vec<u8>> {
+        self.protect_video_oriented(au, now_ms, captured_ms, 0)
+    }
+
+    /// Put the same rotation on all fragments before FEC and packet protection.
+    pub(crate) fn protect_video_oriented(
+        &mut self,
+        au: &[u8],
+        now_ms: u64,
+        captured_ms: Option<u64>,
+        orientation: u8,
+    ) -> Vec<Vec<u8>> {
         if au.len() > H264_MAX_AU_BYTES {
             return Vec::new();
         }
@@ -1416,11 +1427,12 @@ impl VideoPipeline {
         // call while the loop below still has `&mut self` for the sequencer.
         let mut payloads = std::mem::take(&mut self.pkt_scratch);
         packetize_au(au, &mut payloads);
-        let media_frame_info = if au_has_idr(au) {
+        let frame_type = if au_has_idr(au) {
             VIDEO_MEDIA_FRAME_INFO_IDR
         } else {
             VIDEO_MEDIA_FRAME_INFO_DELTA
         };
+        let media_frame_info = frame_type | (orientation & 3);
         let short_offset = captured_ms.map_or(0, |captured| {
             video_short_offset(now_ms.saturating_sub(captured))
         });
@@ -3264,6 +3276,35 @@ mod tests {
         let _ = tx.protect_audio(&[0x48, 1, 2, 3]);
         tx.note_audio_handed_over(1_060);
         assert_eq!(tx.audio_report_timestamp(1_060, 16_000), 1_920);
+    }
+
+    #[test]
+    fn outbound_rotation_round_trips_on_every_idr_and_delta_fragment() {
+        let key = [42u8; 32];
+        let a = "111111111111111:0@lid";
+        let b = "222222222222222:0@lid";
+        let mut tx = VideoPipeline::new(&video_params(&key, a, b)).unwrap();
+        let mut rx = VideoPipeline::new(&video_params(&key, b, a)).unwrap();
+        for orientation in [1, 3, 2, 0, 0xff] {
+            for (nal, kind) in [(0x65, 0x08), (0x41, 0x00)] {
+                let mut au = video_au(3000);
+                au[4] = nal;
+                let packets = tx.protect_video_oriented(&au, 0, None, orientation);
+                assert!(packets.len() > 1);
+                let mut pictures = Vec::new();
+                for packet in packets {
+                    let header = parse_rtp_header(&packet).unwrap();
+                    assert_eq!(
+                        header.video_extension.unwrap().media_frame_info,
+                        kind | (orientation & 3)
+                    );
+                    pictures.extend(rx.unprotect_video_packet(&packet).unwrap().1);
+                }
+                assert_eq!(pictures.len(), 1);
+                assert_eq!(pictures[0].1, au);
+                assert_eq!(pictures[0].2, Some(orientation & 3));
+            }
+        }
     }
 
     #[test]
