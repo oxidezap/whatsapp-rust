@@ -55,7 +55,7 @@ impl<'a> Bots<'a> {
     ///
     /// Returns `None` before the A/B props catalog has been fetched, when the
     /// server omitted the prop for this account, or when its JSON payload
-    /// contains neither a non-empty `name` nor a non-empty `profile_thumb`.
+    /// contains neither a non-blank `name` nor a non-blank `profile_thumb`.
     ///
     /// Live name and encrypted avatar updates (`secure_image` and
     /// `secure_video_variants`) arrive separately in `ProtocolMessage`

@@ -494,9 +494,9 @@ impl IqSpec for GetBotListSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct HatchBotProfile {
-    /// Initial display name, when non-empty.
+    /// Initial display name, when non-blank.
     pub name: Option<String>,
-    /// Initial thumbnail URL (`profile_thumb`), when non-empty.
+    /// Initial thumbnail URL (`profile_thumb`), when non-blank.
     pub profile_thumb: Option<String>,
 }
 
@@ -504,10 +504,10 @@ impl HatchBotProfile {
     /// Parse the JSON string value of `ai_hatch_integration_bot_profile`.
     ///
     /// Returns `None` for empty strings, malformed JSON, non-object JSON, or
-    /// objects that contain neither a non-empty `name` nor a non-empty
-    /// `profile_thumb`. Non-string field values are ignored independently so
-    /// one malformed field does not discard the other, matching
-    /// `WAWebHatchGating`.
+    /// objects that contain neither a non-blank `name` nor a non-blank
+    /// `profile_thumb`. Non-string and whitespace-only field values are
+    /// treated as absent independently so one malformed field does not
+    /// discard the other, matching `WAWebHatchGating`.
     pub fn parse_ab_prop(raw: &str) -> Option<Self> {
         if raw.is_empty() {
             return None;
@@ -518,12 +518,12 @@ impl HatchBotProfile {
         let name = map
             .get("name")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         let profile_thumb = map
             .get("profile_thumb")
             .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.trim().is_empty())
             .map(str::to_owned);
         if name.is_none() && profile_thumb.is_none() {
             return None;
@@ -767,6 +767,9 @@ fn parse_hatch_secure_media(value: &Value) -> Option<HatchSecureMedia> {
     let file_sha256 = STANDARD
         .decode(read_non_empty_str(obj, "file_sha256_b64")?)
         .ok()?;
+    if media_key.len() != 32 || file_enc_sha256.len() != 32 || file_sha256.len() != 32 {
+        return None;
+    }
     let mime_type = read_non_empty_str(obj, "mime_type").map(str::to_owned);
     let sidecar_b64 = read_non_empty_str(obj, "sidecar_b64").map(str::to_owned);
     let file_length = obj.get("file_length").and_then(Value::as_u64);
@@ -1232,6 +1235,28 @@ mod tests {
             partial.profile_thumb.as_deref(),
             Some("https://static.whatsapp.net/muse.png")
         );
+
+        // Whitespace-only fields are blank and dropped independently, while a
+        // valid sibling survives. Non-blank values are kept verbatim, matching
+        // the string WAWebHatchGating returns.
+        assert_eq!(
+            HatchBotProfile::parse_ab_prop(r#"{"name":"  ","profile_thumb":"\t"}"#),
+            None
+        );
+        let blank_name = HatchBotProfile::parse_ab_prop(
+            r#"{"name":"  ","profile_thumb":"https://static.whatsapp.net/muse.png"}"#,
+        )
+        .expect("profile with blank name but valid thumbnail");
+        assert_eq!(blank_name.name, None);
+        assert_eq!(
+            blank_name.profile_thumb.as_deref(),
+            Some("https://static.whatsapp.net/muse.png")
+        );
+        let blank_thumb =
+            HatchBotProfile::parse_ab_prop(r#"{"name":" Muse ","profile_thumb":"  "}"#)
+                .expect("profile with valid name but blank thumbnail");
+        assert_eq!(blank_thumb.name.as_deref(), Some(" Muse "));
+        assert_eq!(blank_thumb.profile_thumb, None);
     }
 
     #[test]
@@ -1322,6 +1347,96 @@ mod tests {
         assert_eq!(working.sidecar_b64.as_deref(), Some("AAAA"));
         // Non-whatsapp.net URLs are stripped, matching validateWhatsAppNetUrl.
         assert_eq!(working.static_url(), None);
+    }
+
+    #[test]
+    fn hatch_identity_update_rejects_short_media_keys_and_digests_but_keeps_valid_entries() {
+        let key_b64 = STANDARD.encode([7u8; 32]);
+        let enc_b64 = STANDARD.encode([8u8; 32]);
+        let plain_b64 = STANDARD.encode([9u8; 32]);
+        let short_b64 = STANDARD.encode([0u8; 1]);
+        let short_key_b64 = STANDARD.encode([7u8; 16]);
+        let long_b64 = STANDARD.encode([9u8; 33]);
+
+        let media =
+            |media_type: &str, direct_path: &str, media_key: &str, enc: &str, plain: &str| {
+                serde_json::json!({
+                    "media_type": media_type,
+                    "direct_path": direct_path,
+                    "media_key_b64": media_key,
+                    "file_enc_sha256_b64": enc,
+                    "file_sha256_b64": plain,
+                })
+            };
+
+        // Both one-byte digests decode as base64 but are not SHA-256 digests.
+        // The still image is dropped while the valid name is preserved.
+        let payload = serde_json::json!({
+            "version": 1,
+            "payload": {
+                "event": "identity.updated",
+                "payload": {
+                    "name": "Muse",
+                    "avatar": {
+                        "secure_image": media("image", "/bad-image", &key_b64, &short_b64, &short_b64),
+                        "secure_video_variants": [
+                            {
+                                "variant": "short-key",
+                                "media": media("video", "/short-key", &short_key_b64, &enc_b64, &plain_b64)
+                            },
+                            {
+                                "variant": "short-enc",
+                                "media": media("video", "/short-enc", &key_b64, &short_b64, &plain_b64)
+                            },
+                            {
+                                "variant": "short-plain",
+                                "media": media("video", "/short-plain", &key_b64, &enc_b64, &short_b64)
+                            },
+                            {
+                                "variant": "long-plain",
+                                "media": media("video", "/long-plain", &key_b64, &enc_b64, &long_b64)
+                            },
+                            {
+                                "variant": "working",
+                                "media": media("video", "/working", &key_b64, &enc_b64, &plain_b64)
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+        let update = parse_hatch_identity_update(&serde_json::to_vec(&payload).unwrap(), None)
+            .expect("payload parses")
+            .expect("name keeps the update");
+        assert_eq!(update.name.as_deref(), Some("Muse"));
+        assert_eq!(update.secure_image, None);
+        assert_eq!(update.secure_video_variants.len(), 1);
+        let working = update
+            .secure_video_variants
+            .get("working")
+            .expect("valid variant");
+        assert_eq!(working.direct_path(), Some("/working"));
+        assert_eq!(working.media_key(), Some([7u8; 32].as_slice()));
+        assert_eq!(working.file_enc_sha256(), Some([8u8; 32].as_slice()));
+        assert_eq!(working.file_sha256(), Some([9u8; 32].as_slice()));
+
+        // With no valid name or media left, a short digest alone is no update.
+        let image_only = serde_json::json!({
+            "version": 1,
+            "payload": {
+                "event": "identity.updated",
+                "payload": {
+                    "avatar": {
+                        "secure_image": media("image", "/bad", &key_b64, &short_b64, &plain_b64)
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            parse_hatch_identity_update(&serde_json::to_vec(&image_only).unwrap(), None)
+                .expect("payload parses"),
+            None
+        );
     }
 
     #[test]
