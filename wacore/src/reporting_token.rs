@@ -629,7 +629,7 @@ fn collect_pieces_at_depth(
             }
             wire_type::FIXED64 => {
                 if pos + 8 > data.len() {
-                    break;
+                    return Err(InvalidWire);
                 }
                 pos += 8;
                 if entry.is_some() {
@@ -638,7 +638,7 @@ fn collect_pieces_at_depth(
             }
             wire_type::FIXED32 => {
                 if pos + 4 > data.len() {
-                    break;
+                    return Err(InvalidWire);
                 }
                 pos += 4;
                 if entry.is_some() {
@@ -657,7 +657,7 @@ fn collect_pieces_at_depth(
                     .and_then(|len| value_start.checked_add(len))
                     .filter(|&end| end <= data.len())
                 else {
-                    break;
+                    return Err(InvalidWire);
                 };
                 pos = value_end;
 
@@ -1346,6 +1346,74 @@ mod tests {
 
         // Sanity: the genuine field 1 still extracts.
         assert!(extract_reporting_token_content(&[0x0A, 0x01, b'x'], REPORTING_FIELDS).is_some());
+    }
+
+    /// A value cut short by the end of the buffer is malformed wire data, not
+    /// a shorter message: it fails the whole extraction instead of returning
+    /// the fields read so far. Complete values and empty input keep their
+    /// existing answers.
+    #[test]
+    fn truncated_values_fail_the_whole_extraction() {
+        let whitelist = &[ReportingField::new(1), ReportingField::new(2)];
+        let prefix: &[u8] = &[0x0A, 0x01, b'x']; // field 1: "x"
+
+        let truncated: &[&[u8]] = &[
+            &[0x11, 0x00, 0x00, 0x00],       // field 2, fixed64 needs 8 bytes
+            &[0x15, 0x00, 0x00],             // field 2, fixed32 needs 4 bytes
+            &[0x12, 0x05, b'a'],             // field 2, length 5 with 1 byte
+            &[0x12, 0x05, b'a', b'b', b'c'], // field 2, length 5 with 3 bytes
+        ];
+        for tail in truncated {
+            let mut data = prefix.to_vec();
+            data.extend_from_slice(tail);
+            assert!(
+                matches!(
+                    collect_pieces_at_depth(&data, whitelist, RECURSION_LIMIT),
+                    Err(InvalidWire)
+                ),
+                "tail {tail:02x?} must fail the whole extraction"
+            );
+            assert_eq!(extract_reporting_token_content(&data, whitelist), None);
+        }
+
+        // Truncation inside a nested field propagates to the outer extraction.
+        static TEST_SUBFIELDS: &[ReportingField] = &[ReportingField::new(1)];
+        let nested_whitelist = &[ReportingField::with_subfields(6, TEST_SUBFIELDS)];
+        let nested_truncated = [0x32, 0x03, 0x0D, 0x00, 0x00]; // field 6 around a short fixed32
+        assert!(matches!(
+            collect_pieces_at_depth(&nested_truncated, nested_whitelist, RECURSION_LIMIT),
+            Err(InvalidWire)
+        ));
+
+        // Complete fixed-width and length-delimited values still extract.
+        let complete: &[(&[u8], &[u8])] = &[
+            (
+                &[0x11, 1, 2, 3, 4, 5, 6, 7, 8],
+                &[0x0A, 0x01, b'x', 0x11, 1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (&[0x15, 1, 2, 3, 4], &[0x0A, 0x01, b'x', 0x15, 1, 2, 3, 4]),
+            (&[0x12, 0x01, b'y'], &[0x0A, 0x01, b'x', 0x12, 0x01, b'y']),
+        ];
+        for (tail, expected) in complete {
+            let mut data = prefix.to_vec();
+            data.extend_from_slice(tail);
+            assert_eq!(
+                extract_reporting_token_content(&data, whitelist).as_deref(),
+                Some(*expected),
+                "tail {tail:02x?}"
+            );
+        }
+
+        // Absence stays distinct from malformed input at the internal layer.
+        assert!(matches!(
+            collect_pieces_at_depth(&[], whitelist, RECURSION_LIMIT),
+            Ok(None)
+        ));
+        let no_match = [0x1A, 0x01, b'z']; // field 3, not whitelisted
+        assert!(matches!(
+            collect_pieces_at_depth(&no_match, whitelist, RECURSION_LIMIT),
+            Ok(None)
+        ));
     }
 
     #[test]
