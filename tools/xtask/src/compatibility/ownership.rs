@@ -286,15 +286,15 @@ mod tests {
         // audit. The pin still tracks rust-toolchain.toml.
         assert_eq!(
             source.matches("dtolnay/rust-toolchain@master").count(),
-            2,
-            "cargo deny jobs must keep external toolchain setup"
+            1,
+            "the cargo deny job must keep external toolchain setup"
         );
         assert_eq!(
             source
                 .matches(&format!("toolchain: {}\n", pinned_toolchain()))
                 .count(),
-            3,
-            "both audit jobs and the native matrix lane pin the file toolchain"
+            2,
+            "the audit job setup and the native matrix lane pin the file toolchain"
         );
     }
 

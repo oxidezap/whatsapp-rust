@@ -53,26 +53,12 @@ jobs:
       # needs neither protoc nor ALSA nor a warm target dir.
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
-
-  # Host tooling is unpublished internal tooling, not part of the shipped
-  # library graph. Its advisories are reported as a warning and never fail
-  # this workflow, so a fresh RustSec advisory against a pinned oracle
-  # dependency cannot turn main red or block unrelated merges.
-  cargo-deny-host-tools:
-    name: Cargo Deny (host tools)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      # External setup only, for the same reason as the Cargo Deny job above.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-      - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-deny
+      # Host tooling is unpublished internal tooling, not part of the shipped
+      # library graph, so its audit is warning-only and runs here under the
+      # setup this job already paid for. A fresh RustSec advisory against a
+      # pinned oracle dependency therefore cannot turn main red or block an
+      # unrelated merge or release, while the shipped audit above still
+      # fails hard.
       - name: Audit host tooling dependencies
         id: host-tools-audit
         continue-on-error: true
@@ -80,7 +66,7 @@ jobs:
       - name: Report host tooling audit result
         if: steps.host-tools-audit.outcome == 'failure'
         run: |
-          echo "::warning title=Host tooling audit failed::cargo deny reported problems in the internal oracle tooling graph (advisories, licenses, bans or sources). This is warning-only by design. The shipped library audit in the Cargo Deny job still fails hard on any of those checks."
+          echo "::warning title=Host tooling audit failed::cargo deny reported problems in the internal oracle tooling graph (advisories, licenses, bans or sources). This is warning-only by design. The shipped library audit above still fails hard on any of those checks."
           {
             echo "## Host tooling audit"
             echo ""
