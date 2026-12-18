@@ -289,15 +289,13 @@ mod tests {
             2,
             "cargo deny jobs must keep external toolchain setup"
         );
-        require_block(
-            source,
-            "      - uses: dtolnay/rust-toolchain@master",
-            &format!(
-                "      - uses: dtolnay/rust-toolchain@master\n        with:\n          toolchain: {}",
-                pinned_toolchain()
-            ),
-        )
-        .unwrap();
+        assert_eq!(
+            source
+                .matches(&format!("toolchain: {}\n", pinned_toolchain()))
+                .count(),
+            3,
+            "both audit jobs and the native matrix lane pin the file toolchain"
+        );
     }
 
     #[test]
