@@ -609,11 +609,15 @@ fn collect_reporting_token_pieces(
             wire_type::LENGTH_DELIMITED => {
                 let (len, len_size) = decode_varint(&data[pos..])?;
                 let value_start = pos + len_size;
-                let value_end = value_start + len as usize;
-
-                if value_end > data.len() {
+                // Checked: an attacker-chosen length must not overflow (or
+                // truncate on 32-bit targets) and slip past the bounds check.
+                let Some(value_end) = usize::try_from(len)
+                    .ok()
+                    .and_then(|len| value_start.checked_add(len))
+                    .filter(|&end| end <= data.len())
+                else {
                     break;
-                }
+                };
                 pos = value_end;
 
                 let Some(entry) = entry else {
@@ -1199,6 +1203,23 @@ mod tests {
                 .expect("valid secret should derive key successfully");
 
             assert_eq!(got, expected, "mismatch for seed {seed}");
+        }
+    }
+
+    #[test]
+    fn extract_rejects_overflowing_length_varint() {
+        let max_len = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+
+        // Field 1 (conversation, whitelisted) and field 2 (not whitelisted),
+        // both length-delimited with length u64::MAX.
+        for tag in [0x0A_u8, 0x12] {
+            let mut data = vec![tag];
+            data.extend_from_slice(&max_len);
+            data.push(0x00);
+            assert_eq!(
+                extract_reporting_token_content(&data, REPORTING_FIELDS),
+                None
+            );
         }
     }
 
