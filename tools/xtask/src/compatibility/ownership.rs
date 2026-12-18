@@ -281,6 +281,23 @@ mod tests {
             .find("      - name: Record exact source commit")
             .unwrap();
         assert!(packaged < verify && verify < record && controls < record);
+        // The audit jobs install their toolchain from the external action, so
+        // setup code from the audited revision never runs inside its own
+        // audit. The pin still tracks rust-toolchain.toml.
+        assert_eq!(
+            source.matches("dtolnay/rust-toolchain@master").count(),
+            2,
+            "cargo deny jobs must keep external toolchain setup"
+        );
+        require_block(
+            source,
+            "      - uses: dtolnay/rust-toolchain@master",
+            &format!(
+                "      - uses: dtolnay/rust-toolchain@master\n        with:\n          toolchain: {}",
+                pinned_toolchain()
+            ),
+        )
+        .unwrap();
     }
 
     #[test]
