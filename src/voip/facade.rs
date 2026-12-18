@@ -4696,9 +4696,11 @@ impl CallHandle {
     /// [`VideoOrientation::signaling`] here.
     ///
     /// This sets signaling only, on purpose. It never rewrites the rotation on
-    /// a picture: a frame already captured, a relayed frame whose rotation
-    /// arrived in frame spelling, and a frame from a superseded source
-    /// generation each keep the orientation they were built with. To rotate
+    /// a picture: a frame already captured and a relayed frame whose rotation
+    /// arrived in frame spelling each keep the orientation they were built
+    /// with. A frame from a superseded source generation is a different case:
+    /// the generation guard discards it before it can be sent, whatever
+    /// rotation it carries. To rotate
     /// encoded pictures from now on, set [`TimedVideoFrame::orientation`] to
     /// [`VideoOrientation::frame_rotation`] of the same validated value on
     /// each new frame. The conversion lives in [`VideoOrientation`], so the

@@ -3318,6 +3318,9 @@ mod tests {
     // A rotated multi-fragment AU loses one media packet on the wire. The
     // sender's repair packets rebuild it, and the picture that comes out is
     // the sender's AU byte for byte, at the sender's timestamp and rotation.
+    // The rebuilt packet's own media-frame-info byte is checked too, because
+    // the reassembled picture's rotation alone would also pass if a surviving
+    // fragment supplied the bits and the rebuilt packet lost its extension.
     // The control receiver gets the same surviving media packets and no
     // repair, and never delivers that AU.
     #[test]
@@ -3374,6 +3377,7 @@ mod tests {
             }
             // The third media fragment never arrives.
             let lost = 2usize;
+            let lost_sequence = parse_rtp_header(media[lost]).unwrap().sequence_number;
 
             let mut rx_media = MediaPipeline::new(&MediaPipelineParams {
                 call_key: &key,
@@ -3390,10 +3394,34 @@ mod tests {
             let mut rebuilt = Vec::new();
             let mut control_pictures = Vec::new();
             let mut seen_media = 0usize;
+            // The media-frame-info byte of the rebuilt lost packet itself,
+            // captured through the same callback `repair_video` counts with.
+            let mut rebuilt_lost_info = None;
             for (now, packet) in (0u64..).zip(&packets) {
                 if packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC {
                     let (_, payload) = rx_media.unprotect_auxiliary(packet).unwrap();
-                    rebuilt.extend(held.repair_video(&payload, now).0);
+                    let ssrc = held
+                        .inbound_ssrc()
+                        .expect("the first media packet established the stream");
+                    let mut rebuilt_packets: Vec<Vec<u8>> = Vec::new();
+                    let ready = held.inbound_fec.repair_with(
+                        now,
+                        ssrc,
+                        &payload,
+                        &mut |packet: &[u8]| rebuilt_packets.push(packet.to_vec()),
+                    );
+                    for packet in &rebuilt_packets {
+                        let header = parse_rtp_header(packet).expect("a rebuilt packet parses");
+                        if header.sequence_number == lost_sequence {
+                            rebuilt_lost_info = Some(
+                                header
+                                    .video_extension
+                                    .expect("the rebuilt packet kept its extension")
+                                    .media_frame_info,
+                            );
+                        }
+                    }
+                    rebuilt.extend(held.reassemble(ready));
                     continue;
                 }
                 let index = seen_media;
@@ -3409,6 +3437,11 @@ mod tests {
                 rebuilt,
                 vec![(timestamp, au.clone(), Some(rotation))],
                 "repair rebuilds the lost fragment at the sender's timestamp and rotation"
+            );
+            assert_eq!(
+                rebuilt_lost_info,
+                Some(kind | rotation),
+                "the rebuilt lost packet carries its own IDR/delta bit and rotation"
             );
             assert!(
                 control_pictures.is_empty(),
