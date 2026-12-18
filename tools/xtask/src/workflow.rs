@@ -744,7 +744,7 @@ mod tests {
 
     #[test]
     fn size_compiler_override_is_dispatch_only_and_does_not_publish() {
-        let default = "1.100.0";
+        let default = "1.100.1";
         let alternate = "1.99.1";
         for event in ["push", "pull_request"] {
             assert_eq!(
