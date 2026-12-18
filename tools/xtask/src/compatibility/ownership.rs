@@ -33,11 +33,7 @@ pub fn api_hosts_head(root: &Path, lane: Lane, toolchain: &str) -> Result<String
     )?;
     verify_wrapper(&head_file(root, ".github/workflows/consumers.yml")?)?;
     let source = head_file(root, ".github/workflows/consumer-hosts.yml")?;
-    let pin: toml::Value = toml::from_str(&head_file(root, "rust-toolchain.toml")?)?;
-    let driver = pin["toolchain"]["channel"]
-        .as_str()
-        .context("driver toolchain pin")?;
-    verify_owner(&source, lane, toolchain, driver)?;
+    verify_owner(&source, lane, toolchain)?;
     Ok(expected)
 }
 
@@ -153,15 +149,11 @@ pub(super) fn pinned_toolchain() -> String {
         .expect("rust-toolchain.toml channel")
 }
 
-pub(super) fn verify_execution(source: &str, pin: &str, lane: Lane, toolchain: &str) -> Result<()> {
-    let pin: toml::Value = toml::from_str(pin)?;
-    let driver = pin["toolchain"]["channel"]
-        .as_str()
-        .context("execution driver toolchain pin")?;
-    verify_owner(source, lane, toolchain, driver)
+pub(super) fn verify_execution(source: &str, lane: Lane, toolchain: &str) -> Result<()> {
+    verify_owner(source, lane, toolchain)
 }
 
-fn verify_owner(source: &str, lane: Lane, toolchain: &str, _driver: &str) -> Result<()> {
+fn verify_owner(source: &str, lane: Lane, toolchain: &str) -> Result<()> {
     let lane_name = lane_name(lane)?;
     require_block(source, "on:", "on:\n  workflow_call:")?;
     require_block(
@@ -182,6 +174,46 @@ fn verify_owner(source: &str, lane: Lane, toolchain: &str, _driver: &str) -> Res
             .count()
             == 1,
         "API host job must contain exactly one checkout"
+    );
+    // The driver builds under the rust-toolchain.toml shim. The two setup
+    // steps are the only toolchain installs allowed, and neither may export
+    // a toolchain override that would silently reselect the compiler for
+    // the driver build or the lane runs below.
+    let job_lines: Vec<&str> = job.lines().collect();
+    let setups: Vec<usize> = job_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("uses: ./.github/actions/rust-toolchain"))
+        .map(|(index, _)| index)
+        .collect();
+    ensure!(
+        setups.len() == 2 && !job.contains("export-toolchain") && !job.contains("RUSTUP_TOOLCHAIN"),
+        "API host job must install the toolchain through the shared local action twice, without exporting an override"
+    );
+    let step_block = |start: usize| -> Vec<&str> {
+        let end = job_lines[start + 1..]
+            .iter()
+            .position(|line| line.starts_with("      - "))
+            .map_or(job_lines.len(), |offset| start + 1 + offset);
+        job_lines[start..end]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .copied()
+            .collect()
+    };
+    ensure!(
+        step_block(setups[0]) == ["      - uses: ./.github/actions/rust-toolchain"],
+        "API host native setup step changed; review delegated compiler coverage"
+    );
+    ensure!(
+        step_block(setups[1])
+            == [
+                "      - uses: ./.github/actions/rust-toolchain",
+                "        with:",
+                "          toolchain: 1.95.0",
+                "        if: matrix.lane == 'msrv'",
+            ],
+        "API host MSRV setup step changed; review delegated compiler coverage"
     );
     require_block(
         &job,
@@ -234,13 +266,7 @@ mod tests {
     fn named_second_checkout_cannot_change_qualified_source() {
         let source = OWNER.replace("      - name: Build driver", "      - name: Replace source\n        uses: actions/checkout@v7\n        with:\n          ref: main\n      - name: Build driver");
         assert!(
-            verify_owner(
-                &source,
-                Lane::Native,
-                &pinned_toolchain(),
-                &pinned_toolchain()
-            )
-            .is_err()
+            verify_owner(&source, Lane::Native, &pinned_toolchain()).is_err()
         );
     }
 
@@ -301,11 +327,11 @@ mod tests {
     #[test]
     fn owner_runs_the_complete_registry_on_the_same_head_and_compiler() {
         let pin = pinned_toolchain();
-        verify_owner(OWNER, Lane::Native, &pin, &pin).unwrap();
-        verify_owner(OWNER, Lane::Msrv, "1.95.0", &pin).unwrap();
-        assert!(verify_owner(OWNER, Lane::Native, "1.95.0", &pin).is_err());
-        assert!(verify_owner(OWNER, Lane::Msrv, &pin, &pin).is_err());
-        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0", &pin).is_err());
+        verify_owner(OWNER, Lane::Native, &pin).unwrap();
+        verify_owner(OWNER, Lane::Msrv, "1.95.0").unwrap();
+        assert!(verify_owner(OWNER, Lane::Native, "1.95.0").is_err());
+        assert!(verify_owner(OWNER, Lane::Msrv, &pin).is_err());
+        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0").is_err());
     }
 
     #[test]
@@ -347,7 +373,7 @@ mod tests {
         ] {
             assert!(OWNER.contains(&before), "missing mutation anchor {before}");
             assert!(
-                verify_owner(&OWNER.replace(&before, &after), Lane::Native, &pin, &pin).is_err(),
+                verify_owner(&OWNER.replace(&before, &after), Lane::Native, &pin).is_err(),
                 "accepted owner mutation {after}"
             );
         }
@@ -398,7 +424,7 @@ mod tests {
         ] {
             assert!(OWNER.contains(&before));
             assert!(
-                verify_owner(&OWNER.replace(&before, &after), Lane::Msrv, "1.95.0", &pin).is_err()
+                verify_owner(&OWNER.replace(&before, &after), Lane::Msrv, "1.95.0").is_err()
             );
         }
     }
@@ -417,13 +443,7 @@ mod tests {
             OWNER.replace(native, "")
         );
         assert!(
-            verify_owner(
-                &moved,
-                Lane::Native,
-                &pinned_toolchain(),
-                &pinned_toolchain()
-            )
-            .is_err()
+            verify_owner(&moved, Lane::Native, &pinned_toolchain()).is_err()
         );
     }
 
