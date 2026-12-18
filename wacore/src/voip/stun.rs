@@ -122,13 +122,7 @@ pub fn create_native_sender_subscription(ssrc: u32) -> [u8; 5] {
 
 /// XOR-encoded IPv4:port (6 bytes) for the WASM relay endpoint attr.
 pub fn encode_xor_relay_endpoint(ipv4: &str, port: u16) -> Option<[u8; 6]> {
-    let octets: Vec<u8> = ipv4
-        .split('.')
-        .filter_map(|n| n.parse::<u8>().ok())
-        .collect();
-    if octets.len() != 4 {
-        return None;
-    }
+    let octets = ipv4.parse::<std::net::Ipv4Addr>().ok()?.octets();
     let xor_port = port ^ STUN_XOR_PORT;
     let mut buf = [0u8; 6];
     buf[0..2].copy_from_slice(&xor_port.to_be_bytes());
@@ -498,10 +492,15 @@ pub fn parse_stun_error_code(data: &[u8]) -> Option<u16> {
         let len = ((data[off + 2] as usize) << 8) | data[off + 3] as usize;
         // Bound the class/number read to the DECLARED body (`end`), not `data.len()`: an ERROR-CODE
         // whose header sits in-body but whose value bytes fall in trailing padding must not be trusted.
-        if attr_type == ATTR_ERROR_CODE && len >= 4 && off + 8 <= end {
-            let class = data[off + 6] as u16;
-            let number = data[off + 7] as u16;
-            return Some(class * 100 + number);
+        // `off <= end <= 20 + 65535` and `len <= 65535`, so the sum cannot overflow even on 32-bit.
+        if attr_type == ATTR_ERROR_CODE && len >= 4 && off + 4 + len <= end {
+            // RFC 5389 §15.6: only the low 3 bits of byte 2 are the class; the rest is reserved.
+            let class = u16::from(data[off + 6] & 0x07);
+            let number = u16::from(data[off + 7]);
+            if (3..=6).contains(&class) && number <= 99 {
+                return Some(class * 100 + number);
+            }
+            return None;
         }
         off += 4 + len + pad4(len);
     }
@@ -606,6 +605,95 @@ pub fn build_android_stun_allocate_request(
 mod tests {
     use super::*;
     use crate::voip::testkat::{hexd, kats};
+
+    #[test]
+    fn encode_xor_relay_endpoint_rejects_malformed_ipv4() {
+        for bad in [
+            "1.2.bad.3.4",
+            "1.2.256.3.4",
+            "1.2..3.4",
+            ".1.2.3.4",
+            "1.2.3.4.",
+            "1.2.3",
+            "1.2.3.4.5",
+            "010.1.1.1",
+            "",
+            "::1",
+        ] {
+            assert!(encode_xor_relay_endpoint(bad, 3478).is_none(), "{bad:?}");
+        }
+        assert!(encode_xor_relay_endpoint("1.2.3.4", 3478).is_some());
+    }
+
+    /// Wrap already-encoded attributes in a Binding error response.
+    fn error_packet_with_attrs(attrs: &[u8]) -> Vec<u8> {
+        let mut p = Vec::new();
+        p.extend_from_slice(&MSG_BINDING_ERROR.to_be_bytes());
+        p.extend_from_slice(&(attrs.len() as u16).to_be_bytes());
+        p.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        p.extend_from_slice(&[0u8; 12]);
+        p.extend_from_slice(attrs);
+        p
+    }
+
+    fn error_packet(b2: u8, b3: u8, declared_len: u16, value_bytes: usize) -> Vec<u8> {
+        let mut attr = vec![0x00, 0x09];
+        attr.extend_from_slice(&declared_len.to_be_bytes());
+        attr.extend_from_slice(&[0, 0, b2, b3]);
+        attr.resize(4 + value_bytes.max(4), 0);
+        error_packet_with_attrs(&attr)
+    }
+
+    #[test]
+    fn parse_stun_error_code_validates_fields() {
+        assert_eq!(parse_stun_error_code(&error_packet(4, 1, 4, 4)), Some(401));
+        // Reserved bits in byte 2 are ignored.
+        assert_eq!(
+            parse_stun_error_code(&error_packet(0x84, 1, 4, 4)),
+            Some(401)
+        );
+        for class in [0, 2, 7] {
+            assert_eq!(parse_stun_error_code(&error_packet(class, 1, 4, 4)), None);
+        }
+        for number in [100, 255] {
+            assert_eq!(parse_stun_error_code(&error_packet(4, number, 4, 4)), None);
+        }
+        // Declared length extends past the body.
+        assert_eq!(parse_stun_error_code(&error_packet(4, 1, 8, 4)), None);
+    }
+
+    #[test]
+    fn parse_stun_error_code_accepts_range_boundaries() {
+        assert_eq!(parse_stun_error_code(&error_packet(3, 0, 4, 4)), Some(300));
+        assert_eq!(parse_stun_error_code(&error_packet(6, 99, 4, 4)), Some(699));
+    }
+
+    #[test]
+    fn parse_stun_error_code_with_unaligned_reason_phrase() {
+        // A reason phrase whose length is not a multiple of 4 is followed by padding, which the
+        // declared body length includes.
+        for reason in [&b"Unauthorized"[..], b"Stale Nonce", b"No"] {
+            let mut value = vec![0, 0, 4, 1];
+            value.extend_from_slice(reason);
+            let attrs = stun_attr(ATTR_ERROR_CODE, &value);
+            assert_eq!(
+                parse_stun_error_code(&error_packet_with_attrs(&attrs)),
+                Some(401),
+                "{reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_stun_error_code_after_padded_attribute() {
+        // 5-byte value => 3 bytes of padding before the ERROR-CODE header.
+        let mut attrs = stun_attr(0x8022, b"hello");
+        attrs.extend_from_slice(&stun_attr(ATTR_ERROR_CODE, &[0, 0, 4, 38]));
+        assert_eq!(
+            parse_stun_error_code(&error_packet_with_attrs(&attrs)),
+            Some(438)
+        );
+    }
 
     fn tx12(k: &serde_json::Value) -> [u8; 12] {
         let mut tx = [0u8; 12];
