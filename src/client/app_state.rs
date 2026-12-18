@@ -339,13 +339,17 @@ fn app_state_error_marker(error: &AppStateSyncFailure) -> Option<&wacore::appsta
         .find_map(|source| source.downcast_ref::<wacore::appstate::AppStateError>())
 }
 
-/// Whether a processing failure is the snapshot integrity refusal itself.
+/// Whether a processing failure is the snapshot MAC refusal itself.
 ///
 /// WA Web applies each collection in its own catch and records the outcome
 /// per collection (`WAWebSyncdCollectionHandler.applyAppStateSyncResponse`
-/// returning `ErrorRetry`/`ErrorFatal` for that collection only), so a
-/// snapshot whose MAC does not validate strands only its own collection.
-/// This names exactly that refusal on the raw processing error.
+/// returning `ErrorRetry`/`ErrorFatal` for that collection only). In its
+/// snapshot validator the expected MAC and the computed MAC go through one
+/// equality check, and the snapshot path then throws the fatal error. An
+/// absent MAC compares as empty bytes against the computed MAC, so it lands
+/// in the same refusal. An absent key id does not: Web reads the key id
+/// before that comparison, so it never reaches the fatal arm. This names
+/// the mismatch and missing MAC refusals only.
 fn snapshot_integrity_failure(error: &wacore::appstate_sync::AppStateProcessingError) -> bool {
     use wacore::appstate::AppStateError;
     use wacore::appstate_sync::{
@@ -363,7 +367,8 @@ fn snapshot_integrity_failure(error: &wacore::appstate_sync::AppStateProcessingE
         AppStateProcessingErrorKind::Preparation(preparation) => {
             matches!(
                 preparation.kind(),
-                AppStatePreparationErrorKind::SnapshotIntegrity(_)
+                AppStatePreparationErrorKind::SnapshotIntegrity(error)
+                    if error.metric.as_deref() == Some("MISSING_SNAPSHOT_MAC")
             )
         }
         _ => false,
@@ -12696,6 +12701,176 @@ mod global_iq_tests {
     async fn await_claim_released(client: &Arc<Client>, key: RetryClaimKey) {
         crate::test_utils::poll_until("the retry claim to release", || !claim_present(client, key))
             .await;
+    }
+
+    /// The fatal snapshot bucket is earned only by the MAC refusals Web
+    /// proves fatal on the snapshot path: a mismatch and an absent MAC,
+    /// which compare the same way there. An absent key id never reaches
+    /// that comparison in Web, so it stays outside the bucket here too.
+    #[test]
+    fn snapshot_integrity_failure_names_only_mac_refusals() {
+        use wacore::appstate::AppStateError;
+        use wacore::appstate_sync::{
+            AppStatePreparationError, AppStatePreparationErrorKind, AppStateProcessingError,
+            AppStateProcessingErrorKind, AppStateSyncError,
+        };
+
+        let marker = |marker: AppStateError| {
+            AppStateProcessingError::new(AppStateProcessingErrorKind::AppState(marker))
+        };
+        assert!(snapshot_integrity_failure(&marker(
+            AppStateError::SnapshotMACMismatch
+        )));
+        assert!(snapshot_integrity_failure(&marker(
+            AppStateError::SnapshotMACMissing
+        )));
+        assert!(!snapshot_integrity_failure(&marker(
+            AppStateError::KeyNotFound
+        )));
+        assert!(snapshot_integrity_failure(&AppStateProcessingError::new(
+            AppStateProcessingErrorKind::Sync(AppStateSyncError::AppState(
+                AppStateError::SnapshotMACMismatch,
+            )),
+        )));
+
+        let preparation = |metric: &str| {
+            AppStateProcessingError::new(AppStateProcessingErrorKind::Preparation(
+                AppStatePreparationError::new(AppStatePreparationErrorKind::SnapshotIntegrity(
+                    wacore::appstate::validation::ValidationError {
+                        class: "SyncdFatalError",
+                        metric: Some(metric.to_owned()),
+                        message: String::new(),
+                    },
+                )),
+            ))
+        };
+        assert!(snapshot_integrity_failure(&preparation(
+            "MISSING_SNAPSHOT_MAC"
+        )));
+        assert!(!snapshot_integrity_failure(&preparation(
+            "MISSING_SNAPSHOT_KEY_ID"
+        )));
+    }
+
+    /// A fatal snapshot outcome is not a synced collection. The bootstrap
+    /// stays armed, the failure is handed to consumers, and only the
+    /// retryable sibling enters the retry scheduler.
+    #[tokio::test]
+    async fn fatal_snapshot_outcome_keeps_bootstrap_armed_and_retries_only_sibling() {
+        let (client, _transport, _runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+
+        let outcome = BatchedSyncOutcome {
+            fatal: vec![WAPatchName::RegularHigh],
+            retryable: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        assert!(client.report_background_attempt(
+            "test fatal snapshot",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::RegularHigh, WAPatchName::RegularLow],
+            (outcome, None),
+        ));
+
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular_high".to_owned()],
+                retryable: vec!["regular_low".to_owned()],
+                skipped: Vec::new(),
+                connected: false,
+            }]
+        );
+        assert!(
+            client.needs_initial_full_sync.is_armed(),
+            "a fatal collection must never settle the bootstrap as synced"
+        );
+        assert!(claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularLow)
+        ));
+        assert!(!claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularHigh)
+        ));
+    }
+
+    /// With no sibling to retry, a fatal snapshot outcome still publishes
+    /// the failure and leaves the bootstrap armed for the next trigger.
+    /// The refused collection itself is not scheduled against the server.
+    #[tokio::test]
+    async fn fatal_only_snapshot_outcome_keeps_bootstrap_armed() {
+        let (client, _transport, _runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+
+        let outcome = BatchedSyncOutcome {
+            fatal: vec![WAPatchName::RegularHigh],
+            ..Default::default()
+        };
+        assert!(client.report_background_attempt(
+            "test fatal only",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::RegularHigh],
+            (outcome, None),
+        ));
+
+        assert_eq!(
+            recorder.records(),
+            vec![FailureRecord {
+                fatal: vec!["regular_high".to_owned()],
+                retryable: Vec::new(),
+                skipped: Vec::new(),
+                connected: false,
+            }]
+        );
+        assert!(client.needs_initial_full_sync.is_armed());
+    }
+
+    /// Known limit of the current round contract: an unclassified error
+    /// raised after the fatal bucket was recorded replaces the outcome at
+    /// the report layer, and the whole requested set is scheduled again.
+    /// The fatal collection stays uncommitted either way, so this costs
+    /// bounded extra rounds rather than accepting anything unverified.
+    #[tokio::test]
+    async fn mixed_round_error_retries_the_requested_set() {
+        use wacore::appstate::AppStateError;
+
+        let (client, _transport, _runtime) = gated_client().await;
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+
+        let outcome = BatchedSyncOutcome {
+            synced: vec![WAPatchName::RegularLow],
+            fatal: vec![WAPatchName::RegularHigh],
+            ..Default::default()
+        };
+        let error = AppStateSyncFailure::new(AppStateSyncFailureKind::AppState(
+            AppStateError::KeyNotFound,
+        ));
+        assert!(client.report_background_attempt(
+            "test mixed round",
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::RegularHigh, WAPatchName::RegularLow],
+            (outcome, Some(error)),
+        ));
+
+        assert!(client.needs_initial_full_sync.is_armed());
+        assert!(claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularHigh)
+        ));
+        assert!(claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularLow)
+        ));
     }
 
     /// Web's global classification maps 400 to a fatal syncd error. A refused
