@@ -5,6 +5,8 @@ on:
   pull_request:
     paths:
       - '.github/workflows/native-platform-smoke.yml'
+      - '.github/actions/rust-toolchain/**'
+      - 'rust-toolchain.toml'
 
 permissions:
   contents: read

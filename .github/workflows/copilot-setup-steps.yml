@@ -5,9 +5,13 @@ on:
   push:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/rust-toolchain/**
+      - rust-toolchain.toml
   pull_request:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/rust-toolchain/**
+      - rust-toolchain.toml
 
 jobs:
   copilot-setup-steps:
