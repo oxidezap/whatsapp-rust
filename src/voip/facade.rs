@@ -3991,6 +3991,7 @@ impl TimedVideoFeed {
                         .data(frame.data)
                         .timestamp(frame.timestamp)
                         .generation(self.generation)
+                        .orientation(frame.orientation)
                         .maybe_captured_at(frame.captured_at)
                         .build(),
                 )
@@ -4690,8 +4691,8 @@ impl CallHandle {
     }
 
     /// Announce this side's camera rotation to the peer, as quarter turns in
-    /// `0..=3`. See `CallEntry::self_video_orientation` for what the value is
-    /// and what it is not.
+    /// `0..=3`. This sets signaling only. To also rotate encoded pictures, set
+    /// [`TimedVideoFrame::orientation`] to `(4 - orientation) & 3` on each one.
     ///
     /// Every `<video>` this call sends from now on carries it. While video is
     /// running the change is announced at once, as a `<video state=1>` that
@@ -14493,7 +14494,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timed_video_feed_forwards_capture_timestamp() {
+    async fn timed_video_feed_forwards_capture_timestamp_and_orientation() {
         let client = make_client().await;
         let shared = VideoShared::new();
         let (_legacy_rx, timed_rx, ctl_rx) = shared.take_receivers();
@@ -14521,6 +14522,7 @@ mod tests {
                 TimedVideoFrame::builder()
                     .data(vec![1, 2, 3])
                     .timestamp(12_000)
+                    .orientation(3)
                     .captured_at(captured_at)
                     .build(),
             )
@@ -14529,6 +14531,7 @@ mod tests {
         let forwarded = timed_rx.recv().await.unwrap();
         assert_eq!(forwarded.data, vec![1, 2, 3]);
         assert_eq!(forwarded.timestamp, 12_000);
+        assert_eq!(forwarded.orientation, 3);
         assert_eq!(forwarded.generation, 1);
         assert_eq!(forwarded.captured_at, Some(captured_at));
     }

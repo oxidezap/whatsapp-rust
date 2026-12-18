@@ -2610,7 +2610,7 @@ impl CallEngine {
                 self.on_encoded_audio(payload);
                 self.note_audio_handed_over(now);
             }
-            Input::VideoFrame(au) => self.on_video(au, now, None),
+            Input::VideoFrame(au) => self.on_video(au, now, None, 0),
         }
     }
 
@@ -2629,9 +2629,30 @@ impl CallEngine {
         timestamp: u32,
         captured: Option<Millis>,
     ) {
-        if !self.terminated {
-            self.on_video_at(au, timestamp, now, captured);
+        self.handle_oriented_video_frame_at(now, au, timestamp, captured, 0);
+    }
+
+    /// [`Self::handle_captured_video_frame_at`] with the RTP rotation of this picture,
+    /// in the same quarter turns as [`VideoFrame::orientation`].
+    pub fn handle_oriented_video_frame_at(
+        &mut self,
+        now: Millis,
+        au: &[u8],
+        timestamp: u32,
+        captured: Option<Millis>,
+        orientation: u8,
+    ) {
+        if self.terminated {
+            return;
         }
+        if let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
+            && video.active
+            && !video.send_gated
+            && !video.pipe.set_video_timestamp(timestamp)
+        {
+            return;
+        }
+        self.on_video(au, now, captured, orientation);
     }
 
     /// A video packet this engine put out is leaving at `now`: hand back the packet to send in
@@ -4671,18 +4692,7 @@ impl CallEngine {
         self.outbox.push_back(Output::Transmit(Bytes::from(packet)));
     }
 
-    fn on_video_at(&mut self, au: &[u8], timestamp: u32, now: Millis, captured: Option<Millis>) {
-        if let Some(video) = self.media.as_mut().and_then(|media| media.video.as_mut())
-            && video.active
-            && !video.send_gated
-            && !video.pipe.set_video_timestamp(timestamp)
-        {
-            return;
-        }
-        self.on_video(au, now, captured);
-    }
-
-    fn on_video(&mut self, au: &[u8], now: Millis, captured: Option<Millis>) {
+    fn on_video(&mut self, au: &[u8], now: Millis, captured: Option<Millis>, orientation: u8) {
         if !self.group_epoch_ready() {
             // Everything here is discarded, an IDR included -- so a request the
             // application has already answered has to be made again once the
@@ -4741,7 +4751,9 @@ impl CallEngine {
             });
             v.pipe.configure_fec(fec_ssrc, fec);
         }
-        let packets = v.pipe.protect_video_captured(au, now, captured);
+        let packets = v
+            .pipe
+            .protect_video_oriented(au, now, captured, orientation);
         if packets.is_empty() {
             return;
         }

@@ -67,6 +67,11 @@ pub struct VideoFrame {
 pub struct TimedVideoFrame {
     pub data: Vec<u8>,
     pub timestamp: u32,
+    /// RTP rotation in quarter turns, in the same convention as [`VideoFrame::orientation`].
+    /// A relay can copy it directly. Defaults to upright. Signaling's
+    /// `device_orientation` counts turns in the opposite direction.
+    #[builder(default)]
+    pub orientation: u8,
     /// When the picture was captured, on the [`crate::time::Instant`] clock. Optional: with it,
     /// every packet carries the time since capture in its transmission offset extension.
     /// Without video FEC this is measured at departure. With video FEC it is measured at
@@ -86,6 +91,9 @@ pub struct VideoInput {
     pub timestamp: u32,
     /// Source generation assigned by the caller. Stale generations are discarded at the driver.
     pub generation: u64,
+    /// Frame rotation to put on each packet. See [`TimedVideoFrame::orientation`].
+    #[builder(default)]
+    pub orientation: u8,
     /// When the picture was captured; see [`TimedVideoFrame::captured_at`].
     pub captured_at: Option<crate::time::Instant>,
 }

@@ -1677,11 +1677,12 @@ async fn run_call_with_clock_and_wallclock(
                                 u64::try_from(at.elapsed().as_millis()).unwrap_or(u64::MAX),
                             )
                         });
-                        eng.handle_captured_video_frame_at(
+                        eng.handle_oriented_video_frame_at(
                             now,
                             &frame.data,
                             frame.timestamp,
                             captured,
+                            frame.orientation,
                         );
                     }
                     let now = now_ms();
@@ -3543,6 +3544,7 @@ mod tests {
                 data: our_au.clone(),
                 timestamp: 9000,
                 generation: 7,
+                orientation: 0,
                 captured_at: None,
             })
             .unwrap();
@@ -3551,6 +3553,7 @@ mod tests {
                 data: our_au.clone(),
                 timestamp: 18000,
                 generation: 7,
+                orientation: 0,
                 captured_at: None,
             })
             .unwrap();
@@ -3560,6 +3563,7 @@ mod tests {
                     data: our_au.clone(),
                     timestamp: 9000,
                     generation: 6,
+                    orientation: 0,
                     captured_at: None,
                 })
                 .unwrap();
@@ -3598,12 +3602,13 @@ mod tests {
 
         vin_tx.try_send(our_au.clone()).unwrap();
         vin_tx.try_send(our_au.clone()).unwrap();
-        for timestamp in [9000, 18000] {
+        for (timestamp, orientation) in [(9000, 3), (18000, 1)] {
             timed_tx
                 .try_send(VideoInput {
                     data: our_au.clone(),
                     timestamp,
                     generation: 7,
+                    orientation,
                     captured_at: None,
                 })
                 .unwrap();
@@ -3633,6 +3638,17 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(video_headers.len(), 16);
+        for header in &video_headers {
+            let rotation = match header.timestamp {
+                9000 => 3,
+                18000 => 1,
+                _ => 0, // The legacy source sends upright frames.
+            };
+            assert_eq!(
+                header.video_extension.as_ref().unwrap().media_frame_info,
+                VIDEO_MEDIA_FRAME_INFO_IDR | rotation
+            );
+        }
         let mut marker_timestamps = video_headers
             .iter()
             .filter(|header| header.marker)
@@ -3972,6 +3988,7 @@ mod tests {
                 data: make_au(300_000),
                 timestamp: 9000,
                 generation: 1,
+                orientation: 0,
                 captured_at: Some(Instant::now()),
             })
             .unwrap();
@@ -3980,6 +3997,7 @@ mod tests {
                 data: make_au(3000),
                 timestamp: 18000,
                 generation: 1,
+                orientation: 0,
                 captured_at: None,
             })
             .unwrap();
