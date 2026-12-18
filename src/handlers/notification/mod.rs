@@ -229,6 +229,7 @@ mod groups;
 mod privacy_business;
 mod profile;
 mod scheduled;
+mod username;
 
 use companion_reg::*;
 // `pub(crate)` re-export keeps `crate::handlers::notification::handle_local_identity_change`
@@ -242,6 +243,8 @@ use profile::*;
 mod durability_tests;
 #[cfg(test)]
 mod reachout_tests;
+#[cfg(test)]
+mod username_tests;
 
 #[cfg(test)]
 mod tests {
