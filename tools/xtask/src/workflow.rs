@@ -412,15 +412,10 @@ pub fn run_task(root: &Path, task: Task) -> Result<()> {
                     .args(["release", "view", &tag])
                     .current_dir(root),
             )? {
-                let notes = root.join(format!(".github/release-notes/{tag}.md"));
                 let mut c = Command::new("gh");
                 c.args(["release", "create", &tag, "--title", &tag, "--latest"])
                     .current_dir(root);
-                if notes.is_file() {
-                    c.arg("--notes-file").arg(notes);
-                } else {
-                    c.arg("--generate-notes");
-                }
+                c.arg("--generate-notes");
                 run(&mut c)?;
             }
         }
