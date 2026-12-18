@@ -92,8 +92,8 @@ unused_qualifications = "warn"
 
 [workspace.dependencies]
 oracle-core = { path = "tools/oracle-core" }
-unwasm-core = { git = "https://github.com/oxidezap/unwasm.git", rev = "8f798470e9f8c22a9ef40780eee302894fe7bdce" }
-wa-store = { default-features = false, features = ["capture-restore"], git = "https://github.com/oxidezap/whatspec.git", rev = "e86c3d2a72fd6bd5edd12c6abfb36d796dc8e324" }
+unwasm-core = { git = "https://github.com/oxidezap/unwasm.git", rev = "72844fd8848358e23abbeae232abf9b3d68817b2" }
+wa-store = { default-features = false, features = ["capture-restore"], git = "https://github.com/oxidezap/whatspec.git", rev = "bec2383d7dc0583b8eda21a78e1e71e58b5e3dc0" }
 xtask-support = { path = "tools/xtask-support" }
 aes = "0.9.2"
 aes-gcm = { version = "0.11.0", default-features = false, features = ["aes", "alloc"] }
@@ -139,7 +139,7 @@ sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.0", default-features = false }
 wasm-encoder = "0.264"
 wasmparser = { version = "0.264", default-features = false, features = ["std", "validate", "features"] }
-wasmtime = { version = "48.0.11", default-features = false, features = [
+wasmtime = { version = "51.0.2", default-features = false, features = [
     "runtime",
     "anyhow",
     "cranelift",
