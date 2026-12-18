@@ -40,7 +40,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
@@ -63,7 +63,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
@@ -75,11 +75,11 @@ jobs:
       - name: Report host tooling audit result
         if: steps.host-tools-audit.outcome == 'failure'
         run: |
-          echo "::warning title=Host tooling advisories::cargo deny reported advisories in the internal oracle tooling graph. This is warning-only by design. The shipped library audit in the Cargo Deny job still fails hard on advisories."
+          echo "::warning title=Host tooling audit failed::cargo deny reported problems in the internal oracle tooling graph (advisories, licenses, bans or sources). This is warning-only by design. The shipped library audit in the Cargo Deny job still fails hard on any of those checks."
           {
             echo "## Host tooling audit"
             echo ""
-            echo "cargo deny reported advisories in the internal oracle tooling graph (tools/oracle-task). This audit is warning-only. See the audit step output above and tools/oracle-task/deny.toml."
+            echo "cargo deny reported problems in the internal oracle tooling graph (tools/oracle-task): advisories, licenses, bans or sources. This audit is warning-only. See the audit step output above and tools/oracle-task/deny.toml."
           } >> "$GITHUB_STEP_SUMMARY"
 
   compatibility:
@@ -104,7 +104,7 @@ jobs:
         validation: [contracts, packages]
         include:
           - lane: native
-            toolchain: 1.100.0
+            toolchain: 1.100.1
           - lane: msrv
             toolchain: 1.95.0
           - lane: wasm
@@ -117,7 +117,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: dtolnay/rust-toolchain@1.95.0
         if: matrix.lane != 'native'
@@ -141,12 +141,12 @@ jobs:
         uses: ./.github/actions/setup-mbx
         with:
           cache-generation: rust-ci-qualification-${{ matrix.lane }}${{ matrix.validation == 'packages' && '-packages' || '' }}
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
           incremental: 'false'
           wrap-cargo: 'true'
           backend: ${{ inputs.release-check && 'local' || 'github' }}
       - name: Build the qualification driver
-        run: mbx +1.100.0 build --locked -p whatsapp-xtask
+        run: mbx +1.100.1 build --locked -p whatsapp-xtask
       - name: Validate contracts before release
         if: matrix.validation == 'contracts' && inputs.release-check
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
