@@ -3158,20 +3158,20 @@ impl Client {
         // Skipped names are still owed here. The equivalent sync that
         // covered them belonged to the retired scope, so unlike a live
         // report they cannot be left to it. Hand them over beside the
-        // retryable names, deduped. Only a refusal stays behind as
-        // stranded evidence, since everything skipped now has a scheduler
-        // round of its own. A classified refusal from the retired socket
-        // proves nothing on this generation: its names carry beside the
-        // retryable ones, with no floor. An unclassified failure keeps
-        // the whole-batch fallback.
+        // retryable names, deduped. Fatal names carry beside them too,
+        // with no floor: their classification came from the retired
+        // socket, so it proves nothing on this generation and they
+        // re-ask and reclassify here. That includes a snapshot this side
+        // refused locally, which reaches this branch with no error at
+        // all. The stranded seeding below still records that the outcome
+        // held a fatal name. An unclassified failure keeps the
+        // whole-batch fallback.
         let classified = error.is_some_and(|error| global_iq_outcome(error).is_some());
         if error.is_none() || classified {
             let mut owed = outcome.retryable.clone();
-            if classified {
-                for &name in &outcome.fatal {
-                    if !owed.contains(&name) {
-                        owed.push(name);
-                    }
+            for &name in &outcome.fatal {
+                if !owed.contains(&name) {
+                    owed.push(name);
                 }
             }
             for &name in &outcome.skipped {
@@ -12840,6 +12840,41 @@ mod global_iq_tests {
             }]
         );
         assert!(client.needs_initial_full_sync.is_armed());
+    }
+
+    /// A retired attempt that ended with no error still owes its fatal
+    /// names on the replacement connection. Their classification came
+    /// from the retiring socket, so they re-ask there instead of being
+    /// left behind as stranded evidence only. Nothing is dispatched to
+    /// consumers on this quiet path.
+    #[tokio::test]
+    async fn quiet_retention_carries_fatal_names_with_no_error() {
+        let (client, _transport, _runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let scope = client.sync_scope(None);
+
+        let outcome = BatchedSyncOutcome {
+            fatal: vec![WAPatchName::RegularHigh],
+            retryable: vec![WAPatchName::RegularLow],
+            ..Default::default()
+        };
+        assert!(client.retain_background_retry_quiet(
+            scope,
+            SyncSettles::JustTheCollections,
+            &[WAPatchName::RegularHigh, WAPatchName::RegularLow],
+            &outcome,
+            None,
+        ));
+
+        assert!(recorder.records().is_empty());
+        assert!(claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularHigh)
+        ));
+        assert!(claim_present(
+            &client,
+            RetryClaimKey::Batched(WAPatchName::RegularLow)
+        ));
     }
 
     /// Known limit of the current round contract: an unclassified error

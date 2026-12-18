@@ -830,10 +830,14 @@ pub struct SelfPushNameUpdated {
 /// set of collections changes.
 ///
 /// `fatal` is the one a consumer usually has to act on: the server refused the
-/// collection, and repeating the request gets the same answer. WhatsApp Web
-/// treats that as grounds to notify the primary device and log out; this
-/// library will not end a session on its own, so it reports the refusal and
-/// keeps the connection. When `connected` is true the client dispatched
+/// collection, and repeating the request gets the same answer. A snapshot
+/// whose MAC did not validate locally also lands here, because the server did
+/// answer and this side refused the snapshot. Repeating the request then
+/// serves the same snapshot until the primary device supplies a recovery or
+/// the server state moves. WhatsApp Web treats a refusal as grounds to
+/// notify the primary device and log out; this library will not end a
+/// session on its own, so it reports the refusal and keeps the connection.
+/// When `connected` is true the client dispatched
 /// [`Event::Connected`] anyway and is usable, minus whatever those collections
 /// carry — for `critical_block` that includes the push name, so presence stays
 /// unavailable until it syncs.
@@ -847,7 +851,9 @@ pub struct SelfPushNameUpdated {
 #[derive(Debug, Clone, Serialize, bon::Builder)]
 #[non_exhaustive]
 pub struct AppStateSyncFailed {
-    /// Refused outright by the server (400/404). Terminal for this connection.
+    /// Refused outright by the server (400/404), or a snapshot this side
+    /// refused because its MAC did not validate. Terminal for this
+    /// connection and this round either way.
     pub fatal: Vec<String>,
     /// Did not sync, but a later attempt can.
     pub retryable: Vec<String>,

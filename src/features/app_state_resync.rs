@@ -87,8 +87,10 @@ pub enum AppStateResyncMode {
 pub struct AppStateResyncReport {
     /// Fetched, applied and persisted.
     pub synced: Vec<WAPatchName>,
-    /// The server refused the collection outright (400/404). Asking again gets
-    /// the same answer, so a retry never clears this on its own.
+    /// The server refused the collection outright (400/404), or this side
+    /// refused its snapshot because the MAC did not validate. Asking again
+    /// gets the same answer either way, so a retry never clears this on its
+    /// own. Peer recovery can still move a locally refused snapshot.
     pub fatal: Vec<WAPatchName>,
     /// Not synced, but a later attempt can: a retryable server error, a snapshot
     /// the request asked for and the response did not carry, a decode key that
