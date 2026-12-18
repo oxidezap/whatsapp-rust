@@ -1413,6 +1413,14 @@ impl VideoPipeline {
     }
 
     /// Put the same rotation on all fragments before FEC and packet protection.
+    ///
+    /// The rotation is a legacy `u8`: values above 3 keep the masking this
+    /// path has always applied, so 0xff stamps rotation 3. That is wire
+    /// compatibility for existing producers, not validation. New producers
+    /// pass `VideoOrientation::frame_rotation` from
+    /// `crate::voip_control::VideoOrientation`, which is 0..=3 by
+    /// construction. Because the bits go on before FEC, a packet rebuilt
+    /// from a repair packet carries the rotation its fragments carried.
     pub(crate) fn protect_video_oriented(
         &mut self,
         au: &[u8],
@@ -3304,6 +3312,110 @@ mod tests {
                 assert_eq!(pictures[0].1, au);
                 assert_eq!(pictures[0].2, Some(orientation & 3));
             }
+        }
+    }
+
+    // A rotated multi-fragment AU loses one media packet on the wire. The
+    // sender's repair packets rebuild it, and the picture that comes out is
+    // the sender's AU byte for byte, at the sender's timestamp and rotation.
+    // The control receiver gets the same surviving media packets and no
+    // repair, and never delivers that AU.
+    #[test]
+    fn fec_repair_restores_a_rotated_multi_fragment_picture() {
+        use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
+        use crate::voip_control::VideoOrientation;
+
+        let key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        // Signaling 1 stamps rotation 3 on its pictures. Signaling 3 stamps 1.
+        for (signaling, nal, kind) in [(1u8, 0x65u8, 0x08u8), (3, 0x41, 0x00)] {
+            let rotation = VideoOrientation::from_signaling(signaling)
+                .expect("quarter turns in range")
+                .frame_rotation();
+            let mut tx = VideoPipeline::new(&video_params(&key, me, peer)).unwrap();
+            tx.configure_fec(
+                0x0bad_f00d,
+                VideoFecConfig::builder()
+                    .clean_group(2)
+                    .lossy_group(2)
+                    .clean_interleave(1)
+                    .lossy_interleave(1)
+                    .build(),
+            );
+            let mut au = video_au(20_000);
+            au[4] = nal;
+            let packets = tx.protect_video_oriented(&au, 0, None, rotation);
+            let media: Vec<&Vec<u8>> = packets
+                .iter()
+                .filter(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
+                .collect();
+            assert!(
+                media.len() >= 5,
+                "the AU must span at least five media packets"
+            );
+            assert!(
+                packets
+                    .iter()
+                    .any(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC),
+                "the sender must emit repair packets for this AU"
+            );
+            let timestamp = parse_rtp_header(media[0]).unwrap().timestamp;
+            for packet in &media {
+                assert_eq!(
+                    parse_rtp_header(packet)
+                        .unwrap()
+                        .video_extension
+                        .unwrap()
+                        .media_frame_info,
+                    kind | rotation,
+                    "every fragment carries the IDR/delta bit and the rotation"
+                );
+            }
+            // The third media fragment never arrives.
+            let lost = 2usize;
+
+            let mut rx_media = MediaPipeline::new(&MediaPipelineParams {
+                call_key: &key,
+                self_lid: peer,
+                peer_lid: me,
+                ssrc: 0x0102_0304,
+                samples_per_packet: 960,
+                warp_mi_tag_len: WARP_MI_TAG_LEN,
+            })
+            .unwrap();
+            let mut held = VideoPipeline::new(&video_params(&key, peer, me)).unwrap();
+            let mut control = VideoPipeline::new(&video_params(&key, peer, me)).unwrap();
+
+            let mut rebuilt = Vec::new();
+            let mut control_pictures = Vec::new();
+            let mut seen_media = 0usize;
+            for (now, packet) in (0u64..).zip(&packets) {
+                if packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC {
+                    let (_, payload) = rx_media.unprotect_auxiliary(packet).unwrap();
+                    rebuilt.extend(held.repair_video(&payload, now).0);
+                    continue;
+                }
+                let index = seen_media;
+                seen_media += 1;
+                if index == lost {
+                    continue;
+                }
+                rebuilt.extend(held.unprotect_video_packet_held(packet, now).unwrap().1);
+                control_pictures
+                    .extend(control.unprotect_video_packet_held(packet, now).unwrap().1);
+            }
+            assert_eq!(
+                rebuilt,
+                vec![(timestamp, au.clone(), Some(rotation))],
+                "repair rebuilds the lost fragment at the sender's timestamp and rotation"
+            );
+            assert!(
+                control_pictures.is_empty(),
+                "without repair the same surviving packets never complete the AU"
+            );
+            assert_eq!(held.take_reassembly_stats().fec.packets_recovered, 1);
+            assert_eq!(control.take_reassembly_stats().fec.packets_recovered, 0);
         }
     }
 

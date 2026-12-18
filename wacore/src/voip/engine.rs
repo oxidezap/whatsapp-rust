@@ -56,7 +56,7 @@ use super::session::{
 use super::sframe::{SframeIn, SframeSession};
 use super::{ssrc, stun};
 use crate::types::group_call::{GroupCallRelay, GroupCallUpdate};
-use crate::voip_control::VideoFecConfig;
+use crate::voip_control::{VideoFecConfig, VideoOrientation};
 use wacore_binary::Jid;
 use zeroize::Zeroize;
 
@@ -989,14 +989,15 @@ impl VideoPlaneState {
 }
 
 /// A `<video device_orientation>` as the frame-info rotation bits [`VideoFrame::orientation`]
-/// carries.
+/// carries. The conversion is [`VideoOrientation`]'s contract, shared with the
+/// producer side that announces signaling and stamps outgoing frames.
 ///
-/// The two count quarter turns in opposite directions. WhatsApp's sender writes its
-/// `Rotate90` as bits 3 and `Rotate270` as bits 1 (`tools/oracle-core/tests/video_orientation.rs`),
-/// while the signaling value counts the other way: a phone held still in landscape announced 1 and
-/// stamped its pictures 3 (or the reverse) for a whole call. 0 and 2 read the same either way.
+/// The values reaching this helper were masked to 0..=3 where they were
+/// recorded, in `set_peer_video_orientation` and its group twin, so the
+/// out-of-range arm is unreachable. It reads as upright, the legacy default,
+/// rather than panicking on a peer-controlled path.
 fn device_orientation_as_frame_rotation(device_orientation: u8) -> u8 {
-    device_orientation.wrapping_neg() & 0x03
+    VideoOrientation::from_signaling(device_orientation).map_or(0, VideoOrientation::frame_rotation)
 }
 
 /// Hand completed pictures to the application, noting a keyframe that ends a loss.

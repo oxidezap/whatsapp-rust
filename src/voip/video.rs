@@ -8,4 +8,6 @@
 //! The types themselves live in the neutral contract (`wacore::voip_control::ports`), re-exported
 //! here so the historical `whatsapp_rust::voip::{VideoSource, VideoSink, VideoFrame}` paths resolve.
 
-pub use wacore::voip_control::{TimedVideoFrame, VideoFrame, VideoSink, VideoSource};
+pub use wacore::voip_control::{
+    TimedVideoFrame, VideoFrame, VideoOrientation, VideoSink, VideoSource,
+};
