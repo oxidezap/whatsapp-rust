@@ -1155,7 +1155,10 @@ mod tests {
         );
     }
 
+    // Twin of `ikkem_fs_falls_back_when_only_mlkem_key_rotated` below. That
+    // one runs under Miri, so this rotation variant is ignored there.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys() {
         let stale_server = PqTestResponder::new();
         let current_server = PqTestResponder::new();
