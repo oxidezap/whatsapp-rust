@@ -44,6 +44,8 @@ jobs:
           fetch-depth: 0
 
       - uses: ./.github/actions/rust-toolchain
+        with:
+          export-toolchain: 'true'
 
       - name: Install tools (protoc, cargo-binstall)
         uses: taiki-e/install-action@v2
@@ -178,6 +180,8 @@ jobs:
       - uses: actions/checkout@v7
 
       - uses: ./.github/actions/rust-toolchain
+        with:
+          export-toolchain: 'true'
 
       - name: Validate measurement toolchain
         id: compiler

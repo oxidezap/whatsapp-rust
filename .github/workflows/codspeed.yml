@@ -53,6 +53,8 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/rust-toolchain
+        with:
+          export-toolchain: 'true'
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
