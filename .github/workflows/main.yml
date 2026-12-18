@@ -44,7 +44,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         id: toolchain
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: rustfmt
       - name: Set up Mr. Boxington
         id: mbx
@@ -81,7 +81,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           components: clippy
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
@@ -123,7 +123,7 @@ jobs:
           fi
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -191,7 +191,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -239,7 +239,7 @@ jobs:
       - *reclaim-android-sdk
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip example (built under --all-features --all-targets) links cpal,
       # which needs ALSA on Linux.
       - name: Install ALSA dev headers
@@ -301,7 +301,7 @@ jobs:
       - *reclaim-android-sdk
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       # The voip-cli member links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -350,7 +350,7 @@ jobs:
       # what keeps this claim answerable rather than asserted.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install protoc
         uses: taiki-e/install-action@v2
         with:
@@ -429,7 +429,7 @@ jobs:
           -p whatsapp-rust-ureq-http-client
           -p whatsapp-rust-sqlite-storage -p whatsapp-rust-tokio-transport
       # Standalone API hosts run in consumers.yml through the central xtask
-      # registry; its driver uses Rust 1.100.0 while each MSRV host uses 1.95.0.
+      # registry; its driver uses Rust 1.100.1 while each MSRV host uses 1.95.0.
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7

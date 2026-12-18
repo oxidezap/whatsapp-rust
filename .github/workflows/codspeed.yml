@@ -43,7 +43,7 @@ jobs:
     timeout-minutes: 45
     env:
       # Apply one stable compiler and flags to both checked-out revisions.
-      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTUP_TOOLCHAIN: 1.100.1
       RUSTFLAGS: "-Clink-arg=-Wl,--icf=all"
     steps:
       - uses: actions/checkout@v7
@@ -53,7 +53,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
@@ -170,7 +170,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
@@ -329,7 +329,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx

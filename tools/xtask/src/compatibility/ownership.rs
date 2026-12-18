@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn named_second_checkout_cannot_change_qualified_source() {
         let source = OWNER.replace("      - name: Build driver", "      - name: Replace source\n        uses: actions/checkout@v7\n        with:\n          ref: main\n      - name: Build driver");
-        assert!(verify_owner(&source, Lane::Native, "1.100.0", "1.100.0").is_err());
+        assert!(verify_owner(&source, Lane::Native, "1.100.1", "1.100.1").is_err());
     }
 
     #[test]
@@ -240,7 +240,7 @@ mod tests {
         require_block(
             source,
             "    strategy:",
-            "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: 1.100.0\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0",
+            "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: 1.100.1\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0",
         )
         .unwrap();
         let controls = source
@@ -260,11 +260,11 @@ mod tests {
 
     #[test]
     fn owner_runs_the_complete_registry_on_the_same_head_and_compiler() {
-        verify_owner(OWNER, Lane::Native, "1.100.0", "1.100.0").unwrap();
-        verify_owner(OWNER, Lane::Msrv, "1.95.0", "1.100.0").unwrap();
-        assert!(verify_owner(OWNER, Lane::Native, "1.95.0", "1.100.0").is_err());
-        assert!(verify_owner(OWNER, Lane::Msrv, "1.100.0", "1.100.0").is_err());
-        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0", "1.100.0").is_err());
+        verify_owner(OWNER, Lane::Native, "1.100.1", "1.100.1").unwrap();
+        verify_owner(OWNER, Lane::Msrv, "1.95.0", "1.100.1").unwrap();
+        assert!(verify_owner(OWNER, Lane::Native, "1.95.0", "1.100.1").is_err());
+        assert!(verify_owner(OWNER, Lane::Msrv, "1.100.1", "1.100.1").is_err());
+        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0", "1.100.1").is_err());
     }
 
     #[test]
@@ -279,15 +279,15 @@ mod tests {
             ),
             ("if: matrix.lane == 'native'", "if: false"),
             (
-                "--lane native --toolchain 1.100.0",
-                "--lane native --toolchain 1.100.0 --manifest tests/api-consumer/Cargo.toml",
+                "--lane native --toolchain 1.100.1",
+                "--lane native --toolchain 1.100.1 --manifest tests/api-consumer/Cargo.toml",
             ),
             (
-                "--lane native --toolchain 1.100.0",
-                "--lane native --toolchain 1.100.0 --dry-run",
+                "--lane native --toolchain 1.100.1",
+                "--lane native --toolchain 1.100.1 --dry-run",
             ),
             (
-                "run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain 1.100.0",
+                "run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain 1.100.1",
                 "run: true",
             ),
         ] {
@@ -296,8 +296,8 @@ mod tests {
                 verify_owner(
                     &OWNER.replace(before, after),
                     Lane::Native,
-                    "1.100.0",
-                    "1.100.0"
+                    "1.100.1",
+                    "1.100.1"
                 )
                 .is_err(),
                 "accepted owner mutation {after}"
@@ -336,7 +336,7 @@ mod tests {
             ("if: matrix.lane == 'msrv'", "if: false"),
             (
                 "--lane msrv --toolchain 1.95.0",
-                "--lane msrv --toolchain 1.100.0",
+                "--lane msrv --toolchain 1.100.1",
             ),
             (
                 "--lane msrv --toolchain 1.95.0",
@@ -349,7 +349,7 @@ mod tests {
                     &OWNER.replace(before, after),
                     Lane::Msrv,
                     "1.95.0",
-                    "1.100.0"
+                    "1.100.1"
                 )
                 .is_err()
             );
@@ -369,7 +369,7 @@ mod tests {
             "{}\n  disabled:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n{native}",
             OWNER.replace(native, "")
         );
-        assert!(verify_owner(&moved, Lane::Native, "1.100.0", "1.100.0").is_err());
+        assert!(verify_owner(&moved, Lane::Native, "1.100.1", "1.100.1").is_err());
     }
 
     #[test]

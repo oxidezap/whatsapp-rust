@@ -12,7 +12,7 @@ on:
         description: Pinned Rust version for a main baseline; alternate compilers do not publish graphs
         required: false
         type: string
-        default: 1.100.0
+        default: 1.100.1
 
 concurrency:
   # head_ref alone could collide across forks; the PR number is unique.
@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUSTUP_TOOLCHAIN: 1.100.0
+  RUSTUP_TOOLCHAIN: 1.100.1
   CARGO_TERM_COLOR: always
   PROTOC_VERSION: "3.25.3"
   CARGO_BLOAT_VERSION: "0.12.1"
