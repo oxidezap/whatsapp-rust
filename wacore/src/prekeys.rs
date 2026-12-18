@@ -180,14 +180,14 @@ pub fn extract_prekey_public_key(record: &[u8]) -> Option<&[u8]> {
             2 => {
                 let (len, c) = decode_varint(&record[pos..])?;
                 pos += c;
-                let len = len as usize;
-                if pos + len > record.len() {
-                    return None;
-                }
+                // Checked: an attacker-chosen length must not overflow `pos + len`
+                // (or truncate on 32-bit targets) before the bounds check.
+                let len = usize::try_from(len).ok()?;
+                let end = pos.checked_add(len).filter(|&end| end <= record.len())?;
                 if field_number == 2 {
-                    result = Some(&record[pos..pos + len]);
+                    result = Some(&record[pos..end]);
                 }
-                pos += len;
+                pos = end;
             }
             // fixed64
             1 => {
@@ -626,6 +626,23 @@ mod tests {
     use crate::protocol::ProtocolNode;
 
     use wacore_binary::NodeValue;
+
+    #[test]
+    fn extract_prekey_public_key_rejects_overflowing_length() {
+        let max_len = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+
+        // Field 2 (publicKey), length-delimited, length u64::MAX.
+        let mut record = vec![0x12];
+        record.extend_from_slice(&max_len);
+        record.push(0x00);
+        assert_eq!(extract_prekey_public_key(&record), None);
+
+        // Skipped field 1, length-delimited, length u64::MAX.
+        let mut record = vec![0x0A];
+        record.extend_from_slice(&max_len);
+        record.push(0x00);
+        assert_eq!(extract_prekey_public_key(&record), None);
+    }
 
     #[test]
     fn prekey_response_requires_list() {
