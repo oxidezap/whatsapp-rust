@@ -590,14 +590,43 @@ fn process_folded_snapshot(
                 fold.unkeyed,
                 key_probe
             );
-            return Err(AppStateError::SnapshotMACMismatch);
+            // The block list stays strict: rebuilding it from a record set
+            // nobody can vouch for as a whole means talking to somebody who
+            // was blocked.
+            if collection_name == "critical_block" {
+                return Err(AppStateError::SnapshotMACMismatch);
+            }
+            // Every other collection is accepted as diverged rather than
+            // stranded. The server serves the same bytes on every retry, and
+            // the snapshotMac it carries is the one the last writer computed
+            // over its own ltHash: once a writer diverged, no fold of these
+            // records can match it, and the peer recovery this would escalate
+            // to is not answered for a collection larger than the primary sends
+            // back. Refused, the collection stays at version 0 and every
+            // mutation written to it (delete for me, star, mute) fails for good.
+            //
+            // What is still verified is what a server cannot forge: every
+            // record below must pass its own index and value MACs under the
+            // account's key, or the whole snapshot is refused. The latch is the
+            // one a patch whose snapshotMac diverged already sets
+            // (`isCollectionInMacMismatchFatal`): later patches skip the
+            // comparison, and the next patch written from here carries a
+            // snapshotMac over these authenticated records.
+            warn!(
+                target: "AppState",
+                "Snapshot {} v{} accepted as diverged: its records authenticate, its aggregate MAC does not",
+                collection_name,
+                version
+            );
+            initial_state.mac_mismatch_fatal = true;
+        } else {
+            trace!(
+                target: "AppState",
+                "Snapshot {} v{} MAC validated",
+                collection_name,
+                version
+            );
         }
-        trace!(
-            target: "AppState",
-            "Snapshot {} v{} MAC validated",
-            collection_name,
-            version
-        );
     }
 
     // Decode the records and collect MACs in a single pass, over the same keyed
@@ -1512,6 +1541,146 @@ mod tests {
         assert_eq!(
             viewed.mutation_macs[0].value_mac,
             result.mutation_macs[0].value_mac
+        );
+    }
+
+    /// A snapshot whose records authenticate under `keys`, signed with a
+    /// snapshotMac over `signed_hash` instead of the ltHash of those records.
+    fn snapshot_signed_over(
+        records: Vec<wa::SyncdRecord>,
+        keys: &ExpandedAppStateKeys,
+        key_id: &[u8],
+        collection: &str,
+        signed_hash: Option<[u8; 128]>,
+    ) -> wa::SyncdSnapshot {
+        let version = 9;
+        let mut folded = HashState {
+            version,
+            ..Default::default()
+        };
+        let records_hash = {
+            let mut state = folded.clone();
+            state.update_hash_from_records(&records);
+            state.hash
+        };
+        folded.hash = signed_hash.unwrap_or(records_hash);
+        let mut proto = wa::SyncdSnapshot::default();
+        proto.version = waproto::protobuf::MessageField::some({
+            let mut proto = wa::SyncdVersion::default();
+            proto.version = Some(version);
+            proto
+        });
+        proto.records = records;
+        proto.mac = Some(folded.generate_snapshot_mac(collection, &keys.snapshot_mac));
+        proto.key_id = waproto::protobuf::MessageField::some({
+            let mut proto = wa::KeyId::default();
+            proto.id = Some(key_id.to_vec());
+            proto
+        });
+        proto
+    }
+
+    fn two_authentic_records(keys: &ExpandedAppStateKeys, key_id: &[u8]) -> Vec<wa::SyncdRecord> {
+        [(&[1u8; 32], 1_700_000_000), (&[2u8; 32], 1_700_000_001)]
+            .into_iter()
+            .map(|(index, timestamp)| {
+                create_encrypted_record(
+                    wa::syncd_mutation::SyncdOperation::SET,
+                    index,
+                    keys,
+                    key_id,
+                    timestamp,
+                )
+            })
+            .collect()
+    }
+
+    /// The server keeps serving a snapshot whose snapshotMac was computed over
+    /// an ltHash no fold of its records produces. Refusing it strands the
+    /// collection at version 0 for good, so it is applied with the divergence
+    /// latched, and its ltHash is the fold of the records it carries.
+    #[test]
+    fn a_diverged_snapshot_with_authentic_records_applies_latched() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let key_id = b"diverged-snapshot-key".to_vec();
+        let records = two_authentic_records(&keys, &key_id);
+        let get_keys = |_: &[u8]| Ok(Arc::new(keys.clone()));
+
+        let valid = snapshot_signed_over(records.clone(), &keys, &key_id, "regular_high", None);
+        let mut valid_state = HashState::default();
+        let accepted = process_snapshot(&valid, &mut valid_state, get_keys, true, "regular_high")
+            .expect("a snapshot whose MAC matches applies");
+        assert!(
+            !accepted.state.mac_mismatch_fatal,
+            "a matching MAC latches nothing"
+        );
+
+        let diverged =
+            snapshot_signed_over(records, &keys, &key_id, "regular_high", Some([0x5a; 128]));
+        let mut state = HashState::default();
+        let result = process_snapshot(&diverged, &mut state, get_keys, true, "regular_high")
+            .expect(
+                "authentic records under a diverged snapshotMac must not strand the collection",
+            );
+
+        assert!(result.state.mac_mismatch_fatal, "the divergence is latched");
+        assert_eq!(result.state.version, 9);
+        assert_eq!(result.mutations.len(), 2, "every record is applied");
+        assert_eq!(result.mutation_macs.len(), 2);
+        assert_eq!(
+            result.state.hash, accepted.state.hash,
+            "the ltHash is the fold of the records, not the one the MAC was signed over"
+        );
+    }
+
+    /// Accepting a diverged snapshot rests on every record authenticating on
+    /// its own; one that does not still refuses the whole snapshot.
+    #[test]
+    fn a_diverged_snapshot_with_a_forged_record_is_refused() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let key_id = b"diverged-snapshot-key".to_vec();
+        let mut records = two_authentic_records(&keys, &key_id);
+        let blob = records[1]
+            .value
+            .as_option_mut()
+            .and_then(|value| value.blob.as_mut())
+            .expect("value blob");
+        let last = blob.len() - 1;
+        blob[last] ^= 0xff;
+        let diverged =
+            snapshot_signed_over(records, &keys, &key_id, "regular_high", Some([0x5a; 128]));
+        let get_keys = |_: &[u8]| Ok(Arc::new(keys.clone()));
+
+        let mut state = HashState::default();
+        let err = process_snapshot(&diverged, &mut state, get_keys, true, "regular_high")
+            .expect_err("a record failing its own MAC must refuse the snapshot");
+        assert!(
+            matches!(err, AppStateError::MismatchingContentMAC),
+            "expected the record's content MAC failure, got {err:?}"
+        );
+    }
+
+    /// The block list is never rebuilt from a record set whose aggregate MAC
+    /// does not match.
+    #[test]
+    fn a_diverged_block_list_snapshot_is_still_refused() {
+        let keys = expand_app_state_keys(&[7u8; 32]);
+        let key_id = b"diverged-snapshot-key".to_vec();
+        let diverged = snapshot_signed_over(
+            two_authentic_records(&keys, &key_id),
+            &keys,
+            &key_id,
+            "critical_block",
+            Some([0x5a; 128]),
+        );
+        let get_keys = |_: &[u8]| Ok(Arc::new(keys.clone()));
+
+        let mut state = HashState::default();
+        let err = process_snapshot(&diverged, &mut state, get_keys, true, "critical_block")
+            .expect_err("the block list keeps refusing a diverged snapshot");
+        assert!(
+            matches!(err, AppStateError::SnapshotMACMismatch),
+            "got {err:?}"
         );
     }
 

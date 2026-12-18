@@ -7955,12 +7955,14 @@ impl Client {
 
     /// Ask the primary for a collection whose snapshot this side cannot validate.
     ///
-    /// A snapshot MAC that does not match is the one app-state failure with
-    /// nothing behind it: the server serves the same bytes on every retry, they
-    /// fail the same way, and the collection stays at version 0 for ever --
-    /// which means every mutation written to it (a chat marked read, a mute, an
-    /// archive) is refused with a conflict that can never resolve. WA Web treats
-    /// it as an expected condition and asks the phone; so does this.
+    /// A snapshot that carries no MAC is an app-state failure with nothing
+    /// behind it: the server serves the same bytes on every retry, they fail
+    /// the same way, and the collection stays at version 0 for ever -- which
+    /// means every mutation written to it is refused with a conflict that can
+    /// never resolve. WA Web treats it as an expected condition and asks the
+    /// phone; so does this. A snapshot whose MAC does not match only reaches
+    /// here for the block list: the processor applies every other collection
+    /// as diverged, as long as each of its records authenticates.
     ///
     /// Narrow on purpose. A missing key is answered by a key share and a bad
     /// decode is answered by nothing, so only the mismatch escalates, and only
