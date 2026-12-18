@@ -24,9 +24,7 @@ jobs:
           persist-credentials: false
       - name: Record tested revision
         run: git rev-parse HEAD
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
@@ -59,9 +57,7 @@ jobs:
           persist-credentials: false
       - name: Record tested revision
         run: git rev-parse HEAD
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest

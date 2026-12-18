@@ -38,9 +38,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
@@ -61,9 +59,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
@@ -115,13 +111,13 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: ${{ matrix.validation == 'packages' && 1 || 0 }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/rust-toolchain
         if: matrix.lane != 'native'
         with:
+          toolchain: 1.95.0
           targets: wasm32-unknown-unknown
       - name: Install protoc
         uses: taiki-e/install-action@v2
@@ -141,12 +137,11 @@ jobs:
         uses: ./.github/actions/setup-mbx
         with:
           cache-generation: rust-ci-qualification-${{ matrix.lane }}${{ matrix.validation == 'packages' && '-packages' || '' }}
-          toolchain: '1.100.1'
           incremental: 'false'
           wrap-cargo: 'true'
           backend: ${{ inputs.release-check && 'local' || 'github' }}
       - name: Build the qualification driver
-        run: mbx +1.100.1 build --locked -p whatsapp-xtask
+        run: mbx build --locked -p whatsapp-xtask
       - name: Validate contracts before release
         if: matrix.validation == 'contracts' && inputs.release-check
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"

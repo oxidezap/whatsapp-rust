@@ -24,9 +24,9 @@ remain profile-specific; `voip-control` alone does not select them all.
 Run isolated profiles with the pinned toolchain and supported MSRV:
 
 ```console
-cargo xt ci consumers run --lane native --toolchain 1.100.1
+cargo xt ci consumers run --lane native --toolchain "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
 cargo xt ci consumers run --lane msrv --toolchain 1.95.0
-cargo xt ci consumers run --lane wasm --toolchain 1.100.1
+cargo xt ci consumers run --lane wasm --toolchain "$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
 ```
 
 The browser lane requires the WASM standard library, matching `wasm-bindgen`

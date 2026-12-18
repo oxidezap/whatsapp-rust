@@ -27,9 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
@@ -75,9 +73,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Install cargo-release
         uses: taiki-e/install-action@v2
@@ -106,9 +102,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx

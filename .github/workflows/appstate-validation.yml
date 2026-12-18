@@ -24,7 +24,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
       - name: Set up Mr. Boxington
