@@ -287,6 +287,12 @@ fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
     let sep_idx = input.find('@')?;
     let server_start = sep_idx + 1;
     let server = &input[server_start..];
+    // A second `@` makes this a plain string, not a JID: as a server it would
+    // be classified again and nested inside the outer JID token, which the
+    // decoder rejects. Falling back to raw bytes keeps the round-trip.
+    if server.contains('@') {
+        return None;
+    }
     let user_combined = &input[..sep_idx];
 
     let (user_agent, device) = if let Some(colon_idx) = user_combined.find(':')
@@ -1996,6 +2002,54 @@ mod tests {
                 "attr after an @ user must stay aligned for {jid}"
             );
         }
+        Ok(())
+    }
+
+    /// A string with a second `@` is not a JID: its server part would be
+    /// classified and nested inside the JID token, which the decoder rejects.
+    /// The whole string must go out as plain bytes and read back unchanged.
+    #[test]
+    fn multi_at_sign_string_is_written_as_plain_bytes() -> TestResult {
+        use crate::decoder::Decoder;
+        use crate::marshal::{marshal, marshal_exact, marshal_ref_exact};
+
+        const MULTI_AT: &str = "a@b@s.whatsapp.net";
+
+        let node = NodeBuilder::new("msg")
+            .attr("jid", MULTI_AT)
+            .attr("after", "12345")
+            .build();
+        let bytes = marshal(&node)?;
+        assert_eq!(marshal_exact(&node)?, bytes, "exact marshal must agree");
+        let node_ref = node.as_node_ref();
+        assert_eq!(
+            marshal_ref_exact(&node_ref)?,
+            bytes,
+            "exact ref marshal must agree"
+        );
+
+        let mut plain = vec![token::BINARY_8, MULTI_AT.len() as u8];
+        plain.extend_from_slice(MULTI_AT.as_bytes());
+        assert!(
+            bytes.windows(plain.len()).any(|w| w == plain.as_slice()),
+            "multi-@ string must be written as plain bytes: {bytes:?}"
+        );
+
+        let decoded = Decoder::new(&bytes[1..]).read_node_ref()?.to_owned();
+        assert_eq!(
+            decoded.attrs.get("jid").map(ToString::to_string).as_deref(),
+            Some(MULTI_AT),
+            "multi-@ string must read back unchanged"
+        );
+        assert_eq!(
+            decoded
+                .attrs
+                .get("after")
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("12345"),
+            "attr after a multi-@ string must stay aligned"
+        );
         Ok(())
     }
 
