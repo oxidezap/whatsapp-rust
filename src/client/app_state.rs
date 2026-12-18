@@ -6441,10 +6441,12 @@ impl Client {
             // been dispatched and reconciled. The refused collection is
             // fatal for this outcome: WA Web moves it to its fatal state
             // once snapshot recovery cannot supply a collection it can
-            // trust, and fatal work is not server-retried. The escalation
-            // in this loop is what can still move it. Nothing was
+            // trust, and fatal work is not server-retried. Nothing was
             // committed for it, so dispatch from its error is conversion
-            // only.
+            // and reconciliation only. The escalation itself waits until
+            // the operation guard is released below, because it awaits the
+            // peer and must not hold the assignments operation.
+            let mut integrity_errors: Vec<(WAPatchName, AppStateSyncFailure)> = Vec::new();
             for (name, error) in integrity_failures {
                 let full_sync = replaying_snapshot.contains(name);
                 let error = self
@@ -6457,9 +6459,7 @@ impl Client {
                     )
                     .await;
                 outcome.fatal.push(name);
-                if key_recovery {
-                    Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
-                }
+                integrity_errors.push((name, error));
             }
 
             // Raised only now, so that everything this round did apply has been
@@ -6485,10 +6485,19 @@ impl Client {
                 drop(_operation);
                 if key_recovery {
                     Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
+                    for (name, error) in &integrity_errors {
+                        Box::pin(self.escalate_to_snapshot_recovery(*name, error)).await;
+                    }
                 }
                 return Err(error);
             } else if _operation.is_some() {
                 self.chat_assignments().end_operation().await;
+            }
+            drop(_operation);
+            if key_recovery {
+                for (name, error) in &integrity_errors {
+                    Box::pin(self.escalate_to_snapshot_recovery(*name, error)).await;
+                }
             }
             if let Some(error) = baseline_error {
                 return Err(error);
