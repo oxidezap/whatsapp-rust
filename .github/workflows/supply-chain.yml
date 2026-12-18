@@ -49,8 +49,38 @@ jobs:
       # needs neither protoc nor ALSA nor a warm target dir.
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
+
+  # Host tooling is unpublished internal tooling, not part of the shipped
+  # library graph. Its advisories are reported as a warning and never fail
+  # this workflow, so a fresh RustSec advisory against a pinned oracle
+  # dependency cannot turn main red or block unrelated merges.
+  cargo-deny-host-tools:
+    name: Cargo Deny (host tools)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.0
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
       - name: Audit host tooling dependencies
+        id: host-tools-audit
+        continue-on-error: true
         run: cargo deny --locked --manifest-path tools/oracle-task/Cargo.toml --all-features --config tools/oracle-task/deny.toml check
+      - name: Report host tooling audit result
+        if: steps.host-tools-audit.outcome == 'failure'
+        run: |
+          echo "::warning title=Host tooling advisories::cargo deny reported advisories in the internal oracle tooling graph. This is warning-only by design. The shipped library audit in the Cargo Deny job still fails hard on advisories."
+          {
+            echo "## Host tooling audit"
+            echo ""
+            echo "cargo deny reported advisories in the internal oracle tooling graph (tools/oracle-task). This audit is warning-only. See the audit step output above and tools/oracle-task/deny.toml."
+          } >> "$GITHUB_STEP_SUMMARY"
 
   compatibility:
     name: ${{ matrix.validation == 'contracts' && 'Compatibility contracts' || 'Packaged consumers' }} (${{ matrix.lane }})
