@@ -38,6 +38,7 @@ members = [
     "tools/xtask",
     "tools/oracle-task",
     "tools/xtask-support",
+    "tools/forge-bootstrap",
     "transports/tokio-transport",
     "wacore",
     "wacore/appstate",

@@ -40,13 +40,18 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
       # No build here: cargo-deny resolves the graph from Cargo.lock, so it
-      # needs neither protoc nor ALSA nor a warm target dir.
+      # needs neither protoc nor ALSA nor a warm target dir. Advisories stay
+      # on cargo-deny in full: its default policy fails unsound and
+      # unmaintained advisories on direct workspace dependencies only, and
+      # forge audit has no equivalent scope (`--deny-warnings` would also
+      # fail transitive warnings such as rustix RUSTSEC-2026-0486, which
+      # cargo-deny accepts today).
       - name: Run cargo-deny
         run: cargo deny --locked --all-features check
       - name: Audit host tooling dependencies
@@ -74,7 +79,7 @@ jobs:
         validation: [contracts, packages]
         include:
           - lane: native
-            toolchain: 1.100.0
+            toolchain: 1.100.1
           - lane: msrv
             toolchain: 1.95.0
           - lane: wasm
@@ -87,7 +92,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: dtolnay/rust-toolchain@1.95.0
         if: matrix.lane != 'native'
@@ -111,12 +116,12 @@ jobs:
         uses: ./.github/actions/setup-mbx
         with:
           cache-generation: rust-ci-qualification-${{ matrix.lane }}${{ matrix.validation == 'packages' && '-packages' || '' }}
-          toolchain: '1.100.0'
+          toolchain: '1.100.1'
           incremental: 'false'
           wrap-cargo: 'true'
           backend: ${{ inputs.release-check && 'local' || 'github' }}
       - name: Build the qualification driver
-        run: mbx +1.100.0 build --locked -p whatsapp-xtask
+        run: mbx +1.100.1 build --locked -p whatsapp-xtask
       - name: Validate contracts before release
         if: matrix.validation == 'contracts' && inputs.release-check
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"

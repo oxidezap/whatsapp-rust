@@ -26,23 +26,31 @@ jobs:
         run: git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
           cache-generation: rust-ci-oracle
-          incremental: 'false'
-          save-on-pull-request: 'true'
       - name: Lint oracle tooling
-        run: mbx clippy --locked --release -p oracle-core -p oracle-cli -p whatsapp-oracle-task --all-targets -- -D warnings
+        run: forge clippy --locked --release -p oracle-core -p oracle-cli -p whatsapp-oracle-task --all-targets -- -D warnings
       - name: Test native task utilities
-        run: mbx test --locked -p whatsapp-xtask -p xtask-support
+        run: forge test --locked -p whatsapp-xtask -p xtask-support
       - name: Test oracle task utilities
-        run: mbx test --release --locked -p whatsapp-oracle-task
+        run: forge test --release --locked -p whatsapp-oracle-task
 
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}
   rederive:
     needs: tooling
     if: ${{ always() }}
@@ -61,15 +69,15 @@ jobs:
         run: git rev-parse HEAD
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: 1.100.0
+          toolchain: 1.100.1
       - uses: taiki-e/install-action@v2
         with:
           tool: protoc@3.25.3,cargo-nextest
-      - name: Set up Mr. Boxington
-        uses: ./.github/actions/setup-mbx
+      - name: Set up Forge
+        id: forge
+        uses: ./.github/actions/setup-forge
         with:
-          cache-generation: rust-ci-oracle
-          incremental: 'false'
+          cache-generation: rust-ci-oracle-rederive
       - name: Cache pinned WASM captures
         uses: actions/cache@v6
         with:
@@ -79,9 +87,9 @@ jobs:
         # Authenticate release lookup without passing the token to the oracles.
         env:
           GH_TOKEN: ${{ github.token }}
-        run: mbx xt oracle fetch
+        run: forge xt oracle fetch
       - name: Run complete VoIP conformance gate with slow signaling
-        run: mbx xt oracle conformance --slow
+        run: forge xt oracle conformance --slow
       - uses: actions/upload-artifact@v7
         # Early failures can precede derivation. Preserve partial evidence on
         # failure, but a successful gate must still produce uploadable evidence.
@@ -95,3 +103,12 @@ jobs:
             target/nextest/oracle/junit.xml
           if-no-files-found: error
           include-hidden-files: true
+      - name: Trim the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: forge store gc --max-size 2G
+      - name: Save the Forge store
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.forge/store
+          key: ${{ steps.forge.outputs.cache-primary-key }}

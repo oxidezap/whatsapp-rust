@@ -1,6 +1,6 @@
 # Verify a change
 
-Use stable Rust 1.100.0, pinned in `rust-toolchain.toml`. The workflows and Rust
+Use stable Rust 1.100.1, pinned in `rust-toolchain.toml`. The workflows and Rust
 `cargo xt` tasks are the authoritative command definitions.
 
 ```sh
