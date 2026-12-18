@@ -33,8 +33,8 @@ syn = { version = "3.0", features = ["full", "visit-mut"] }
 tempfile = "3"
 toml = "1"
 # IQ emitter is independently pinned from the stable input-catalog lock.
-wa-codegen-iq = { package = "wa-codegen", git = "https://github.com/oxidezap/whatspec.git", rev = "3d9064051a176f75ce8e932528ced70c192cd09d" }
-wa-ir-iq = { package = "wa-ir", git = "https://github.com/oxidezap/whatspec.git", rev = "3d9064051a176f75ce8e932528ced70c192cd09d" }
+wa-codegen-iq = { package = "wa-codegen", git = "https://github.com/oxidezap/whatspec.git", rev = "bec2383d7dc0583b8eda21a78e1e71e58b5e3dc0" }
+wa-ir-iq = { package = "wa-ir", git = "https://github.com/oxidezap/whatspec.git", rev = "bec2383d7dc0583b8eda21a78e1e71e58b5e3dc0" }
 
 [lints]
 workspace = true

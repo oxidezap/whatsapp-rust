@@ -33,11 +33,7 @@ pub fn api_hosts_head(root: &Path, lane: Lane, toolchain: &str) -> Result<String
     )?;
     verify_wrapper(&head_file(root, ".github/workflows/consumers.yml")?)?;
     let source = head_file(root, ".github/workflows/consumer-hosts.yml")?;
-    let pin: toml::Value = toml::from_str(&head_file(root, "rust-toolchain.toml")?)?;
-    let driver = pin["toolchain"]["channel"]
-        .as_str()
-        .context("driver toolchain pin")?;
-    verify_owner(&source, lane, toolchain, driver)?;
+    verify_owner(&source, lane, toolchain)?;
     Ok(expected)
 }
 
@@ -139,15 +135,25 @@ fn verify_wrapper(source: &str) -> Result<()> {
     )
 }
 
-pub(super) fn verify_execution(source: &str, pin: &str, lane: Lane, toolchain: &str) -> Result<()> {
-    let pin: toml::Value = toml::from_str(pin)?;
-    let driver = pin["toolchain"]["channel"]
-        .as_str()
-        .context("execution driver toolchain pin")?;
-    verify_owner(source, lane, toolchain, driver)
+/// The stable toolchain channel pinned in `rust-toolchain.toml`, the single
+/// source the workflows and these tests align on.
+#[cfg(test)]
+pub(super) fn pinned_toolchain() -> String {
+    include_str!("../../../../rust-toolchain.toml")
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("channel = \"")?
+                .strip_suffix('"')
+                .map(str::to_string)
+        })
+        .expect("rust-toolchain.toml channel")
 }
 
-fn verify_owner(source: &str, lane: Lane, toolchain: &str, driver: &str) -> Result<()> {
+pub(super) fn verify_execution(source: &str, lane: Lane, toolchain: &str) -> Result<()> {
+    verify_owner(source, lane, toolchain)
+}
+
+fn verify_owner(source: &str, lane: Lane, toolchain: &str) -> Result<()> {
     let lane_name = lane_name(lane)?;
     require_block(source, "on:", "on:\n  workflow_call:")?;
     require_block(
@@ -169,17 +175,57 @@ fn verify_owner(source: &str, lane: Lane, toolchain: &str, driver: &str) -> Resu
             == 1,
         "API host job must contain exactly one checkout"
     );
+    // The driver builds under the rust-toolchain.toml shim. The two setup
+    // steps are the only toolchain installs allowed, and neither may export
+    // a toolchain override that would silently reselect the compiler for
+    // the driver build or the lane runs below.
+    let job_lines: Vec<&str> = job.lines().collect();
+    let setups: Vec<usize> = job_lines
+        .iter()
+        .enumerate()
+        .filter(|(_, line)| line.contains("uses: ./.github/actions/rust-toolchain"))
+        .map(|(index, _)| index)
+        .collect();
+    ensure!(
+        setups.len() == 2 && !job.contains("export-toolchain") && !job.contains("RUSTUP_TOOLCHAIN"),
+        "API host job must install the toolchain through the shared local action twice, without exporting an override"
+    );
+    let step_block = |start: usize| -> Vec<&str> {
+        let end = job_lines[start + 1..]
+            .iter()
+            .position(|line| line.starts_with("      - "))
+            .map_or(job_lines.len(), |offset| start + 1 + offset);
+        job_lines[start..end]
+            .iter()
+            .filter(|line| !line.trim().is_empty())
+            .copied()
+            .collect()
+    };
+    ensure!(
+        step_block(setups[0]) == ["      - uses: ./.github/actions/rust-toolchain"],
+        "API host native setup step changed; review delegated compiler coverage"
+    );
+    ensure!(
+        step_block(setups[1])
+            == [
+                "      - uses: ./.github/actions/rust-toolchain",
+                "        with:",
+                "          toolchain: 1.95.0",
+                "        if: matrix.lane == 'msrv'",
+            ],
+        "API host MSRV setup step changed; review delegated compiler coverage"
+    );
     require_block(
         &job,
         "      - uses: actions/checkout@v7",
         "      - uses: actions/checkout@v7\n        with:\n          ref: ${{ github.event.pull_request.head.sha || github.sha }}",
     )?;
+    // No `cargo +pin` here: the driver builds under the rust-toolchain.toml
+    // shim in the checkout, so the pin travels with the repository.
     require_block(
         &job,
         "      - name: Build driver",
-        &format!(
-            "      - name: Build driver\n        run: cargo +{driver} build --locked -p whatsapp-xtask"
-        ),
+        "      - name: Build driver\n        run: cargo build --locked -p whatsapp-xtask",
     )?;
     let name = if lane == Lane::Native {
         "Run isolated native profiles and shared negative controls"
@@ -219,7 +265,7 @@ mod tests {
     #[test]
     fn named_second_checkout_cannot_change_qualified_source() {
         let source = OWNER.replace("      - name: Build driver", "      - name: Replace source\n        uses: actions/checkout@v7\n        with:\n          ref: main\n      - name: Build driver");
-        assert!(verify_owner(&source, Lane::Native, "1.100.0", "1.100.0").is_err());
+        assert!(verify_owner(&source, Lane::Native, &pinned_toolchain()).is_err());
     }
 
     #[test]
@@ -240,7 +286,10 @@ mod tests {
         require_block(
             source,
             "    strategy:",
-            "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: 1.100.0\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0",
+            &format!(
+                "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: {}\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0",
+                pinned_toolchain()
+            ),
         )
         .unwrap();
         let controls = source
@@ -256,50 +305,73 @@ mod tests {
             .find("      - name: Record exact source commit")
             .unwrap();
         assert!(packaged < verify && verify < record && controls < record);
+        // The audit jobs install their toolchain from the external action, so
+        // setup code from the audited revision never runs inside its own
+        // audit. The pin still tracks rust-toolchain.toml.
+        assert_eq!(
+            source.matches("dtolnay/rust-toolchain@master").count(),
+            1,
+            "the cargo deny job must keep external toolchain setup"
+        );
+        assert_eq!(
+            source
+                .matches(&format!("toolchain: {}\n", pinned_toolchain()))
+                .count(),
+            2,
+            "the audit job setup and the native matrix lane pin the file toolchain"
+        );
     }
 
     #[test]
     fn owner_runs_the_complete_registry_on_the_same_head_and_compiler() {
-        verify_owner(OWNER, Lane::Native, "1.100.0", "1.100.0").unwrap();
-        verify_owner(OWNER, Lane::Msrv, "1.95.0", "1.100.0").unwrap();
-        assert!(verify_owner(OWNER, Lane::Native, "1.95.0", "1.100.0").is_err());
-        assert!(verify_owner(OWNER, Lane::Msrv, "1.100.0", "1.100.0").is_err());
-        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0", "1.100.0").is_err());
+        let pin = pinned_toolchain();
+        verify_owner(OWNER, Lane::Native, &pin).unwrap();
+        verify_owner(OWNER, Lane::Msrv, "1.95.0").unwrap();
+        assert!(verify_owner(OWNER, Lane::Native, "1.95.0").is_err());
+        assert!(verify_owner(OWNER, Lane::Msrv, &pin).is_err());
+        assert!(verify_owner(OWNER, Lane::Wasm, "1.95.0").is_err());
     }
 
     #[test]
     fn delegation_refuses_filtered_disabled_partial_or_different_head_owners() {
+        let pin = pinned_toolchain();
+        let native_run = format!("--lane native --toolchain {pin}");
         for (before, after) in [
-            ("  workflow_call:", "  workflow_dispatch:"),
-            ("  consumers:\n", "  consumers:\n    if: false\n"),
-            ("lane: [native, msrv]", "lane: [native]"),
             (
-                "ref: ${{ github.event.pull_request.head.sha || github.sha }}",
-                "ref: main",
-            ),
-            ("if: matrix.lane == 'native'", "if: false"),
-            (
-                "--lane native --toolchain 1.100.0",
-                "--lane native --toolchain 1.100.0 --manifest tests/api-consumer/Cargo.toml",
+                "  workflow_call:".to_string(),
+                "  workflow_dispatch:".to_string(),
             ),
             (
-                "--lane native --toolchain 1.100.0",
-                "--lane native --toolchain 1.100.0 --dry-run",
+                "  consumers:\n".to_string(),
+                "  consumers:\n    if: false\n".to_string(),
             ),
             (
-                "run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain 1.100.0",
-                "run: true",
+                "lane: [native, msrv]".to_string(),
+                "lane: [native]".to_string(),
+            ),
+            (
+                "ref: ${{ github.event.pull_request.head.sha || github.sha }}".to_string(),
+                "ref: main".to_string(),
+            ),
+            (
+                "if: matrix.lane == 'native'".to_string(),
+                "if: false".to_string(),
+            ),
+            (
+                native_run.clone(),
+                format!("{native_run} --manifest tests/api-consumer/Cargo.toml"),
+            ),
+            (native_run.clone(), format!("{native_run} --dry-run")),
+            (
+                format!(
+                    "run: target/debug/whatsapp-xtask ci consumers run --lane native --toolchain {pin}"
+                ),
+                "run: true".to_string(),
             ),
         ] {
-            assert!(OWNER.contains(before), "missing mutation anchor {before}");
+            assert!(OWNER.contains(&before), "missing mutation anchor {before}");
             assert!(
-                verify_owner(
-                    &OWNER.replace(before, after),
-                    Lane::Native,
-                    "1.100.0",
-                    "1.100.0"
-                )
-                .is_err(),
+                verify_owner(&OWNER.replace(&before, &after), Lane::Native, &pin).is_err(),
                 "accepted owner mutation {after}"
             );
         }
@@ -332,27 +404,24 @@ mod tests {
 
     #[test]
     fn msrv_owner_cannot_disable_or_narrow_its_registered_profiles() {
+        let pin = pinned_toolchain();
         for (before, after) in [
-            ("if: matrix.lane == 'msrv'", "if: false"),
             (
-                "--lane msrv --toolchain 1.95.0",
-                "--lane msrv --toolchain 1.100.0",
+                "if: matrix.lane == 'msrv'".to_string(),
+                "if: false".to_string(),
             ),
             (
-                "--lane msrv --toolchain 1.95.0",
-                "--lane msrv --toolchain 1.95.0 --manifest tests/api-consumer/Cargo.toml",
+                "--lane msrv --toolchain 1.95.0".to_string(),
+                format!("--lane msrv --toolchain {pin}"),
+            ),
+            (
+                "--lane msrv --toolchain 1.95.0".to_string(),
+                "--lane msrv --toolchain 1.95.0 --manifest tests/api-consumer/Cargo.toml"
+                    .to_string(),
             ),
         ] {
-            assert!(OWNER.contains(before));
-            assert!(
-                verify_owner(
-                    &OWNER.replace(before, after),
-                    Lane::Msrv,
-                    "1.95.0",
-                    "1.100.0"
-                )
-                .is_err()
-            );
+            assert!(OWNER.contains(&before));
+            assert!(verify_owner(&OWNER.replace(&before, &after), Lane::Msrv, "1.95.0").is_err());
         }
     }
 
@@ -369,7 +438,7 @@ mod tests {
             "{}\n  disabled:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n{native}",
             OWNER.replace(native, "")
         );
-        assert!(verify_owner(&moved, Lane::Native, "1.100.0", "1.100.0").is_err());
+        assert!(verify_owner(&moved, Lane::Native, &pinned_toolchain()).is_err());
     }
 
     #[test]

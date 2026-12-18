@@ -43,7 +43,8 @@ jobs:
     timeout-minutes: 45
     env:
       # Apply one stable compiler and flags to both checked-out revisions.
-      RUSTUP_TOOLCHAIN: 1.100.0
+      # The toolchain action exports RUSTUP_TOOLCHAIN from the pinned channel,
+      # which is what holds both revisions to the same compiler.
       RUSTFLAGS: "-Clink-arg=-Wl,--icf=all"
     steps:
       - uses: actions/checkout@v7
@@ -51,9 +52,9 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.0
+          export-toolchain: 'true'
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
@@ -168,9 +169,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
@@ -327,9 +326,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
 
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx

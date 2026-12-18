@@ -5,9 +5,13 @@ on:
   push:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/rust-toolchain/**
+      - rust-toolchain.toml
   pull_request:
     paths:
       - .github/workflows/copilot-setup-steps.yml
+      - .github/actions/rust-toolchain/**
+      - rust-toolchain.toml
 
 jobs:
   copilot-setup-steps:
@@ -37,9 +41,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+        uses: ./.github/actions/rust-toolchain
 
       - name: Cache install-action tools
         uses: actions/cache@v6

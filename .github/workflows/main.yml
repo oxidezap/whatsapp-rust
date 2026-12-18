@@ -41,10 +41,9 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         id: toolchain
         with:
-          toolchain: 1.100.0
           components: rustfmt
       - name: Set up Mr. Boxington
         id: mbx
@@ -79,9 +78,8 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
+      - uses: ./.github/actions/rust-toolchain
         with:
-          toolchain: 1.100.0
           components: clippy
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
@@ -121,9 +119,7 @@ jobs:
             sudo rm -rf --one-file-system /usr/local/lib/android
             df -h /
           fi
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
       # The voip example (built under --all-targets) links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -189,9 +185,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
       - name: Install protoc and cargo-nextest
         uses: taiki-e/install-action@v2
         with:
@@ -237,9 +231,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - *reclaim-android-sdk
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
       # The voip example (built under --all-features --all-targets) links cpal,
       # which needs ALSA on Linux.
       - name: Install ALSA dev headers
@@ -299,9 +291,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
       - *reclaim-android-sdk
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
       # The voip-cli member links cpal, which needs ALSA headers.
       - name: Install ALSA dev headers
         run: sudo apt-get update && sudo apt-get install -y libasound2-dev
@@ -348,9 +338,7 @@ jobs:
       # when this was a single job, and splitting it per crate multiplied it by
       # the number of published crates. The `df` closing the check step below is
       # what keeps this claim answerable rather than asserted.
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.0
+      - uses: ./.github/actions/rust-toolchain
       - name: Install protoc
         uses: taiki-e/install-action@v2
         with:
@@ -390,15 +378,9 @@ jobs:
       # Pinned rather than `@stable`: this version is the workspace MSRV
       # (`rust-version` in the root Cargo.toml). To raise the floor, bump both
       # together — a floating `stable` would silently let the declared MSRV rot.
-      #
-      # And it is not Dependabot's to raise. This ref is a Rust version, not a
-      # release of the action, so the updater bumps it by comparing numbers and
-      # has no way to know the toolchain has to exist and has to match the
-      # declared floor. It once moved this to 1.100.0 — numerically the largest
-      # ref, then an unreleased Rust version — and every pull request in the
-      # repository failed at `rustup`, before a line was compiled. The
-      # `dependabot.yml` entry beside this one is what keeps the pin ours.
-      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: 1.95.0
       # The pre-built nextest binary is toolchain-independent — it drives this
       # MSRV cargo the same way it drives the pinned stable compiler.
       - name: Install protoc and cargo-nextest
@@ -429,7 +411,7 @@ jobs:
           -p whatsapp-rust-ureq-http-client
           -p whatsapp-rust-sqlite-storage -p whatsapp-rust-tokio-transport
       # Standalone API hosts run in consumers.yml through the central xtask
-      # registry; its driver uses Rust 1.100.0 while each MSRV host uses 1.95.0.
+      # registry; its driver uses Rust 1.100.1 while each MSRV host uses 1.95.0.
       - name: Publish test timings
         if: always()
         uses: actions/upload-artifact@v7

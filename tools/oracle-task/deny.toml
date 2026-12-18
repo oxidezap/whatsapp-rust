@@ -30,6 +30,10 @@ allow = [
     # webpki-roots. Not code — the Mozilla CA root store, redistributed under a
     # permissive data license.
     "CDLA-Permissive-2.0",
+    # option-ext, via dirs-sys under directories (a wasmtime host dep).
+    # MPL-2.0 is file-level copyleft, and this audit covers unpublished host
+    # tooling only, never the shipped library graph.
+    "MPL-2.0",
 ]
 confidence-threshold = 0.8
 
@@ -63,9 +67,6 @@ skip = [
     # asn1-rs-derive/zerofrom-derive use the Syn 2 ABI; yoke-derive 0.8.4
     # uses synstructure 0.14/Syn 3. Keep this build-only split explicit.
     { name = "synstructure", version = "=0.13.2" },
-    { name = "thiserror", version = "=1.0.69" },
-    { name = "thiserror-impl", version = "=1.0.69" },
-    { name = "winnow", version = "=0.7.15" },
 
     { name = "base64", version = "=0.22.1" },
 
@@ -75,11 +76,14 @@ skip = [
     { name = "hashbrown", version = "=0.16.1" },
     { name = "windows-sys", version = "=0.52.0" },
 
-    # Host-oracle tooling and pinned Wasmtime/unwasm use different wasm-tools
-    # lines. Only the host-tooling audit sees both; the shipped graph links
-    # neither duplicate. Collapses when Wasmtime and unwasm move up.
-    { name = "wasm-encoder", version = "=0.254.2" },
+    # Wasmtime 51 moved its wasm-tools lines up while unwasm-core stays on
+    # 0.254, and zstd-safe split across two majors. Only the host-tooling
+    # audit sees both sides; the shipped graph links neither duplicate.
+    { name = "wasm-encoder", version = "=0.263.0" },
     { name = "wasmparser", version = "=0.254.2" },
+    { name = "wasmparser", version = "=0.263.0" },
+    { name = "zstd", version = "=0.13.6" },
+    { name = "zstd-safe", version = "=7.4.2" },
 ]
 
 [sources]

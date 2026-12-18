@@ -8,6 +8,8 @@ on:
       - 'src/client/app_state.rs'
       - 'waproto/src/lib.rs'
       - '.github/workflows/appstate-validation.yml'
+      - '.github/actions/rust-toolchain/**'
+      - 'rust-toolchain.toml'
   push:
     branches: [main]
     paths:
@@ -17,6 +19,8 @@ on:
       - 'src/client/app_state.rs'
       - 'waproto/src/lib.rs'
       - '.github/workflows/appstate-validation.yml'
+      - '.github/actions/rust-toolchain/**'
+      - 'rust-toolchain.toml'
 permissions:
   contents: read
 jobs:
@@ -24,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: ./.github/actions/rust-toolchain
         with:
           components: rustfmt
       - name: Set up Mr. Boxington

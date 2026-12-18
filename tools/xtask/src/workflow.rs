@@ -744,7 +744,15 @@ mod tests {
 
     #[test]
     fn size_compiler_override_is_dispatch_only_and_does_not_publish() {
-        let default = "1.100.0";
+        let default = include_str!("../../../rust-toolchain.toml")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("channel = \"")?
+                    .strip_suffix('"')
+                    .map(str::to_string)
+            })
+            .expect("rust-toolchain.toml channel");
+        let default = default.as_str();
         let alternate = "1.99.1";
         for event in ["push", "pull_request"] {
             assert_eq!(
@@ -768,7 +776,6 @@ mod tests {
         );
         let workflow = include_str!("../../../.github/workflows/binary-size.yml");
         assert!(workflow.contains(&format!("default: {default}")));
-        assert!(workflow.contains(&format!("RUSTUP_TOOLCHAIN: {default}")));
         assert!(workflow.contains("REQUESTED_TOOLCHAIN: ${{ inputs.toolchain }}"));
         assert!(workflow.contains("DEFAULT_SIZE_TOOLCHAIN: ${{ env.RUSTUP_TOOLCHAIN }}"));
         assert!(workflow.contains("RUSTUP_TOOLCHAIN: ${{ steps.compiler.outputs.toolchain }}"));

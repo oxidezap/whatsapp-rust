@@ -166,7 +166,7 @@ pub fn install_memory_watch(store: &mut Store<HostState>) {
 /// Cheap enough for every crossing: one atomic swap unless the size actually
 /// moved. See `SharedHost::growths` for why the size is worth this much
 /// attention.
-fn note_growth(context: &mut wasmtime::StoreContextMut<'_, HostState>) {
+fn note_growth(context: &mut wasmtime::StoreHookState<'_, HostState>) {
     let Some(size) = context
         .data()
         .memory
@@ -211,7 +211,7 @@ fn note_growth(context: &mut wasmtime::StoreContextMut<'_, HostState>) {
 /// diagnostic about a fault the host did not cause, and failing the call would
 /// replace the symptom under investigation with a different one.
 fn report_broken_watch(
-    context: &mut wasmtime::StoreContextMut<'_, HostState>,
+    context: &mut wasmtime::StoreHookState<'_, HostState>,
     wrote_it: bool,
     sound: bool,
 ) {
