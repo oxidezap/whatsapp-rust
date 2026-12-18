@@ -339,6 +339,37 @@ fn app_state_error_marker(error: &AppStateSyncFailure) -> Option<&wacore::appsta
         .find_map(|source| source.downcast_ref::<wacore::appstate::AppStateError>())
 }
 
+/// Whether a processing failure is the snapshot integrity refusal itself.
+///
+/// WA Web applies each collection in its own catch and records the outcome
+/// per collection (`WAWebSyncdCollectionHandler.applyAppStateSyncResponse`
+/// returning `ErrorRetry`/`ErrorFatal` for that collection only), so a
+/// snapshot whose MAC does not validate strands only its own collection.
+/// This names exactly that refusal on the raw processing error.
+fn snapshot_integrity_failure(error: &wacore::appstate_sync::AppStateProcessingError) -> bool {
+    use wacore::appstate::AppStateError;
+    use wacore::appstate_sync::{
+        AppStatePreparationErrorKind, AppStateProcessingErrorKind, AppStateSyncError,
+    };
+    let is_marker = |marker: &AppStateError| {
+        matches!(
+            marker,
+            AppStateError::SnapshotMACMismatch | AppStateError::SnapshotMACMissing
+        )
+    };
+    match error.kind() {
+        AppStateProcessingErrorKind::AppState(marker) => is_marker(marker),
+        AppStateProcessingErrorKind::Sync(AppStateSyncError::AppState(marker)) => is_marker(marker),
+        AppStateProcessingErrorKind::Preparation(preparation) => {
+            matches!(
+                preparation.kind(),
+                AppStatePreparationErrorKind::SnapshotIntegrity(_)
+            )
+        }
+        _ => false,
+    }
+}
+
 pub(crate) struct AppStateDownloads {
     config: crate::AppStateDownloadConfig,
     budget: std::sync::OnceLock<crate::download::memory::MemoryBudget>,
@@ -6183,6 +6214,14 @@ impl Client {
                 None
             };
             let mut patch_lists = patch_lists.into_iter();
+            // Snapshot integrity refusals strand only their own collection:
+            // the loop records them here and keeps applying the lists behind
+            // them, matching WA Web's per-collection outcome. Every other
+            // failure still ends the round below.
+            let mut integrity_failures: Vec<(
+                WAPatchName,
+                wacore::appstate_sync::AppStateProcessingError,
+            )> = Vec::new();
             loop {
                 let (name, processing) = {
                     let Some(pl) = patch_lists.next() else {
@@ -6213,6 +6252,10 @@ impl Client {
                             target: "Client/AppState",
                             "Batched sync: apply failed for {name:?}: {e}"
                         );
+                        if snapshot_integrity_failure(&e) {
+                            integrity_failures.push((name, e));
+                            continue;
+                        }
                         apply_error = Some((name, e));
                         break;
                     }
@@ -6237,6 +6280,13 @@ impl Client {
             // Duplicates are already gone, dropped above before anything applied
             // them.
             let mut answered = CollectionSet::default();
+            // Integrity failures were answered by the response and refused
+            // per collection, so the unaccounted pass below must not file
+            // them as merely unapplied. They land in the fatal bucket when
+            // their outcome is recorded after dispatch.
+            for (name, _) in &integrity_failures {
+                answered.insert(*name);
+            }
             let mut baseline_error: Option<AppStateSyncFailure> = None;
 
             for (ref mut mutations, ref new_state, ref list) in results {
@@ -6379,6 +6429,31 @@ impl Client {
                         );
                         outcome.retryable.push(name);
                     }
+                }
+            }
+
+            // Recorded only now, after everything this round did apply has
+            // been dispatched and reconciled. The refused collection is
+            // fatal for this outcome: WA Web moves it to its fatal state
+            // once snapshot recovery cannot supply a collection it can
+            // trust, and fatal work is not server-retried. The escalation
+            // in this loop is what can still move it. Nothing was
+            // committed for it, so dispatch from its error is conversion
+            // only.
+            for (name, error) in integrity_failures {
+                let full_sync = replaying_snapshot.contains(name);
+                let error = self
+                    .dispatch_committed_mutations_from_error(
+                        error,
+                        name,
+                        _operation.is_some(),
+                        full_sync,
+                        full_sync,
+                    )
+                    .await;
+                outcome.fatal.push(name);
+                if key_recovery {
+                    Box::pin(self.escalate_to_snapshot_recovery(name, &error)).await;
                 }
             }
 
