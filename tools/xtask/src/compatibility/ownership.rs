@@ -265,9 +265,7 @@ mod tests {
     #[test]
     fn named_second_checkout_cannot_change_qualified_source() {
         let source = OWNER.replace("      - name: Build driver", "      - name: Replace source\n        uses: actions/checkout@v7\n        with:\n          ref: main\n      - name: Build driver");
-        assert!(
-            verify_owner(&source, Lane::Native, &pinned_toolchain()).is_err()
-        );
+        assert!(verify_owner(&source, Lane::Native, &pinned_toolchain()).is_err());
     }
 
     #[test]
@@ -423,9 +421,7 @@ mod tests {
             ),
         ] {
             assert!(OWNER.contains(&before));
-            assert!(
-                verify_owner(&OWNER.replace(&before, &after), Lane::Msrv, "1.95.0").is_err()
-            );
+            assert!(verify_owner(&OWNER.replace(&before, &after), Lane::Msrv, "1.95.0").is_err());
         }
     }
 
@@ -442,9 +438,7 @@ mod tests {
             "{}\n  disabled:\n    if: false\n    runs-on: ubuntu-latest\n    steps:\n{native}",
             OWNER.replace(native, "")
         );
-        assert!(
-            verify_owner(&moved, Lane::Native, &pinned_toolchain()).is_err()
-        );
+        assert!(verify_owner(&moved, Lane::Native, &pinned_toolchain()).is_err());
     }
 
     #[test]

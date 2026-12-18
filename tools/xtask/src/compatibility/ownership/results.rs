@@ -312,7 +312,11 @@ fn execution_sources(
         ])?)?)
     };
     super::verify_wrapper(&read(".github/workflows/consumers.yml")?)?;
-    super::verify_execution(&read(".github/workflows/consumer-hosts.yml")?, lane, toolchain)
+    super::verify_execution(
+        &read(".github/workflows/consumer-hosts.yml")?,
+        lane,
+        toolchain,
+    )
 }
 
 #[allow(clippy::disallowed_methods)]
