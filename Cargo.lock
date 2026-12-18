@@ -5887,7 +5887,7 @@ dependencies = [
 
 [[package]]
 name = "wacore"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -5945,7 +5945,7 @@ dependencies = [
 
 [[package]]
 name = "wacore-appstate"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "codspeed-divan-compat",
  "hex",
@@ -5965,7 +5965,7 @@ dependencies = [
 
 [[package]]
 name = "wacore-binary"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "codspeed-divan-compat",
@@ -5987,7 +5987,7 @@ dependencies = [
 
 [[package]]
 name = "wacore-derive"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5998,7 +5998,7 @@ dependencies = [
 
 [[package]]
 name = "wacore-libsignal"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
@@ -6034,7 +6034,7 @@ dependencies = [
 
 [[package]]
 name = "wacore-noise"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "bytes",
  "codspeed-divan-compat",
@@ -6081,7 +6081,7 @@ dependencies = [
 
 [[package]]
 name = "waproto"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "buffa",
  "buffa-build",
@@ -6459,7 +6459,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "aes 0.9.4",
  "anyhow",
@@ -6547,7 +6547,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-sqlite-storage"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -6572,7 +6572,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-tokio-transport"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -6592,7 +6592,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-ureq-http-client"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "async-trait",
  "rustls",
@@ -6604,7 +6604,7 @@ dependencies = [
 
 [[package]]
 name = "whatsapp-rust-voip-cli"
-version = "0.8.0"
+version = "0.9.0"
 dependencies = [
  "anyhow",
  "async-channel",
