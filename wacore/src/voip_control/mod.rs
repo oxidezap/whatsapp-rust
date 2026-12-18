@@ -72,7 +72,7 @@ pub mod ports;
 pub use ports::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
 pub use ports::{
     MediaAudioPorts, MediaConnectedHook, MediaOpenContext, MediaVideoChannels, TimedVideoFrame,
-    VideoFrame, VideoInput, VideoSink, VideoSource, VideoTeardownHook,
+    VideoFrame, VideoInput, VideoOrientation, VideoSink, VideoSource, VideoTeardownHook,
 };
 // RTC app-data payload encoding (reactions), pure and engine-free.
 pub mod app_data;

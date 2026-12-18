@@ -54,7 +54,7 @@ use crate::client::{CallError, Client};
 #[cfg(all(test, feature = "voip-engine-wacore"))]
 use crate::voip::audio::WA_FRAME_SAMPLES;
 use crate::voip::audio::{AudioSink, AudioSource, EncodedAudioSink, EncodedAudioSource};
-use crate::voip::video::{TimedVideoFrame, VideoSink, VideoSource};
+use crate::voip::video::{TimedVideoFrame, VideoOrientation, VideoSink, VideoSource};
 
 #[derive(Clone)]
 enum AudioEndpoints {
@@ -4691,8 +4691,20 @@ impl CallHandle {
     }
 
     /// Announce this side's camera rotation to the peer, as quarter turns in
-    /// `0..=3`. This sets signaling only. To also rotate encoded pictures, set
-    /// [`TimedVideoFrame::orientation`] to `(4 - orientation) & 3` on each one.
+    /// `0..=3`. Build the value with [`VideoOrientation::from_signaling`],
+    /// which rejects anything outside that range, and pass
+    /// [`VideoOrientation::signaling`] here.
+    ///
+    /// This sets signaling only, on purpose. It never rewrites the rotation on
+    /// a picture: a frame already captured and a relayed frame whose rotation
+    /// arrived in frame spelling each keep the orientation they were built
+    /// with. A frame from a superseded source generation is a different case:
+    /// the generation guard discards it before it can be sent, whatever
+    /// rotation it carries. To rotate
+    /// encoded pictures from now on, set [`TimedVideoFrame::orientation`] to
+    /// [`VideoOrientation::frame_rotation`] of the same validated value on
+    /// each new frame. The conversion lives in [`VideoOrientation`], so the
+    /// producer copies no negation or bit mask.
     ///
     /// Every `<video>` this call sends from now on carries it. While video is
     /// running the change is announced at once, as a `<video state=1>` that
@@ -4756,6 +4768,20 @@ impl CallHandle {
         let stanza = self.video_state_stanza(&*client, &self.peer_jid(), VideoState::Enabled);
         client.send_node(stanza).await?;
         Ok(())
+    }
+
+    /// [`set_video_orientation`](Self::set_video_orientation) for a validated
+    /// [`VideoOrientation`].
+    ///
+    /// The range check already happened at construction, so this cannot be
+    /// refused for an out-of-range value. Stamp outgoing pictures with
+    /// [`VideoOrientation::frame_rotation`] of the same value. Like the `u8`
+    /// entry point, this sets signaling only and rewrites no picture.
+    pub async fn set_video_orientation_value(
+        &self,
+        orientation: VideoOrientation,
+    ) -> Result<(), CallError> {
+        self.set_video_orientation(orientation.signaling()).await
     }
 
     /// UPGRADE the call to video (we initiate): attaches the endpoints, enables the media plane,
@@ -13231,6 +13257,58 @@ mod tests {
         handle.hangup_local().await;
     }
 
+    /// One validated value announces each signaling spelling, including the
+    /// turn back to upright. The `u8` entry point keeps its range refusal;
+    /// this entry point cannot be refused for range, because
+    /// [`VideoOrientation::from_signaling`] already turned it away.
+    #[tokio::test]
+    async fn validated_orientation_value_announces_each_signaling_spelling() {
+        let (client, _sent, handle, _relay_keepalive) = sending_handle().await;
+        let (vsrc, vsink) = video_endpoints();
+        handle.start_video(vsrc, vsink).await.expect("start_video");
+        client.call_registry().apply_peer_video_state(
+            "CID-FACADE",
+            handle.generation,
+            VideoState::UpgradeAccept,
+        );
+        assert!(client.call_registry().transition_if_current(
+            "CID-FACADE",
+            handle.generation,
+            CallPhase::Connecting
+        ));
+        for signaling in [1u8, 3, 2, 0] {
+            let orientation =
+                VideoOrientation::from_signaling(signaling).expect("quarter turns in range");
+            assert_eq!(orientation.signaling(), signaling);
+            let waiter = client.wait_for_sent_node(crate::client::NodeFilter::tag("call"));
+            handle
+                .set_video_orientation_value(orientation)
+                .await
+                .expect("rotate");
+            let node = tokio::time::timeout(Duration::from_secs(2), waiter)
+                .await
+                .expect("announcement must be sent")
+                .expect("waiter");
+            let expected = signaling.to_string();
+            assert_eq!(
+                call_action_of(&node)
+                    .as_node_ref()
+                    .attrs()
+                    .optional_string("device_orientation")
+                    .as_deref(),
+                Some(expected.as_str()),
+                "signaling {signaling} reaches the wire verbatim"
+            );
+            assert_eq!(
+                client
+                    .call_registry()
+                    .local_video_orientation("CID-FACADE", handle.generation),
+                Some(signaling)
+            );
+        }
+        handle.hangup_local().await;
+    }
+
     /// Out of range is refused rather than folded in: `4` is a caller counting
     /// something other than quarter turns, and answering it with `0` would leave
     /// the call upright and wrong. The stored value must survive the attempt.
@@ -14534,6 +14612,75 @@ mod tests {
         assert_eq!(forwarded.orientation, 3);
         assert_eq!(forwarded.generation, 1);
         assert_eq!(forwarded.captured_at, Some(captured_at));
+    }
+
+    /// The producer side of the contract: one validated orientation per frame,
+    /// stamped through `frame_rotation`, with the inverse mapping applied
+    /// exactly once. Frames keep their own timestamp and the feed's
+    /// generation while the rotation changes, including the turn back to
+    /// upright. A relayed frame arrives in frame spelling already, so its
+    /// explicit rotation passes through unchanged and is never inverted a
+    /// second time.
+    #[tokio::test]
+    async fn timed_feed_stamps_each_validated_rotation_and_copies_relayed_ones() {
+        let client = make_client().await;
+        let shared = VideoShared::new();
+        let (_legacy_rx, timed_rx, ctl_rx) = shared.take_receivers();
+        let (src_tx, src_rx) = async_channel::unbounded::<TimedVideoFrame>();
+        let (vout_tx, _vout_rx) = async_channel::unbounded::<VideoFrame>();
+        let source: Arc<dyn VideoSource> = Arc::new(TimedCaptureSource { frames: src_rx });
+        let sink: Arc<dyn VideoSink> = Arc::new(vout_tx);
+        shared.attach_endpoints(&*client, &source, &sink, Arc::new(EndedFlag::default()));
+        assert_eq!(
+            ctl_rx.recv().await.unwrap(),
+            VideoControl::SetInputGeneration(1)
+        );
+        assert_eq!(
+            ctl_rx.recv().await.unwrap(),
+            VideoControl::SetTimestampStride(6000)
+        );
+
+        let mut timestamp = 12_000u32;
+        for (signaling, rotation) in [(1u8, 3u8), (2, 2), (3, 1), (0, 0)] {
+            let orientation =
+                VideoOrientation::from_signaling(signaling).expect("quarter turns in range");
+            src_tx
+                .send(
+                    TimedVideoFrame::builder()
+                        .data(vec![1, 2, 3])
+                        .timestamp(timestamp)
+                        .orientation(orientation.frame_rotation())
+                        .build(),
+                )
+                .await
+                .unwrap();
+            let forwarded = timed_rx.recv().await.unwrap();
+            assert_eq!(
+                forwarded.orientation, rotation,
+                "signaling {signaling} stamps rotation {rotation}"
+            );
+            assert_eq!(forwarded.timestamp, timestamp);
+            assert_eq!(forwarded.generation, 1);
+            timestamp += 6000;
+        }
+
+        src_tx
+            .send(
+                TimedVideoFrame::builder()
+                    .data(vec![4, 5, 6])
+                    .timestamp(timestamp)
+                    .orientation(3)
+                    .build(),
+            )
+            .await
+            .unwrap();
+        let forwarded = timed_rx.recv().await.unwrap();
+        assert_eq!(
+            forwarded.orientation, 3,
+            "an explicit relayed rotation is copied, not inverted again"
+        );
+        assert_eq!(forwarded.timestamp, timestamp);
+        assert_eq!(forwarded.generation, 1);
     }
 
     #[tokio::test]
