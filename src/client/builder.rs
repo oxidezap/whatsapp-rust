@@ -647,9 +647,9 @@ impl ClientBuilder {
 
     /// A/B props to keep from the server's catalog, on top of the ones the
     /// library reads itself, so the application can read them with
-    /// [`Client::ab_prop_enabled`]. The client discards every prop it does not
-    /// watch while the catalog streams in, so the set is fixed here, before
-    /// the first fetch. Accumulates across calls.
+    /// [`Client::ab_prop_enabled`] or [`Client::ab_prop_str`]. The client
+    /// discards every prop it does not watch while the catalog streams in, so
+    /// the set is fixed here, before the first fetch. Accumulates across calls.
     pub fn with_watched_ab_props(mut self, props: impl IntoIterator<Item = AbProp>) -> Self {
         self.options.watched_ab_props.extend(props);
         self
@@ -1930,6 +1930,14 @@ mod tests {
             client.ab_prop_enabled(AURA_PINNED_CHATS_ENABLED).await,
             None
         );
+        assert_eq!(
+            client
+                .ab_prop_str(AURA_PINNED_CHATS_BENEFIT_ACTIVE)
+                .await
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(client.ab_prop_str(AURA_PINNED_CHATS_ENABLED).await, None);
         client.signal_shutdown_sync();
     }
 

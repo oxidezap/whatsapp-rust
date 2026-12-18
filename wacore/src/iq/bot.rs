@@ -1,25 +1,51 @@
-//! Bot directory IQ types and specifications (`xmlns="bot"`).
+//! Bot directory IQ (`xmlns="bot"`) and Muse (Hatch) bot identity types.
 //!
-//! This is the catalogue of first-party AI bots the server offers an account:
-//! a set of display sections, each holding `(jid, persona_id)` pairs. It is not
-//! related to the bot *framework* in the `whatsapp-rust` crate, which builds a
-//! client that answers messages.
+//! The directory IQ returns the catalogue of first-party AI bots the server
+//! offers an account: display sections holding `(jid, persona_id)` pairs. It is
+//! not related to the bot *framework* in the `whatsapp-rust` crate, which builds
+//! a client that answers messages.
 //!
-//! The persona ids returned here are the input to the `WAWebFetchBotProfilesGQLQuery`
-//! MEX operation, which hydrates them into displayable profiles (name, description,
-//! creator, icebreakers). This IQ says *which* bots exist; that operation says what
-//! they are.
+//! In WhatsApp Web, directory `persona_id`s are hydrated through
+//! `WAWebFetchBotProfilesGQLQuery` over the canonical HTTP `/graphql/` endpoint
+//! (`WAWebRelayClient`, `environmentType: "whatsapp_web"`), not over the
+//! `w:mex` IQ transport.
+//!
+//! By contrast, the Muse (Hatch) bot (`1807055946647697@bot`) is treated as a
+//! static profile (`WAWebBotStaticProfiles`): WhatsApp Web skips directory and
+//! WASS profile queries for it, seeding its initial name and thumbnail URL from
+//! the `ai_hatch_integration_bot_profile` A/B prop (code 26190) and applying
+//! live name and encrypted avatar updates from `AI_METADATA_OPERATION`
+//! (`hatch_metadata_sync`, `identity.updated`) protocol messages.
 
 use crate::WireEnum;
+use crate::download::{Downloadable, MediaType};
 use crate::iq::node::{IqParseError, optional_attr, required_child};
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Node, NodeContent, NodeContentRef, NodeRef, Server};
 
 /// IQ namespace for bot directory operations.
 pub const BOT_IQ_NAMESPACE: &str = "bot";
+
+/// User part of the static Muse (Hatch) AI bot JID (`1807055946647697@bot`,
+/// `WAWebBotUtils.HATCH_BOT_FBID_WID`).
+pub const MUSE_BOT_USER: &str = "1807055946647697";
+
+/// Returns the canonical JID for the Muse (Hatch) AI bot (`1807055946647697@bot`).
+pub fn muse_bot_jid() -> Jid {
+    Jid::new(MUSE_BOT_USER, Server::Bot)
+}
+
+/// True when `jid` identifies the static Muse (Hatch) AI bot (`1807055946647697@bot`).
+pub fn is_muse_bot_jid(jid: &Jid) -> bool {
+    jid.server == Server::Bot && jid.user == MUSE_BOT_USER
+}
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -460,6 +486,331 @@ impl IqSpec for GetBotListSpec {
     }
 }
 
+/// Initial profile metadata for the Muse (Hatch) AI bot (`1807055946647697@bot`),
+/// carried in the `ai_hatch_integration_bot_profile` A/B prop (code 26190).
+///
+/// Mirrors WhatsApp Web's `WAWebHatchGating` (`getHatchBotName` /
+/// `getHatchBotProfileThumb`) and `WAWebInitializeBotContact`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct HatchBotProfile {
+    /// Initial display name, when non-empty.
+    pub name: Option<String>,
+    /// Initial thumbnail URL (`profile_thumb`), when non-empty.
+    pub profile_thumb: Option<String>,
+}
+
+impl HatchBotProfile {
+    /// Parse the JSON string value of `ai_hatch_integration_bot_profile`.
+    ///
+    /// Returns `None` for empty strings, malformed JSON, non-object JSON, or
+    /// objects that contain neither a non-empty `name` nor a non-empty
+    /// `profile_thumb`. Non-string field values are ignored independently so
+    /// one malformed field does not discard the other, matching
+    /// `WAWebHatchGating`.
+    pub fn parse_ab_prop(raw: &str) -> Option<Self> {
+        if raw.is_empty() {
+            return None;
+        }
+        let Value::Object(map) = serde_json::from_str::<Value>(raw).ok()? else {
+            return None;
+        };
+        let name = map
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let profile_thumb = map
+            .get("profile_thumb")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if name.is_none() && profile_thumb.is_none() {
+            return None;
+        }
+        Some(Self {
+            name,
+            profile_thumb,
+        })
+    }
+}
+
+/// Media kind carried inside a pushed Hatch (Muse) identity avatar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, WireEnum)]
+#[non_exhaustive]
+pub enum HatchSecureMediaType {
+    #[wire = "image"]
+    Image,
+    #[wire = "video"]
+    Video,
+}
+
+/// Encrypted WhatsApp media reference for a pushed Muse (Hatch) avatar
+/// (`secure_image` or an entry in `secure_video_variants`).
+///
+/// Implements [`Downloadable`] so callers can decrypt and fetch the avatar
+/// through the standard media download pipeline, matching
+/// `WAWebHatchDownloadSecureAvatar`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HatchSecureMedia {
+    pub media_type: HatchSecureMediaType,
+    pub direct_path: String,
+    pub media_key: Vec<u8>,
+    pub file_enc_sha256: Vec<u8>,
+    pub file_sha256: Vec<u8>,
+    pub mime_type: Option<String>,
+    pub sidecar_b64: Option<String>,
+    pub file_length: Option<u64>,
+    /// Optional `https://<subdomains>.whatsapp.net/...` URL validated by the
+    /// same host rule as `WAWebAIHatchIdentityStore.validateWhatsAppNetUrl`.
+    pub static_url: Option<String>,
+}
+
+impl Downloadable for HatchSecureMedia {
+    fn direct_path(&self) -> Option<&str> {
+        Some(self.direct_path.as_str())
+    }
+
+    fn media_key(&self) -> Option<&[u8]> {
+        Some(self.media_key.as_slice())
+    }
+
+    fn file_enc_sha256(&self) -> Option<&[u8]> {
+        Some(self.file_enc_sha256.as_slice())
+    }
+
+    fn file_sha256(&self) -> Option<&[u8]> {
+        Some(self.file_sha256.as_slice())
+    }
+
+    fn file_length(&self) -> Option<u64> {
+        self.file_length
+    }
+
+    fn app_info(&self) -> MediaType {
+        match self.media_type {
+            HatchSecureMediaType::Image => MediaType::Image,
+            HatchSecureMediaType::Video => MediaType::Video,
+        }
+    }
+
+    fn static_url(&self) -> Option<&str> {
+        self.static_url.as_deref()
+    }
+}
+
+/// Pushed identity update for the Muse (Hatch) bot decoded from an
+/// `AI_METADATA_OPERATION` (`hatch_metadata_sync`) `identity.updated` event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HatchIdentityUpdate {
+    /// Non-blank display name, when supplied.
+    pub name: Option<String>,
+    /// Encrypted still avatar, when supplied and structurally valid.
+    pub secure_image: Option<HatchSecureMedia>,
+    /// Encrypted video avatar variants keyed by variant name.
+    pub secure_video_variants: BTreeMap<String, HatchSecureMedia>,
+    /// Event timestamp in milliseconds (`ts_ms`, or the outer protobuf fallback).
+    pub timestamp_ms: Option<i64>,
+    /// Optional sequence number for tie-breaking same-timestamp updates.
+    pub seq: Option<i64>,
+    /// Optional session identifier carried inside the inner payload.
+    pub session_id: Option<String>,
+}
+
+/// Errors returned while decoding a `hatch_metadata_sync` JSON envelope.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum HatchMetadataError {
+    #[error("hatch metadata payload is not valid JSON: {0}")]
+    InvalidJson(#[from] serde_json::Error),
+    #[error("hatch metadata payload root must be a JSON object")]
+    NonObjectPayload,
+    #[error("unsupported hatch metadata version: {0:?}")]
+    UnsupportedVersion(Option<i64>),
+    #[error("hatch metadata event envelope is missing an object payload")]
+    InvalidPayload,
+    #[error("hatch metadata event envelope is missing a non-empty event name")]
+    MissingOpKey,
+}
+
+const HATCH_METADATA_VERSION: i64 = 1;
+const HATCH_OP_IDENTITY_UPDATED: &str = "identity.updated";
+const HATCH_METHOD_IGNORED_IDEAS_RECORD: &str = "ideas.execute.record";
+
+/// Decode a `ProtocolMessage` `AI_METADATA_OPERATION` `hatch_metadata_sync.data`
+/// payload into a [`HatchIdentityUpdate`] when it carries an `identity.updated`
+/// event.
+///
+/// Mirrors WhatsApp Web's `WAWebHatchMetadataOperationDecoder`,
+/// `WAWebHatchPayloadDecoder`, `WAWebHatchSecureMediaDecoder`, and
+/// `WAWebAIHatchIdentityStore.validateWhatsAppNetUrl`.
+///
+/// Returns `Ok(None)` for valid non-identity envelopes (`req`, `res`,
+/// `ideas.execute.record`, other event keys such as `agent.status`, or an
+/// `identity.updated` payload carrying no non-blank name and no valid avatar).
+/// Pass `hatch_metadata_sync.timestamp_ms` as `fallback_timestamp_ms` when the
+/// outer protobuf carries one.
+pub fn parse_hatch_identity_update(
+    data: &[u8],
+    fallback_timestamp_ms: Option<i64>,
+) -> Result<Option<HatchIdentityUpdate>, HatchMetadataError> {
+    let root: Value = serde_json::from_slice(data)?;
+    let Some(root_obj) = root.as_object() else {
+        return Err(HatchMetadataError::NonObjectPayload);
+    };
+    if root_obj
+        .get("payload")
+        .and_then(Value::as_object)
+        .and_then(|payload| payload.get("method"))
+        .and_then(Value::as_str)
+        == Some(HATCH_METHOD_IGNORED_IDEAS_RECORD)
+    {
+        return Ok(None);
+    }
+    let version = root_obj.get("version").and_then(Value::as_i64);
+    if version != Some(HATCH_METADATA_VERSION) {
+        return Err(HatchMetadataError::UnsupportedVersion(version));
+    }
+    if matches!(
+        root_obj.get("type").and_then(Value::as_str),
+        Some("req" | "res")
+    ) {
+        return Ok(None);
+    }
+    let Some(envelope) = root_obj.get("payload").and_then(Value::as_object) else {
+        return Err(HatchMetadataError::InvalidPayload);
+    };
+    let Some(op_key) = envelope
+        .get("event")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(HatchMetadataError::MissingOpKey);
+    };
+    if op_key != HATCH_OP_IDENTITY_UPDATED {
+        return Ok(None);
+    }
+
+    let Some(inner) = envelope.get("payload").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    let name = inner
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
+    let avatar = inner.get("avatar").and_then(Value::as_object);
+    let secure_image = avatar
+        .and_then(|a| a.get("secure_image"))
+        .and_then(parse_hatch_secure_media);
+    let mut secure_video_variants = BTreeMap::new();
+    if let Some(variants) = avatar
+        .and_then(|a| a.get("secure_video_variants"))
+        .and_then(Value::as_array)
+    {
+        for entry in variants {
+            let Some(entry_obj) = entry.as_object() else {
+                continue;
+            };
+            let Some(variant) = entry_obj
+                .get("variant")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            if let Some(media) = entry_obj.get("media").and_then(parse_hatch_secure_media) {
+                secure_video_variants.insert(variant.to_owned(), media);
+            }
+        }
+    }
+    if name.is_none() && secure_image.is_none() && secure_video_variants.is_empty() {
+        return Ok(None);
+    }
+
+    let timestamp_ms = envelope
+        .get("ts_ms")
+        .and_then(Value::as_i64)
+        .or(fallback_timestamp_ms);
+    let seq = envelope.get("seq").and_then(Value::as_i64);
+    let session_id = inner
+        .get("session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    Ok(Some(HatchIdentityUpdate {
+        name,
+        secure_image,
+        secure_video_variants,
+        timestamp_ms,
+        seq,
+        session_id,
+    }))
+}
+
+fn parse_hatch_secure_media(value: &Value) -> Option<HatchSecureMedia> {
+    let obj = value.as_object()?;
+    let media_type = obj
+        .get("media_type")
+        .and_then(Value::as_str)
+        .and_then(|s| HatchSecureMediaType::try_from(s).ok())?;
+    let direct_path = read_non_empty_str(obj, "direct_path")?.to_owned();
+    let media_key = STANDARD
+        .decode(read_non_empty_str(obj, "media_key_b64")?)
+        .ok()?;
+    let file_enc_sha256 = STANDARD
+        .decode(read_non_empty_str(obj, "file_enc_sha256_b64")?)
+        .ok()?;
+    let file_sha256 = STANDARD
+        .decode(read_non_empty_str(obj, "file_sha256_b64")?)
+        .ok()?;
+    let mime_type = read_non_empty_str(obj, "mime_type").map(str::to_owned);
+    let sidecar_b64 = read_non_empty_str(obj, "sidecar_b64").map(str::to_owned);
+    let file_length = obj.get("file_length").and_then(Value::as_u64);
+    let static_url = read_non_empty_str(obj, "url")
+        .filter(|url| is_valid_whatsapp_net_url(url))
+        .map(str::to_owned);
+
+    Some(HatchSecureMedia {
+        media_type,
+        direct_path,
+        media_key,
+        file_enc_sha256,
+        file_sha256,
+        mime_type,
+        sidecar_b64,
+        file_length,
+        static_url,
+    })
+}
+
+fn read_non_empty_str<'a>(obj: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a str> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+/// Matches `WAWebAIHatchIdentityStore.validateWhatsAppNetUrl`:
+/// `/^https:\/\/[a-z0-9.-]+\.whatsapp\.net\//`.
+fn is_valid_whatsapp_net_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some((host, _path)) = rest.split_once('/') else {
+        return false;
+    };
+    let Some(prefix) = host.strip_suffix(".whatsapp.net") else {
+        return false;
+    };
+    !prefix.is_empty()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.' || b == b'-')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,5 +1190,202 @@ mod tests {
 
         let node = list.clone().into_node();
         assert_eq!(BotList::try_from_node(&node).expect("round trip"), list);
+    }
+
+    #[test]
+    fn muse_bot_jid_helpers_match_only_hatch_bot_server_and_user() {
+        let jid = muse_bot_jid();
+        assert_eq!(jid.to_string(), "1807055946647697@bot");
+        assert!(is_muse_bot_jid(&jid));
+        assert!(!is_muse_bot_jid(&Jid::new(MUSE_BOT_USER, Server::Pn)));
+        assert!(!is_muse_bot_jid(&Jid::new("10000000000000", Server::Bot)));
+    }
+
+    #[test]
+    fn hatch_bot_profile_parses_ab_prop_and_ignores_invalid_fields() {
+        assert_eq!(HatchBotProfile::parse_ab_prop(""), None);
+        assert_eq!(HatchBotProfile::parse_ab_prop("not-json"), None);
+        assert_eq!(HatchBotProfile::parse_ab_prop("[]"), None);
+        assert_eq!(HatchBotProfile::parse_ab_prop("{}"), None);
+        assert_eq!(
+            HatchBotProfile::parse_ab_prop(r#"{"name":"","profile_thumb":""}"#),
+            None
+        );
+
+        let full = HatchBotProfile::parse_ab_prop(
+            r#"{"name":"Muse","profile_thumb":"https://static.whatsapp.net/muse.png"}"#,
+        )
+        .expect("valid profile");
+        assert_eq!(full.name.as_deref(), Some("Muse"));
+        assert_eq!(
+            full.profile_thumb.as_deref(),
+            Some("https://static.whatsapp.net/muse.png")
+        );
+
+        // Non-string fields are ignored independently, matching WAWebHatchGating.
+        let partial = HatchBotProfile::parse_ab_prop(
+            r#"{"name":123,"profile_thumb":"https://static.whatsapp.net/muse.png"}"#,
+        )
+        .expect("partial profile");
+        assert_eq!(partial.name, None);
+        assert_eq!(
+            partial.profile_thumb.as_deref(),
+            Some("https://static.whatsapp.net/muse.png")
+        );
+    }
+
+    #[test]
+    fn hatch_identity_update_parses_name_secure_image_and_video_variants() {
+        let media_key = [7u8; 32];
+        let enc_hash = [8u8; 32];
+        let plain_hash = [9u8; 32];
+        let key_b64 = STANDARD.encode(media_key);
+        let enc_b64 = STANDARD.encode(enc_hash);
+        let plain_b64 = STANDARD.encode(plain_hash);
+
+        let payload = serde_json::json!({
+            "version": 1,
+            "payload": {
+                "event": "identity.updated",
+                "ts_ms": 1_700_000_000_123_i64,
+                "seq": 42,
+                "payload": {
+                    "session_id": "sess-1",
+                    "name": "Muse Assistant",
+                    "avatar": {
+                        "secure_image": {
+                            "media_type": "image",
+                            "direct_path": "/v/t62.7118-24/sample",
+                            "media_key_b64": key_b64,
+                            "file_enc_sha256_b64": enc_b64,
+                            "file_sha256_b64": plain_b64,
+                            "mime_type": "image/webp",
+                            "file_length": 4096,
+                            "url": "https://mmg.whatsapp.net/v/t62.7118-24/sample"
+                        },
+                        "secure_video_variants": [
+                            {
+                                "variant": "working",
+                                "media": {
+                                    "media_type": "video",
+                                    "direct_path": "/v/t62.7161-24/working",
+                                    "media_key_b64": key_b64,
+                                    "file_enc_sha256_b64": enc_b64,
+                                    "file_sha256_b64": plain_b64,
+                                    "mime_type": "video/mp4",
+                                    "sidecar_b64": "AAAA",
+                                    "url": "https://evil.example.com/blocked"
+                                }
+                            },
+                            {
+                                "variant": "",
+                                "media": {
+                                    "media_type": "video",
+                                    "direct_path": "/ignored"
+                                }
+                            }
+                        ]
+                    }
+                }
+            }
+        });
+
+        let update = parse_hatch_identity_update(&serde_json::to_vec(&payload).unwrap(), Some(99))
+            .expect("valid identity update")
+            .expect("some identity");
+        assert_eq!(update.name.as_deref(), Some("Muse Assistant"));
+        assert_eq!(update.timestamp_ms, Some(1_700_000_000_123));
+        assert_eq!(update.seq, Some(42));
+        assert_eq!(update.session_id.as_deref(), Some("sess-1"));
+
+        let image = update.secure_image.expect("secure_image");
+        assert_eq!(image.media_type, HatchSecureMediaType::Image);
+        assert_eq!(image.app_info(), MediaType::Image);
+        assert_eq!(image.direct_path(), Some("/v/t62.7118-24/sample"));
+        assert_eq!(image.media_key(), Some(media_key.as_slice()));
+        assert_eq!(image.file_enc_sha256(), Some(enc_hash.as_slice()));
+        assert_eq!(image.file_sha256(), Some(plain_hash.as_slice()));
+        assert_eq!(image.file_length(), Some(4096));
+        assert_eq!(image.mime_type.as_deref(), Some("image/webp"));
+        assert_eq!(
+            image.static_url(),
+            Some("https://mmg.whatsapp.net/v/t62.7118-24/sample")
+        );
+
+        assert_eq!(update.secure_video_variants.len(), 1);
+        let working = update
+            .secure_video_variants
+            .get("working")
+            .expect("working variant");
+        assert_eq!(working.media_type, HatchSecureMediaType::Video);
+        assert_eq!(working.app_info(), MediaType::Video);
+        assert_eq!(working.sidecar_b64.as_deref(), Some("AAAA"));
+        // Non-whatsapp.net URLs are stripped, matching validateWhatsAppNetUrl.
+        assert_eq!(working.static_url(), None);
+    }
+
+    #[test]
+    fn hatch_identity_update_uses_fallback_timestamp_and_skips_non_identity_envelopes() {
+        let name_only = serde_json::json!({
+            "version": 1,
+            "payload": {
+                "event": "identity.updated",
+                "payload": { "name": "Muse" }
+            }
+        });
+        let parsed =
+            parse_hatch_identity_update(&serde_json::to_vec(&name_only).unwrap(), Some(555))
+                .expect("parses")
+                .expect("some");
+        assert_eq!(parsed.name.as_deref(), Some("Muse"));
+        assert_eq!(parsed.timestamp_ms, Some(555));
+        assert!(parsed.secure_image.is_none());
+        assert!(parsed.secure_video_variants.is_empty());
+
+        for ignored in [
+            serde_json::json!({ "version": 1, "type": "req", "payload": {} }),
+            serde_json::json!({ "version": 1, "type": "res", "payload": {} }),
+            serde_json::json!({ "version": 2, "payload": { "method": "ideas.execute.record" } }),
+            serde_json::json!({ "version": 1, "payload": { "event": "agent.status", "payload": {} } }),
+            serde_json::json!({ "version": 1, "payload": { "event": "identity.updated", "payload": { "name": "   " } } }),
+        ] {
+            let res = parse_hatch_identity_update(&serde_json::to_vec(&ignored).unwrap(), None)
+                .expect("ignored envelope must not error");
+            assert_eq!(res, None, "payload={ignored}");
+        }
+    }
+
+    #[test]
+    fn hatch_identity_update_rejects_malformed_envelopes_and_validates_urls() {
+        assert!(matches!(
+            parse_hatch_identity_update(b"{not json", None),
+            Err(HatchMetadataError::InvalidJson(_))
+        ));
+        assert!(matches!(
+            parse_hatch_identity_update(b"[]", None),
+            Err(HatchMetadataError::NonObjectPayload)
+        ));
+        assert!(matches!(
+            parse_hatch_identity_update(br#"{"version":2,"payload":{}}"#, None),
+            Err(HatchMetadataError::UnsupportedVersion(Some(2)))
+        ));
+        assert!(matches!(
+            parse_hatch_identity_update(br#"{"version":1,"payload":"bad"}"#, None),
+            Err(HatchMetadataError::InvalidPayload)
+        ));
+        assert!(matches!(
+            parse_hatch_identity_update(br#"{"version":1,"payload":{"event":""}}"#, None),
+            Err(HatchMetadataError::MissingOpKey)
+        ));
+
+        assert!(is_valid_whatsapp_net_url("https://mmg.whatsapp.net/a"));
+        assert!(is_valid_whatsapp_net_url("https://a-1.b2.whatsapp.net/"));
+        assert!(!is_valid_whatsapp_net_url("http://mmg.whatsapp.net/a"));
+        assert!(!is_valid_whatsapp_net_url("https://whatsapp.net/a"));
+        assert!(!is_valid_whatsapp_net_url("https://MMG.whatsapp.net/a"));
+        assert!(!is_valid_whatsapp_net_url("https://mmg.whatsapp.net"));
+        assert!(!is_valid_whatsapp_net_url(
+            "https://evil.com/mmg.whatsapp.net/"
+        ));
     }
 }

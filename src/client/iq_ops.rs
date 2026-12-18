@@ -180,6 +180,19 @@ impl Client {
         self.ab_props.get_bool(prop).await
     }
 
+    /// The server's raw string value for an A/B prop, or `None` when the client
+    /// holds none: the prop is not watched (see
+    /// [`ClientBuilder::with_watched_ab_props`](crate::ClientBuilder::with_watched_ab_props)),
+    /// the catalog has not been fetched yet (it is on every connect, unless
+    /// [`with_ab_props_fetch`](crate::ClientBuilder::with_ab_props_fetch)
+    /// turned that off), or the server did not send it.
+    pub async fn ab_prop_str(
+        &self,
+        prop: wacore::iq::abprops::AbProp,
+    ) -> Option<wacore_binary::CompactString> {
+        self.ab_props.get(prop).await
+    }
+
     pub async fn fetch_privacy_settings(
         &self,
     ) -> Result<wacore::iq::privacy::PrivacySettingsResponse, crate::request::IqError> {

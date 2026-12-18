@@ -1637,7 +1637,8 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
     }
 
     /// A/B props the application wants to read with
-    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled); see
+    /// [`Client::ab_prop_enabled`](crate::Client::ab_prop_enabled) or
+    /// [`Client::ab_prop_str`](crate::Client::ab_prop_str); see
     /// [`ClientBuilder::with_watched_ab_props`](crate::client::ClientBuilder::with_watched_ab_props).
     pub fn with_watched_ab_props(
         mut self,

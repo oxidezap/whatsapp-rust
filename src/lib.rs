@@ -676,6 +676,11 @@ pub use features::{
     ScheduledSendResult, UnscheduledSendResult,
 };
 
+pub use features::{
+    HatchBotProfile, HatchIdentityUpdate, HatchMetadataError, HatchSecureMedia,
+    HatchSecureMediaType, MUSE_BOT_USER, is_muse_bot_jid, muse_bot_jid,
+    parse_hatch_identity_update,
+};
 pub use features::{ProfilePictureRequest, ProfilePictureTarget, ProfilePictureType};
 
 pub mod bot;
