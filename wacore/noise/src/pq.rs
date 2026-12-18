@@ -10,7 +10,9 @@
 //! directly when available and RustCrypto otherwise, so the portable libcrux
 //! instantiation never links next to AVX2; other targets keep libcrux's
 //! native dispatch. The RustCrypto fallback has no independent audit, the
-//! same tradeoff PQXDH already accepts. An ephemeral decapsulation key is
+//! same tradeoff PQXDH already accepts. Miri runs libcrux portable on every
+//! target, since it can execute neither AVX2 intrinsics nor runtime feature
+//! detection. An ephemeral decapsulation key is
 //! kept as its 64-byte FIPS 203 seed `d || z` and expanded when needed; the
 //! expansion is deterministic, so the seed alone reproduces the public key
 //! and every shared secret.
@@ -22,10 +24,12 @@ use crate::handshake::{
 use crate::state::NoiseCipher;
 #[cfg(all(not(libcrux_avx2), not(miri)))]
 use libcrux_ml_kem::mlkem512 as native;
-// Miri cannot execute the runtime feature detection in libcrux dispatch.
-#[cfg(libcrux_avx2)]
+#[cfg(all(libcrux_avx2, not(miri)))]
 use libcrux_ml_kem::mlkem512::avx2 as native;
-#[cfg(all(not(libcrux_avx2), miri))]
+// Miri cannot execute AVX2 intrinsics or libcrux's runtime feature detection,
+// so it runs libcrux portable, as it did before the RustCrypto fallback. The
+// fallback under the interpreter is far slower and timed the noise leg out.
+#[cfg(miri)]
 use libcrux_ml_kem::mlkem512::portable as native;
 use libcrux_ml_kem::mlkem512::{MlKem512Ciphertext, MlKem512PrivateKey, MlKem512PublicKey};
 use rand::RngExt;
@@ -58,7 +62,8 @@ mod portable {
 
     pub(super) fn required() -> bool {
         // libcrux's direct AVX2 functions assume the caller checked CPU and OS support.
-        cfg!(miri) || !cfg!(libcrux_avx2) || !std::is_x86_feature_detected!("avx2")
+        // Miri never requires the fallback because `native` is libcrux portable there.
+        !cfg!(miri) && (!cfg!(libcrux_avx2) || !std::is_x86_feature_detected!("avx2"))
     }
 
     pub(super) fn public_key(seed: &[u8; MLKEM512_SEED_LEN]) -> [u8; MLKEM512_PUBLIC_KEY_LEN] {
@@ -1150,7 +1155,10 @@ mod tests {
         );
     }
 
+    // Twin of `ikkem_fs_falls_back_when_only_mlkem_key_rotated` below. That
+    // one runs under Miri, so this rotation variant is ignored there.
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn ikkem_fs_falls_back_to_xxkem_fs_fallback_on_rotated_keys() {
         let stale_server = PqTestResponder::new();
         let current_server = PqTestResponder::new();
@@ -1503,9 +1511,13 @@ mod tests {
 
     // The selected backend and the RustCrypto fallback must agree byte for
     // byte with libcrux portable (test-only reference), including implicit
-    // rejection of a tampered ciphertext.
+    // rejection of a tampered ciphertext. Sixteen cases through both
+    // backends takes minutes under Miri's interpreter, so it is ignored
+    // there. The handshakes and FIPS vectors above still run the selected
+    // backend under Miri, and the native run covers the agreement itself.
     #[cfg(target_arch = "x86_64")]
     #[test]
+    #[cfg_attr(miri, ignore)]
     fn portable_and_native_agree_on_keys_ciphertexts_and_implicit_rejection() {
         use libcrux_ml_kem::mlkem512::portable as reference;
 

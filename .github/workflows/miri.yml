@@ -64,6 +64,8 @@ jobs:
           # No `unsafe` of its own, but it drives wacore-binary's zero-copy
           # decode over real Noise frames and pulls the crypto stack
           # (aes/sha2/curve25519), whose unsafe backends this exercises.
+          # Two legs because the pq tests dominate interpretation time with
+          # ML-KEM operations, and one leg holding both crossed the timeout.
           #
           # wacore-appstate is deliberately absent: `inout` 0.2.2's
           # `PaddedInOutBuf::into_out` invalidates the `&mut [u8]` that `cbc`'s
@@ -71,9 +73,12 @@ jobs:
           # Stacked Borrows. That is on the AES-CBC path every appstate record
           # takes, so the leg cannot be green until the dependency is fixed —
           # nothing in this workspace can make it so.
-          - name: wacore-noise
-            cache-key: noise
-            args: -p wacore-noise --lib
+          - name: wacore-noise (core)
+            cache-key: noise-core
+            args: "-p wacore-noise --lib -- --skip pq::"
+          - name: wacore-noise (pq)
+            cache-key: noise-pq
+            args: "-p wacore-noise --lib -- pq::"
           # Exercise address ownership in the production Signal runtime.
           - name: wacore-libsignal (address)
             cache-key: libsignal-address
