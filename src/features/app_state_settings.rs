@@ -25,7 +25,7 @@ use waproto::whatsapp as wa;
 #[derive(Default)]
 pub(crate) struct AccountSettingsState {
     pub(crate) link_previews_disabled: Option<bool>,
-    pub(crate) primary_feature_flags: Option<Arc<[String]>>,
+    pub(crate) primary_feature_flags: Option<Arc<Vec<String>>>,
 }
 
 fn record_link_previews_disabled(
@@ -45,7 +45,7 @@ fn record_primary_feature_flags(
     retained
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .primary_feature_flags = Some(Arc::from(flags.into_boxed_slice()));
+        .primary_feature_flags = Some(Arc::new(flags));
 }
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -83,11 +83,12 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     if name == schemas::PRIMARY_FEATURE.name {
         // Retained only. No event carries the flag list, and claiming the
         // mutation here would change the outcome later dispatchers report.
+        // Taken, not cloned: nothing later reads this field.
         if let Some(flags) = m
             .action_value
-            .as_ref()
-            .and_then(|val| val.primary_feature.as_option())
-            .map(|feature| feature.flags.clone())
+            .as_mut()
+            .and_then(|val| val.primary_feature.take())
+            .map(|feature| feature.flags)
         {
             record_primary_feature_flags(retained, flags);
         }
@@ -235,7 +236,7 @@ impl Client {
 
     /// The primary phone's feature flags as last synced (`primary_feature`),
     /// or `None` until the first such mutation arrives.
-    pub fn primary_feature_flags(&self) -> Option<Arc<[String]>> {
+    pub fn primary_feature_flags(&self) -> Option<Arc<Vec<String>>> {
         self.account_settings_state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -542,7 +543,7 @@ mod tests {
             let state = retained.lock().unwrap();
             assert_eq!(
                 state.primary_feature_flags.as_deref(),
-                Some(flags.as_slice()),
+                Some(&flags),
                 "each mutation replaces the retained list"
             );
         }
@@ -604,9 +605,8 @@ mod tests {
             .account_settings_state
             .lock()
             .unwrap()
-            .primary_feature_flags = Some(Arc::from(
-            ["link_preview".to_string(), "x".to_string()].as_slice(),
-        ));
+            .primary_feature_flags =
+            Some(Arc::new(vec!["link_preview".to_string(), "x".to_string()]));
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(true)
@@ -614,7 +614,7 @@ mod tests {
         assert!(client.has_primary_feature("link_preview"));
         assert!(!client.has_primary_feature("missing"));
         assert_eq!(
-            client.primary_feature_flags().as_deref(),
+            client.primary_feature_flags().as_deref().map(Vec::as_slice),
             Some(["link_preview".to_string(), "x".to_string()].as_slice())
         );
 

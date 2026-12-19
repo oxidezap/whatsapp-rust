@@ -441,6 +441,8 @@ impl Client {
     /// Forward one PDO link preview answer into its pending ask. Called from
     /// the always-live PDO dispatch, so it peeks at the lazy state instead
     /// of building it: a client that never asked has nothing to complete.
+    /// Outlined so the dispatch closure stays a match, not a subroutine.
+    #[inline(never)]
     pub(crate) fn complete_link_preview_request(
         &self,
         stanza_id: &str,
@@ -851,7 +853,7 @@ mod tests {
             .account_settings_state
             .lock()
             .unwrap()
-            .primary_feature_flags = Some(Arc::from([String::new()].as_slice()));
+            .primary_feature_flags = Some(Arc::new(vec![String::new()]));
         let error = client
             .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
             .await
