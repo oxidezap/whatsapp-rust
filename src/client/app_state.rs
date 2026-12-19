@@ -9161,14 +9161,15 @@ impl Client {
                         crate::features::app_state_settings::AccountSettingWrite::PrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms } =>
                             DeviceCommand::SetPrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms },
                     };
-                    self.runtime.spawn_detached(Box::pin(async move {
+                    Box::pin(async move {
                         persistence_manager.process_command(command).await;
-                    }));
+                    })
                 }, ||self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
                     event_full_sync,
-                );
+                )
+                .await;
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("app_state_settings", m, outcome, effect_detail);
             }

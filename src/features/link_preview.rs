@@ -226,6 +226,11 @@ struct LinkPreviewScope {
 
 struct PendingInner {
     settled: bool,
+    /// The owner finished sending the request to the phone. Before this,
+    /// an owner leaving means the phone may never receive anything, so
+    /// attached waiters fail fast. After it, the phone may still answer
+    /// the original stanza, so the ask transfers to remaining waiters.
+    sent: bool,
     response: Option<Arc<PdoLinkPreviewResponse>>,
     waiters: usize,
 }
@@ -243,6 +248,10 @@ pub(crate) struct PendingLinkPreview {
 impl PendingLinkPreview {
     fn scope_matches(&self, scope: &LinkPreviewScope) -> bool {
         self.account == scope.account && self.generation == scope.generation
+    }
+
+    fn mark_sent(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).sent = true;
     }
 
     /// Settle with no response: the owner could not send, the answer
@@ -353,6 +362,7 @@ impl LinkPreviewState {
             seq,
             inner: Mutex::new(PendingInner {
                 settled: false,
+                sent: false,
                 response: None,
                 waiters: 1,
             }),
@@ -403,10 +413,12 @@ impl LinkPreviewState {
 
     /// Release one waiter's claim, as happens when its future is dropped
     /// or its wait times out. A settled ask only loses the waiter. An
-    /// unsettled ask whose owner leaves is removed and settled empty,
-    /// waking attached waiters instead of stranding them behind an ask
-    /// nobody will answer. An unsettled ask whose last attached waiter
-    /// leaves is removed along with it.
+    /// owner who leaves before the send completes settles the ask empty,
+    /// waking attached waiters instead of stranding them behind a request
+    /// the phone may never receive. An owner who leaves after sending
+    /// transfers the ask: the phone may still answer the original stanza,
+    /// so remaining waiters keep waiting on it. An unsettled ask whose
+    /// last waiter leaves is removed along with it.
     fn abandon(&self, entry: &Arc<PendingLinkPreview>, owner: bool) {
         let notify = {
             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
@@ -422,7 +434,7 @@ impl LinkPreviewState {
                 }
                 inner.waiters = inner.waiters.saturating_sub(1);
                 false
-            } else if owner {
+            } else if owner && !inner.sent {
                 if map
                     .by_stanza
                     .get(&entry.stanza_id)
@@ -763,6 +775,7 @@ impl Client {
                     Err(map_pdo_error(error))
                 };
             }
+            entry.mark_sent();
         }
 
         match self.wait_for_pending(&entry, deadline).await {
@@ -1042,6 +1055,34 @@ mod tests {
         assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
         state.abandon(&attached.entry(), false);
         state.abandon(&retry.entry(), true);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn owner_timeout_after_send_transfers_the_ask_to_remaining_waiters() {
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let attached = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+
+        // The owner sent, then its short timeout fired. The attached
+        // caller with the longer wait must not be failed by that.
+        owner.entry().mark_sent();
+        state.abandon(&owner.entry(), true);
+        assert_eq!(state.pending_count(), 1);
+        let attached_entry = attached.entry();
+        {
+            let inner = attached_entry.inner.lock().unwrap();
+            assert!(!inner.settled, "transfer keeps the ask open");
+        }
+
+        // The phone answers the original stanza inside the attached
+        // waiter's window, and the ask completes for it.
+        let mut response = PdoLinkPreviewResponse::default();
+        response.title = Some("Late answer".into());
+        assert!(state.complete("s1", &response, &scope(1)));
+        state.abandon(&attached_entry, false);
+        state.remove_pending(&attached_entry);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
