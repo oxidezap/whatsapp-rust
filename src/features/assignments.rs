@@ -1095,15 +1095,16 @@ impl ChatAssignments<'_> {
             .then(|| f(&live.directory)))
     }
 
+    fn select_agents(&self, d: &Directory) -> Vec<BusinessAgent> {
+        d.sorted_agents()
+            .iter()
+            .map(|(id, a)| self.describe(id, a))
+            .collect()
+    }
+
     /// `agents` when the collection is complete, otherwise `None`.
     pub async fn agents_if_complete(&self) -> StoreResult<Option<Vec<BusinessAgent>>> {
-        self.read_if_complete(|d| {
-            d.sorted_agents()
-                .iter()
-                .map(|(id, a)| self.describe(id, a))
-                .collect()
-        })
-        .await
+        self.read_if_complete(|d| self.select_agents(d)).await
     }
 
     /// `assigned_agent` when the collection is complete, otherwise
@@ -1114,33 +1115,31 @@ impl ChatAssignments<'_> {
     ) -> StoreResult<Option<Option<BusinessAgent>>> {
         let chat = jid.to_non_ad();
         let alt = self.reciprocal_alternate(&chat).await;
-        self.read_if_complete(|d| {
-            let id = d.current(&chat.to_string(), alt.as_deref())?;
-            Some(self.describe(id, d.agent(id)?))
-        })
-        .await
+        self.read_if_complete(|d| self.select_assigned_agent(d, &chat, alt.as_deref()))
+            .await
     }
 
     /// Includes soft-deleted agents until a hard removal arrives.
     pub async fn agents(&self) -> StoreResult<Vec<BusinessAgent>> {
-        self.read(|d| {
-            d.sorted_agents()
-                .iter()
-                .map(|(id, a)| self.describe(id, a))
-                .collect()
-        })
-        .await
+        self.read(|d| self.select_agents(d)).await
     }
 
     /// Returns None for unassigned chats and while the agent record is pending.
+    fn select_assigned_agent(
+        &self,
+        d: &Directory,
+        chat: &Jid,
+        alt: Option<&str>,
+    ) -> Option<BusinessAgent> {
+        let id = d.current(&chat.to_string(), alt)?;
+        Some(self.describe(id, d.agent(id)?))
+    }
+
     pub async fn assigned_agent(&self, jid: &Jid) -> StoreResult<Option<BusinessAgent>> {
         let chat = jid.to_non_ad();
         let alt = self.reciprocal_alternate(&chat).await;
-        self.read(|d| {
-            let id = d.current(&chat.to_string(), alt.as_deref())?;
-            Some(self.describe(id, d.agent(id)?))
-        })
-        .await
+        self.read(|d| self.select_assigned_agent(d, &chat, alt.as_deref()))
+            .await
     }
 
     async fn alternate(&self, chat: &Jid) -> Option<String> {
@@ -1209,13 +1208,7 @@ impl ChatAssignments<'_> {
             || d.entry(key).map(|entry| entry.sequence) > d.entry(other).map(|entry| entry.sequence)
     }
 
-    /// Returns the known agent's chat JIDs in lexical order.
-    pub async fn assigned_chats(&self, id: &str) -> StoreResult<Vec<Jid>> {
-        self.reconcile_abandoned().await?;
-        let mut slot = self.directory().lock().await;
-        let operation = slot.operation.clone();
-        let live = self.ensure_live(&mut slot.live, &operation).await?;
-        let d = &live.directory;
+    async fn collect_assigned_chats(&self, d: &Directory, id: &str) -> Vec<Jid> {
         let mut out = Vec::new();
         if d.agent(id).is_some() {
             for key in d.keys_for_agent(id) {
@@ -1226,7 +1219,17 @@ impl ChatAssignments<'_> {
                 }
             }
         }
-        Ok(out)
+        out
+    }
+
+    /// Returns the known agent's chat JIDs in lexical order.
+    pub async fn assigned_chats(&self, id: &str) -> StoreResult<Vec<Jid>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        let d = &live.directory;
+        Ok(self.collect_assigned_chats(d, id).await)
     }
 
     /// `assigned_chats` when the collection is complete, otherwise
@@ -1246,17 +1249,7 @@ impl ChatAssignments<'_> {
             return Ok(None);
         }
         let d = &live.directory;
-        let mut out = Vec::new();
-        if d.agent(id).is_some() {
-            for key in d.keys_for_agent(id) {
-                if let Ok(chat) = key.parse()
-                    && self.is_current(d, key, &chat).await
-                {
-                    out.push(chat);
-                }
-            }
-        }
-        Ok(Some(out))
+        Ok(Some(self.collect_assigned_chats(d, id).await))
     }
 
     /// Assign or transfer a chat. Supply its LID when available, as for labels.
@@ -2895,6 +2888,71 @@ mod tests {
         assert_eq!(
             api_a.readiness().await.unwrap(),
             ChatAssignmentsReadiness::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_agent_if_complete_distinguishes_incomplete_from_unassigned() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer: Jid = "peer@s.whatsapp.net".parse().unwrap();
+
+        assert_eq!(api.assigned_agent_if_complete(&peer).await.unwrap(), None);
+
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("peer@s.whatsapp.net", Some("a")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+
+        let assigned = api
+            .assigned_agent_if_complete(&peer)
+            .await
+            .unwrap()
+            .expect("complete");
+        assert_eq!(assigned.as_ref().map(|agent| agent.id.as_str()), Some("a"));
+
+        let other: Jid = "other@s.whatsapp.net".parse().unwrap();
+        assert_eq!(
+            api.assigned_agent_if_complete(&other).await.unwrap(),
+            Some(None),
+            "complete without an assignment keeps the inner None"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_chats_if_complete_preserves_order_and_empty_complete() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+
+        assert_eq!(api.assigned_chats_if_complete("a").await.unwrap(), None);
+
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("zeta@s.whatsapp.net", Some("a")),
+                chat("alpha@s.whatsapp.net", Some("a")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+        assert_eq!(
+            api.assigned_chats_if_complete("a").await.unwrap().unwrap(),
+            vec![
+                "alpha@s.whatsapp.net".parse::<Jid>().unwrap(),
+                "zeta@s.whatsapp.net".parse::<Jid>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            api.assigned_chats_if_complete("unknown").await.unwrap(),
+            Some(vec![])
         );
     }
 
