@@ -515,12 +515,11 @@ pub fn get_ipv4_address_bytes(endpoint: &RelayEndpoint) -> Option<[u8; 6]> {
             continue;
         }
         let Some(ipv4) = &addr.ipv4 else { continue };
-        let octets: Vec<u8> = ipv4.split('.').filter_map(|n| n.parse().ok()).collect();
-        if octets.len() != 4 {
+        let Ok(ip) = ipv4.parse::<std::net::Ipv4Addr>() else {
             continue;
-        }
+        };
         let mut buf = [0u8; 6];
-        buf[..4].copy_from_slice(&octets);
+        buf[..4].copy_from_slice(&ip.octets());
         buf[4] = (addr.port >> 8) as u8;
         buf[5] = addr.port as u8;
         return Some(buf);
@@ -601,6 +600,27 @@ mod tests {
     use super::*;
     use wacore_binary::Node;
     use wacore_binary::builder::NodeBuilder;
+
+    #[test]
+    fn ipv4_address_bytes_skip_malformed_and_pick_later_valid() {
+        let addr = |ip: &str, port| RelayAddress {
+            protocol: 0,
+            ipv4: Some(ip.to_owned()),
+            ipv6: None,
+            port,
+        };
+        let mut ep = RelayEndpoint::default();
+        for bad in ["1.2.bad.3.4", "1.2.256.3.4", "1.2..3.4"] {
+            ep.addresses = vec![addr(bad, 3478)];
+            assert_eq!(get_ipv4_address_bytes(&ep), None, "{bad:?}");
+            ep.addresses.push(addr("5.6.7.8", 3479));
+            assert_eq!(
+                get_ipv4_address_bytes(&ep),
+                Some([5, 6, 7, 8, 0x0d, 0x97]),
+                "{bad:?}"
+            );
+        }
+    }
 
     fn as_ref(n: &Node) -> NodeRef<'_> {
         n.as_node_ref()
