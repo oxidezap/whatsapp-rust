@@ -1728,7 +1728,7 @@ mod tests {
         let (result, elapsed) = runtime.block_on(async {
             // Occupy the single blocking worker so the fetch task queues.
             let occupier = tokio::task::spawn_blocking(|| {
-                std::thread::sleep(std::time::Duration::from_millis(300));
+                thread::sleep(std::time::Duration::from_millis(300));
             });
             let started = wacore::time::Instant::now();
             let result = fetcher
