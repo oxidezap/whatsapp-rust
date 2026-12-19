@@ -482,6 +482,28 @@ impl MessageUtils {
         }
     }
 
+    fn split_mci_and_encode(
+        message: &wa::Message,
+        extra_context: Option<&wa::MessageContextInfo>,
+    ) -> (Vec<u8>, Option<wa::MessageContextInfo>) {
+        let mut owned = message.clone();
+        let mut mci = owned.message_context_info.take();
+        if let Some(extra) = extra_context {
+            match &mut mci {
+                Some(ctx) => {
+                    waproto::codec::message_context_info_merge(
+                        ctx,
+                        &waproto::codec::message_context_info_to_vec(extra),
+                    )
+                    .expect("merge MessageContextInfo");
+                }
+                None => mci = Some(extra.clone()),
+            }
+        }
+        let content = waproto::codec::message_to_vec(&owned);
+        (content, mci)
+    }
+
     /// Encode + pad ONLY the own-device `DeviceSentMessage` plaintext, without
     /// allocating or encoding a separate recipient plaintext.
     pub fn encode_own_device_plaintext(
@@ -490,20 +512,7 @@ impl MessageUtils {
         destination_jid: impl DsmDestination,
     ) -> Vec<u8> {
         if message.message_context_info.is_set() {
-            let mut owned = message.clone();
-            if let Some(extra) = extra_context {
-                let ctx = owned
-                    .message_context_info
-                    .as_option_mut()
-                    .expect("mci is set");
-                waproto::codec::message_context_info_merge(
-                    ctx,
-                    &waproto::codec::message_context_info_to_vec(extra),
-                )
-                .expect("merge MessageContextInfo");
-            }
-            let mci = owned.message_context_info.take();
-            let content = waproto::codec::message_to_vec(&owned);
+            let (content, mci) = Self::split_mci_and_encode(message, extra_context);
             return Self::own_device_plaintext_from_encoded(
                 &content,
                 mci.as_ref(),
@@ -530,6 +539,43 @@ impl MessageUtils {
         )
     }
 
+    /// Encode unpadded `DeviceSentMessage` wire bytes for an own-device DM
+    /// delivery, hoisting any top-level `message_context_info` onto the outer
+    /// message (matching [`wrap_device_sent`] and WA Web).
+    ///
+    /// Expects an unwrapped inner `message` (not already wrapped in
+    /// `device_sent_message`; callers must check
+    /// `message.device_sent_message.is_unset()` first). Reuses `pre_encoded`
+    /// inner bytes only when `message_context_info` is unset; when
+    /// `message_context_info` is set, `pre_encoded` is ignored so `message` can
+    /// be re-encoded without `message_context_info`.
+    pub fn encode_own_device_wire_bytes(
+        message: &wa::Message,
+        pre_encoded: Option<&[u8]>,
+        destination_jid: impl DsmDestination,
+    ) -> Vec<u8> {
+        if message.message_context_info.is_set() {
+            let (content, mci) = Self::split_mci_and_encode(message, None);
+            let mci_field_len = Self::compute_mci_field_len(mci.as_ref());
+            return Self::encode_own_device_unpadded_with_mci_len(
+                &content,
+                mci.as_ref(),
+                mci_field_len,
+                destination_jid,
+                0,
+            );
+        }
+        match pre_encoded {
+            Some(content) => {
+                Self::encode_own_device_unpadded_with_mci_len(content, None, 0, destination_jid, 0)
+            }
+            None => {
+                let content = waproto::codec::message_to_vec(message);
+                Self::encode_own_device_unpadded_with_mci_len(&content, None, 0, destination_jid, 0)
+            }
+        }
+    }
+
     /// Shared DSM sizing + encoder reused by every DM plaintext path so
     /// `extra_context` size is computed at most once per send.
     fn encode_own_device_plaintext_with_mci_len(
@@ -540,11 +586,29 @@ impl MessageUtils {
     ) -> Vec<u8> {
         const MAX_PAD: usize = 16;
 
+        let own_devices = Self::encode_own_device_unpadded_with_mci_len(
+            content,
+            extra_context,
+            mci_field_len,
+            destination_jid,
+            MAX_PAD,
+        );
+        Self::pad_message_v2(own_devices)
+    }
+
+    fn encode_own_device_unpadded_with_mci_len(
+        content: &[u8],
+        extra_context: Option<&wa::MessageContextInfo>,
+        mci_field_len: usize,
+        destination_jid: impl DsmDestination,
+        pad_headroom: usize,
+    ) -> Vec<u8> {
         let content_len = content.len();
         let dest_len = destination_jid.encoded_len();
         let dsm_len = len_delimited_len(TAG_DSM_DESTINATION_JID, dest_len)
             + len_delimited_len(TAG_DSM_MESSAGE, content_len);
-        let own_cap = len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + MAX_PAD;
+        let own_cap =
+            len_delimited_len(TAG_DEVICE_SENT_MESSAGE, dsm_len) + mci_field_len + pad_headroom;
         let mut own_devices = Vec::with_capacity(own_cap);
         push_wire_tag(
             TAG_DEVICE_SENT_MESSAGE,
@@ -563,7 +627,7 @@ impl MessageUtils {
         if let Some(extra) = extra_context {
             push_message_field(TAG_MESSAGE_CONTEXT_INFO, extra, &mut own_devices);
         }
-        Self::pad_message_v2(own_devices)
+        own_devices
     }
 
     /// The participant hash: `2:` plus the eight base64 characters of six hash
@@ -3865,6 +3929,72 @@ mod device_sent_tests {
             decode_padded(&MessageUtils::encode_and_pad(&plain)),
             "encode_and_pad_with_context(None) must equal encode_and_pad"
         );
+    }
+
+    #[test]
+    fn encode_own_device_wire_bytes_matches_wrap_device_sent_and_reuses_pre_encoded() {
+        let dest_jid: wacore_binary::jid::Jid = "15550000020@s.whatsapp.net".parse().unwrap();
+
+        let plain = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("retry wire bytes".into());
+            proto
+        };
+        let encoded_plain = waproto::codec::message_to_vec(&plain);
+        let wire_fresh = MessageUtils::encode_own_device_wire_bytes(&plain, None, &dest_jid);
+        let wire_reused =
+            MessageUtils::encode_own_device_wire_bytes(&plain, Some(&encoded_plain), &dest_jid);
+        assert_eq!(wire_fresh, wire_reused);
+
+        let decoded_plain = waproto::codec::message_decode(&wire_fresh).unwrap();
+        let dsm = decoded_plain
+            .device_sent_message
+            .as_option()
+            .expect("plain retry wire bytes must wrap in DeviceSentMessage");
+        assert_eq!(
+            dsm.destination_jid.as_deref(),
+            Some("15550000020@s.whatsapp.net")
+        );
+        assert_eq!(
+            dsm.message
+                .as_option()
+                .and_then(|m| m.conversation.as_deref()),
+            Some("retry wire bytes")
+        );
+
+        let mut with_mci = plain.clone();
+        with_mci.message_context_info = {
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![0x11; 32]);
+            waproto::protobuf::MessageField::some(ctx)
+        };
+        let stale_pre_encoded = waproto::codec::message_to_vec(&with_mci);
+        let wire_mci = MessageUtils::encode_own_device_wire_bytes(
+            &with_mci,
+            Some(&stale_pre_encoded),
+            &dest_jid,
+        );
+        let decoded_mci = waproto::codec::message_decode(&wire_mci).unwrap();
+        assert_eq!(
+            decoded_mci
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref()),
+            Some([0x11u8; 32].as_slice()),
+            "message_context_info must be hoisted onto the outer message"
+        );
+        let inner_mci = decoded_mci
+            .device_sent_message
+            .as_option()
+            .expect("wrapped message")
+            .message
+            .as_option()
+            .expect("inner message");
+        assert!(
+            inner_mci.message_context_info.is_unset(),
+            "message_context_info must be stripped from the inner DSM message"
+        );
+        assert_eq!(inner_mci.conversation.as_deref(), Some("retry wire bytes"));
     }
 }
 
