@@ -530,6 +530,9 @@ pub use types::history_sync_admission::{
 };
 pub use types::history_sync_durability::{HistorySyncDurabilityHook, HistorySyncKey};
 pub use types::retry_admission::{RetryAdmission, RetryContext, RetryDecision};
+pub use wacore::types::link_preview::{
+    HqThumbnail, LinkPreview, LinkPreviewError, LinkPreviewType,
+};
 pub mod download;
 pub mod error;
 pub use error::{ErrorChainExt, ServerRejection, Sources};

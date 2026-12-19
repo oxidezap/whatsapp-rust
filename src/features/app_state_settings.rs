@@ -233,10 +233,6 @@ impl Client {
         record_link_previews_disabled(&self.account_settings_state, disabled);
     }
 
-    pub(crate) fn record_primary_feature_flags(&self, flags: Vec<String>) {
-        record_primary_feature_flags(&self.account_settings_state, flags);
-    }
-
     /// The primary phone's feature flags as last synced (`primary_feature`),
     /// or `None` until the first such mutation arrives.
     pub fn primary_feature_flags(&self) -> Option<Arc<[String]>> {
@@ -604,7 +600,13 @@ mod tests {
         assert!(!client.has_primary_feature("link_preview"));
 
         client.record_link_previews_disabled(true);
-        client.record_primary_feature_flags(vec!["link_preview".into(), "x".into()]);
+        client
+            .account_settings_state
+            .lock()
+            .unwrap()
+            .primary_feature_flags = Some(Arc::from(
+            ["link_preview".to_string(), "x".to_string()].as_slice(),
+        ));
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(true)
