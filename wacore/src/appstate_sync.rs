@@ -355,6 +355,26 @@ pub fn link_previews_disabled_action(mutation: &Mutation) -> Option<(bool, i64)>
     Some((disabled, at_ms))
 }
 
+/// The newest preference write in a batch by sync timestamp. A batch can
+/// carry the same setting more than once (snapshot plus patch segments,
+/// recovery replays), and list order is not timestamp order, so the last
+/// entry is not necessarily the newest choice.
+pub fn latest_link_previews_disabled(mutations: &[Mutation]) -> Option<(bool, i64)> {
+    mutations
+        .iter()
+        .filter_map(link_previews_disabled_action)
+        .max_by_key(|(_, at_ms)| *at_ms)
+}
+
+/// The newest primary flag write in a batch by sync timestamp, for the
+/// same reason as [`latest_link_previews_disabled`].
+pub fn latest_primary_link_preview_flags(mutations: &[Mutation]) -> Option<(bool, bool, i64)> {
+    mutations
+        .iter()
+        .filter_map(primary_link_preview_flags_action)
+        .max_by_key(|(_, _, at_ms)| *at_ms)
+}
+
 /// Link-preview support bits from a `primary_feature` SET mutation, with
 /// the sync timestamp of the flag list.
 pub fn primary_link_preview_flags_action(mutation: &Mutation) -> Option<(bool, bool, i64)> {
@@ -1247,19 +1267,13 @@ impl AppStateProcessor {
         if let Some(action) = mutations.iter().rev().find_map(status_privacy_action) {
             persistence.persist_status_privacy(action).await?;
         }
-        if let Some((disabled, at_ms)) = mutations
-            .iter()
-            .rev()
-            .find_map(link_previews_disabled_action)
-        {
+        if let Some((disabled, at_ms)) = latest_link_previews_disabled(mutations) {
             persistence
                 .persist_link_previews_disabled(disabled, at_ms)
                 .await?;
         }
-        if let Some((link_preview, hq_thumbnail, at_ms)) = mutations
-            .iter()
-            .rev()
-            .find_map(primary_link_preview_flags_action)
+        if let Some((link_preview, hq_thumbnail, at_ms)) =
+            latest_primary_link_preview_flags(mutations)
         {
             persistence
                 .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
@@ -2860,6 +2874,27 @@ mod link_preview_action_tests {
             });
         let m = set_mutation("setting_disableLinkPreviews", value);
         assert_eq!(link_previews_disabled_action(&m), None);
+    }
+
+    #[test]
+    fn latest_write_wins_by_timestamp_not_list_order() {
+        let disabled = |value: bool, at_ms: i64| {
+            let mut action_value = wa::SyncActionValue::default();
+            action_value.privacy_setting_disable_link_previews_action =
+                waproto::protobuf::MessageField::some({
+                    let mut action =
+                        wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default();
+                    action.is_previews_disabled = Some(value);
+                    action
+                });
+            action_value.timestamp = Some(at_ms);
+            set_mutation("setting_disableLinkPreviews", action_value)
+        };
+        // Newer choice first, older replay second: timestamp order wins.
+        let batch = [disabled(true, 2000), disabled(false, 1000)];
+        assert_eq!(latest_link_previews_disabled(&batch), Some((true, 2000)));
+        let batch = [disabled(false, 1000), disabled(true, 2000)];
+        assert_eq!(latest_link_previews_disabled(&batch), Some((true, 2000)));
     }
 
     #[test]
