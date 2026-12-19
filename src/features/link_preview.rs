@@ -265,8 +265,15 @@ impl PendingLinkPreview {
         self.settled_event.notify(usize::MAX);
     }
 
+    /// Settle with a response unless already settled. The claim stays in
+    /// the pending map until cache publication, so a second result for
+    /// the same stanza in one response must not replace the first answer
+    /// a waiter may already be converting.
     fn settle_with(&self, response: Arc<PdoLinkPreviewResponse>) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.settled {
+            return;
+        }
         inner.settled = true;
         inner.response = Some(response);
         drop(inner);
@@ -1118,6 +1125,28 @@ mod tests {
         let retry = state.claim(key("https://example.com/a"), "s3".into(), &scope(1));
         assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
         state.abandon(&retry.entry(), true);
+    }
+
+    #[test]
+    fn a_second_answer_for_the_same_stanza_does_not_replace_the_first() {
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let mut first = PdoLinkPreviewResponse::default();
+        first.title = Some("First".into());
+        let mut second = PdoLinkPreviewResponse::default();
+        second.title = Some("Second".into());
+        assert!(state.complete("s1", &first, &scope(1)));
+        assert!(state.complete("s1", &second, &scope(1)));
+        let entry = owner.entry();
+        let inner = entry.inner.lock().unwrap();
+        assert_eq!(
+            inner.response.as_ref().and_then(|r| r.title.as_deref()),
+            Some("First")
+        );
+        drop(inner);
+        state.remove_pending(&entry);
+        state.abandon(&entry, true);
+        assert_eq!(state.pending_count(), 0);
     }
 
     #[test]
