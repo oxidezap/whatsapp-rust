@@ -86,13 +86,25 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
         url: &str,
         options: &FetchOptions,
     ) -> Result<LinkPreview, LinkPreviewError> {
+        // spawn_blocking panics without a current Tokio runtime. Report
+        // that instead: this fetcher is blocking by construction, and a
+        // host driving it from a non-Tokio executor needs its own
+        // LinkPreviewGenerator.
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(LinkPreviewError::Failed(
+                "UreqLinkPreviewFetcher requires a Tokio runtime".into(),
+            ));
+        }
         let agent = self.agent.clone();
         let url = url.to_string();
         let options = options.clone();
-        // ureq is blocking. The SSRF resolver, the redirect walk and the
-        // body reads all run on this one blocking task, bounded by the
-        // caller's total timeout on every request.
-        tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options))
+        // The deadline starts at this async boundary, so time queued
+        // behind a busy blocking pool counts against the caller's budget
+        // instead of restarting the clock inside the task. ureq is
+        // blocking, and the SSRF resolver, redirect walk and body reads
+        // all run on that one task under this deadline.
+        let deadline = wacore::time::Instant::now() + options.timeout;
+        tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline))
             .await
             .map_err(|error| LinkPreviewError::Failed(error.to_string()))?
     }
@@ -106,7 +118,7 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
 type Lookup = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
 
 struct GuardedResolver {
-    lookup: Box<Lookup>,
+    lookup: std::sync::Arc<Lookup>,
 }
 
 impl std::fmt::Debug for GuardedResolver {
@@ -118,7 +130,9 @@ impl std::fmt::Debug for GuardedResolver {
 impl Default for GuardedResolver {
     fn default() -> Self {
         Self {
-            lookup: Box::new(|host, port| (host, port).to_socket_addrs().map(Vec::from_iter)),
+            lookup: std::sync::Arc::new(|host, port| {
+                (host, port).to_socket_addrs().map(Vec::from_iter)
+            }),
         }
     }
 }
@@ -128,7 +142,7 @@ impl Resolver for GuardedResolver {
         &self,
         uri: &Uri,
         _config: &ureq::config::Config,
-        _timeout: NextTimeout,
+        timeout: NextTimeout,
     ) -> Result<ResolvedSocketAddrs, ureq::Error> {
         let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
         let host = authority
@@ -142,7 +156,31 @@ impl Resolver for GuardedResolver {
         });
         let resolved: Vec<SocketAddr> = match host.parse::<IpAddr>() {
             Ok(ip) => vec![SocketAddr::new(ip, port)],
-            Err(_) => (self.lookup)(host, port).map_err(|_| ureq::Error::HostNotFound)?,
+            Err(_) if timeout.after.is_not_happening() => {
+                (self.lookup)(host, port).map_err(|_| ureq::Error::HostNotFound)?
+            }
+            Err(_) => {
+                // The system resolver has no cancellable call, so run it on
+                // a detached thread and stop waiting when the budget ends,
+                // the same trade ureq's own resolver makes. The lookup
+                // itself finishes whenever the OS answers, but the caller
+                // does not wait for it.
+                let lookup = std::sync::Arc::clone(&self.lookup);
+                let host_owned = host.to_string();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                std::thread::spawn(move || {
+                    let _ = tx.send(lookup(&host_owned, port));
+                });
+                match rx.recv_timeout(*timeout.after) {
+                    Ok(result) => result.map_err(|_| ureq::Error::HostNotFound)?,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(ureq::Error::HostNotFound);
+                    }
+                }
+            }
         };
         if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
             return Err(ureq::Error::HostNotFound);
@@ -252,6 +290,24 @@ fn parse_http_url(url: &str) -> Result<Uri, LinkPreviewError> {
 struct Fetched {
     final_url: String,
     body: Vec<u8>,
+    /// The body ran past the caller's cap, so `body` is a prefix. HTML is
+    /// still parsed from a prefix by design. An image prefix is never
+    /// attached or uploaded as if it were the whole image.
+    truncated: bool,
+}
+
+/// A body read timeout surfaces as an `io::Error` wrapping the ureq
+/// timeout, not as a typed io kind, so walk the source chain for it.
+fn map_body_error(error: std::io::Error) -> LinkPreviewError {
+    let ureq_timed_out = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<ureq::Error>())
+        .is_some_and(|inner| matches!(inner, ureq::Error::Timeout(_)));
+    if error.kind() == std::io::ErrorKind::TimedOut || ureq_timed_out {
+        LinkPreviewError::Timeout
+    } else {
+        LinkPreviewError::Failed(error.to_string())
+    }
 }
 
 fn map_ureq_error(error: ureq::Error) -> LinkPreviewError {
@@ -328,18 +384,22 @@ fn fetch_bytes(
             });
         let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
         let mut limited: Box<dyn Read + Send> = if gzipped {
-            Box::new(flate2::read::GzDecoder::new(reader))
+            // Multi-member streams are legal gzip. A single-member decoder
+            // would stop at the first member and silently drop the rest.
+            Box::new(flate2::read::MultiGzDecoder::new(reader))
         } else {
             reader
         };
         let mut body = Vec::new();
         Read::take(&mut limited, (max_bytes as u64).saturating_add(1))
             .read_to_end(&mut body)
-            .map_err(|error| LinkPreviewError::Failed(error.to_string()))?;
+            .map_err(map_body_error)?;
+        let truncated = body.len() > max_bytes;
         body.truncate(max_bytes);
         return Ok(Fetched {
             final_url: current,
             body,
+            truncated,
         });
     }
     Err(LinkPreviewError::Failed("too many redirects".into()))
@@ -359,8 +419,15 @@ fn resolve_location(current: &str, location: &str) -> Result<String, LinkPreview
     {
         return Ok(current.to_string());
     }
-    if has_scheme(location) {
-        return Ok(location.to_string());
+    if let Some(scheme) = scheme_prefix(location) {
+        // A scheme-relative or path-relative reference never reaches here.
+        // Anything else with a scheme (mailto:, data:, javascript:) is not
+        // a fetch target, and rewriting it onto this origin would fetch
+        // the wrong resource entirely.
+        if scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") {
+            return Ok(location.to_string());
+        }
+        return Err(LinkPreviewError::InvalidUrl(location.to_string()));
     }
     let scheme = current_uri.scheme_str().unwrap_or("http");
     let authority = current_uri
@@ -406,37 +473,51 @@ fn split_suffix(value: &str) -> (&str, String) {
     (&value[..path_end], suffix.to_string())
 }
 
-fn has_scheme(value: &str) -> bool {
-    let Some(sep) = value.find("://") else {
-        return false;
-    };
-    let scheme = &value[..sep];
-    !scheme.is_empty()
-        && scheme
+/// The scheme of an absolute reference, when a valid scheme name ends at
+/// the first colon before any path, query or fragment delimiter. A colon
+/// later in the path ("a/b:c") is not a scheme.
+fn scheme_prefix(value: &str) -> Option<&str> {
+    let colon = value.find(':')?;
+    let scheme = &value[..colon];
+    if scheme.is_empty()
+        || !scheme
             .chars()
             .next()
             .is_some_and(|c| c.is_ascii_alphabetic())
-        && scheme
+        || !scheme
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        || scheme.contains(['/', '?', '#'])
+    {
+        return None;
+    }
+    Some(scheme)
 }
 
 fn normalize_path(path: &str) -> String {
+    // Dot segments are removed without collapsing empty ones. Consecutive
+    // slashes can be a different resource than the collapsed path, so a
+    // redirect or image reference keeps them.
+    let absolute = path.starts_with('/');
     let mut out: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
+    for segment in path.split('/').skip(usize::from(absolute)) {
         match segment {
-            "" | "." => {}
+            "." => {}
             ".." => {
                 out.pop();
             }
             other => out.push(other),
         }
     }
-    let mut normalized = String::from("/");
+    let mut normalized = String::new();
+    if absolute {
+        normalized.push('/');
+    }
     normalized.push_str(&out.join("/"));
-    if (path.ends_with('/') || path.ends_with("/.") || path.ends_with("/.."))
-        && !normalized.ends_with('/')
-    {
+    if (path.ends_with("/.") || path.ends_with("/..")) && !normalized.ends_with('/') {
+        normalized.push('/');
+    }
+    if normalized.is_empty() {
         normalized.push('/');
     }
     normalized
@@ -468,15 +549,15 @@ impl OpenGraph {
                 self.title = Some(content);
                 self.title_priority = 1;
             }
-            "og:description" if self.description_priority < 2 => {
+            "og:description" if self.description_priority < 3 => {
+                self.description = Some(content);
+                self.description_priority = 3;
+            }
+            "twitter:description" if self.description_priority < 2 => {
                 self.description = Some(content);
                 self.description_priority = 2;
             }
-            "twitter:description" if self.description_priority < 1 => {
-                self.description = Some(content);
-                self.description_priority = 1;
-            }
-            "description" if self.description_priority == 0 => {
+            "description" if self.description_priority < 1 => {
                 self.description = Some(content);
                 self.description_priority = 1;
             }
@@ -563,6 +644,27 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             }
             break;
         }
+        // Skip a whole unrecognized tag quote-aware, so markup-looking
+        // text inside its attributes is never scanned as elements. A '<'
+        // that does not start a tag name is ordinary text and advances
+        // one byte, which keeps a stray '<' from hiding the next element.
+        let bytes = lower.as_bytes();
+        let tag_name_at = match bytes.get(lt + 1) {
+            Some(b) if b.is_ascii_alphabetic() => Some(lt + 1),
+            Some(b'/') if bytes.get(lt + 2).is_some_and(|b| b.is_ascii_alphabetic()) => {
+                Some(lt + 2)
+            }
+            _ => None,
+        };
+        if tag_name_at.is_some() {
+            match find_tag_close(&lower, lt) {
+                Some(end) => {
+                    pos = end + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
         pos = lt + 1;
     }
     graph
@@ -604,10 +706,15 @@ fn parse_attributes(input: &str) -> Vec<(String, String)> {
     let mut attrs = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
+        // Every iteration must advance. A delimiter the tag scanner kept
+        // inside quotes can stop both scans here, and re-entering the same
+        // byte forever would spin past the fetch timeout on a page that
+        // has already been read.
+        let iteration_start = i;
         while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
             i += 1;
         }
-        if i >= bytes.len() {
+        if i >= bytes.len() || bytes[i] == b'>' {
             break;
         }
         let name_start = i;
@@ -649,6 +756,9 @@ fn parse_attributes(input: &str) -> Vec<(String, String)> {
         if !name.is_empty() {
             attrs.push((name.to_ascii_lowercase(), value.to_string()));
         }
+        if i == iteration_start {
+            i += 1;
+        }
     }
     attrs
 }
@@ -669,16 +779,24 @@ fn decode_entities(input: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(semi) = rest.find(';') else {
-            out.push_str(rest);
-            return out;
+        // Only the bounded prefix can hold a valid entity. Searching the
+        // whole suffix for ';' would rescan it for every '&' in hostile
+        // text with no semicolon in reach, which is quadratic in the cap.
+        let bytes = rest.as_bytes();
+        let semi = if bytes.len() > 1 {
+            bytes[1..=bytes.len().saturating_sub(1).min(13)]
+                .iter()
+                .position(|byte| *byte == b';')
+                .map(|rel| rel + 1)
+        } else {
+            None
         };
-        let entity = &rest[1..semi];
-        if entity.len() > 12 {
+        let Some(semi) = semi else {
             out.push('&');
             rest = &rest[1..];
             continue;
-        }
+        };
+        let entity = &rest[1..semi];
         match decode_entity(entity) {
             Some(decoded) => out.push_str(&decoded),
             None => {
@@ -955,9 +1073,9 @@ fn fetch_preview(
     agent: &ureq::Agent,
     url: &str,
     options: &FetchOptions,
+    deadline: wacore::time::Instant,
 ) -> Result<LinkPreview, LinkPreviewError> {
     parse_http_url(url)?;
-    let deadline = wacore::time::Instant::now() + options.timeout;
     let page = fetch_bytes(
         agent,
         url,
@@ -987,6 +1105,7 @@ fn fetch_preview(
             "image/*",
             options.max_image_bytes,
         )
+        && !fetched.truncated
         && let Some((kind, dims)) = sniff_image(&fetched.body)
     {
         let jpeg = (kind == ImageKind::Jpeg).then(|| strip_jpeg_exif(&fetched.body));
@@ -1081,7 +1200,7 @@ mod tests {
     #[test]
     fn resolver_rejects_any_private_answer_and_ip_literals() {
         let resolver = |addrs: Vec<SocketAddr>| GuardedResolver {
-            lookup: Box::new(move |_, _| Ok(addrs.clone())),
+            lookup: std::sync::Arc::new(move |_, _| Ok(addrs.clone())),
         };
         let resolve = |resolver: &GuardedResolver, uri: &str| {
             resolver.resolve(
@@ -1104,6 +1223,37 @@ mod tests {
     }
 
     #[test]
+    fn resolver_bounds_slow_lookups_by_the_caller_timeout() {
+        let slow = GuardedResolver {
+            lookup: std::sync::Arc::new(|_, _| {
+                thread::sleep(std::time::Duration::from_millis(250));
+                Ok(vec!["8.8.8.8:443".parse().unwrap()])
+            }),
+        };
+        let config = ureq::Agent::config_builder().build();
+        let uri = Uri::try_from("https://example.com/").unwrap();
+        let timeout = NextTimeout {
+            after: ureq::unversioned::transport::time::Duration::from_millis(10),
+            reason: ureq::Timeout::Global,
+            per_read: None,
+            per_write: None,
+        };
+        let started = wacore::time::Instant::now();
+        let error = slow
+            .resolve(&uri, &config, timeout)
+            .expect_err("slow lookup must time out");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(error, ureq::Error::Timeout(ureq::Timeout::Global)),
+            "{error:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(200),
+            "lookup must not outwait the caller budget, took {elapsed:?}"
+        );
+    }
+
+    #[test]
     fn url_validation_requires_http_and_rejects_credentials() {
         assert!(parse_http_url("https://example.com/a?b=1").is_ok());
         assert!(parse_http_url("http://example.com").is_ok());
@@ -1117,6 +1267,25 @@ mod tests {
         ] {
             assert!(parse_http_url(bad).is_err(), "{bad} must be refused");
         }
+    }
+
+    #[test]
+    fn fetcher_without_tokio_runtime_errors_instead_of_panicking() {
+        use std::future::Future as _;
+        let fetcher = UreqLinkPreviewFetcher::new();
+        let options = FetchOptions::default();
+        let mut future = Box::pin(fetcher.generate_link_preview("https://example.com/", &options));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let matched = matches!(
+            future.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Err(LinkPreviewError::Failed(message)))
+                if message.contains("Tokio")
+        );
+        assert!(
+            matched,
+            "missing runtime must be a typed error, not a panic"
+        );
     }
 
     #[test]
@@ -1139,6 +1308,26 @@ mod tests {
                 "{location}"
             );
         }
+        // Empty segments are preserved, and non-HTTP schemes are refused
+        // instead of being rewritten onto this origin.
+        assert_eq!(
+            resolve_location(base, "/articles//latest").unwrap(),
+            "https://example.com/articles//latest"
+        );
+        assert_eq!(
+            resolve_location(base, "a//b").unwrap(),
+            "https://example.com/a/b/a//b"
+        );
+        for location in [
+            "mailto:editor@example.org",
+            "data:text/html,hi",
+            "javascript:alert(1)",
+        ] {
+            assert!(
+                resolve_location(base, location).is_err(),
+                "{location} must be refused"
+            );
+        }
     }
 
     #[test]
@@ -1159,6 +1348,29 @@ mod tests {
     }
 
     #[test]
+    fn parser_skips_quoted_markup_inside_unrecognized_tags() {
+        let html = "<link data-x=\"<meta property='og:title' content='fake'>\">\
+                    <meta property=\"og:title\" content=\"real\">";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("real"));
+    }
+
+    #[test]
+    fn parser_terminates_on_malformed_meta_attributes() {
+        // The quote-aware tag scan and the attribute scanner disagree on
+        // this input. Either way the parser must finish.
+        let html = "<meta property=\"og:title\" content=a\"b>\
+                    <meta property=\"og:description\" content=\"ok\">";
+        let _graph = parse_open_graph(html.as_bytes());
+
+        // Directly: an unquoted value stops at '>', and the next scan must
+        // not stall on that delimiter.
+        let attrs = parse_attributes(" property=\"og:title\" content=a>b");
+        assert_eq!(attr(&attrs, "property"), Some("og:title"));
+        assert_eq!(attr(&attrs, "content"), Some("a"));
+    }
+
+    #[test]
     fn open_graph_falls_back_to_twitter_and_title_tag() {
         let html = "<head><title> Doc &lt;Title&gt; </title><meta name=\"twitter:description\" content=\"TD\"></head>";
         let graph = parse_open_graph(html.as_bytes());
@@ -1168,12 +1380,36 @@ mod tests {
     }
 
     #[test]
+    fn description_priority_is_og_then_twitter_then_plain_regardless_of_order() {
+        let html = "<head>\
+            <meta name=\"description\" content=\"plain first\">\
+            <meta name=\"twitter:description\" content=\"twitter second\">\
+            </head>";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.description.as_deref(), Some("twitter second"));
+
+        let html = "<head>\
+            <meta name=\"description\" content=\"plain first\">\
+            <meta name=\"twitter:description\" content=\"twitter second\">\
+            <meta property=\"og:description\" content=\"og third\">\
+            </head>";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.description.as_deref(), Some("og third"));
+    }
+
+    #[test]
     fn entities_decode_named_and_numeric() {
         assert_eq!(decode_entities("a &amp; b"), "a & b");
         assert_eq!(decode_entities("&#233;&#xE9;"), "éé");
         assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
         assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
         assert_eq!(decode_entities("plain"), "plain");
+        // A hostile run of ampersands with one distant semicolon stays
+        // literal and scans linearly, not quadratically.
+        let hostile = format!("{};", "&".repeat(50_000));
+        assert_eq!(decode_entities(&hostile), hostile);
+        let hostile = format!("&{};", "a".repeat(50_000));
+        assert_eq!(decode_entities(&hostile), hostile);
     }
 
     fn minimal_jpeg() -> Vec<u8> {
@@ -1344,7 +1580,13 @@ mod tests {
         let url = format!("http://127.0.0.1:{port}/start");
         // LoopbackResolver drives every host to the listener port taken
         // from the URI authority, so the port in the URL is what matters.
-        let preview = fetch_preview(&agent, &url, &FetchOptions::default()).expect("preview fetch");
+        let preview = fetch_preview(
+            &agent,
+            &url,
+            &FetchOptions::default(),
+            wacore::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("preview fetch");
         server.join().expect("server");
         assert_eq!(preview.title.as_deref(), Some("OG Title"));
         let thumb = preview
@@ -1369,10 +1611,49 @@ mod tests {
         options.max_html_bytes = 16;
         // A 16-byte HTML cap truncates before the meta tags. The fetch
         // still completes and degrades to an empty preview.
-        let preview = fetch_preview(&agent, &format!("http://127.0.0.1:{port}/page"), &options)
-            .expect("capped fetch completes");
+        let preview = fetch_preview(
+            &agent,
+            &format!("http://127.0.0.1:{port}/page"),
+            &options,
+            wacore::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("capped fetch completes");
         server.join().expect("server");
         assert_eq!(preview.title, None);
+    }
+
+    #[test]
+    fn fetch_preview_never_attaches_a_truncated_image() {
+        let jpeg = minimal_jpeg();
+        let html = "<head><meta property=\"og:title\" content=\"T\">\
+                    <meta property=\"og:image\" content=\"img.jpg\"></head>";
+        let (port, server) = serve_script(vec![
+            (
+                "/page".into(),
+                http_response("200 OK", &[("Content-Type", "text/html")], html.as_bytes()),
+            ),
+            (
+                "/img.jpg".into(),
+                http_response("200 OK", &[("Content-Type", "image/jpeg")], &jpeg),
+            ),
+        ]);
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let mut options = FetchOptions::default();
+        // Below the JPEG size, so the download proves truncated. The
+        // sniffable header prefix must not become a thumbnail.
+        options.max_image_bytes = 10;
+        let preview = fetch_preview(
+            &agent,
+            &format!("http://127.0.0.1:{port}/page"),
+            &options,
+            wacore::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("preview fetch still succeeds without a thumbnail");
+        server.join().expect("server");
+        assert_eq!(preview.title.as_deref(), Some("T"));
+        assert!(preview.jpeg_thumbnail.is_none());
+        assert!(preview.hq_thumbnail.is_none());
+        assert!(preview.hq_thumbnail_bytes.is_none());
     }
 
     #[test]
@@ -1396,6 +1677,7 @@ mod tests {
             &agent,
             &format!("http://127.0.0.1:{port}/page"),
             &FetchOptions::default(),
+            wacore::time::Instant::now() + std::time::Duration::from_secs(10),
         )
         .expect("preview fetch");
         server.join().expect("server");
@@ -1405,5 +1687,78 @@ mod tests {
         let hq = preview.hq_thumbnail.expect("hq skeleton");
         assert_eq!(hq.width, Some(2));
         assert_eq!(hq.height, Some(3));
+    }
+
+    fn gzip_bytes(parts: &[&str]) -> Vec<u8> {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        let mut out = Vec::new();
+        for part in parts {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder.write_all(part.as_bytes()).unwrap();
+            out.extend_from_slice(&encoder.finish().unwrap());
+        }
+        out
+    }
+
+    #[test]
+    fn fetch_preview_reads_multi_member_gzip() {
+        let body = gzip_bytes(&[
+            "<head><meta property=\"og:title\" content=\"First\">",
+            "<meta property=\"og:description\" content=\"Second member\"></head>",
+        ]);
+        let (port, server) = serve_script(vec![(
+            "/page".into(),
+            http_response(
+                "200 OK",
+                &[("Content-Type", "text/html"), ("Content-Encoding", "gzip")],
+                &body,
+            ),
+        )]);
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let preview = fetch_preview(
+            &agent,
+            &format!("http://127.0.0.1:{port}/page"),
+            &FetchOptions::default(),
+            wacore::time::Instant::now() + std::time::Duration::from_secs(10),
+        )
+        .expect("multi-member gzip fetch");
+        server.join().expect("server");
+        assert_eq!(preview.title.as_deref(), Some("First"));
+        assert_eq!(preview.description.as_deref(), Some("Second member"));
+    }
+
+    #[test]
+    fn fetch_preview_reports_body_timeouts_as_timeouts() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+                )
+                .unwrap();
+            thread::sleep(std::time::Duration::from_millis(300));
+            let _ = stream.write_all(b"<head></head>");
+        });
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let mut options = FetchOptions::default();
+        options.timeout = std::time::Duration::from_millis(30);
+        let deadline = wacore::time::Instant::now() + options.timeout;
+        let error = fetch_preview(
+            &agent,
+            &format!("http://127.0.0.1:{port}/page"),
+            &options,
+            deadline,
+        )
+        .expect_err("body stall must fail");
+        server.join().expect("server");
+        assert!(
+            matches!(error, LinkPreviewError::Timeout),
+            "body timeout must stay a Timeout, got {error:?}"
+        );
     }
 }
