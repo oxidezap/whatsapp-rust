@@ -609,3 +609,400 @@ fn blob_budget_is_lazy_and_shared_between_callers() {
     assert!(std::ptr::eq(first, policy.budget()));
     assert_eq!(first.used(), 0);
 }
+
+struct RoutedBlobHttp {
+    routes: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+}
+
+#[async_trait::async_trait]
+impl HttpClient for RoutedBlobHttp {
+    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, crate::http::HttpError> {
+        let routes = self.routes.lock().unwrap();
+        let (_, body) = routes
+            .iter()
+            .find(|(marker, _)| request.url.contains(marker.as_str()))
+            .expect("route for synthetic snapshot download");
+        Ok(HttpResponse::new(200, body.clone()))
+    }
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "encode synthetic snapshot and blob reference"
+)]
+fn signed_snapshot_fixture(
+    name: WAPatchName,
+    key_id: &[u8],
+    signing_key_data: [u8; 32],
+    version: u64,
+) -> (wa::ExternalBlobReference, Vec<u8>) {
+    use wacore::appstate::hash::HashState;
+    use waproto::protobuf::Message as _;
+
+    let keys = wacore::appstate::keys::expand_app_state_keys(&signing_key_data);
+    let state = HashState {
+        version,
+        ..Default::default()
+    };
+    let mut snapshot = wa::SyncdSnapshot::default();
+    snapshot.version.get_or_insert_default().version = Some(version);
+    snapshot.key_id.get_or_insert_default().id = Some(key_id.to_vec());
+    snapshot.mac = Some(state.generate_snapshot_mac(name.as_str(), &keys.snapshot_mac));
+    let (mut reference, body) = encrypt_snapshot_fixture(&snapshot.encode_to_vec());
+    reference.direct_path = Some(format!("/blob-{}", name.as_str()));
+    (reference, body)
+}
+
+/// A snapshot signed under one key set and checked against another stored
+/// key set refuses with the typed integrity error. Both fixtures are
+/// internally valid, so no bytes are altered to produce the refusal. The
+/// batched round must strand only that collection, apply the valid sibling
+/// in the same round, and accept a correctly signed snapshot afterwards.
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "encode synthetic snapshots and blob references"
+)]
+async fn batched_snapshot_integrity_failure_strands_only_its_collection() {
+    use wacore::appstate::hash::HashState;
+    use wacore::store::traits::AppStateSyncKey;
+    use waproto::protobuf::Message as _;
+
+    let backend = Arc::new(wacore::store::InMemoryBackend::new());
+    let (high_ref, high_body) =
+        signed_snapshot_fixture(WAPatchName::RegularHigh, b"high-key", [9; 32], 11);
+    let (low_ref, low_body) =
+        signed_snapshot_fixture(WAPatchName::RegularLow, b"low-key", [7; 32], 12);
+    let http = Arc::new(RoutedBlobHttp {
+        routes: std::sync::Mutex::new(vec![
+            ("/blob-regular_high".into(), high_body),
+            ("/blob-regular_low".into(), low_body),
+        ]),
+    });
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        CacheConfig::default(),
+        http.clone(),
+    )
+    .await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    seed_media_conn(&client).await;
+    let backend = client.persistence_manager.backend();
+    // The stored key for the high snapshot differs from its signing key, so
+    // validation at that boundary refuses it. The low key matches.
+    for (key_id, key_data) in [
+        (b"high-key".as_slice(), [8; 32]),
+        (b"low-key".as_slice(), [7; 32]),
+    ] {
+        backend
+            .set_sync_key(
+                key_id,
+                AppStateSyncKey {
+                    key_data: key_data.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    backend
+        .set_version(
+            WAPatchName::RegularHigh.as_str(),
+            HashState {
+                version: 3,
+                hash: [7; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    async fn answer_sync(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        frame: usize,
+        collections: &[(WAPatchName, Vec<u8>)],
+    ) {
+        let request = crate::test_utils::decode_sent_iq(transport, frame).await;
+        let id = request.get().attrs().optional_string("id").unwrap();
+        let children: Vec<_> = collections
+            .iter()
+            .map(|(name, reference)| {
+                NodeBuilder::new("collection")
+                    .attr("name", name.as_str())
+                    .children([NodeBuilder::new("snapshot")
+                        .bytes(reference.clone())
+                        .build()])
+                    .build()
+            })
+            .collect();
+        let response = NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id.as_ref())
+            .attr("from", "s.whatsapp.net")
+            .children([NodeBuilder::new("sync").children(children).build()])
+            .build();
+        crate::test_utils::answer_iq(client, &id, &response).await;
+    }
+
+    // The refused collection answers first, so applying the valid sibling
+    // proves the round continued past it.
+    let mut outcome = BatchedSyncOutcome::default();
+    let round = Box::pin(client.sync_collections_batched_inner(
+        vec![WAPatchName::RegularHigh, WAPatchName::RegularLow],
+        client.sync_scope(None),
+        false,
+        &mut outcome,
+        None,
+        false,
+    ));
+    let first_page = [
+        (WAPatchName::RegularHigh, high_ref.encode_to_vec()),
+        (WAPatchName::RegularLow, low_ref.encode_to_vec()),
+    ];
+    let answered = answer_sync(&client, &transport, 0, &first_page);
+    let (round, ()) = tokio::join!(round, answered);
+    round.unwrap();
+    assert_eq!(outcome.fatal, [WAPatchName::RegularHigh]);
+    assert_eq!(outcome.synced, [WAPatchName::RegularLow]);
+    assert!(outcome.retryable.is_empty() && outcome.skipped.is_empty());
+    let held_high = backend
+        .get_version(WAPatchName::RegularHigh.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held_high.version, 3);
+    assert_eq!(held_high.hash, [7; 128]);
+    assert_eq!(
+        backend
+            .get_version(WAPatchName::RegularLow.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        12
+    );
+
+    // A correctly signed snapshot for the stranded collection applies on
+    // the next round, from the state the refusal left intact.
+    // A fresh key id, not the old one with new data: expanded keys are
+    // cached by id for the life of the processor, and a real rotation
+    // arrives under a new id.
+    let (high_ref_v12, high_body_v12) =
+        signed_snapshot_fixture(WAPatchName::RegularHigh, b"high-key-2", [9; 32], 12);
+    {
+        let mut routes = http.routes.lock().unwrap();
+        routes[0].1 = high_body_v12;
+    }
+    backend
+        .set_sync_key(
+            b"high-key-2",
+            AppStateSyncKey {
+                key_data: [9; 32].to_vec(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let mut outcome = BatchedSyncOutcome::default();
+    let round = Box::pin(client.sync_collections_batched_inner(
+        vec![WAPatchName::RegularHigh],
+        client.sync_scope(None),
+        false,
+        &mut outcome,
+        None,
+        false,
+    ));
+    let second_page = [(WAPatchName::RegularHigh, high_ref_v12.encode_to_vec())];
+    let answered = answer_sync(&client, &transport, 1, &second_page);
+    let (round, ()) = tokio::join!(round, answered);
+    round.unwrap();
+    assert_eq!(outcome.synced, [WAPatchName::RegularHigh]);
+    assert!(outcome.fatal.is_empty());
+
+    // A fresh client over the same backend sees both committed versions.
+    let (client, _transport) = crate::test_utils::create_iq_test_client_with_http(
+        backend.clone(),
+        Arc::new(crate::runtime_impl::TokioRuntime),
+        CacheConfig::default(),
+        http,
+    )
+    .await;
+    let backend = client.persistence_manager.backend();
+    assert_eq!(
+        backend
+            .get_version(WAPatchName::RegularHigh.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        12
+    );
+    assert_eq!(
+        backend
+            .get_version(WAPatchName::RegularLow.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        12
+    );
+}
+
+/// The peer escalation awaits the network, so it must run after the
+/// assignments operation guard is released. With the escalation parked on
+/// its first unanswered IQ, an independent assignments writer still
+/// enters. The round is aborted there because answering the peer session
+/// fetch is not what this test is about.
+#[tokio::test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "encode synthetic snapshots and blob references"
+)]
+async fn blocked_snapshot_recovery_releases_the_assignments_operation() {
+    use wacore::appstate::hash::HashState;
+    use wacore::store::traits::AppStateSyncKey;
+    use waproto::protobuf::Message as _;
+
+    let backend = Arc::new(wacore::store::InMemoryBackend::new());
+    let (high_ref, high_body) =
+        signed_snapshot_fixture(WAPatchName::RegularHigh, b"high-key", [9; 32], 11);
+    let (low_ref, low_body) =
+        signed_snapshot_fixture(WAPatchName::RegularLow, b"low-key", [7; 32], 12);
+    let http = Arc::new(RoutedBlobHttp {
+        routes: std::sync::Mutex::new(vec![
+            ("/blob-regular_high".into(), high_body),
+            ("/blob-regular_low".into(), low_body),
+        ]),
+    });
+    let runtime = crate::test_utils::GatedSleepRuntime::new();
+    let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
+        backend.clone(),
+        runtime,
+        CacheConfig::default(),
+        http,
+    )
+    .await;
+    crate::test_utils::authenticate_iq_test_client(&client);
+    client.set_connected_for_test(true);
+    // A fictitious device id gives the escalation a peer target. No peer
+    // session is seeded, so its session fetch stays unanswered below.
+    client
+        .persistence_manager
+        .process_command(DeviceCommand::SetId(Some(
+            "12025550100:2@s.whatsapp.net".parse().unwrap(),
+        )))
+        .await;
+    seed_media_conn(&client).await;
+    let backend = client.persistence_manager.backend();
+    for (key_id, key_data) in [
+        (b"high-key".as_slice(), [8; 32]),
+        (b"low-key".as_slice(), [7; 32]),
+    ] {
+        backend
+            .set_sync_key(
+                key_id,
+                AppStateSyncKey {
+                    key_data: key_data.to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    backend
+        .set_version(
+            WAPatchName::RegularHigh.as_str(),
+            HashState {
+                version: 3,
+                hash: [7; 128],
+                bootstrapped: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let scope = client.sync_scope(None);
+    let round_client = Arc::clone(&client);
+    let round = tokio::spawn(async move {
+        let mut outcome = BatchedSyncOutcome::default();
+        round_client
+            .sync_collections_batched_inner(
+                vec![
+                    WAPatchName::RegularHigh,
+                    WAPatchName::RegularLow,
+                    WAPatchName::Regular,
+                ],
+                scope,
+                false,
+                &mut outcome,
+                None,
+                true,
+            )
+            .await
+    });
+
+    let request = crate::test_utils::decode_sent_iq(&transport, 0).await;
+    let id = request.get().attrs().optional_string("id").unwrap();
+    let response = NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", id.as_ref())
+        .attr("from", "s.whatsapp.net")
+        .children([NodeBuilder::new("sync")
+            .children([
+                NodeBuilder::new("collection")
+                    .attr("name", WAPatchName::RegularHigh.as_str())
+                    .children([NodeBuilder::new("snapshot")
+                        .bytes(high_ref.encode_to_vec())
+                        .build()])
+                    .build(),
+                NodeBuilder::new("collection")
+                    .attr("name", WAPatchName::RegularLow.as_str())
+                    .children([NodeBuilder::new("snapshot")
+                        .bytes(low_ref.encode_to_vec())
+                        .build()])
+                    .build(),
+                NodeBuilder::new("collection")
+                    .attr("name", WAPatchName::Regular.as_str())
+                    .attr("version", 0)
+                    .build(),
+            ])
+            .build()])
+        .build();
+    crate::test_utils::answer_iq(&client, &id, &response).await;
+
+    // The second frame is the peer session fetch the escalation is parked
+    // on. Reaching it proves the round already passed dispatch.
+    crate::test_utils::poll_until("the peer recovery frame", || transport.sent().len() >= 2).await;
+    let writer = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.chat_assignments().begin_operation(),
+    )
+    .await;
+    let writer = writer.expect("assignments writer must enter while peer recovery is blocked");
+    client.chat_assignments().end_operation().await;
+    drop(writer);
+
+    round.abort();
+    let _ = round.await;
+
+    assert_eq!(
+        backend
+            .get_version(WAPatchName::RegularLow.as_str())
+            .await
+            .unwrap()
+            .unwrap()
+            .version,
+        12
+    );
+    let held_high = backend
+        .get_version(WAPatchName::RegularHigh.as_str())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(held_high.version, 3);
+    assert_eq!(held_high.hash, [7; 128]);
+}
