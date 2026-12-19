@@ -26,6 +26,7 @@ use sha2::Sha256;
 use wacore_binary::Jid;
 use wacore_binary::Node;
 use wacore_binary::builder::NodeBuilder;
+use waproto::protobuf::RECURSION_LIMIT;
 use waproto::whatsapp as wa;
 
 #[derive(Debug, thiserror::Error)]
@@ -471,6 +472,10 @@ fn decode_varint(data: &[u8]) -> Option<(u64, usize)> {
     let mut shift = 0;
 
     for (i, &byte) in data.iter().enumerate() {
+        // The 10th byte carries only bit 63; anything above would be shifted out.
+        if shift == 63 && byte > 1 {
+            return None;
+        }
         value |= ((byte & 0x7F) as u64) << shift;
         if byte & 0x80 == 0 {
             return Some((value, i + 1));
@@ -553,6 +558,28 @@ fn collect_reporting_token_pieces(
     data: &[u8],
     whitelist: &[ReportingField],
 ) -> Option<SmallVec<[(u32, Piece); 4]>> {
+    collect_pieces_at_depth(data, whitelist, RECURSION_LIMIT)
+        .ok()
+        .flatten()
+}
+
+/// The wire data is malformed (bad varint, invalid tag, unknown wire type) or
+/// nests past [`RECURSION_LIMIT`].
+///
+/// Distinct from "nothing to report" (`Ok(None)`): a nested field that is
+/// skipped changes the token, so the receiver would compute a different one
+/// from the same bytes. Malformed input therefore fails the whole extraction,
+/// as in protobuf, instead of being dropped like an empty nested field.
+#[derive(Debug)]
+struct InvalidWire;
+
+type Pieces = SmallVec<[(u32, Piece); 4]>;
+
+fn collect_pieces_at_depth(
+    data: &[u8],
+    whitelist: &[ReportingField],
+    depth: u32,
+) -> Result<Option<Pieces>, InvalidWire> {
     #[cfg(test)]
     COLLECT_CALLS.with(|c| c.set(c.get() + 1));
 
@@ -561,13 +588,23 @@ fn collect_reporting_token_pieces(
     // where the bytes come from changed -- a flat field is named by its range
     // in the input, and the staging list is inline for the field counts a real
     // message has.
-    let mut extracted: SmallVec<[(u32, Piece); 4]> = SmallVec::new();
+    let mut extracted: Pieces = SmallVec::new();
     let mut pos = 0;
 
     while pos < data.len() {
         // Read tag (field number + wire type)
-        let (tag, tag_len) = decode_varint(&data[pos..])?;
-        let field_number = (tag >> 3) as u32;
+        let Some((tag, tag_len)) = decode_varint(&data[pos..]) else {
+            return Err(InvalidWire);
+        };
+        // The whole tag must fit in u32 (as protobuf requires), which also
+        // bounds the field number to 2^29 - 1; field number 0 is invalid.
+        let Ok(tag32) = u32::try_from(tag) else {
+            return Err(InvalidWire);
+        };
+        let field_number = tag32 >> 3;
+        if field_number == 0 {
+            return Err(InvalidWire);
+        }
         let wire_type = (tag & 0x7) as u32;
         let field_start = pos;
         pos += tag_len;
@@ -582,7 +619,9 @@ fn collect_reporting_token_pieces(
 
         match wire_type {
             wire_type::VARINT => {
-                let (_, val_len) = decode_varint(&data[pos..])?;
+                let Some((_, val_len)) = decode_varint(&data[pos..]) else {
+                    return Err(InvalidWire);
+                };
                 pos += val_len;
                 if entry.is_some() {
                     extracted.push((field_number, Piece::Borrowed(field_start..pos)));
@@ -590,7 +629,7 @@ fn collect_reporting_token_pieces(
             }
             wire_type::FIXED64 => {
                 if pos + 8 > data.len() {
-                    break;
+                    return Err(InvalidWire);
                 }
                 pos += 8;
                 if entry.is_some() {
@@ -599,7 +638,7 @@ fn collect_reporting_token_pieces(
             }
             wire_type::FIXED32 => {
                 if pos + 4 > data.len() {
-                    break;
+                    return Err(InvalidWire);
                 }
                 pos += 4;
                 if entry.is_some() {
@@ -607,7 +646,9 @@ fn collect_reporting_token_pieces(
                 }
             }
             wire_type::LENGTH_DELIMITED => {
-                let (len, len_size) = decode_varint(&data[pos..])?;
+                let Some((len, len_size)) = decode_varint(&data[pos..]) else {
+                    return Err(InvalidWire);
+                };
                 let value_start = pos + len_size;
                 // Checked: an attacker-chosen length must not overflow (or
                 // truncate on 32-bit targets) and slip past the bounds check.
@@ -616,7 +657,7 @@ fn collect_reporting_token_pieces(
                     .and_then(|len| value_start.checked_add(len))
                     .filter(|&end| end <= data.len())
                 else {
-                    break;
+                    return Err(InvalidWire);
                 };
                 pos = value_end;
 
@@ -632,29 +673,29 @@ fn collect_reporting_token_pieces(
                     extracted.push((field_number, Piece::Borrowed(field_start..pos)));
                     continue;
                 };
-                if let Some(bytes) = serialize_reporting_token_fields(
+                if let Some(bytes) = serialize_fields_at_depth(
                     &data[value_start..value_end],
                     fields,
                     Some(tag),
-                ) {
+                    depth.checked_sub(1).ok_or(InvalidWire)?,
+                )? {
                     extracted.push((field_number, Piece::Owned(bytes)));
                 }
             }
             _ => {
-                // Unknown wire type - skip this message
-                return None;
+                return Err(InvalidWire);
             }
         }
     }
 
     if extracted.is_empty() {
-        return None;
+        return Ok(None);
     }
 
     // The token's bytes are contract: ascending field number, ties in wire
     // order, which `sort_by_key` preserves because it is stable.
     extracted.sort_by_key(|(num, _)| *num);
-    Some(extracted)
+    Ok(Some(extracted))
 }
 
 /// Extract reporting token content from encoded protobuf message bytes.
@@ -665,15 +706,20 @@ pub fn extract_reporting_token_content(
     data: &[u8],
     whitelist: &[ReportingField],
 ) -> Option<Vec<u8>> {
-    serialize_reporting_token_fields(data, whitelist, None)
+    serialize_fields_at_depth(data, whitelist, None, RECURSION_LIMIT)
+        .ok()
+        .flatten()
 }
 
-fn serialize_reporting_token_fields(
+fn serialize_fields_at_depth(
     data: &[u8],
     whitelist: &[ReportingField],
     outer_tag: Option<u64>,
-) -> Option<Vec<u8>> {
-    let pieces = collect_reporting_token_pieces(data, whitelist)?;
+    depth: u32,
+) -> Result<Option<Vec<u8>>, InvalidWire> {
+    let Some(pieces) = collect_pieces_at_depth(data, whitelist, depth)? else {
+        return Ok(None);
+    };
 
     let mut total_len: usize = pieces.iter().map(|(_, piece)| piece.len()).sum();
     let mut result = if let Some(tag) = outer_tag {
@@ -704,7 +750,7 @@ fn serialize_reporting_token_fields(
         total_len,
         "the reservation disagreed with the bytes written"
     );
-    Some(result)
+    Ok(Some(result))
 }
 
 /// Check if reporting token should be included for this message type.
@@ -1221,6 +1267,153 @@ mod tests {
                 None
             );
         }
+    }
+
+    /// `wrappers` FutureProofMessage layers (field 37, whose inner field 1
+    /// re-enters the top-level whitelist) around a text conversation. Each
+    /// layer is two nested extractions.
+    fn nested_future_proof(wrappers: usize) -> Vec<u8> {
+        fn wrap(field: u64, inner: &[u8]) -> Vec<u8> {
+            let mut out = encode_varint((field << 3) | 2);
+            out.extend_from_slice(&encode_varint(inner.len() as u64));
+            out.extend_from_slice(inner);
+            out
+        }
+        let mut data = vec![0x0A, 0x01, b'x'];
+        for _ in 0..wrappers {
+            data = wrap(37, &wrap(1, &data));
+        }
+        data
+    }
+
+    #[test]
+    fn deeply_nested_wrappers_fail_without_overflow() {
+        let max_wrappers = RECURSION_LIMIT as usize / 2;
+        assert!(
+            extract_reporting_token_content(&nested_future_proof(max_wrappers), REPORTING_FIELDS)
+                .is_some()
+        );
+        for wrappers in [max_wrappers + 1, 600] {
+            let data = nested_future_proof(wrappers);
+            assert_eq!(
+                extract_reporting_token_content(&data, REPORTING_FIELDS),
+                None
+            );
+            assert!(collect_reporting_token_pieces(&data, REPORTING_FIELDS).is_none());
+        }
+    }
+
+    #[test]
+    fn decode_varint_rejects_bits_lost_in_tenth_byte() {
+        let mut max = vec![0xFF; 9];
+        max.push(0x01);
+        assert_eq!(decode_varint(&max), Some((u64::MAX, 10)));
+        for last in [0x02, 0x7F, 0x80, 0xFF] {
+            let mut data = vec![0xFF; 9];
+            data.push(last);
+            assert_eq!(decode_varint(&data), None, "tenth byte {last:#x}");
+        }
+    }
+
+    #[test]
+    fn invalid_tags_are_rejected() {
+        // (1 << 32 | 1) << 3 | 2 truncates to field 1 (whitelisted).
+        let aliased = ((1u64 << 32) | 1) << 3 | 2;
+        let mut data = encode_varint(aliased);
+        data.extend_from_slice(&[0x01, b'x']);
+        assert_eq!(
+            extract_reporting_token_content(&data, REPORTING_FIELDS),
+            None
+        );
+
+        // Exactly 2^32: the first tag that overflows u32.
+        // Field MAX_FIELD_NUMBER + 1: `tag >> 3` fits in u32 but the tag does not.
+        for tag in [1u64 << 32, ((1u64 << 29) << 3) | 2] {
+            let mut data = encode_varint(tag);
+            data.extend_from_slice(&[0x01, b'x']);
+            assert_eq!(
+                extract_reporting_token_content(&data, REPORTING_FIELDS),
+                None,
+                "tag {tag:#x}"
+            );
+        }
+
+        // Field number 0.
+        assert_eq!(
+            extract_reporting_token_content(&[0x02, 0x01, b'x'], REPORTING_FIELDS),
+            None
+        );
+
+        // Sanity: the genuine field 1 still extracts.
+        assert!(extract_reporting_token_content(&[0x0A, 0x01, b'x'], REPORTING_FIELDS).is_some());
+    }
+
+    /// A value cut short by the end of the buffer is malformed wire data, not
+    /// a shorter message: it fails the whole extraction instead of returning
+    /// the fields read so far. Complete values and empty input keep their
+    /// existing answers.
+    #[test]
+    fn truncated_values_fail_the_whole_extraction() {
+        let whitelist = &[ReportingField::new(1), ReportingField::new(2)];
+        let prefix: &[u8] = &[0x0A, 0x01, b'x']; // field 1: "x"
+
+        let truncated: &[&[u8]] = &[
+            &[0x11, 0x00, 0x00, 0x00],       // field 2, fixed64 needs 8 bytes
+            &[0x15, 0x00, 0x00],             // field 2, fixed32 needs 4 bytes
+            &[0x12, 0x05, b'a'],             // field 2, length 5 with 1 byte
+            &[0x12, 0x05, b'a', b'b', b'c'], // field 2, length 5 with 3 bytes
+        ];
+        for tail in truncated {
+            let mut data = prefix.to_vec();
+            data.extend_from_slice(tail);
+            assert!(
+                matches!(
+                    collect_pieces_at_depth(&data, whitelist, RECURSION_LIMIT),
+                    Err(InvalidWire)
+                ),
+                "tail {tail:02x?} must fail the whole extraction"
+            );
+            assert_eq!(extract_reporting_token_content(&data, whitelist), None);
+        }
+
+        // Truncation inside a nested field propagates to the outer extraction.
+        static TEST_SUBFIELDS: &[ReportingField] = &[ReportingField::new(1)];
+        let nested_whitelist = &[ReportingField::with_subfields(6, TEST_SUBFIELDS)];
+        let nested_truncated = [0x32, 0x03, 0x0D, 0x00, 0x00]; // field 6 around a short fixed32
+        assert!(matches!(
+            collect_pieces_at_depth(&nested_truncated, nested_whitelist, RECURSION_LIMIT),
+            Err(InvalidWire)
+        ));
+
+        // Complete fixed-width and length-delimited values still extract.
+        let complete: &[(&[u8], &[u8])] = &[
+            (
+                &[0x11, 1, 2, 3, 4, 5, 6, 7, 8],
+                &[0x0A, 0x01, b'x', 0x11, 1, 2, 3, 4, 5, 6, 7, 8],
+            ),
+            (&[0x15, 1, 2, 3, 4], &[0x0A, 0x01, b'x', 0x15, 1, 2, 3, 4]),
+            (&[0x12, 0x01, b'y'], &[0x0A, 0x01, b'x', 0x12, 0x01, b'y']),
+        ];
+        for (tail, expected) in complete {
+            let mut data = prefix.to_vec();
+            data.extend_from_slice(tail);
+            assert_eq!(
+                extract_reporting_token_content(&data, whitelist).as_deref(),
+                Some(*expected),
+                "tail {tail:02x?}"
+            );
+        }
+
+        // Absence stays distinct from malformed input at the internal layer.
+        assert!(matches!(
+            collect_pieces_at_depth(&[], whitelist, RECURSION_LIMIT),
+            Ok(None)
+        ));
+        let no_match = [0x1A, 0x01, b'z']; // field 3, not whitelisted
+        assert!(matches!(
+            collect_pieces_at_depth(&no_match, whitelist, RECURSION_LIMIT),
+            Ok(None)
+        ));
     }
 
     #[test]
