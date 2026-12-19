@@ -38,6 +38,11 @@ const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 /// Fetches link previews with its own ureq agent and SSRF guard. Build one
 /// only when local fetching is wanted: constructing it is what links this
 /// code into a binary.
+///
+/// Requires a current Tokio runtime. Generation runs on
+/// `tokio::task::spawn_blocking`, and without a runtime in context it
+/// returns a typed error instead of panicking. Hosts driving previews from
+/// a non-Tokio executor need their own `LinkPreviewGenerator`.
 #[derive(Clone)]
 pub struct UreqLinkPreviewFetcher {
     agent: ureq::Agent,
@@ -104,8 +109,17 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
         // blocking, and the SSRF resolver, redirect walk and body reads
         // all run on that one task under this deadline.
         let deadline = wacore::time::Instant::now() + options.timeout;
-        tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline))
+        let task =
+            tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline));
+        // The deadline also bounds the wait for a worker. A saturated
+        // blocking pool would otherwise hold the caller past the budget
+        // even though the task itself checks the same deadline once it
+        // starts. Dropping the await on timeout leaves the task to finish
+        // its bounded work in the background.
+        let remaining = deadline.saturating_duration_since(wacore::time::Instant::now());
+        tokio::time::timeout(remaining, task)
             .await
+            .map_err(|_| LinkPreviewError::Timeout)?
             .map_err(|error| LinkPreviewError::Failed(error.to_string()))?
     }
 }
@@ -1699,6 +1713,39 @@ mod tests {
             out.extend_from_slice(&encoder.finish().unwrap());
         }
         out
+    }
+
+    #[test]
+    fn fetcher_times_out_while_waiting_for_a_blocking_worker() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let fetcher = UreqLinkPreviewFetcher::new();
+        let mut options = FetchOptions::default();
+        options.timeout = std::time::Duration::from_millis(30);
+        let (result, elapsed) = runtime.block_on(async {
+            // Occupy the single blocking worker so the fetch task queues.
+            let occupier = tokio::task::spawn_blocking(|| {
+                std::thread::sleep(std::time::Duration::from_millis(300));
+            });
+            let started = wacore::time::Instant::now();
+            let result = fetcher
+                .generate_link_preview("https://example.com/", &options)
+                .await;
+            let elapsed = started.elapsed();
+            let _ = occupier.await;
+            (result, elapsed)
+        });
+        assert!(
+            matches!(result, Err(LinkPreviewError::Timeout)),
+            "queued fetch must time out at the deadline, got {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "caller must not wait for the queued worker, took {elapsed:?}"
+        );
     }
 
     #[test]

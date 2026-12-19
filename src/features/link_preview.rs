@@ -770,22 +770,38 @@ impl Client {
             owner,
         };
         if owner {
-            let send = async {
+            // The same deadline bounds the send itself. Session preflight
+            // inside the send can otherwise wait on a separate long budget
+            // while the preview caller's timeout has already expired.
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
+            let send = wacore::runtime::timeout(&*self.runtime, remaining, async {
                 let peer_target =
                     crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
                 let msg = link_preview_request_message(url, include_hq);
                 self.send_peer_message_with_id(peer_target, &msg, &stanza_id)
                     .await
-            }
+            })
             .await;
-            if let Err(error) = send {
-                return if self.link_previews_now_disabled() {
-                    Err(LinkPreviewError::Disabled)
-                } else if options.minimal_fallback {
-                    Ok(minimal_link_preview(url))
-                } else {
-                    Err(map_pdo_error(error))
-                };
+            match send {
+                Err(_elapsed) => {
+                    return if self.link_previews_now_disabled() {
+                        Err(LinkPreviewError::Disabled)
+                    } else if options.minimal_fallback {
+                        Ok(minimal_link_preview(url))
+                    } else {
+                        Err(LinkPreviewError::Timeout)
+                    };
+                }
+                Ok(Err(error)) => {
+                    return if self.link_previews_now_disabled() {
+                        Err(LinkPreviewError::Disabled)
+                    } else if options.minimal_fallback {
+                        Ok(minimal_link_preview(url))
+                    } else {
+                        Err(map_pdo_error(error))
+                    };
+                }
+                Ok(Ok(())) => {}
             }
             entry.mark_sent();
         }
@@ -1286,6 +1302,31 @@ mod tests {
         assert!(
             client.peek_link_preview_state().is_none(),
             "degrading must not build pending state either"
+        );
+    }
+
+    #[tokio::test]
+    async fn tiny_deadline_bounds_the_send_preflight() {
+        let client = crate::test_utils::create_test_client().await;
+        let options = LinkPreviewOptions {
+            timeout: Some(Duration::from_millis(1)),
+            ..Default::default()
+        };
+        let started = client.runtime.monotonic_time();
+        let result = client
+            .generate_link_preview("https://example.com/a", options)
+            .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "send preflight must not outwait the deadline by much, took {elapsed:?}"
+        );
+        assert!(
+            matches!(
+                result,
+                Err(LinkPreviewError::Timeout) | Err(LinkPreviewError::Failed(_))
+            ),
+            "expected a bounded failure, got {result:?}"
         );
     }
 
