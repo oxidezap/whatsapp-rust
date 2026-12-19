@@ -61,6 +61,11 @@ fn decode_varint(data: &[u8], offset: usize) -> Option<(u64, usize)> {
     while i < data.len() {
         let b = data[i];
         i += 1;
+        // The 10th byte only has room for bit 63: anything above 1 overflows the u64 (bits 1..=6)
+        // or continues past 64 bits (bit 7), and the shift would silently drop those bits.
+        if shift == 63 && b > 1 {
+            return None;
+        }
         value |= ((b & 0x7f) as u64) << shift;
         if b & 0x80 == 0 {
             return Some((value, i));
@@ -110,16 +115,20 @@ fn build_sframe_header(counter: u64, key_id: u64, buf: &mut [u8; SFRAME_HEADER_M
 }
 
 fn parse_sframe_header(header: &[u8]) -> Option<(u64, u64)> {
-    if header.len() < 2 {
+    if !(3..=SFRAME_HEADER_MAX).contains(&header.len()) {
         return None;
     }
-    let total_len = *header.last().unwrap() as usize;
+    let total_len = *header.last()? as usize;
     if total_len != header.len() {
         return None;
     }
     let body = &header[..header.len() - 1];
     let (counter, next) = decode_varint(body, 0)?;
-    let (key_id, _) = decode_varint(body, next)?;
+    let (key_id, end) = decode_varint(body, next)?;
+    // Exactly two varints: trailing bytes mean this is not an SFrame header we emit or accept.
+    if end != body.len() {
+        return None;
+    }
     Some((counter, key_id))
 }
 
@@ -224,7 +233,7 @@ impl SframeSession {
             return SframeIn::Plaintext;
         }
         let header_len = *frame.last().unwrap() as usize;
-        if header_len < 3 || header_len > frame.len() {
+        if !(3..=SFRAME_HEADER_MAX).contains(&header_len) || header_len > frame.len() {
             return SframeIn::Plaintext;
         }
         let header_start = frame.len() - header_len;
@@ -415,6 +424,69 @@ mod tests {
         // 10 continuation bytes (high bit set) push the shift past 63 bits; the parser must return
         // None rather than panic or silently overflow the u64 accumulator.
         assert_eq!(decode_varint(&[0xFFu8; 10], 0), None);
+    }
+
+    #[test]
+    fn decode_varint_rejects_overflowing_tenth_byte() {
+        let with_last = |last: u8| {
+            let mut v = vec![0x80u8; 9];
+            v.push(last);
+            v
+        };
+        assert_eq!(decode_varint(&with_last(0x02), 0), None);
+        assert_eq!(
+            decode_varint(&[&[0xFFu8; 9][..], &[0x7F]].concat(), 0),
+            None
+        );
+        assert_eq!(decode_varint(&[0x80u8; 10], 0), None);
+        assert_eq!(decode_varint(&with_last(0x01), 0), Some((1u64 << 63, 10)));
+        let mut buf = [0u8; 10];
+        let n = encode_varint_into(&mut buf, u64::MAX);
+        assert_eq!(decode_varint(&buf[..n], 0), Some((u64::MAX, 10)));
+    }
+
+    #[test]
+    fn parse_sframe_header_rejects_trailing_bytes_after_key_id() {
+        // counter=1, key_id=0, one garbage byte, length=5
+        assert_eq!(parse_sframe_header(&[0x01, 0x00, 0x07, 0x04]), None);
+        assert_eq!(parse_sframe_header(&[0x01, 0x00, 0x07, 0x05]), None);
+        assert_eq!(parse_sframe_header(&[0x01, 0x00, 0x07, 0x08, 0x05]), None);
+        assert_eq!(parse_sframe_header(&[0x01, 0x00, 0x03]), Some((1, 0)));
+    }
+
+    #[test]
+    fn parse_sframe_header_rejects_oversized_headers() {
+        let len = SFRAME_HEADER_MAX + 1;
+        let mut h = vec![0x00u8; len];
+        h[len - 1] = len as u8;
+        assert_eq!(parse_sframe_header(&h), None);
+    }
+
+    #[test]
+    fn parse_sframe_header_rejects_overflowing_tenth_byte_varints() {
+        let mut h = vec![0x80u8; 9];
+        h.push(0x02);
+        h.push(0x00);
+        h.push(12);
+        assert_eq!(parse_sframe_header(&h), None);
+        let mut ok = vec![0x80u8; 9];
+        ok.push(0x01);
+        ok.push(0x00);
+        ok.push(12);
+        assert_eq!(parse_sframe_header(&ok), Some((1u64 << 63, 0)));
+    }
+
+    #[test]
+    fn plaintext_frame_with_stray_trailing_bytes_is_not_auth_failed() {
+        let k = kats();
+        let call_key = hexd(&k, &["inputs", "callKey"]);
+        let self_lid = k["inputs"]["selfLid"].as_str().unwrap();
+        let peer_lid = k["inputs"]["peerLid"].as_str().unwrap();
+        let receiver = SframeSession::new(&call_key, peer_lid, self_lid).unwrap();
+        // [opus bytes..., counter, key_id, garbage, garbage, len=5]
+        let mut frame = vec![0xAAu8; 32];
+        frame.extend_from_slice(&[0x01, 0x00, 0x7E, 0x7F, 0x05]);
+        assert_eq!(receiver.decrypt(&frame), SframeIn::Plaintext);
     }
 
     #[test]
