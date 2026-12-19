@@ -381,11 +381,18 @@ impl MobileLoginProfile {
                 return Err(MobileSessionError::InvalidDevice);
             }
             let props = waproto::codec::device_props_to_vec(props);
-            // Native versions carry up to five components. The Web build hash
-            // deliberately uses its three-component version on its own path.
-            let hash = crate::crypto::md5_digest(self.version.to_string().as_bytes());
+            let digest = crate::crypto::md5_digest(self.version.to_string().as_bytes());
+            let hash = if self.user_agent.platform == Some(cp::user_agent::Platform::ANDROID) {
+                use base64::Engine as _;
+                // Android decodes the lowercase MD5 hex string as base64.
+                base64::engine::general_purpose::STANDARD
+                    .decode(hex::encode(digest))
+                    .expect("32 lowercase hex digits are valid base64")
+            } else {
+                digest.to_vec()
+            };
             payload.device_pairing_data = waproto::protobuf::MessageField::some(
-                device.companion_registration_data(&hash, props),
+                device.companion_registration_data(hash, props),
             );
         }
         if payload
@@ -840,11 +847,11 @@ mod tests {
     fn native_companion_registration_preserves_keys_and_hashes_the_full_version() {
         let profile = MobileLoginProfile::new(
             MobilePlatform::Android,
-            MobileAppVersion::parse("2.26.1.7").unwrap(),
+            MobileAppVersion::parse("2.26.47.78").unwrap(),
             device(),
         )
         .unwrap();
-        assert_eq!(profile.app_version().to_string(), "2.26.1.7");
+        assert_eq!(profile.app_version().to_string(), "2.26.47.78");
         let device = crate::store::Device::new();
         let props = companion_props(&profile);
         let options = MobileLoginOptions::builder()
@@ -869,14 +876,8 @@ mod tests {
             Some(device.signed_pre_key_signature.as_slice())
         );
         assert_eq!(
-            data.build_hash.as_deref(),
-            Some(
-                [
-                    0x73, 0xf8, 0x6a, 0xaf, 0x60, 0x7b, 0x63, 0x07, 0xba, 0x7d, 0x55, 0x10, 0x7d,
-                    0x05, 0x2e, 0xa9
-                ]
-                .as_slice()
-            )
+            hex::encode(data.build_hash.as_deref().unwrap()),
+            "ddcedcd35d38eb96f5d1b73ce5eeb6e9cf34e5f7f5f79d79"
         );
         assert_eq!(
             waproto::codec::device_props_decode(data.device_props.as_ref().unwrap()).unwrap(),
@@ -889,6 +890,30 @@ mod tests {
             waproto::codec::client_payload_to_vec(&again),
             waproto::codec::client_payload_to_vec(&payload)
         );
+    }
+
+    #[test]
+    fn ios_and_business_companions_keep_the_raw_version_digest() {
+        let device = crate::store::Device::new();
+        let digest = crate::crypto::md5_digest(b"2.26.1");
+        for platform in [
+            MobilePlatform::Ios,
+            MobilePlatform::IosBusiness,
+            MobilePlatform::AndroidBusiness,
+        ] {
+            let profile = profile(platform);
+            let payload = profile
+                .build_companion_payload(
+                    &device,
+                    &companion_props(&profile),
+                    &MobileLoginOptions::default(),
+                )
+                .unwrap();
+            assert_eq!(
+                payload.device_pairing_data.build_hash.as_deref(),
+                Some(digest.as_slice())
+            );
+        }
     }
 
     #[test]
