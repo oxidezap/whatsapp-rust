@@ -488,10 +488,8 @@ impl OpenGraph {
                 self.image = Some(content);
                 self.image_priority = 1;
             }
-            "og:type" => {
-                if self.kind.is_none() {
-                    self.kind = Some(content);
-                }
+            "og:type" if self.kind.is_none() => {
+                self.kind = Some(content);
             }
             _ => {}
         }
@@ -942,7 +940,7 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         b"VP8L" if data.len() >= 5 && data[0] == 0x2F => {
             let packed = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
-            positive_dims(packed & 0x3FFF + 1, (packed >> 14) & 0x3FFF + 1)
+            positive_dims((packed & 0x3FFF) + 1, ((packed >> 14) & 0x3FFF) + 1)
         }
         b"VP8X" if data.len() >= 10 => {
             let width = u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1;
@@ -1232,6 +1230,19 @@ mod tests {
             sniff_image(&webp),
             Some((ImageKind::WebP, Some((800, 600))))
         );
+
+        let mut webp_lossless = b"RIFF".to_vec();
+        webp_lossless.extend_from_slice(&[0u8; 4]);
+        webp_lossless.extend_from_slice(b"WEBPVP8L");
+        webp_lossless.extend_from_slice(&5u32.to_le_bytes());
+        webp_lossless.push(0x2F);
+        // width-1 = 319 in 14 bits, height-1 = 199 in the next 14 bits.
+        let packed: u32 = 319 | (199 << 14);
+        webp_lossless.extend_from_slice(&packed.to_le_bytes());
+        assert_eq!(
+            sniff_image(&webp_lossless),
+            Some((ImageKind::WebP, Some((320, 200))))
+        );
         assert_eq!(sniff_image(b"not an image"), None);
     }
 
@@ -1313,10 +1324,8 @@ mod tests {
     #[test]
     fn fetch_preview_walks_redirects_and_attaches_small_jpeg() {
         let jpeg = minimal_jpeg();
-        let html = format!(
-            "<html><head><title>Doc</title><meta property=\"og:title\" content=\"OG Title\">\
-             <meta property=\"og:image\" content=\"/img.jpg\"></head></html>"
-        );
+        let html = "<html><head><title>Doc</title><meta property=\"og:title\" content=\"OG Title\">\
+             <meta property=\"og:image\" content=\"/img.jpg\"></head></html>";
         let (port, server) = serve_script(vec![
             (
                 "/start".into(),

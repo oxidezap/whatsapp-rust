@@ -164,10 +164,7 @@ fn first_link_url(text: &str) -> Option<String> {
             })
             .unwrap_or(rest.len());
         let mut candidate = &rest[..end];
-        loop {
-            let Some(last) = candidate.chars().last() else {
-                break;
-            };
+        while let Some(last) = candidate.chars().last() {
             let trim = match last {
                 '.' | ',' | ';' | ':' | '!' | '?' => true,
                 ')' => candidate.matches('(').count() < candidate.matches(')').count(),
@@ -1115,7 +1112,7 @@ mod tests {
             .account_settings_state
             .lock()
             .unwrap()
-            .primary_feature_flags = Some(std::sync::Arc::new(vec!["link_preview".to_string()]));
+            .primary_feature_flags = Some(Arc::new(vec!["link_preview".to_string()]));
         let report = client.memory_report().await;
         assert_eq!(report.primary_feature_flags, 1);
         assert!(report.primary_feature_flags_bytes >= "link_preview".len() as u64);
@@ -1176,12 +1173,7 @@ mod tests {
                 .url("https://example.com/a")
                 .title("Fetched")
                 .hq_thumbnail_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0])
-                .hq_thumbnail(
-                    wacore::types::link_preview::HqThumbnail::builder()
-                        .width(640u32)
-                        .height(480u32)
-                        .build(),
-                )
+                .hq_thumbnail(HqThumbnail::builder().width(640u32).height(480u32).build())
                 .build(),
             calls: std::sync::atomic::AtomicUsize::new(0),
         };
