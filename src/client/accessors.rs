@@ -502,6 +502,19 @@ impl Client {
                         CollectionStats::new(entries as u64, bytes as u64),
                     )
                 });
+        let (primary_feature_flags, primary_feature_flags_bytes) = {
+            let state = self
+                .account_settings_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            match &state.primary_feature_flags {
+                Some(flags) => (
+                    flags.len(),
+                    flags.iter().map(|flag| flag.capacity()).sum::<usize>() as u64,
+                ),
+                None => (0, 0),
+            }
+        };
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -707,6 +720,8 @@ impl Client {
             pdo_on_demand_history_pending,
             link_preview_pending,
             link_preview_cache,
+            primary_feature_flags,
+            primary_feature_flags_bytes,
             app_state_syncing,
             status_privacy,
             signal_sessions,

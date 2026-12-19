@@ -944,6 +944,10 @@ pub struct MemoryReport {
     /// Cached link previews by URL. TTL- and byte-capped (4 MiB), so the
     /// entry count reads at most its cap. Reads empty until the first ask.
     pub link_preview_cache: CollectionStats,
+    /// Flag strings retained from the primary's `primary_feature` sync, and
+    /// their heap bytes. Reads 0 until the first such mutation arrives.
+    pub primary_feature_flags: usize,
+    pub primary_feature_flags_bytes: u64,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1086,6 +1090,7 @@ impl MemoryReport {
         let total = total
             .saturating_add(self.inbound_chat_charged_bytes)
             .saturating_add(self.inbound_ack_charged_bytes)
+            .saturating_add(self.primary_feature_flags_bytes)
             .saturating_add(self.app_state_unrequested_recoveries_queued_bytes);
         let total = self.subsystems.iter().fold(total, |sum, retained| {
             sum.saturating_add(retained.stats.bytes)
@@ -1152,6 +1157,7 @@ impl MemoryReport {
                 "app_state_unrequested_recoveries_queued",
                 n(self.app_state_unrequested_recoveries_queued),
             ),
+            ("primary_feature_flags", n(self.primary_feature_flags)),
             ("app_state_syncing", n(self.app_state_syncing)),
             ("status_privacy", self.status_privacy.entries),
             ("signal_sessions", self.signal_sessions.entries),
@@ -1210,6 +1216,11 @@ impl std::fmt::Display for MemoryReport {
             self.pdo_on_demand_history_pending
         )?;
         writeln!(f, "  link_preview_pending:   {}", self.link_preview_pending)?;
+        writeln!(
+            f,
+            "  primary_feat_flags:     {} ({} B)",
+            self.primary_feature_flags, self.primary_feature_flags_bytes
+        )?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;

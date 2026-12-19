@@ -1111,6 +1111,15 @@ mod tests {
         assert_eq!(report.link_preview_cache.entries, 1);
         assert!(report.link_preview_cache.bytes > 0);
 
+        client
+            .account_settings_state
+            .lock()
+            .unwrap()
+            .primary_feature_flags = Some(std::sync::Arc::new(vec!["link_preview".to_string()]));
+        let report = client.memory_report().await;
+        assert_eq!(report.primary_feature_flags, 1);
+        assert!(report.primary_feature_flags_bytes >= "link_preview".len() as u64);
+
         client.link_preview_state().fail(&claim.entry());
         assert_eq!(client.memory_report().await.link_preview_pending, 0);
     }
