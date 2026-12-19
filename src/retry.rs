@@ -2510,15 +2510,25 @@ impl Client {
                 .encrypt_wasa_message(&wire_requester.to_non_ad(), &message_id, &message, None)
                 .await?;
             Some(Arc::new(wrapped))
-        } else if matches!(route, RetransmissionRoute::Direct)
+        } else if (matches!(route, RetransmissionRoute::Direct)
+            || (matches!(route, RetransmissionRoute::Group) && !history))
             && requester_is_own_device
             && message.device_sent_message.is_unset()
         {
-            // Own devices expect DM retransmissions wrapped in a DeviceSentMessage
-            // carrying the chat destination JID, matching initial DM fan-out.
-            // Encoding into `pre_encoded` keeps `&message` unwrapped for stanza and
-            // media classification (e.g., `lottie_sticker_message`).
-            let destination_jid = recipient.as_ref().unwrap_or(&chat).to_user_jid();
+            // Own devices expect DM and group retransmissions wrapped in a
+            // DeviceSentMessage carrying the logical chat destination JID,
+            // matching initial DM fan-out and WA Web's group device-stanza
+            // wrap. Encoding into `pre_encoded` keeps `&message` unwrapped
+            // for stanza and media classification (e.g.,
+            // `lottie_sticker_message`). The Direct condition is unchanged
+            // from #2438 (a history payload on a non-group route already
+            // returned above); the history guard applies only to Group.
+            // Group history retries remain unwrapped.
+            let destination_jid = if matches!(route, RetransmissionRoute::Group) {
+                chat.to_user_jid()
+            } else {
+                recipient.as_ref().unwrap_or(&chat).to_user_jid()
+            };
             let wrapped = wacore::messages::MessageUtils::encode_own_device_wire_bytes(
                 &message,
                 pre_encoded.as_deref().map(Vec::as_slice),
@@ -5173,14 +5183,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn own_device_group_retry_stays_unwrapped() {
+    async fn own_device_group_retry_wraps_dsm_with_group_destination() {
         let mut f = OwnDeviceRetryFixture::new("own_dsm_group").await;
         let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
         let group_msg = {
             let mut proto = wa::Message::default();
-            proto.conversation = Some("group retry own device".into());
+            proto.image_message = Some({
+                let mut proto = wa::message::ImageMessage::default();
+                proto.caption = Some("group retry own device".into());
+                proto
+            })
+            .into();
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![0x33; 32]);
+            proto.message_context_info = waproto::protobuf::MessageField::some(ctx);
             proto
         };
+        // Mirror the hot/cache path: canonical bytes of the same message.
+        let pre_encoded = Arc::new(waproto::codec::message_to_vec(&group_msg));
         let group_retry_id = "OWN_DSM_RETRY_GROUP";
         let waiter = f.client.wait_for_sent_node(
             crate::client::NodeFilter::tag("message").attr("id", group_retry_id),
@@ -5198,7 +5218,7 @@ mod tests {
                 retry_count: 1,
                 recipient: None,
                 group_info: None,
-                pre_encoded: None,
+                pre_encoded: Some(pre_encoded),
             })
             .await
             .unwrap();
@@ -5208,6 +5228,7 @@ mod tests {
             sent.attrs().required_jid("participant").unwrap(),
             f.own_phone
         );
+        assert_eq!(sent.attrs().required_string("type").unwrap(), "media");
         let decoded = OwnDeviceRetryFixture::decrypt_retry_payload(
             &f.own_primary,
             &f.own_companion,
@@ -5215,13 +5236,165 @@ mod tests {
             &mut f.rng,
         )
         .await;
+        assert_eq!(
+            sent.get_optional_child("enc")
+                .unwrap()
+                .attrs()
+                .required_string("count")
+                .unwrap(),
+            "1"
+        );
+        assert_eq!(
+            sent.get_optional_child("enc")
+                .unwrap()
+                .attrs()
+                .required_string("mediatype")
+                .unwrap(),
+            "image"
+        );
+        assert_eq!(
+            decoded
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref()),
+            Some([0x33u8; 32].as_slice()),
+            "message_context_info must be hoisted onto the DSM wrapper"
+        );
+        let dsm = decoded
+            .device_sent_message
+            .as_option()
+            .expect("group retry to own device must wrap in DeviceSentMessage");
+        assert_eq!(
+            dsm.destination_jid.as_deref(),
+            Some("120363021033254949@g.us")
+        );
+        let inner = dsm.message.as_option().expect("inner DSM message");
+        assert!(inner.message_context_info.is_unset());
+        assert!(inner.device_sent_message.is_unset());
+        assert_eq!(
+            inner
+                .image_message
+                .as_option()
+                .and_then(|i| i.caption.as_deref()),
+            Some("group retry own device")
+        );
+
+        // An already-wrapped message must not gain a second wrapper.
+        let already_wrapped = wacore::messages::wrap_device_sent(
+            {
+                let mut proto = wa::Message::default();
+                proto.conversation = Some("already wrapped".into());
+                proto
+            },
+            group_jid.to_string(),
+        );
+        let second_id = "OWN_DSM_RETRY_GROUP_WRAP2";
+        let waiter = f
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", second_id));
+        f.client
+            .retransmit_message_prepared(PreparedRetransmission {
+                scheduled: None,
+                route: RetransmissionRoute::Group,
+                session_policy: RetrySessionPolicy::Classic,
+                chat: group_jid.clone(),
+                wire_requester: f.own_phone.clone(),
+                encryption_jid: f.own_phone.clone(),
+                message: Arc::new(already_wrapped),
+                message_id: second_id.to_owned(),
+                retry_count: 1,
+                recipient: None,
+                group_info: None,
+                pre_encoded: None,
+            })
+            .await
+            .unwrap();
+        let sent = waiter.await.unwrap();
+        let decoded = OwnDeviceRetryFixture::decrypt_retry_payload(
+            &f.own_primary,
+            &f.own_companion,
+            sent.get_optional_child("enc").unwrap(),
+            &mut f.rng,
+        )
+        .await;
+        let dsm = decoded
+            .device_sent_message
+            .as_option()
+            .expect("pre-wrapped group retry keeps its wrapper");
+        assert_eq!(
+            dsm.destination_jid.as_deref(),
+            Some("120363021033254949@g.us")
+        );
+        let inner = dsm.message.as_option().expect("inner DSM message");
         assert!(
-            decoded.device_sent_message.is_unset(),
-            "group retry to own device must stay unwrapped"
+            inner.device_sent_message.is_unset(),
+            "group retry must not double-wrap"
+        );
+        assert_eq!(inner.conversation.as_deref(), Some("already wrapped"));
+    }
+
+    #[tokio::test]
+    async fn external_group_retry_stays_unwrapped() {
+        let mut f = OwnDeviceRetryFixture::new("ext_dsm_group").await;
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry external".into());
+            let mut ctx = wa::MessageContextInfo::default();
+            ctx.message_secret = Some(vec![0x35; 32]);
+            proto.message_context_info = waproto::protobuf::MessageField::some(ctx);
+            proto
+        };
+        let group_retry_id = "EXT_DSM_RETRY_GROUP";
+        let waiter = f.client.wait_for_sent_node(
+            crate::client::NodeFilter::tag("message").attr("id", group_retry_id),
+        );
+        f.client
+            .retransmit_message_prepared(PreparedRetransmission {
+                scheduled: None,
+                route: RetransmissionRoute::Group,
+                session_policy: RetrySessionPolicy::Classic,
+                chat: group_jid.clone(),
+                wire_requester: f.peer_pn.clone(),
+                encryption_jid: f.peer_pn.clone(),
+                message: Arc::new(group_msg),
+                message_id: group_retry_id.to_owned(),
+                retry_count: 1,
+                recipient: None,
+                group_info: None,
+                pre_encoded: None,
+            })
+            .await
+            .unwrap();
+        let sent = waiter.await.unwrap();
+        assert_eq!(sent.attrs().required_jid("to").unwrap(), group_jid);
+        assert_eq!(sent.attrs().required_jid("participant").unwrap(), f.peer_pn);
+        assert_eq!(
+            sent.get_optional_child("enc")
+                .unwrap()
+                .attrs()
+                .required_string("count")
+                .unwrap(),
+            "1"
+        );
+        let decoded = OwnDeviceRetryFixture::decrypt_retry_payload(
+            &f.peer_receiver,
+            &f.own_companion,
+            sent.get_optional_child("enc").unwrap(),
+            &mut f.rng,
+        )
+        .await;
+        assert!(decoded.device_sent_message.is_unset());
+        assert_eq!(
+            decoded
+                .message_context_info
+                .as_option()
+                .and_then(|c| c.message_secret.as_deref()),
+            Some([0x35u8; 32].as_slice())
         );
         assert_eq!(
             decoded.conversation.as_deref(),
-            Some("group retry own device")
+            Some("group retry external")
         );
     }
 
