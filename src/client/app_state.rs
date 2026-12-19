@@ -3163,9 +3163,12 @@ impl Client {
         // socket, so it proves nothing on this generation and they
         // re-ask and reclassify here. That includes a snapshot this side
         // refused locally, which reaches this branch with no error at
-        // all. The stranded seeding below still records that the outcome
-        // held a fatal name. An unclassified failure keeps the
-        // whole-batch fallback.
+        // all. No stranded fact is seeded from the fatal bucket: every
+        // fatal name is owed above, so the scheduler's pending set and
+        // its per-generation fatal evidence carry the fact, and a clean
+        // replacement sync can settle the bootstrap. Seeding it here
+        // would keep the gate armed after those names sync. An
+        // unclassified failure keeps the whole-batch fallback.
         let classified = error.is_some_and(|error| global_iq_outcome(error).is_some());
         if error.is_none() || classified {
             let mut owed = outcome.retryable.clone();
@@ -3179,8 +3182,7 @@ impl Client {
                     owed.push(name);
                 }
             }
-            let already_stranded = !outcome.fatal.is_empty();
-            self.schedule_app_state_retry(owed, scope, settles, already_stranded);
+            self.schedule_app_state_retry(owed, scope, settles, false);
         } else {
             self.schedule_app_state_retry(requested.to_vec(), scope, settles, false);
         }
@@ -12875,6 +12877,52 @@ mod global_iq_tests {
             &client,
             RetryClaimKey::Batched(WAPatchName::RegularLow)
         ));
+    }
+
+    /// A fatal name retained as owed must not also seed the stranded
+    /// fact: when the replacement syncs it cleanly, the bootstrap gate
+    /// disarms instead of staying armed on the retired socket's verdict.
+    #[tokio::test]
+    async fn quiet_retention_fatal_name_disarms_bootstrap_after_clean_replacement_sync() {
+        let (client, transport, runtime) = gated_client().await;
+        let (recorder, _subscription) = recorder_for(&client);
+        let answers = answer_gate();
+        let server = spawn_mixed_server(
+            &client,
+            &transport,
+            vec![MixedStep::Clean],
+            0,
+            Arc::clone(&answers),
+        );
+        let scope = client.sync_scope(None);
+        client.settle_bootstrap(scope, true);
+        assert!(client.needs_initial_full_sync.is_armed());
+
+        runtime.arm_next_sleep();
+        let outcome = BatchedSyncOutcome {
+            fatal: vec![WAPatchName::RegularHigh],
+            ..Default::default()
+        };
+        assert!(client.retain_background_retry_quiet(
+            scope,
+            SyncSettles::InitialSync,
+            &[WAPatchName::RegularHigh],
+            &outcome,
+            None,
+        ));
+        await_sleeps(&runtime, 1).await;
+
+        runtime.release(1);
+        await_frames(&transport, 1).await;
+        answers.add_permits(1);
+        await_claim_released(&client, RetryClaimKey::Batched(WAPatchName::RegularHigh)).await;
+
+        assert!(recorder.records().is_empty());
+        assert!(
+            !client.needs_initial_full_sync.is_armed(),
+            "a clean replacement sync must disarm the bootstrap gate"
+        );
+        server.abort();
     }
 
     /// Known limit of the current round contract: an unclassified error
