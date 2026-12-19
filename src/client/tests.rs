@@ -4001,6 +4001,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The static-media allowlist is an empty boxed slice by default. Its two
     // inline words are independent of feature-sensitive cache attachments.
     expected += size_of::<Box<[wacore::download::MediaHost]>>();
+    // Retained account settings (link-preview preference, primary flags).
+    expected +=
+        size_of::<std::sync::Mutex<crate::features::app_state_settings::AccountSettingsState>>();
     let retry_slot = size_of::<Option<Arc<dyn crate::RetryAdmission>>>();
     let decrypt_slot = size_of::<Option<Arc<dyn crate::DecryptFailureAdmission>>>();
     let handler_slot = size_of::<Option<HashMap<String, Arc<dyn EncHandler>>>>();

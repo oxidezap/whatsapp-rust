@@ -9153,7 +9153,7 @@ impl Client {
                 return report("favorites", m, outcome, effect_detail);
             }
             let outcome =
-                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
+                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(&self.account_settings_state, ||self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
                     event_full_sync,

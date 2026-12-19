@@ -807,6 +807,7 @@ impl Client {
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
             catalog_owner_token: std::sync::OnceLock::new(),
             snapshot_recovery: std::sync::OnceLock::new(),
+            account_settings_state: std::sync::Mutex::new(Default::default()),
             initial_keys_synced_notifier: Arc::new(event_listener::Event::new()),
             initial_app_state_keys_received: AtomicBool::new(false),
             prekey_upload_lock: Mutex::new(()),

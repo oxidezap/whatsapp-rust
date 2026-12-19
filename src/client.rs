@@ -2572,6 +2572,11 @@ pub struct Client {
     /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
+    /// Account settings retained from app-state sync: whether link previews
+    /// are disabled and the primary phone's feature flags. `None` inside
+    /// means sync has not said anything yet, which is not the same as off.
+    pub(crate) account_settings_state:
+        std::sync::Mutex<crate::features::app_state_settings::AccountSettingsState>,
     pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
     pub(crate) initial_keys_synced_notifier: Arc<event_listener::Event>,
     pub(crate) initial_app_state_keys_received: AtomicBool,
