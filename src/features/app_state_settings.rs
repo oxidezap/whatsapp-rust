@@ -14,38 +14,44 @@ use crate::client::AppStateDispatchOutcome;
 use crate::client::Client;
 use crate::features::chat_actions::AppStateError;
 use log::debug;
-use std::sync::Arc;
 use wacore::appstate::schemas;
 use wacore::types::events::{DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate};
 use waproto::whatsapp as wa;
 
-/// Account settings retained from app-state sync so the current value is
-/// queryable instead of only ever reported as an event. Each field stays
-/// `None` until sync (or this client's own setter) first establishes it.
-#[derive(Default)]
-pub(crate) struct AccountSettingsState {
-    pub(crate) link_previews_disabled: Option<bool>,
-    pub(crate) primary_feature_flags: Option<Arc<Vec<String>>>,
+/// Primary feature flag advertising link preview generation.
+pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW: &str = "link_preview";
+/// Primary feature flag advertising HQ thumbnails in link previews.
+pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW_HQ: &str = "link_preview_hq_thumbnail";
+
+/// One account-setting write the dispatcher wants persisted on the device
+/// record. The record itself carries the timestamp guard, so a replayed
+/// older mutation cannot regress a newer value after a restart or during
+/// a setter re-sync. Settings live there instead of in client memory:
+/// collections resume from saved versions without redispatching unchanged
+/// mutations, and a fresh client field would also grow the connected
+/// client's retained heap on every idle session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AccountSettingWrite {
+    LinkPreviewsDisabled {
+        disabled: bool,
+        at_ms: i64,
+    },
+    PrimaryLinkPreviewFlags {
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    },
 }
 
-fn record_link_previews_disabled(
-    retained: &std::sync::Mutex<AccountSettingsState>,
-    disabled: bool,
-) {
-    retained
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .link_previews_disabled = Some(disabled);
-}
-
-fn record_primary_feature_flags(
-    retained: &std::sync::Mutex<AccountSettingsState>,
-    flags: Vec<String>,
-) {
-    retained
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .primary_feature_flags = Some(Arc::new(flags));
+fn primary_flag_bits(flags: &[String]) -> (bool, bool) {
+    (
+        flags
+            .iter()
+            .any(|flag| flag == PRIMARY_FEATURE_LINK_PREVIEW),
+        flags
+            .iter()
+            .any(|flag| flag == PRIMARY_FEATURE_LINK_PREVIEW_HQ),
+    )
 }
 
 /// Dispatch inbound syncd setting mutations synced from a linked device,
@@ -53,13 +59,13 @@ fn record_primary_feature_flags(
 /// per-mutation log line.
 #[cfg(test)]
 pub(crate) fn dispatch_app_state_setting_mutation_outcome(
-    retained: &std::sync::Mutex<AccountSettingsState>,
+    persist: &dyn Fn(AccountSettingWrite),
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_app_state_setting_mutation_outcome_with_clock(
-        retained,
+        persist,
         wacore::time::now_utc,
         event_bus,
         m,
@@ -68,7 +74,7 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome(
 }
 
 pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
-    retained: &std::sync::Mutex<AccountSettingsState>,
+    persist: &dyn Fn(AccountSettingWrite),
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
@@ -81,16 +87,26 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
         return AppStateDispatchOutcome::Unclaimed;
     };
     if name == schemas::PRIMARY_FEATURE.name {
-        // Retained only. No event carries the flag list, and claiming the
-        // mutation here would change the outcome later dispatchers report.
-        // Taken, not cloned: nothing later reads this field.
+        // Persisted bits only. No event carries the flag list, and claiming
+        // the mutation here would change the outcome later dispatchers
+        // report. Taken, not cloned: nothing later reads this field.
+        let at_ms = m
+            .action_value
+            .as_ref()
+            .and_then(|val| val.timestamp)
+            .unwrap_or(0);
         if let Some(flags) = m
             .action_value
             .as_mut()
             .and_then(|val| val.primary_feature.take())
             .map(|feature| feature.flags)
         {
-            record_primary_feature_flags(retained, flags);
+            let (link_preview, hq_thumbnail) = primary_flag_bits(&flags);
+            persist(AccountSettingWrite::PrimaryLinkPreviewFlags {
+                link_preview,
+                hq_thumbnail,
+                at_ms,
+            });
         }
         return AppStateDispatchOutcome::Unclaimed;
     }
@@ -136,7 +152,10 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
         && let Some(act) = val.privacy_setting_disable_link_previews_action.take()
         && let Some(disabled) = act.is_previews_disabled
     {
-        record_link_previews_disabled(retained, disabled);
+        persist(AccountSettingWrite::LinkPreviewsDisabled {
+            disabled,
+            at_ms: ts,
+        });
         event_bus.dispatch(Event::DisableLinkPreviewsUpdate(
             DisableLinkPreviewsUpdate::builder()
                 .previews_disabled(disabled)
@@ -174,6 +193,7 @@ impl<'a> AppStateSettings<'a> {
     /// explicitly asked to send.
     pub async fn set_link_previews_disabled(&self, disabled: bool) -> Result<(), AppStateError> {
         debug!("Setting disableLinkPreviews -> {disabled}");
+        let at_ms = self.client.runtime.wall_time_millis();
         let value = {
             let mut proto = wa::SyncActionValue::default();
             proto.privacy_setting_disable_link_previews_action =
@@ -183,15 +203,24 @@ impl<'a> AppStateSettings<'a> {
                     proto.is_previews_disabled = Some(disabled);
                     proto
                 });
-            proto.timestamp = Some(self.client.runtime.wall_time_millis());
+            proto.timestamp = Some(at_ms);
             proto
         };
         let result = self
             .client
             .send_app_state_action(&schemas::DISABLE_LINK_PREVIEWS, &[], &value)
             .await;
+        // The send re-syncs app state before returning, and that re-sync can
+        // apply a newer choice from another device. The device record's
+        // timestamp guard keeps this older write from regressing it.
         if result.is_ok() {
-            self.client.record_link_previews_disabled(disabled);
+            self.client
+                .persistence_manager
+                .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                    disabled,
+                    at_ms,
+                })
+                .await;
         }
         result
     }
@@ -199,11 +228,14 @@ impl<'a> AppStateSettings<'a> {
     /// Whether outgoing link previews are turned off for this account, as
     /// established by app-state sync or by this client's own setter. `None`
     /// until either has said anything, which is not the same as off.
+    ///
+    /// The value is persisted on the device record and read back from the
+    /// device snapshot, because app-state collections resume from saved
+    /// versions after a restart without redispatching unchanged mutations.
     pub fn link_previews_disabled(&self) -> Option<bool> {
         self.client
-            .account_settings_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
+            .persistence_manager
+            .get_device_snapshot()
             .link_previews_disabled
     }
 
@@ -230,24 +262,16 @@ impl Client {
         AppStateSettings::new(self)
     }
 
-    pub(crate) fn record_link_previews_disabled(&self, disabled: bool) {
-        record_link_previews_disabled(&self.account_settings_state, disabled);
-    }
-
-    /// The primary phone's feature flags as last synced (`primary_feature`),
-    /// or `None` until the first such mutation arrives.
-    pub fn primary_feature_flags(&self) -> Option<Arc<Vec<String>>> {
-        self.account_settings_state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .primary_feature_flags
-            .clone()
-    }
-
-    /// Whether the primary phone's synced flag list contains `flag`.
-    pub fn has_primary_feature(&self, flag: &str) -> bool {
-        self.primary_feature_flags()
-            .is_some_and(|flags| flags.iter().any(|entry| entry == flag))
+    /// The primary phone's link-preview support from its last synced
+    /// `primary_feature` flag list: `(link_preview, link_preview_hq_thumbnail)`
+    /// presence, or `None` until the first such mutation arrives. Only
+    /// these two bits are retained, persisted on the device record, because
+    /// retaining the whole flag list would grow every connected client's
+    /// heap for a capability advertisement readers only branch on.
+    pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
+        self.persistence_manager
+            .get_device_snapshot()
+            .primary_link_preview_support()
     }
 }
 
@@ -274,25 +298,29 @@ mod tests {
     }
 
     fn run(m: &Mutation) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
-        let (outcome, events, _) = run_retained(m);
+        let (outcome, events, _) = run_writes(m);
         (outcome, events)
     }
 
-    fn run_retained(
+    fn run_writes(
         m: &Mutation,
     ) -> (
         AppStateDispatchOutcome,
         Vec<Arc<Event>>,
-        Mutex<AccountSettingsState>,
+        Vec<AccountSettingWrite>,
     ) {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let retained = Mutex::new(AccountSettingsState::default());
-        let outcome =
-            dispatch_app_state_setting_mutation_outcome(&retained, &bus, &mut m.clone(), false);
+        let writes = std::cell::RefCell::new(Vec::new());
+        let outcome = dispatch_app_state_setting_mutation_outcome(
+            &|write| writes.borrow_mut().push(write),
+            &bus,
+            &mut m.clone(),
+            false,
+        );
         let events = rec.events.lock().unwrap().clone();
-        (outcome, events, retained)
+        (outcome, events, writes.into_inner())
     }
 
     fn set_mutation(value: wa::SyncActionValue) -> Mutation {
@@ -528,33 +556,49 @@ mod tests {
     }
 
     #[test]
-    fn primary_feature_flags_are_retained_and_replaced() {
-        let retained = Mutex::new(AccountSettingsState::default());
-        let bus = CoreEventBus::new();
-        for flags in [
-            vec!["link_preview".to_string(), "other".to_string()],
-            vec!["other".to_string()],
+    fn primary_feature_dispatch_persists_flag_bits() {
+        for (flags, expected) in [
+            (
+                vec!["link_preview".to_string(), "other".to_string()],
+                AccountSettingWrite::PrimaryLinkPreviewFlags {
+                    link_preview: true,
+                    hq_thumbnail: false,
+                    at_ms: 0,
+                },
+            ),
+            (
+                vec![
+                    "link_preview".to_string(),
+                    "link_preview_hq_thumbnail".to_string(),
+                ],
+                AccountSettingWrite::PrimaryLinkPreviewFlags {
+                    link_preview: true,
+                    hq_thumbnail: true,
+                    at_ms: 0,
+                },
+            ),
+            (
+                vec!["other".to_string()],
+                AccountSettingWrite::PrimaryLinkPreviewFlags {
+                    link_preview: false,
+                    hq_thumbnail: false,
+                    at_ms: 0,
+                },
+            ),
         ] {
-            let mut m = primary_feature_mutation(flags.clone());
-            let outcome =
-                dispatch_app_state_setting_mutation_outcome(&retained, &bus, &mut m, false);
-            // Retention only: the outcome later dispatchers report is unchanged.
+            let m = primary_feature_mutation(flags);
+            let (outcome, _, writes) = run_writes(&m);
+            // Persisted bits only: the outcome later dispatchers report
+            // is unchanged.
             assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
-            let state = retained.lock().unwrap();
-            assert_eq!(
-                state.primary_feature_flags.as_deref(),
-                Some(&flags),
-                "each mutation replaces the retained list"
-            );
+            assert_eq!(writes, vec![expected]);
         }
     }
 
     #[test]
-    fn disable_link_previews_value_is_retained_across_repeats() {
-        let retained = Mutex::new(AccountSettingsState::default());
-        let bus = CoreEventBus::new();
+    fn disable_link_previews_dispatch_persists_each_applied_value() {
         for disabled in [true, false, true] {
-            let mut m = set_mutation({
+            let m = set_mutation({
                 let mut proto = wa::SyncActionValue::default();
                 proto.privacy_setting_disable_link_previews_action =
                     waproto::protobuf::MessageField::some({
@@ -566,15 +610,15 @@ mod tests {
                     });
                 proto
             });
-            dispatch_app_state_setting_mutation_outcome(&retained, &bus, &mut m, false);
+            let (_, _, writes) = run_writes(&m);
             assert_eq!(
-                retained.lock().unwrap().link_previews_disabled,
-                Some(disabled)
+                writes,
+                vec![AccountSettingWrite::LinkPreviewsDisabled { disabled, at_ms: 0 }]
             );
         }
 
-        // A malformed repeat applies nothing, so the retained value stands.
-        let mut m = set_mutation({
+        // A malformed repeat applies nothing and persists nothing.
+        let m = set_mutation({
             let mut proto = wa::SyncActionValue::default();
             proto.privacy_setting_disable_link_previews_action =
                 waproto::protobuf::MessageField::some({
@@ -585,40 +629,61 @@ mod tests {
                 });
             proto
         });
-        let outcome = dispatch_app_state_setting_mutation_outcome(&retained, &bus, &mut m, false);
+        let (outcome, _, writes) = run_writes(&m);
         assert_eq!(
             outcome,
             AppStateDispatchOutcome::Malformed("DisableLinkPreviewsUpdate")
         );
-        assert_eq!(retained.lock().unwrap().link_previews_disabled, Some(true));
+        assert!(writes.is_empty());
     }
 
     #[tokio::test]
-    async fn retained_settings_are_queryable_on_the_client() {
+    async fn persisted_settings_are_queryable_on_the_client() {
         let client = crate::test_utils::create_test_client().await;
         assert_eq!(client.app_state_settings().link_previews_disabled(), None);
-        assert_eq!(client.primary_feature_flags(), None);
-        assert!(!client.has_primary_feature("link_preview"));
+        assert_eq!(client.primary_link_preview_support(), None);
 
-        client.record_link_previews_disabled(true);
         client
-            .account_settings_state
-            .lock()
-            .unwrap()
-            .primary_feature_flags =
-            Some(Arc::new(vec!["link_preview".to_string(), "x".to_string()]));
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: true,
+                at_ms: 1_700_000_000_000,
+            })
+            .await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetPrimaryLinkPreviewFlags {
+                link_preview: true,
+                hq_thumbnail: false,
+                at_ms: 1_700_000_000_000,
+            })
+            .await;
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(true)
         );
-        assert!(client.has_primary_feature("link_preview"));
-        assert!(!client.has_primary_feature("missing"));
+        assert_eq!(client.primary_link_preview_support(), Some((true, false)));
+
+        // An older write must not regress the persisted value.
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: false,
+                at_ms: 1_699_827_200_000,
+            })
+            .await;
         assert_eq!(
-            client.primary_feature_flags().as_deref().map(Vec::as_slice),
-            Some(["link_preview".to_string(), "x".to_string()].as_slice())
+            client.app_state_settings().link_previews_disabled(),
+            Some(true)
         );
 
-        client.record_link_previews_disabled(false);
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: false,
+                at_ms: 1_700_172_800_000,
+            })
+            .await;
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(false)

@@ -70,6 +70,20 @@ pub enum DeviceCommand {
     /// Set whether `readreceipts` privacy is `none`. `true` routes DM
     /// read/played receipts through the `*-self` types.
     SetReadReceiptsDisabled(bool),
+    /// Record the account's disable-link-previews preference with the sync
+    /// timestamp that established it. A write older than the stored one is
+    /// ignored, so a re-sync replay cannot regress a newer choice.
+    SetLinkPreviewsDisabled {
+        disabled: bool,
+        at_ms: i64,
+    },
+    /// Record the primary link-preview feature bits with their sync
+    /// timestamp. Same older-write guard as the preference above.
+    SetPrimaryLinkPreviewFlags {
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    },
 }
 
 impl std::fmt::Debug for DeviceCommand {
@@ -123,6 +137,21 @@ impl std::fmt::Debug for DeviceCommand {
             Self::SetReadReceiptsDisabled(v) => {
                 f.debug_tuple("SetReadReceiptsDisabled").field(v).finish()
             }
+            Self::SetLinkPreviewsDisabled { disabled, at_ms } => f
+                .debug_struct("SetLinkPreviewsDisabled")
+                .field("disabled", disabled)
+                .field("at_ms", at_ms)
+                .finish(),
+            Self::SetPrimaryLinkPreviewFlags {
+                link_preview,
+                hq_thumbnail,
+                at_ms,
+            } => f
+                .debug_struct("SetPrimaryLinkPreviewFlags")
+                .field("link_preview", link_preview)
+                .field("hq_thumbnail", hq_thumbnail)
+                .field("at_ms", at_ms)
+                .finish(),
         }
     }
 }
@@ -229,6 +258,16 @@ fn apply_command_with_clock(
         }
         DeviceCommand::SetReadReceiptsDisabled(v) => {
             device.read_receipts_disabled = v;
+        }
+        DeviceCommand::SetLinkPreviewsDisabled { disabled, at_ms } => {
+            device.record_link_previews_disabled(disabled, at_ms);
+        }
+        DeviceCommand::SetPrimaryLinkPreviewFlags {
+            link_preview,
+            hq_thumbnail,
+            at_ms,
+        } => {
+            device.record_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms);
         }
     }
 }
@@ -437,6 +476,60 @@ mod tests {
 
         apply_command_to_device(&mut device, DeviceCommand::SetReadReceiptsDisabled(false));
         assert!(!device.read_receipts_disabled);
+    }
+
+    #[test]
+    fn set_link_previews_disabled_ignores_older_writes() {
+        let mut device = Device::new();
+        assert_eq!(device.link_previews_disabled, None);
+        assert_eq!(device.primary_link_preview_support(), None);
+
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: true,
+                at_ms: 1_700_000_000_000,
+            },
+        );
+        assert_eq!(device.link_previews_disabled, Some(true));
+
+        // A replayed older write must not regress the newer choice.
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: false,
+                at_ms: 1_699_827_200_000,
+            },
+        );
+        assert_eq!(device.link_previews_disabled, Some(true));
+
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: false,
+                at_ms: 1_700_172_800_000,
+            },
+        );
+        assert_eq!(device.link_previews_disabled, Some(false));
+
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetPrimaryLinkPreviewFlags {
+                link_preview: true,
+                hq_thumbnail: true,
+                at_ms: 1_700_864_000_000,
+            },
+        );
+        assert_eq!(device.primary_link_preview_support(), Some((true, true)));
+        apply_command_to_device(
+            &mut device,
+            DeviceCommand::SetPrimaryLinkPreviewFlags {
+                link_preview: true,
+                hq_thumbnail: false,
+                at_ms: 1_700_172_800_000,
+            },
+        );
+        assert_eq!(device.primary_link_preview_support(), Some((true, true)));
     }
 
     #[test]

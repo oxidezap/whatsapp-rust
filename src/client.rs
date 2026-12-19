@@ -486,6 +486,10 @@ type GroupCache = TypedCache<Jid, Arc<GroupRoutingInfo>>;
 #[derive(Default)]
 pub(crate) struct LazyClientCaches {
     pub(crate) group_cache: std::sync::OnceLock<Arc<GroupCache>>,
+    /// Pending link preview asks and their cache, built on the first ask.
+    /// Shares this lazy slot so `Client` itself gains no field for it.
+    pub(crate) link_preview:
+        std::sync::OnceLock<Box<crate::features::link_preview::LinkPreviewState>>,
     // Boxed, not inlined and not `Arc`. Nothing ever clones the cell out,
     // and a group-only client must not pay for the cell’s 112 bytes inside
     // this wrapper. `Box` carries no refcount header on top of the cell.
@@ -944,10 +948,6 @@ pub struct MemoryReport {
     /// Cached link previews by URL. TTL- and byte-capped (4 MiB), so the
     /// entry count reads at most its cap. Reads empty until the first ask.
     pub link_preview_cache: CollectionStats,
-    /// Flag strings retained from the primary's `primary_feature` sync, and
-    /// their heap bytes. Reads 0 until the first such mutation arrives.
-    pub primary_feature_flags: usize,
-    pub primary_feature_flags_bytes: u64,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1090,7 +1090,6 @@ impl MemoryReport {
         let total = total
             .saturating_add(self.inbound_chat_charged_bytes)
             .saturating_add(self.inbound_ack_charged_bytes)
-            .saturating_add(self.primary_feature_flags_bytes)
             .saturating_add(self.app_state_unrequested_recoveries_queued_bytes);
         let total = self.subsystems.iter().fold(total, |sum, retained| {
             sum.saturating_add(retained.stats.bytes)
@@ -1157,7 +1156,6 @@ impl MemoryReport {
                 "app_state_unrequested_recoveries_queued",
                 n(self.app_state_unrequested_recoveries_queued),
             ),
-            ("primary_feature_flags", n(self.primary_feature_flags)),
             ("app_state_syncing", n(self.app_state_syncing)),
             ("status_privacy", self.status_privacy.entries),
             ("signal_sessions", self.signal_sessions.entries),
@@ -1216,11 +1214,6 @@ impl std::fmt::Display for MemoryReport {
             self.pdo_on_demand_history_pending
         )?;
         writeln!(f, "  link_preview_pending:   {}", self.link_preview_pending)?;
-        writeln!(
-            f,
-            "  primary_feat_flags:     {} ({} B)",
-            self.primary_feature_flags, self.primary_feature_flags_bytes
-        )?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -2592,15 +2585,6 @@ pub struct Client {
     /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
-    /// Pending link preview asks and their cache, built on the first ask.
-    /// Most clients never build it and pay for this cell only.
-    pub(crate) link_preview_state:
-        std::sync::OnceLock<Box<crate::features::link_preview::LinkPreviewState>>,
-    /// Account settings retained from app-state sync: whether link previews
-    /// are disabled and the primary phone's feature flags. `None` inside
-    /// means sync has not said anything yet, which is not the same as off.
-    pub(crate) account_settings_state:
-        std::sync::Mutex<crate::features::app_state_settings::AccountSettingsState>,
     pub(crate) catalog_owner_token: std::sync::OnceLock<Box<Mutex<Option<CatalogOwnerToken>>>>,
     pub(crate) initial_keys_synced_notifier: Arc<event_listener::Event>,
     pub(crate) initial_app_state_keys_received: AtomicBool,

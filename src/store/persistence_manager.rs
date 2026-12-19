@@ -1320,7 +1320,9 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetServerClientExpiration(_)
         | DeviceCommand::SetSignedPreKey { .. }
         | DeviceCommand::SetSignedPreKeyRotationBaseline(_)
-        | DeviceCommand::SetReadReceiptsDisabled(_) => false,
+        | DeviceCommand::SetReadReceiptsDisabled(_)
+        | DeviceCommand::SetLinkPreviewsDisabled { .. }
+        | DeviceCommand::SetPrimaryLinkPreviewFlags { .. } => false,
     }
 }
 

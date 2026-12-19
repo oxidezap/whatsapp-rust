@@ -68,6 +68,10 @@ diesel::table! {
         push_name -> Text,
         status_privacy -> Nullable<Binary>,
         mobile_session_binding -> Nullable<Binary>,
+        link_previews_disabled -> Nullable<Bool>,
+        link_previews_disabled_at_ms -> BigInt,
+        primary_link_preview_flags -> Integer,
+        primary_link_preview_flags_at_ms -> BigInt,
     }
 }
 

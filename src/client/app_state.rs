@@ -9153,7 +9153,18 @@ impl Client {
                 return report("favorites", m, outcome, effect_detail);
             }
             let outcome =
-                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(&self.account_settings_state, ||self.runtime.wall_time_utc(),
+                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(&|write: crate::features::app_state_settings::AccountSettingWrite| {
+                    let persistence_manager = self.persistence_manager.clone();
+                    let command = match write {
+                        crate::features::app_state_settings::AccountSettingWrite::LinkPreviewsDisabled { disabled, at_ms } =>
+                            DeviceCommand::SetLinkPreviewsDisabled { disabled, at_ms },
+                        crate::features::app_state_settings::AccountSettingWrite::PrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms } =>
+                            DeviceCommand::SetPrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms },
+                    };
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        persistence_manager.process_command(command).await;
+                    }));
+                }, ||self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
                     event_full_sync,

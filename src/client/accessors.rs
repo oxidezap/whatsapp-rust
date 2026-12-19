@@ -492,29 +492,17 @@ impl Client {
             )
         });
         // `get()` again: reporting must not build the link preview state.
-        let (link_preview_pending, link_preview_cache) =
-            self.link_preview_state
-                .get()
-                .map_or((0, CollectionStats::default()), |state| {
-                    let (entries, bytes) = state.cache_stats();
-                    (
-                        state.pending_count(),
-                        CollectionStats::new(entries as u64, bytes as u64),
-                    )
-                });
-        let (primary_feature_flags, primary_feature_flags_bytes) = {
-            let state = self
-                .account_settings_state
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            match &state.primary_feature_flags {
-                Some(flags) => (
-                    flags.len(),
-                    flags.iter().map(|flag| flag.capacity()).sum::<usize>() as u64,
-                ),
-                None => (0, 0),
-            }
-        };
+        let (link_preview_pending, link_preview_cache) = self
+            .lazy_caches
+            .get()
+            .and_then(|caches| caches.link_preview.get())
+            .map_or((0, CollectionStats::default()), |state| {
+                let (entries, bytes) = state.cache_stats();
+                (
+                    state.pending_count(),
+                    CollectionStats::new(entries as u64, bytes as u64),
+                )
+            });
         let offline_receipt_buffer = {
             let buffer = self
                 .offline_receipt_buffer
@@ -720,8 +708,6 @@ impl Client {
             pdo_on_demand_history_pending,
             link_preview_pending,
             link_preview_cache,
-            primary_feature_flags,
-            primary_feature_flags_bytes,
             app_state_syncing,
             status_privacy,
             signal_sessions,

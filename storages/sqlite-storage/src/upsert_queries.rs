@@ -217,6 +217,10 @@ device_upsert! {
     last_signed_pre_key_rotation_ms: i64 => BigInt,
     read_receipts_disabled: bool => Bool,
     server_client_expiration: Option<&'a str> => Nullable<Text>,
+    link_previews_disabled: Option<bool> => Nullable<Bool>,
+    link_previews_disabled_at_ms: i64 => BigInt,
+    primary_link_preview_flags: i32 => Integer,
+    primary_link_preview_flags_at_ms: i64 => BigInt,
 }
 
 #[derive(QueryId)]
@@ -239,6 +243,7 @@ impl QueryFragment<Sqlite> for LoadDevice {
             "app_version_last_fetched_ms, edge_routing_info, props_hash, next_pre_key_id, nct_salt, ",
             "server_has_prekeys, server_cert_chain, login_counter, first_unupload_pre_key_id, lid_migrated, ",
             "last_signed_pre_key_rotation_ms, read_receipts_disabled, server_client_expiration, status_privacy, ",
+            "link_previews_disabled, link_previews_disabled_at_ms, primary_link_preview_flags, primary_link_preview_flags_at_ms, ",
         ));
         crate::bounded_mobile_binding::GuardedMobileBindingExpression.walk_ast(out.reborrow())?;
         out.push_sql(" AS mobile_session_binding FROM device WHERE id = ");

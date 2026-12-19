@@ -177,10 +177,14 @@ impl LinkPreview {
             url,
             title: response.title.clone(),
             description: response.description.clone(),
+            // The message text carries the requested URL, so matched_text
+            // falls back to it rather than to whatever URL the primary
+            // answered with.
             matched_text: response
                 .match_text
                 .clone()
-                .filter(|value| !value.is_empty()),
+                .filter(|value| !value.is_empty())
+                .or_else(|| Some(requested_url.to_string())),
             jpeg_thumbnail: response.thumb_data.clone(),
             hq_thumbnail,
             hq_thumbnail_bytes: None,
@@ -388,9 +392,14 @@ mod tests {
     fn pdo_response_falls_back_to_the_requested_url() {
         let mut response = PdoResponse::default();
         response.preview_type = Some("SOMETHING_ELSE".into());
+        response.url = Some("https://final.example/elsewhere".into());
         let preview = LinkPreview::from_pdo_response(&response, "https://asked.example/x");
-        assert_eq!(preview.url, "https://asked.example/x");
-        assert_eq!(preview.matched_text, None);
+        assert_eq!(preview.url, "https://final.example/elsewhere");
+        assert_eq!(
+            preview.matched_text.as_deref(),
+            Some("https://asked.example/x"),
+            "matched_text falls back to the requested URL, not the answered one"
+        );
         assert_eq!(preview.preview_type, LinkPreviewType::None);
     }
 

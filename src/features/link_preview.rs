@@ -24,11 +24,6 @@ use wacore::types::link_preview::{
 };
 use waproto::whatsapp as wa;
 
-/// Primary feature flag advertising link preview generation.
-pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW: &str = "link_preview";
-/// Primary feature flag advertising HQ thumbnails in link previews.
-pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW_HQ: &str = "link_preview_hq_thumbnail";
-
 const MAX_PENDING_LINK_PREVIEWS: usize = 32;
 const LINK_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(300);
 const MAX_LINK_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
@@ -115,7 +110,10 @@ fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
                     spans.push((i, end));
                     i = end;
                 }
-                None => break,
+                // An unmatched delimiter is literal text. Stopping here
+                // would leave later spans unscanned and expose whatever
+                // they were hiding.
+                None => i += 1,
             }
         } else if bytes[i..].starts_with(b"||") {
             match text[i + 2..].find("||") {
@@ -124,7 +122,7 @@ fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
                     spans.push((i, end));
                     i = end;
                 }
-                None => break,
+                None => i += 2,
             }
         } else {
             i += 1;
@@ -153,8 +151,10 @@ fn first_link_url(text: &str) -> Option<String> {
             (None, Some(b)) => b,
             (None, None) => return None,
         };
-        if excluded.iter().any(|(lo, hi)| start >= *lo && start < *hi) {
-            search_from = start + 1;
+        if let Some((_, hi)) = excluded.iter().find(|(lo, hi)| start >= *lo && start < *hi) {
+            // Skip the whole span. Restarting one byte later would rescan
+            // the suffix for every URL-shaped word inside it.
+            search_from = *hi;
             continue;
         }
         let rest = &text[start..];
@@ -303,6 +303,9 @@ impl CacheInner {
         if let Some(entry) = self.entries.remove(key) {
             self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
         }
+        // One queue slot per live key, so the queue cannot outgrow the map
+        // it indexes when a URL is refreshed over and over.
+        self.order.retain(|queued| queued != key);
     }
 }
 
@@ -375,18 +378,16 @@ impl LinkPreviewState {
         let Some(entry) = entry else {
             return false;
         };
-        self.remove_pending(&entry);
         if !entry.scope_matches(scope) {
+            self.remove_pending(&entry);
             entry.settle_without_response();
             return false;
         }
+        // The claim stays in the map until a waiter publishes the cache
+        // entry, so a caller arriving in between attaches to the answered
+        // ask instead of sending a duplicate request to the phone.
         entry.settle_with(Arc::new(response.clone()));
         true
-    }
-
-    fn fail(&self, entry: &Arc<PendingLinkPreview>) {
-        self.remove_pending(entry);
-        entry.settle_without_response();
     }
 
     fn remove_pending(&self, entry: &Arc<PendingLinkPreview>) {
@@ -400,21 +401,53 @@ impl LinkPreviewState {
         }
     }
 
-    /// Drop one waiter's claim. The ask itself goes away only when its
-    /// last waiter leaves before settling, so a timed-out caller cannot
-    /// strand the waiters still attached to the same ask.
-    fn leave(&self, entry: &Arc<PendingLinkPreview>) {
-        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-        inner.waiters = inner.waiters.saturating_sub(1);
-        if inner.waiters == 0
-            && !inner.settled
-            && map
-                .by_stanza
-                .get(&entry.stanza_id)
-                .is_some_and(|current| Arc::ptr_eq(current, entry))
-        {
-            map.by_stanza.remove(&entry.stanza_id);
+    /// Release one waiter's claim, as happens when its future is dropped
+    /// or its wait times out. A settled ask only loses the waiter. An
+    /// unsettled ask whose owner leaves is removed and settled empty,
+    /// waking attached waiters instead of stranding them behind an ask
+    /// nobody will answer. An unsettled ask whose last attached waiter
+    /// leaves is removed along with it.
+    fn abandon(&self, entry: &Arc<PendingLinkPreview>, owner: bool) {
+        let notify = {
+            let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if inner.settled {
+                if owner
+                    && map
+                        .by_stanza
+                        .get(&entry.stanza_id)
+                        .is_some_and(|current| Arc::ptr_eq(current, entry))
+                {
+                    map.by_stanza.remove(&entry.stanza_id);
+                }
+                inner.waiters = inner.waiters.saturating_sub(1);
+                false
+            } else if owner {
+                if map
+                    .by_stanza
+                    .get(&entry.stanza_id)
+                    .is_some_and(|current| Arc::ptr_eq(current, entry))
+                {
+                    map.by_stanza.remove(&entry.stanza_id);
+                }
+                inner.settled = true;
+                inner.response = None;
+                true
+            } else {
+                inner.waiters = inner.waiters.saturating_sub(1);
+                if inner.waiters == 0
+                    && map
+                        .by_stanza
+                        .get(&entry.stanza_id)
+                        .is_some_and(|current| Arc::ptr_eq(current, entry))
+                {
+                    map.by_stanza.remove(&entry.stanza_id);
+                }
+                false
+            }
+        };
+        if notify {
+            entry.settled_event.notify(usize::MAX);
         }
     }
 
@@ -450,9 +483,14 @@ impl LinkPreviewState {
             return;
         }
         let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        cache.remove(&key);
+        let is_new = !cache.entries.contains_key(&key);
+        if let Some(old) = cache.entries.remove(&key) {
+            cache.total_bytes = cache.total_bytes.saturating_sub(old.bytes);
+        }
         cache.total_bytes = cache.total_bytes.saturating_add(bytes);
-        cache.order.push_back(key.clone());
+        if is_new {
+            cache.order.push_back(key.clone());
+        }
         cache.entries.insert(
             key,
             CacheEntry {
@@ -481,10 +519,19 @@ impl LinkPreviewState {
             .len()
     }
 
-    /// `(entries, charged bytes)` for the memory report.
+    /// `(entries, charged bytes)` for the memory report. The eviction
+    /// queue's own storage is charged with the entries it indexes.
     pub(crate) fn cache_stats(&self) -> (usize, usize) {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        (cache.entries.len(), cache.total_bytes)
+        let queue_bytes: usize = cache
+            .order
+            .iter()
+            .map(|key| size_of::<LinkPreviewKey>() + key.url.len())
+            .sum();
+        (
+            cache.entries.len(),
+            cache.total_bytes.saturating_add(queue_bytes),
+        )
     }
 }
 
@@ -493,6 +540,22 @@ enum LinkPreviewWait {
     Failed,
     TimedOut,
     Shutdown,
+}
+
+/// Releases a pending claim when the claiming future ends for any reason,
+/// including cancellation. Without it, a caller dropped mid-send would
+/// strand its ask in the pending map, and later callers for the same URL
+/// would attach to an ask nobody will ever answer.
+struct PendingGuard<'a> {
+    state: &'a LinkPreviewState,
+    entry: Arc<PendingLinkPreview>,
+    owner: bool,
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.state.abandon(&self.entry, self.owner);
+    }
 }
 
 fn link_preview_request_message(url: &str, include_hq: bool) -> wa::Message {
@@ -511,7 +574,17 @@ fn link_preview_request_message(url: &str, include_hq: bool) -> wa::Message {
 
 impl Client {
     fn link_preview_state(&self) -> &LinkPreviewState {
-        self.link_preview_state.get_or_init(Box::default)
+        self.lazy_caches
+            .get_or_init(|| Box::new(crate::client::LazyClientCaches::default()))
+            .link_preview
+            .get_or_init(Box::default)
+    }
+
+    fn peek_link_preview_state(&self) -> Option<&LinkPreviewState> {
+        self.lazy_caches
+            .get()
+            .and_then(|caches| caches.link_preview.get())
+            .map(|boxed| &**boxed)
     }
 
     fn link_preview_account(&self) -> String {
@@ -544,7 +617,7 @@ impl Client {
         stanza_id: &str,
         response: &PdoLinkPreviewResponse,
     ) {
-        let Some(state) = self.link_preview_state.get().map(|boxed| &**boxed) else {
+        let Some(state) = self.peek_link_preview_state() else {
             return;
         };
         let scope = self.link_preview_scope();
@@ -553,13 +626,16 @@ impl Client {
         }
     }
 
+    fn link_previews_now_disabled(&self) -> bool {
+        self.app_state_settings().link_previews_disabled() == Some(true)
+    }
+
     async fn wait_for_pending(
         &self,
         entry: &Arc<PendingLinkPreview>,
-        timeout: Duration,
+        deadline: wacore::time::Instant,
     ) -> LinkPreviewWait {
         use futures::FutureExt as _;
-        let started = self.runtime.monotonic_time();
         loop {
             // Listen before peeking, so a settle landing between the peek
             // and the wait cannot be missed.
@@ -573,11 +649,7 @@ impl Client {
                     };
                 }
             }
-            let elapsed = self
-                .runtime
-                .monotonic_time()
-                .saturating_duration_since(started);
-            let remaining = timeout.saturating_sub(elapsed);
+            let remaining = deadline.saturating_duration_since(self.runtime.monotonic_time());
             if remaining.is_zero() {
                 return LinkPreviewWait::TimedOut;
             }
@@ -630,7 +702,7 @@ impl Client {
         if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(LinkPreviewError::InvalidUrl(url.to_string()));
         }
-        if self.app_state_settings().link_previews_disabled() == Some(true) {
+        if self.link_previews_now_disabled() {
             return Err(LinkPreviewError::Disabled);
         }
 
@@ -638,10 +710,8 @@ impl Client {
         // simply not be on the rollout that sends them, and a phone that
         // never synced flags must not read as one that refused. An explicit
         // list without the flag is the refusal.
-        let flags = self.primary_feature_flags();
-        let primary_supports = flags
-            .as_ref()
-            .is_none_or(|list| list.iter().any(|f| f == PRIMARY_FEATURE_LINK_PREVIEW));
+        let support = self.primary_link_preview_support();
+        let primary_supports = support.is_none_or(|(link_preview, _)| link_preview);
         if !primary_supports {
             return if options.minimal_fallback {
                 Ok(minimal_link_preview(url))
@@ -649,10 +719,8 @@ impl Client {
                 Err(LinkPreviewError::UnsupportedByPrimary)
             };
         }
-        let include_hq = options.include_hq_thumbnail
-            && flags
-                .as_ref()
-                .is_none_or(|list| list.iter().any(|f| f == PRIMARY_FEATURE_LINK_PREVIEW_HQ));
+        let include_hq =
+            options.include_hq_thumbnail && support.is_none_or(|(_, hq_thumbnail)| hq_thumbnail);
         let key = LinkPreviewKey {
             url: url.to_string(),
             include_hq,
@@ -665,10 +733,19 @@ impl Client {
         }
 
         let timeout = self.resolve_link_preview_timeout(&options).await;
+        // The deadline starts before preflight and sending, so session
+        // setup time counts against the same budget as the wait.
+        let deadline = self.runtime.monotonic_time() + timeout;
         let stanza_id = self.generate_message_id().as_str().to_string();
         let claim = state.claim(key.clone(), stanza_id.clone(), &scope);
+        let owner = matches!(claim, LinkPreviewClaim::Owner(_));
         let entry = claim.entry();
-        if matches!(claim, LinkPreviewClaim::Owner(_)) {
+        let _guard = PendingGuard {
+            state,
+            entry: Arc::clone(&entry),
+            owner,
+        };
+        if owner {
             let send = async {
                 let peer_target =
                     crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
@@ -678,8 +755,9 @@ impl Client {
             }
             .await;
             if let Err(error) = send {
-                state.fail(&entry);
-                return if options.minimal_fallback {
+                return if self.link_previews_now_disabled() {
+                    Err(LinkPreviewError::Disabled)
+                } else if options.minimal_fallback {
                     Ok(minimal_link_preview(url))
                 } else {
                     Err(map_pdo_error(error))
@@ -687,8 +765,14 @@ impl Client {
             }
         }
 
-        match self.wait_for_pending(&entry, timeout).await {
+        match self.wait_for_pending(&entry, deadline).await {
             LinkPreviewWait::Answered(response) => {
+                // A disable applied while waiting governs this ask too.
+                // The request already went out and cannot be recalled, but
+                // nothing is cached or attached after it.
+                if self.link_previews_now_disabled() {
+                    return Err(LinkPreviewError::Disabled);
+                }
                 let preview = Arc::new(LinkPreview::from_pdo_response(&response, url));
                 state.cache_put(
                     key,
@@ -696,19 +780,22 @@ impl Client {
                     Arc::clone(&preview),
                     self.runtime.monotonic_time(),
                 );
+                state.remove_pending(&entry);
                 Ok((*preview).clone())
             }
             LinkPreviewWait::TimedOut => {
-                state.leave(&entry);
-                if options.minimal_fallback {
+                if self.link_previews_now_disabled() {
+                    Err(LinkPreviewError::Disabled)
+                } else if options.minimal_fallback {
                     Ok(minimal_link_preview(url))
                 } else {
                     Err(LinkPreviewError::Timeout)
                 }
             }
             LinkPreviewWait::Failed | LinkPreviewWait::Shutdown => {
-                state.leave(&entry);
-                if options.minimal_fallback {
+                if self.link_previews_now_disabled() {
+                    Err(LinkPreviewError::Disabled)
+                } else if options.minimal_fallback {
                     Ok(minimal_link_preview(url))
                 } else {
                     Err(LinkPreviewError::Failed(
@@ -773,7 +860,7 @@ impl Client {
     /// by the primary phone.
     ///
     /// This is the opt-in convenience over [`Self::generate_link_preview`]
-    /// plus [`wa::Message::text_with_link_preview`]. When the account has
+    /// plus `Message::text_with_link_preview`. When the account has
     /// previews turned off, when the text carries no usable URL outside
     /// code and spoiler spans, or when generation fails, this sends plain
     /// text exactly like [`Self::send_text`] instead of failing the send.
@@ -846,9 +933,8 @@ mod tests {
         assert_eq!(state.pending_count(), 1);
         assert!(retained_bytes(&state) > 0);
 
-        state.fail(&first.entry());
-        state.leave(&first.entry());
-        state.leave(&second.entry());
+        state.abandon(&first.entry(), true);
+        state.abandon(&second.entry(), false);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
     }
@@ -869,9 +955,37 @@ mod tests {
         assert!(!state.complete("s1", &response, &scope(2)));
         assert_eq!(state.pending_count(), 1);
         assert!(state.complete("s2", &response, &scope(2)));
+        // Answered but not yet published to the cache: the claim remains
+        // until its owner removes it.
+        assert_eq!(state.pending_count(), 1);
+        state.abandon(&first.entry(), false);
+        state.abandon(&second.entry(), true);
         assert_eq!(state.pending_count(), 0);
-        state.leave(&first.entry());
-        state.leave(&second.entry());
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn answered_claim_stays_claimable_until_cache_publication() {
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let mut response = PdoLinkPreviewResponse::default();
+        response.title = Some("T".into());
+        assert!(state.complete("s1", &response, &scope(1)));
+
+        // A caller arriving between dispatch and cache publication
+        // attaches to the answered ask instead of sending a second one.
+        let late = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        assert!(matches!(late, LinkPreviewClaim::Attached(_)));
+        let late_entry = late.entry();
+        let inner = late_entry.inner.lock().unwrap();
+        assert!(inner.settled);
+        assert!(inner.response.is_some());
+        drop(inner);
+
+        state.remove_pending(&owner.entry());
+        assert_eq!(state.pending_count(), 0);
+        state.abandon(&owner.entry(), true);
+        state.abandon(&late_entry, false);
         assert_eq!(retained_bytes(&state), 0);
     }
 
@@ -884,7 +998,7 @@ mod tests {
             let claim = state.claim(key("https://example.com/a"), stanza.clone(), &scope(1));
             assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
             assert!(state.complete(&stanza, &response, &scope(1)));
-            state.leave(&claim.entry());
+            state.abandon(&claim.entry(), true);
             assert_eq!(state.pending_count(), 0);
         }
         assert_eq!(retained_bytes(&state), 0);
@@ -895,15 +1009,68 @@ mod tests {
         let state = LinkPreviewState::default();
         let first = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
         let second = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
-        state.leave(&first.entry());
+        state.abandon(&first.entry(), false);
         assert_eq!(
             state.pending_count(),
             1,
             "one waiter left, so the ask stays claimable"
         );
-        state.leave(&second.entry());
+        state.abandon(&second.entry(), false);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn abandoning_the_owner_settles_attached_waiters_and_frees_the_ask() {
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let attached = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        assert!(matches!(attached, LinkPreviewClaim::Attached(_)));
+
+        // The owner's future was dropped before any answer arrived.
+        state.abandon(&owner.entry(), true);
+        assert_eq!(state.pending_count(), 0);
+        let attached_entry = attached.entry();
+        let inner = attached_entry.inner.lock().unwrap();
+        assert!(inner.settled);
+        assert!(inner.response.is_none());
+        drop(inner);
+
+        // A fresh ask for the same URL sends anew instead of attaching to
+        // the abandoned claim.
+        let retry = state.claim(key("https://example.com/a"), "s3".into(), &scope(1));
+        assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
+        state.abandon(&attached.entry(), false);
+        state.abandon(&retry.entry(), true);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn cache_refreshes_do_not_grow_the_eviction_queue() {
+        let state = LinkPreviewState::default();
+        let now = wacore::time::Instant::now();
+        let account = "pn:15551234567".to_string();
+        state.cache_put(
+            key("https://example.com/a"),
+            account.clone(),
+            test_preview("https://example.com/a"),
+            now,
+        );
+        let (_, first_bytes) = state.cache_stats();
+        for _ in 0..200 {
+            state.cache_put(
+                key("https://example.com/a"),
+                account.clone(),
+                test_preview("https://example.com/a"),
+                now,
+            );
+        }
+        let cache = state.cache.lock().unwrap();
+        assert_eq!(cache.order.len(), 1, "one queue slot per live key");
+        assert_eq!(cache.entries.len(), 1);
+        drop(cache);
+        assert_eq!(state.cache_stats().1, first_bytes);
     }
 
     #[test]
@@ -960,7 +1127,13 @@ mod tests {
     #[tokio::test]
     async fn disabled_account_refuses_without_building_state_or_falling_back() {
         let client = crate::test_utils::create_test_client().await;
-        client.record_link_previews_disabled(true);
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: true,
+                at_ms: 120_000,
+            })
+            .await;
         let options = LinkPreviewOptions {
             minimal_fallback: true,
             ..Default::default()
@@ -971,7 +1144,7 @@ mod tests {
             .expect_err("disabled previews refuse");
         assert!(matches!(error, LinkPreviewError::Disabled), "{error:?}");
         assert!(
-            client.link_preview_state.get().is_none(),
+            client.peek_link_preview_state().is_none(),
             "a refused ask builds no pending or cache state"
         );
     }
@@ -980,10 +1153,13 @@ mod tests {
     async fn explicit_flag_list_without_support_refuses_or_degrades() {
         let client = crate::test_utils::create_test_client().await;
         client
-            .account_settings_state
-            .lock()
-            .unwrap()
-            .primary_feature_flags = Some(Arc::new(vec![String::new()]));
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetPrimaryLinkPreviewFlags {
+                link_preview: false,
+                hq_thumbnail: false,
+                at_ms: 120_000,
+            })
+            .await;
         let error = client
             .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
             .await
@@ -1005,7 +1181,7 @@ mod tests {
             .expect("minimal fallback degrades");
         assert_eq!(preview.title.as_deref(), Some("example.com"));
         assert!(
-            client.link_preview_state.get().is_none(),
+            client.peek_link_preview_state().is_none(),
             "degrading must not build pending state either"
         );
     }
@@ -1075,14 +1251,17 @@ mod tests {
             .await;
 
         let waited = client
-            .wait_for_pending(&claim.entry(), Duration::from_secs(1))
+            .wait_for_pending(
+                &claim.entry(),
+                client.runtime.monotonic_time() + Duration::from_secs(1),
+            )
             .await;
         let LinkPreviewWait::Answered(answer) = waited else {
             panic!("the dispatch must answer the pending ask");
         };
         assert_eq!(answer.title.as_deref(), Some("From primary"));
+        client.link_preview_state().abandon(&claim.entry(), true);
         assert_eq!(client.link_preview_state().pending_count(), 0);
-        client.link_preview_state().leave(&claim.entry());
     }
 
     #[tokio::test]
@@ -1108,16 +1287,7 @@ mod tests {
         assert_eq!(report.link_preview_cache.entries, 1);
         assert!(report.link_preview_cache.bytes > 0);
 
-        client
-            .account_settings_state
-            .lock()
-            .unwrap()
-            .primary_feature_flags = Some(Arc::new(vec!["link_preview".to_string()]));
-        let report = client.memory_report().await;
-        assert_eq!(report.primary_feature_flags, 1);
-        assert!(report.primary_feature_flags_bytes >= "link_preview".len() as u64);
-
-        client.link_preview_state().fail(&claim.entry());
+        client.link_preview_state().abandon(&claim.entry(), true);
         assert_eq!(client.memory_report().await.link_preview_pending, 0);
     }
 
@@ -1239,6 +1409,13 @@ mod tests {
         );
         assert_eq!(first_link_url("only `https://example.com/code`"), None);
         assert_eq!(first_link_url("only ||https://example.com/hidden||"), None);
+        // An unmatched backtick is literal text, so the spoiler after it
+        // is still excluded and the open URL wins.
+        assert_eq!(
+            first_link_url("stray ` then ||https://example.com/hidden|| https://example.com/open")
+                .as_deref(),
+            Some("https://example.com/open")
+        );
     }
 
     #[test]
@@ -1270,10 +1447,13 @@ mod tests {
             &client.link_preview_scope(),
         );
         let waited = client
-            .wait_for_pending(&claim.entry(), Duration::from_millis(30))
+            .wait_for_pending(
+                &claim.entry(),
+                client.runtime.monotonic_time() + Duration::from_millis(30),
+            )
             .await;
         assert!(matches!(waited, LinkPreviewWait::TimedOut));
-        client.link_preview_state().leave(&claim.entry());
+        client.link_preview_state().abandon(&claim.entry(), true);
         assert_eq!(client.link_preview_state().pending_count(), 0);
         assert_eq!(retained_bytes(client.link_preview_state()), 0);
     }
