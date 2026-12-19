@@ -938,6 +938,12 @@ pub struct MemoryReport {
     /// Bounded at 64 entries. Reads 0 until the first on-demand fetch
     /// builds the state that holds them.
     pub pdo_on_demand_history_pending: usize,
+    /// Link preview asks sent to the primary and still awaiting its answer.
+    /// Bounded at 32 entries. Reads 0 until the first ask builds the state.
+    pub link_preview_pending: usize,
+    /// Cached link previews by URL. TTL- and byte-capped (4 MiB), so the
+    /// entry count reads at most its cap. Reads empty until the first ask.
+    pub link_preview_cache: CollectionStats,
     pub app_state_syncing: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
@@ -1030,7 +1036,7 @@ pub struct SubsystemMemory {
 impl MemoryReport {
     /// Common byte-carrying collections used by both totals and `Display`.
     /// Feature-specific collections stay beside their gated report section.
-    fn collections(&self) -> [(&'static str, &CollectionStats); 23] {
+    fn collections(&self) -> [(&'static str, &CollectionStats); 24] {
         [
             ("group_cache:", &self.group_cache),
             ("device_registry_cache:", &self.device_registry_cache),
@@ -1059,6 +1065,7 @@ impl MemoryReport {
             // belongs at the end, printed by its own line under the
             // capacity-only heading below.
             ("blocklist_cache:", &self.blocklist_cache),
+            ("link_preview_cache:", &self.link_preview_cache),
         ]
     }
 
@@ -1202,6 +1209,7 @@ impl std::fmt::Display for MemoryReport {
             "  pdo_on_demand_history:  {}",
             self.pdo_on_demand_history_pending
         )?;
+        writeln!(f, "  link_preview_pending:   {}", self.link_preview_pending)?;
         writeln!(f, "--- LID/PN maps (bounded by the contact list) ---")?;
         for (name, c) in &collections[TTL_BOUNDED..LID_PN_END] {
             line(f, name, c)?;
@@ -1238,6 +1246,7 @@ impl std::fmt::Display for MemoryReport {
         // unbounded_counts. Its bytes ride collections() for the total,
         // and the line prints here beside the other capped caches.
         line(f, "blocklist_cache:", &self.blocklist_cache)?;
+        line(f, "link_preview_cache:", &self.link_preview_cache)?;
         writeln!(
             f,
             "  scheduled_cancels:      {}",
@@ -2572,6 +2581,10 @@ pub struct Client {
     /// they pay for this cell and nothing else; what it holds, and why, is on
     /// `crate::pdo::SnapshotRecoveryState`.
     pub(crate) snapshot_recovery: std::sync::OnceLock<Box<crate::pdo::SnapshotRecoveryState>>,
+    /// Pending link preview asks and their cache, built on the first ask.
+    /// Most clients never build it and pay for this cell only.
+    pub(crate) link_preview_state:
+        std::sync::OnceLock<Box<crate::features::link_preview::LinkPreviewState>>,
     /// Account settings retained from app-state sync: whether link previews
     /// are disabled and the primary phone's feature flags. `None` inside
     /// means sync has not said anything yet, which is not the same as off.

@@ -25,6 +25,7 @@ pub(crate) use groups::{
 };
 pub(crate) mod assignments;
 pub(crate) mod labels;
+pub(crate) mod link_preview;
 mod media_reupload;
 pub mod message_edit;
 mod mex;
@@ -124,6 +125,7 @@ pub use groups::{
 
 pub use assignments::{BusinessAgent, ChatAssignments};
 pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
+pub use link_preview::LinkPreviewOptions;
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
 };

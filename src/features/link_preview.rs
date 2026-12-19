@@ -1,0 +1,947 @@
+//! Link previews generated through the primary phone (`GENERATE_LINK_PREVIEW`).
+//!
+//! The primary fetches the URL and answers over PDO, exactly as it does for
+//! WA Web. Nothing here fetches anything itself, and nothing runs unless a
+//! caller asks: pending asks and the cache live in a lazy cell the client
+//! builds on first use, and the dispatch branch that completes a pending
+//! ask only forwards the raw response into it.
+//!
+//! A pending ask is single-use. It is registered under its stanza ID before
+//! the request goes out, answers only the waiters attached to it, and is
+//! dropped when it is answered, when its owner fails to send, or when its
+//! last waiter times out. Asks from a previous account or connection
+//! generation never answer a later one.
+
+use crate::client::Client;
+use log::debug;
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use wa::message::peer_data_operation_request_response_message::peer_data_operation_result::LinkPreviewResponse as PdoLinkPreviewResponse;
+use wacore::stats::HeapSize;
+use wacore::types::link_preview::{LinkPreview, LinkPreviewError};
+use waproto::whatsapp as wa;
+
+/// Primary feature flag advertising link preview generation.
+pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW: &str = "link_preview";
+/// Primary feature flag advertising HQ thumbnails in link previews.
+pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW_HQ: &str = "link_preview_hq_thumbnail";
+
+const MAX_PENDING_LINK_PREVIEWS: usize = 32;
+const LINK_PREVIEW_CACHE_TTL: Duration = Duration::from_secs(300);
+const MAX_LINK_PREVIEW_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_LINK_PREVIEW_CACHE_ENTRIES: usize = 128;
+const DEFAULT_LINK_PREVIEW_TIMEOUT_SECS: i64 = 7;
+const MAX_LINK_PREVIEW_TIMEOUT_SECS: i64 = 30;
+
+/// Per-call knobs for [`Client::generate_link_preview`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct LinkPreviewOptions {
+    /// How long to wait for the primary. `None` reads the
+    /// `link_preview_wait_time` AB prop (7s by default).
+    pub timeout: Option<Duration>,
+    /// Ask the primary for an HQ thumbnail as well as the small one.
+    pub include_hq_thumbnail: bool,
+    /// When the primary cannot answer, degrade to a minimal preview built
+    /// from the URL alone instead of returning an error. A turned-off
+    /// account setting is not a failure of the primary, so it never
+    /// produces even a minimal preview.
+    pub minimal_fallback: bool,
+}
+
+impl Default for LinkPreviewOptions {
+    fn default() -> Self {
+        Self {
+            timeout: None,
+            include_hq_thumbnail: true,
+            minimal_fallback: false,
+        }
+    }
+}
+
+impl From<crate::client::ClientError> for LinkPreviewError {
+    fn from(error: crate::client::ClientError) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+impl From<crate::send::SendError> for LinkPreviewError {
+    fn from(error: crate::send::SendError) -> Self {
+        Self::Failed(error.to_string())
+    }
+}
+
+fn map_pdo_error(error: crate::pdo::PdoError) -> LinkPreviewError {
+    match error {
+        crate::pdo::PdoError::Client(client) => client.into(),
+        crate::pdo::PdoError::Send(send) => send.into(),
+        other => LinkPreviewError::Failed(other.to_string()),
+    }
+}
+
+/// The smallest preview that still renders as a link card: the domain as
+/// the title and the URL as the description. This is the whole fallback,
+/// matching what WA Web attaches when generation fails.
+fn minimal_link_preview(url: &str) -> LinkPreview {
+    LinkPreview::builder()
+        .url(url.to_string())
+        .title(link_domain(url))
+        .description(url.to_string())
+        .build()
+}
+
+fn link_domain(url: &str) -> String {
+    let after_scheme = url.split("://").nth(1).unwrap_or(url);
+    let authority = after_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        // IPv6 literal: keep the brackets so truncation at ':' cannot mangle it.
+        match rest.split(']').next() {
+            Some(inner) if !inner.is_empty() => return format!("[{inner}]"),
+            _ => host_port,
+        }
+    } else {
+        host_port.split(':').next().unwrap_or(host_port)
+    };
+    if host.is_empty() {
+        url.to_string()
+    } else {
+        host.to_string()
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct LinkPreviewKey {
+    url: String,
+    include_hq: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct LinkPreviewScope {
+    account: String,
+    generation: u64,
+}
+
+struct PendingInner {
+    settled: bool,
+    response: Option<Arc<PdoLinkPreviewResponse>>,
+    waiters: usize,
+}
+
+pub(crate) struct PendingLinkPreview {
+    stanza_id: String,
+    key: LinkPreviewKey,
+    account: String,
+    generation: u64,
+    seq: u64,
+    inner: Mutex<PendingInner>,
+    settled_event: event_listener::Event,
+}
+
+impl PendingLinkPreview {
+    fn scope_matches(&self, scope: &LinkPreviewScope) -> bool {
+        self.account == scope.account && self.generation == scope.generation
+    }
+
+    /// Settle with no response: the owner could not send, the answer
+    /// arrived for a retired scope, or the entry was evicted. Waiters wake
+    /// and see a failure rather than hanging until their own timeout.
+    fn settle_without_response(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.settled = true;
+        inner.response = None;
+        drop(inner);
+        self.settled_event.notify(usize::MAX);
+    }
+
+    fn settle_with(&self, response: Arc<PdoLinkPreviewResponse>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.settled = true;
+        inner.response = Some(response);
+        drop(inner);
+        self.settled_event.notify(usize::MAX);
+    }
+}
+
+enum LinkPreviewClaim {
+    Owner(Arc<PendingLinkPreview>),
+    Attached(Arc<PendingLinkPreview>),
+}
+
+impl LinkPreviewClaim {
+    fn entry(&self) -> Arc<PendingLinkPreview> {
+        match self {
+            Self::Owner(entry) | Self::Attached(entry) => Arc::clone(entry),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingMap {
+    by_stanza: HashMap<String, Arc<PendingLinkPreview>>,
+    next_seq: u64,
+}
+
+struct CacheEntry {
+    preview: Arc<LinkPreview>,
+    bytes: usize,
+    account: String,
+    expires_at: wacore::time::Instant,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: HashMap<LinkPreviewKey, CacheEntry>,
+    order: VecDeque<LinkPreviewKey>,
+    total_bytes: usize,
+}
+
+impl CacheInner {
+    fn remove(&mut self, key: &LinkPreviewKey) {
+        if let Some(entry) = self.entries.remove(key) {
+            self.total_bytes = self.total_bytes.saturating_sub(entry.bytes);
+        }
+    }
+}
+
+/// Pending asks and the preview cache, built on first use.
+#[derive(Default)]
+pub(crate) struct LinkPreviewState {
+    pending: Mutex<PendingMap>,
+    cache: Mutex<CacheInner>,
+}
+
+impl LinkPreviewState {
+    fn claim(
+        &self,
+        key: LinkPreviewKey,
+        stanza_id: String,
+        scope: &LinkPreviewScope,
+    ) -> LinkPreviewClaim {
+        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let existing = map
+            .by_stanza
+            .values()
+            .find(|entry| entry.key == key && entry.scope_matches(scope));
+        if let Some(entry) = existing {
+            let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+            inner.waiters = inner.waiters.saturating_add(1);
+            return LinkPreviewClaim::Attached(Arc::clone(entry));
+        }
+        if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS
+            && let Some(oldest) = map
+                .by_stanza
+                .values()
+                .min_by_key(|entry| entry.seq)
+                .map(Arc::clone)
+        {
+            map.by_stanza.remove(&oldest.stanza_id);
+            oldest.settle_without_response();
+        }
+        let seq = map.next_seq;
+        map.next_seq = map.next_seq.saturating_add(1);
+        let entry = Arc::new(PendingLinkPreview {
+            stanza_id: stanza_id.clone(),
+            key,
+            account: scope.account.clone(),
+            generation: scope.generation,
+            seq,
+            inner: Mutex::new(PendingInner {
+                settled: false,
+                response: None,
+                waiters: 1,
+            }),
+            settled_event: event_listener::Event::new(),
+        });
+        map.by_stanza.insert(stanza_id, Arc::clone(&entry));
+        LinkPreviewClaim::Owner(entry)
+    }
+
+    /// Forward a primary answer to its pending ask. The raw response is
+    /// cloned only when a live ask in the current scope matches, so a stray
+    /// or late answer costs a map lookup and nothing else.
+    fn complete(
+        &self,
+        stanza_id: &str,
+        response: &PdoLinkPreviewResponse,
+        scope: &LinkPreviewScope,
+    ) -> bool {
+        let entry = {
+            let map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            map.by_stanza.get(stanza_id).map(Arc::clone)
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        self.remove_pending(&entry);
+        if !entry.scope_matches(scope) {
+            entry.settle_without_response();
+            return false;
+        }
+        entry.settle_with(Arc::new(response.clone()));
+        true
+    }
+
+    fn fail(&self, entry: &Arc<PendingLinkPreview>) {
+        self.remove_pending(entry);
+        entry.settle_without_response();
+    }
+
+    fn remove_pending(&self, entry: &Arc<PendingLinkPreview>) {
+        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        if map
+            .by_stanza
+            .get(&entry.stanza_id)
+            .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            map.by_stanza.remove(&entry.stanza_id);
+        }
+    }
+
+    /// Drop one waiter's claim. The ask itself goes away only when its
+    /// last waiter leaves before settling, so a timed-out caller cannot
+    /// strand the waiters still attached to the same ask.
+    fn leave(&self, entry: &Arc<PendingLinkPreview>) {
+        let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+        inner.waiters = inner.waiters.saturating_sub(1);
+        if inner.waiters == 0
+            && !inner.settled
+            && map
+                .by_stanza
+                .get(&entry.stanza_id)
+                .is_some_and(|current| Arc::ptr_eq(current, entry))
+        {
+            map.by_stanza.remove(&entry.stanza_id);
+        }
+    }
+
+    fn cache_get(
+        &self,
+        key: &LinkPreviewKey,
+        account: &str,
+        now: wacore::time::Instant,
+    ) -> Option<Arc<LinkPreview>> {
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        let expired = cache.entries.get(key).is_some_and(|entry| {
+            entry.account != account || entry.expires_at.saturating_duration_since(now).is_zero()
+        });
+        if expired {
+            cache.remove(key);
+            return None;
+        }
+        cache
+            .entries
+            .get(key)
+            .map(|entry| Arc::clone(&entry.preview))
+    }
+
+    fn cache_put(
+        &self,
+        key: LinkPreviewKey,
+        account: String,
+        preview: Arc<LinkPreview>,
+        now: wacore::time::Instant,
+    ) {
+        let bytes = preview.heap_bytes() + size_of::<LinkPreview>();
+        if bytes > MAX_LINK_PREVIEW_CACHE_BYTES {
+            return;
+        }
+        let mut cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        cache.remove(&key);
+        cache.total_bytes = cache.total_bytes.saturating_add(bytes);
+        cache.order.push_back(key.clone());
+        cache.entries.insert(
+            key,
+            CacheEntry {
+                preview,
+                bytes,
+                account,
+                expires_at: now + LINK_PREVIEW_CACHE_TTL,
+            },
+        );
+        while !cache.order.is_empty()
+            && (cache.total_bytes > MAX_LINK_PREVIEW_CACHE_BYTES
+                || cache.entries.len() > MAX_LINK_PREVIEW_CACHE_ENTRIES)
+        {
+            let Some(front) = cache.order.pop_front() else {
+                break;
+            };
+            cache.remove(&front);
+        }
+    }
+
+    pub(crate) fn pending_count(&self) -> usize {
+        self.pending
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .by_stanza
+            .len()
+    }
+
+    /// `(entries, charged bytes)` for the memory report.
+    pub(crate) fn cache_stats(&self) -> (usize, usize) {
+        let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
+        (cache.entries.len(), cache.total_bytes)
+    }
+}
+
+enum LinkPreviewWait {
+    Answered(Arc<PdoLinkPreviewResponse>),
+    Failed,
+    TimedOut,
+    Shutdown,
+}
+
+fn link_preview_request_message(url: &str, include_hq: bool) -> wa::Message {
+    let mut pdo_request = wa::message::PeerDataOperationRequestMessage::default();
+    pdo_request.peer_data_operation_request_type =
+        Some(wa::message::PeerDataOperationRequestType::GENERATE_LINK_PREVIEW);
+    pdo_request.request_url_preview = vec![{
+        let mut request =
+            wa::message::peer_data_operation_request_message::RequestUrlPreview::default();
+        request.url = Some(url.to_string());
+        request.include_hq_thumbnail = Some(include_hq);
+        request
+    }];
+    crate::pdo::pdo_request_message(pdo_request)
+}
+
+impl Client {
+    fn link_preview_state(&self) -> &LinkPreviewState {
+        self.link_preview_state.get_or_init(Box::default)
+    }
+
+    fn link_preview_account(&self) -> String {
+        let device = self.persistence_manager.get_device_snapshot();
+        if let Some(lid) = device.lid.as_ref() {
+            format!("lid:{}", lid.user)
+        } else if let Some(pn) = device.pn.as_ref() {
+            format!("pn:{}", pn.user)
+        } else {
+            String::new()
+        }
+    }
+
+    fn link_preview_scope(&self) -> LinkPreviewScope {
+        LinkPreviewScope {
+            account: self.link_preview_account(),
+            generation: self
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        }
+    }
+
+    /// Forward one PDO link preview answer into its pending ask. Called from
+    /// the always-live PDO dispatch, so it peeks at the lazy state instead
+    /// of building it: a client that never asked has nothing to complete.
+    pub(crate) fn complete_link_preview_request(
+        &self,
+        stanza_id: &str,
+        response: &PdoLinkPreviewResponse,
+    ) {
+        let Some(state) = self.link_preview_state.get().map(|boxed| &**boxed) else {
+            return;
+        };
+        let scope = self.link_preview_scope();
+        if !state.complete(stanza_id, response, &scope) {
+            debug!("Discarding a link preview answer that matches no pending ask");
+        }
+    }
+
+    async fn wait_for_pending(
+        &self,
+        entry: &Arc<PendingLinkPreview>,
+        timeout: Duration,
+    ) -> LinkPreviewWait {
+        use futures::FutureExt as _;
+        let started = self.runtime.monotonic_time();
+        loop {
+            // Listen before peeking, so a settle landing between the peek
+            // and the wait cannot be missed.
+            let listen = entry.settled_event.listen();
+            {
+                let inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if inner.settled {
+                    return match &inner.response {
+                        Some(response) => LinkPreviewWait::Answered(Arc::clone(response)),
+                        None => LinkPreviewWait::Failed,
+                    };
+                }
+            }
+            let elapsed = self
+                .runtime
+                .monotonic_time()
+                .saturating_duration_since(started);
+            let remaining = timeout.saturating_sub(elapsed);
+            if remaining.is_zero() {
+                return LinkPreviewWait::TimedOut;
+            }
+            let shutdown_signal = self.shutdown_signal();
+            let shutdown = wacore::runtime::wait_for_shutdown(&shutdown_signal);
+            let woke = wacore::runtime::timeout(&*self.runtime, remaining, async move {
+                futures::select_biased! {
+                    _ = listen.fuse() => true,
+                    _ = shutdown.fuse() => false,
+                }
+            })
+            .await;
+            match woke {
+                Ok(true) => continue,
+                Ok(false) => return LinkPreviewWait::Shutdown,
+                Err(_) => return LinkPreviewWait::TimedOut,
+            }
+        }
+    }
+
+    async fn resolve_link_preview_timeout(&self, options: &LinkPreviewOptions) -> Duration {
+        if let Some(timeout) = options.timeout {
+            return timeout;
+        }
+        let secs = self
+            .ab_props()
+            .get_int(wacore::iq::abprops::web::LINK_PREVIEW_WAIT_TIME)
+            .await;
+        let secs = if secs <= 0 {
+            DEFAULT_LINK_PREVIEW_TIMEOUT_SECS
+        } else {
+            secs.min(MAX_LINK_PREVIEW_TIMEOUT_SECS)
+        };
+        Duration::from_secs(secs as u64)
+    }
+
+    /// Ask the primary phone to generate a preview for `url`.
+    ///
+    /// WA Web asks its primary the same way. The ask goes out only when the
+    /// primary's synced flags allow it, answers are cached by URL for a few
+    /// minutes, and a turned-off account setting refuses the ask outright.
+    /// With [`LinkPreviewOptions::minimal_fallback`] a primary that cannot
+    /// answer degrades to a domain-and-URL preview instead of an error.
+    pub async fn generate_link_preview(
+        self: &Arc<Self>,
+        url: &str,
+        options: LinkPreviewOptions,
+    ) -> Result<LinkPreview, LinkPreviewError> {
+        let url = url.trim();
+        if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(LinkPreviewError::InvalidUrl(url.to_string()));
+        }
+        if self.app_state_settings().link_previews_disabled() == Some(true) {
+            return Err(LinkPreviewError::Disabled);
+        }
+
+        // Synced flags gate the ask. Silence still proceeds: this client may
+        // simply not be on the rollout that sends them, and a phone that
+        // never synced flags must not read as one that refused. An explicit
+        // list without the flag is the refusal.
+        let flags = self.primary_feature_flags();
+        let primary_supports = flags
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|f| f == PRIMARY_FEATURE_LINK_PREVIEW));
+        if !primary_supports {
+            return if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::UnsupportedByPrimary)
+            };
+        }
+        let include_hq = options.include_hq_thumbnail
+            && flags
+                .as_ref()
+                .is_none_or(|list| list.iter().any(|f| f == PRIMARY_FEATURE_LINK_PREVIEW_HQ));
+        let key = LinkPreviewKey {
+            url: url.to_string(),
+            include_hq,
+        };
+        let scope = self.link_preview_scope();
+        let now = self.runtime.monotonic_time();
+        let state = self.link_preview_state();
+        if let Some(cached) = state.cache_get(&key, &scope.account, now) {
+            return Ok((*cached).clone());
+        }
+
+        let timeout = self.resolve_link_preview_timeout(&options).await;
+        let stanza_id = self.generate_message_id().as_str().to_string();
+        let claim = state.claim(key.clone(), stanza_id.clone(), &scope);
+        let entry = claim.entry();
+        if matches!(claim, LinkPreviewClaim::Owner(_)) {
+            let send = async {
+                let peer_target =
+                    crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
+                let msg = link_preview_request_message(url, include_hq);
+                self.send_peer_message_with_id(peer_target, &msg, &stanza_id)
+                    .await
+            }
+            .await;
+            if let Err(error) = send {
+                state.fail(&entry);
+                return if options.minimal_fallback {
+                    Ok(minimal_link_preview(url))
+                } else {
+                    Err(map_pdo_error(error))
+                };
+            }
+        }
+
+        match self.wait_for_pending(&entry, timeout).await {
+            LinkPreviewWait::Answered(response) => {
+                let preview = Arc::new(LinkPreview::from_pdo_response(&response, url));
+                state.cache_put(
+                    key,
+                    scope.account.clone(),
+                    Arc::clone(&preview),
+                    self.runtime.monotonic_time(),
+                );
+                Ok((*preview).clone())
+            }
+            LinkPreviewWait::TimedOut => {
+                state.leave(&entry);
+                if options.minimal_fallback {
+                    Ok(minimal_link_preview(url))
+                } else {
+                    Err(LinkPreviewError::Timeout)
+                }
+            }
+            LinkPreviewWait::Failed | LinkPreviewWait::Shutdown => {
+                state.leave(&entry);
+                if options.minimal_fallback {
+                    Ok(minimal_link_preview(url))
+                } else {
+                    Err(LinkPreviewError::Failed(
+                        "the primary did not answer the link preview ask".into(),
+                    ))
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn retained_bytes(state: &LinkPreviewState) -> usize {
+        state.pending_count() + state.cache_stats().1
+    }
+
+    fn scope(generation: u64) -> LinkPreviewScope {
+        LinkPreviewScope {
+            account: "pn:15551234567".into(),
+            generation,
+        }
+    }
+
+    fn key(url: &str) -> LinkPreviewKey {
+        LinkPreviewKey {
+            url: url.into(),
+            include_hq: true,
+        }
+    }
+
+    fn test_preview(url: &str) -> Arc<LinkPreview> {
+        Arc::new(
+            LinkPreview::builder()
+                .url(url.to_string())
+                .title("T")
+                .build(),
+        )
+    }
+
+    #[test]
+    fn claim_coalesces_identical_asks_and_retention_returns_to_zero() {
+        let state = LinkPreviewState::default();
+        let first = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let second = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        assert!(matches!(first, LinkPreviewClaim::Owner(_)));
+        assert!(matches!(second, LinkPreviewClaim::Attached(_)));
+        assert!(Arc::ptr_eq(&first.entry(), &second.entry()));
+        assert_eq!(state.pending_count(), 1);
+        assert!(retained_bytes(&state) > 0);
+
+        state.fail(&first.entry());
+        state.leave(&first.entry());
+        state.leave(&second.entry());
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn a_later_generation_does_not_attach_to_a_stale_ask() {
+        let state = LinkPreviewState::default();
+        let first = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let second = state.claim(key("https://example.com/a"), "s2".into(), &scope(2));
+        assert!(matches!(second, LinkPreviewClaim::Owner(_)));
+        assert!(!Arc::ptr_eq(&first.entry(), &second.entry()));
+        assert_eq!(state.pending_count(), 2);
+
+        // The stale ask's answer settles it without a response, and the new
+        // ask stays untouched.
+        let mut response = PdoLinkPreviewResponse::default();
+        response.url = Some("https://example.com/a".into());
+        assert!(!state.complete("s1", &response, &scope(2)));
+        assert_eq!(state.pending_count(), 1);
+        assert!(state.complete("s2", &response, &scope(2)));
+        assert_eq!(state.pending_count(), 0);
+        state.leave(&first.entry());
+        state.leave(&second.entry());
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn repeated_round_trips_leave_no_pending_behind() {
+        let state = LinkPreviewState::default();
+        let response = PdoLinkPreviewResponse::default();
+        for round in 0..3 {
+            let stanza = format!("s{round}");
+            let claim = state.claim(key("https://example.com/a"), stanza.clone(), &scope(1));
+            assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
+            assert!(state.complete(&stanza, &response, &scope(1)));
+            state.leave(&claim.entry());
+            assert_eq!(state.pending_count(), 0);
+        }
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn timeout_leave_keeps_the_ask_for_remaining_waiters() {
+        let state = LinkPreviewState::default();
+        let first = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let second = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        state.leave(&first.entry());
+        assert_eq!(
+            state.pending_count(),
+            1,
+            "one waiter left, so the ask stays claimable"
+        );
+        state.leave(&second.entry());
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn cache_serves_until_ttl_and_never_across_accounts() {
+        let state = LinkPreviewState::default();
+        let now = wacore::time::Instant::now();
+        state.cache_put(
+            key("https://example.com/a"),
+            "pn:15551234567".into(),
+            test_preview("https://example.com/a"),
+            now,
+        );
+        assert!(
+            state
+                .cache_get(&key("https://example.com/a"), "pn:15551234567", now)
+                .is_some()
+        );
+        assert!(
+            state
+                .cache_get(&key("https://example.com/a"), "pn:19998887777", now)
+                .is_none(),
+            "another account must not be served this entry"
+        );
+        let later = now + LINK_PREVIEW_CACHE_TTL + Duration::from_secs(1);
+        assert!(
+            state
+                .cache_get(&key("https://example.com/a"), "pn:15551234567", later)
+                .is_none(),
+            "expired entries miss"
+        );
+        assert_eq!(state.cache_stats().0, 0);
+    }
+
+    #[test]
+    fn minimal_preview_uses_domain_title_and_url_description() {
+        let preview = minimal_link_preview("https://user:pw@www.example.com:8443/a?b=1");
+        assert_eq!(preview.title.as_deref(), Some("www.example.com"));
+        assert_eq!(
+            preview.description.as_deref(),
+            Some("https://user:pw@www.example.com:8443/a?b=1")
+        );
+        assert_eq!(
+            minimal_link_preview("www.example.org/x").title.as_deref(),
+            Some("www.example.org")
+        );
+        assert_eq!(
+            minimal_link_preview("https://[2001:db8::1]/x")
+                .title
+                .as_deref(),
+            Some("[2001:db8::1]")
+        );
+    }
+
+    #[tokio::test]
+    async fn disabled_account_refuses_without_building_state_or_falling_back() {
+        let client = crate::test_utils::create_test_client().await;
+        client.record_link_previews_disabled(true);
+        let options = LinkPreviewOptions {
+            minimal_fallback: true,
+            ..Default::default()
+        };
+        let error = client
+            .generate_link_preview("https://example.com/a", options)
+            .await
+            .expect_err("disabled previews refuse");
+        assert!(matches!(error, LinkPreviewError::Disabled), "{error:?}");
+        assert!(
+            client.link_preview_state.get().is_none(),
+            "a refused ask builds no pending or cache state"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_flag_list_without_support_refuses_or_degrades() {
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .account_settings_state
+            .lock()
+            .unwrap()
+            .primary_feature_flags = Some(Arc::from([String::new()].as_slice()));
+        let error = client
+            .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
+            .await
+            .expect_err("no link_preview flag, no ask");
+        assert!(
+            matches!(error, LinkPreviewError::UnsupportedByPrimary),
+            "{error:?}"
+        );
+
+        let preview = client
+            .generate_link_preview(
+                "https://example.com/a",
+                LinkPreviewOptions {
+                    minimal_fallback: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("minimal fallback degrades");
+        assert_eq!(preview.title.as_deref(), Some("example.com"));
+        assert!(
+            client.link_preview_state.get().is_none(),
+            "degrading must not build pending state either"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_urls_are_refused_before_any_ask() {
+        let client = crate::test_utils::create_test_client().await;
+        for url in ["", "  ", "https://example.com/a b"] {
+            let error = client
+                .generate_link_preview(url, LinkPreviewOptions::default())
+                .await
+                .expect_err("invalid url");
+            assert!(
+                matches!(error, LinkPreviewError::InvalidUrl(_)),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_preview_answers_without_touching_the_primary() {
+        let client = crate::test_utils::create_test_client().await;
+        let key = LinkPreviewKey {
+            url: "https://example.com/a".into(),
+            include_hq: true,
+        };
+        client.link_preview_state().cache_put(
+            key,
+            client.link_preview_account(),
+            test_preview("https://example.com/a"),
+            client.runtime.monotonic_time(),
+        );
+        // This client has no connection, so reaching the primary would fail.
+        // A cache hit returns before any of that.
+        let preview = client
+            .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
+            .await
+            .expect("cache hit");
+        assert_eq!(preview.title.as_deref(), Some("T"));
+    }
+
+    #[tokio::test]
+    async fn pdo_dispatch_completes_the_pending_ask_it_answers() {
+        let client = crate::test_utils::create_test_client().await;
+        let claim = client.link_preview_state().claim(
+            key("https://example.com/a"),
+            "s-dispatch".into(),
+            &client.link_preview_scope(),
+        );
+        let mut result =
+            wa::message::peer_data_operation_request_response_message::peer_data_operation_result::LinkPreviewResponse::default();
+        result.url = Some("https://example.com/a".into());
+        result.title = Some("From primary".into());
+        let mut response = wa::message::PeerDataOperationRequestResponseMessage::default();
+        response.peer_data_operation_request_type =
+            Some(wa::message::PeerDataOperationRequestType::GENERATE_LINK_PREVIEW);
+        response.stanza_id = Some("s-dispatch".into());
+        response.peer_data_operation_result = vec![{
+            let mut entry_result =
+                wa::message::peer_data_operation_request_response_message::PeerDataOperationResult::default();
+            entry_result.link_preview_response = waproto::protobuf::MessageField::some(result);
+            entry_result
+        }];
+
+        client
+            .handle_pdo_response(&response, &crate::types::message::MessageInfo::default())
+            .await;
+
+        let waited = client
+            .wait_for_pending(&claim.entry(), Duration::from_secs(1))
+            .await;
+        let LinkPreviewWait::Answered(answer) = waited else {
+            panic!("the dispatch must answer the pending ask");
+        };
+        assert_eq!(answer.title.as_deref(), Some("From primary"));
+        assert_eq!(client.link_preview_state().pending_count(), 0);
+        client.link_preview_state().leave(&claim.entry());
+    }
+
+    #[tokio::test]
+    async fn memory_report_counts_pending_and_cache_without_building_state() {
+        let client = crate::test_utils::create_test_client().await;
+        let report = client.memory_report().await;
+        assert_eq!(report.link_preview_pending, 0);
+        assert_eq!(report.link_preview_cache.entries, 0);
+
+        let claim = client.link_preview_state().claim(
+            key("https://example.com/a"),
+            "s-report".into(),
+            &client.link_preview_scope(),
+        );
+        client.link_preview_state().cache_put(
+            key("https://example.com/a"),
+            client.link_preview_account(),
+            test_preview("https://example.com/a"),
+            client.runtime.monotonic_time(),
+        );
+        let report = client.memory_report().await;
+        assert_eq!(report.link_preview_pending, 1);
+        assert_eq!(report.link_preview_cache.entries, 1);
+        assert!(report.link_preview_cache.bytes > 0);
+
+        client.link_preview_state().fail(&claim.entry());
+        assert_eq!(client.memory_report().await.link_preview_pending, 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_times_out_and_leaves_no_pending_behind() {
+        let client = crate::test_utils::create_test_client().await;
+        let claim = client.link_preview_state().claim(
+            key("https://example.com/a"),
+            "s-timeout".into(),
+            &client.link_preview_scope(),
+        );
+        let waited = client
+            .wait_for_pending(&claim.entry(), Duration::from_millis(30))
+            .await;
+        assert!(matches!(waited, LinkPreviewWait::TimedOut));
+        client.link_preview_state().leave(&claim.entry());
+        assert_eq!(client.link_preview_state().pending_count(), 0);
+        assert_eq!(retained_bytes(client.link_preview_state()), 0);
+    }
+}

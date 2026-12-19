@@ -4004,6 +4004,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Retained account settings (link-preview preference, primary flags).
     expected +=
         size_of::<std::sync::Mutex<crate::features::app_state_settings::AccountSettingsState>>();
+    // Pending link preview asks and cache live behind this lazy cell.
+    expected +=
+        size_of::<std::sync::OnceLock<Box<crate::features::link_preview::LinkPreviewState>>>();
     let retry_slot = size_of::<Option<Arc<dyn crate::RetryAdmission>>>();
     let decrypt_slot = size_of::<Option<Arc<dyn crate::DecryptFailureAdmission>>>();
     let handler_slot = size_of::<Option<HashMap<String, Arc<dyn EncHandler>>>>();
