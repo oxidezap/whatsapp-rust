@@ -2166,6 +2166,55 @@ impl Client {
                 {
                     warn!("Background init: Failed to prune expired tc_tokens: {e:?}");
                 }
+
+                // One-time backfill for accounts that synced `regular`
+                // before the persisted link-preview settings existed.
+                // Their saved cursor means incremental sync will never
+                // redeliver the unchanged setting or flag list, so replay
+                // the collection snapshot once. The bootstrapped bit keeps
+                // accounts whose setting was never toggled from resyncing
+                // on every startup.
+                if bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
+                    && bg_client.is_socket_connected()
+                {
+                    let snapshot = bg_client.persistence_manager.get_device_snapshot();
+                    let never_established = snapshot.link_previews_disabled.is_none()
+                        && snapshot.primary_link_preview_support().is_none()
+                        && !snapshot.link_preview_bootstrapped();
+                    if never_established {
+                        let has_regular_version = bg_client
+                            .persistence_manager
+                            .backend_lease()
+                            .get_version("regular")
+                            .await
+                            .map(|version| version.is_some())
+                            .unwrap_or(false);
+                        if has_regular_version
+                            && bg_client.connection_generation.load(Ordering::SeqCst)
+                                == bg_generation
+                        {
+                            match bg_client
+                                .resync_app_state_collection(WAPatchName::Regular)
+                                .await
+                            {
+                                Ok(report) if report.all_synced() => {
+                                    bg_client
+                                        .persistence_manager
+                                        .process_command(
+                                            DeviceCommand::MarkLinkPreviewSettingsBootstrapped,
+                                        )
+                                        .await;
+                                }
+                                Ok(_) => debug!(
+                                    "Link-preview settings backfill still stale; will retry next startup"
+                                ),
+                                Err(e) => debug!(
+                                    "Link-preview settings backfill failed; will retry next startup: {e}"
+                                ),
+                            }
+                        }
+                    }
+                }
             }));
 
             check_generation!();

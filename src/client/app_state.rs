@@ -517,6 +517,27 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         self.persistence.persist_status_privacy(action).await
     }
 
+    async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> wacore::store::error::Result<()> {
+        self.persistence
+            .persist_link_previews_disabled(disabled, at_ms)
+            .await
+    }
+
+    async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> wacore::store::error::Result<()> {
+        self.persistence
+            .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
+            .await
+    }
+
     async fn persist_lid_pn_mappings(
         &self,
         mappings: Vec<(String, String)>,
@@ -9153,23 +9174,18 @@ impl Client {
                 return report("favorites", m, outcome, effect_detail);
             }
             let outcome =
-                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(&|write: crate::features::app_state_settings::AccountSettingWrite| {
-                    let persistence_manager = self.persistence_manager.clone();
-                    let command = match write {
-                        crate::features::app_state_settings::AccountSettingWrite::LinkPreviewsDisabled { disabled, at_ms } =>
-                            DeviceCommand::SetLinkPreviewsDisabled { disabled, at_ms },
-                        crate::features::app_state_settings::AccountSettingWrite::PrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms } =>
-                            DeviceCommand::SetPrimaryLinkPreviewFlags { link_preview, hq_thumbnail, at_ms },
-                    };
-                    Box::pin(async move {
-                        persistence_manager.process_command(command).await;
-                    })
-                }, ||self.runtime.wall_time_utc(),
+                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(
+                    &|| {
+                        let snapshot = self.persistence_manager.get_device_snapshot();
+                        snapshot
+                            .link_previews_disabled
+                            .map(|disabled| (disabled, snapshot.link_previews_disabled_at_ms))
+                    },
+                    || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
                     event_full_sync,
-                )
-                .await;
+                );
             if outcome != AppStateDispatchOutcome::Unclaimed {
                 return report("app_state_settings", m, outcome, effect_detail);
             }

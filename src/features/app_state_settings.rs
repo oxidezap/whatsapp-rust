@@ -18,64 +18,33 @@ use wacore::appstate::schemas;
 use wacore::types::events::{DisableLinkPreviewsUpdate, Event, UnarchiveChatsSettingUpdate};
 use waproto::whatsapp as wa;
 
-/// Primary feature flag advertising link preview generation.
-pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW: &str = "link_preview";
-/// Primary feature flag advertising HQ thumbnails in link previews.
-pub(crate) const PRIMARY_FEATURE_LINK_PREVIEW_HQ: &str = "link_preview_hq_thumbnail";
-
-/// One account-setting write the dispatcher wants persisted on the device
-/// record. The record itself carries the timestamp guard, so a replayed
-/// older mutation cannot regress a newer value after a restart or during
-/// a setter re-sync. Settings live there instead of in client memory:
-/// collections resume from saved versions without redispatching unchanged
-/// mutations, and a fresh client field would also grow the connected
-/// client's retained heap on every idle session.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AccountSettingWrite {
-    LinkPreviewsDisabled {
-        disabled: bool,
-        at_ms: i64,
-    },
-    PrimaryLinkPreviewFlags {
-        link_preview: bool,
-        hq_thumbnail: bool,
-        at_ms: i64,
-    },
-}
-
-fn primary_flag_bits(flags: &[String]) -> (bool, bool) {
-    (
-        flags
-            .iter()
-            .any(|flag| flag == PRIMARY_FEATURE_LINK_PREVIEW),
-        flags
-            .iter()
-            .any(|flag| flag == PRIMARY_FEATURE_LINK_PREVIEW_HQ),
-    )
-}
-
 /// Dispatch inbound syncd setting mutations synced from a linked device,
 /// returning the [`crate::client::AppStateDispatchOutcome`] for the semantic
 /// per-mutation log line.
+///
+/// Link-preview settings are persisted by the processor's precommit hook
+/// before the cursor advances, so by dispatch time the device snapshot
+/// already reflects every applied write. `current_disabled` reads that
+/// persisted state back so a stale write the record guard rejected does
+/// not emit an event contradicting the getter.
 #[cfg(test)]
-pub(crate) async fn dispatch_app_state_setting_mutation_outcome(
-    persist: &(dyn Fn(AccountSettingWrite) -> wacore::runtime::BoxFuture<'static, ()> + Sync),
+pub(crate) fn dispatch_app_state_setting_mutation_outcome(
+    current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
     event_full_sync: bool,
 ) -> AppStateDispatchOutcome {
     dispatch_app_state_setting_mutation_outcome_with_clock(
-        persist,
+        current_disabled,
         wacore::time::now_utc,
         event_bus,
         m,
         event_full_sync,
     )
-    .await
 }
 
-pub(crate) async fn dispatch_app_state_setting_mutation_outcome_with_clock(
-    persist: &(dyn Fn(AccountSettingWrite) -> wacore::runtime::BoxFuture<'static, ()> + Sync),
+pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
+    current_disabled: &dyn Fn() -> Option<(bool, i64)>,
     now: impl FnOnce() -> wacore::time::Timestamp,
     event_bus: &wacore::types::events::CoreEventBus,
     m: &mut Mutation,
@@ -87,31 +56,6 @@ pub(crate) async fn dispatch_app_state_setting_mutation_outcome_with_clock(
     let Some(name) = m.index.first() else {
         return AppStateDispatchOutcome::Unclaimed;
     };
-    if name == schemas::PRIMARY_FEATURE.name {
-        // Persisted bits only. No event carries the flag list, and claiming
-        // the mutation here would change the outcome later dispatchers
-        // report. Taken, not cloned: nothing later reads this field.
-        let at_ms = m
-            .action_value
-            .as_ref()
-            .and_then(|val| val.timestamp)
-            .unwrap_or(0);
-        if let Some(flags) = m
-            .action_value
-            .as_mut()
-            .and_then(|val| val.primary_feature.take())
-            .map(|feature| feature.flags)
-        {
-            let (link_preview, hq_thumbnail) = primary_flag_bits(&flags);
-            persist(AccountSettingWrite::PrimaryLinkPreviewFlags {
-                link_preview,
-                hq_thumbnail,
-                at_ms,
-            })
-            .await;
-        }
-        return AppStateDispatchOutcome::Unclaimed;
-    }
     let unarchive = if name == schemas::UNARCHIVE_CHATS_SETTING.name {
         true
     } else if name == schemas::DISABLE_LINK_PREVIEWS.name {
@@ -154,13 +98,12 @@ pub(crate) async fn dispatch_app_state_setting_mutation_outcome_with_clock(
         && let Some(act) = val.privacy_setting_disable_link_previews_action.take()
         && let Some(disabled) = act.is_previews_disabled
     {
-        // Persist before the event goes out, so a handler that queries
-        // the preference on receipt already sees the new value.
-        persist(AccountSettingWrite::LinkPreviewsDisabled {
-            disabled,
-            at_ms: ts,
-        })
-        .await;
+        // The precommit hook already persisted before the cursor moved.
+        // If it rejected this write as stale, the snapshot holds a newer
+        // timestamp and emitting would contradict the getter.
+        if current_disabled().is_some_and(|(_, current_ms)| current_ms > ts) {
+            return AppStateDispatchOutcome::Skipped("stale-disable-link-previews");
+        }
         event_bus.dispatch(Event::DisableLinkPreviewsUpdate(
             DisableLinkPreviewsUpdate::builder()
                 .previews_disabled(disabled)
@@ -302,35 +245,25 @@ mod tests {
         }
     }
 
-    async fn run(m: &Mutation) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
-        let (outcome, events, _) = run_writes(m).await;
-        (outcome, events)
+    fn run(m: &Mutation) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
+        run_current(m, &|| None)
     }
 
-    async fn run_writes(
+    fn run_current(
         m: &Mutation,
-    ) -> (
-        AppStateDispatchOutcome,
-        Vec<Arc<Event>>,
-        Vec<AccountSettingWrite>,
-    ) {
+        current_disabled: &dyn Fn() -> Option<(bool, i64)>,
+    ) -> (AppStateDispatchOutcome, Vec<Arc<Event>>) {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let writes = Arc::new(Mutex::new(Vec::new()));
         let outcome = dispatch_app_state_setting_mutation_outcome(
-            &|write| {
-                writes.lock().unwrap().push(write);
-                Box::pin(async {})
-            },
+            current_disabled,
             &bus,
             &mut m.clone(),
             false,
-        )
-        .await;
+        );
         let events = rec.events.lock().unwrap().clone();
-        let writes = writes.lock().unwrap().clone();
-        (outcome, events, writes)
+        (outcome, events)
     }
 
     fn set_mutation(value: wa::SyncActionValue) -> Mutation {
@@ -390,7 +323,7 @@ mod tests {
             );
 
             // What we emit, a linked device must be able to hand back.
-            let (outcome, events) = run(&mutation).await;
+            let (outcome, events) = run(&mutation);
             assert!(outcome != AppStateDispatchOutcome::Unclaimed);
             assert_eq!(events.len(), 1);
             match &*events[0] {
@@ -400,8 +333,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn inbound_set_dispatches_the_flag() {
+    #[test]
+    fn inbound_set_dispatches_the_flag() {
         for disabled in [true, false] {
             let m = set_mutation({
                 let mut proto = wa::SyncActionValue::default();
@@ -416,7 +349,7 @@ mod tests {
                 proto.timestamp = Some(1000);
                 proto
             });
-            let (outcome, events) = run(&m).await;
+            let (outcome, events) = run(&m);
             assert!(outcome != AppStateDispatchOutcome::Unclaimed);
             assert_eq!(events.len(), 1);
             match &*events[0] {
@@ -429,8 +362,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn absent_flag_is_claimed_but_not_dispatched() {
+    #[test]
+    fn absent_flag_is_claimed_but_not_dispatched() {
         // WA Web logs it as a malformed action value and applies nothing; an
         // event with a made-up default would be worse than none.
         let m = set_mutation({
@@ -444,7 +377,7 @@ mod tests {
                 });
             proto
         });
-        let (outcome, events) = run(&m).await;
+        let (outcome, events) = run(&m);
         assert!(outcome != AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
     }
@@ -477,10 +410,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn inbound_unarchive_chats_dispatches_the_flag() {
+    #[test]
+    fn inbound_unarchive_chats_dispatches_the_flag() {
         for unarchive in [true, false] {
-            let (outcome, events) = run(&unarchive_mutation(Some(unarchive))).await;
+            let (outcome, events) = run(&unarchive_mutation(Some(unarchive)));
             assert_eq!(
                 outcome,
                 AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
@@ -497,9 +430,9 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn absent_unarchive_flag_is_claimed_but_not_dispatched() {
-        let (outcome, events) = run(&unarchive_mutation(None)).await;
+    #[test]
+    fn absent_unarchive_flag_is_claimed_but_not_dispatched() {
+        let (outcome, events) = run(&unarchive_mutation(None));
         assert_eq!(
             outcome,
             AppStateDispatchOutcome::Malformed("UnarchiveChatsSettingUpdate")
@@ -534,7 +467,7 @@ mod tests {
                     .unarchive_chats,
                 Some(unarchive)
             );
-            let (outcome, events) = run(&mutation).await;
+            let (outcome, events) = run(&mutation);
             assert_eq!(
                 outcome,
                 AppStateDispatchOutcome::Event("UnarchiveChatsSettingUpdate")
@@ -549,102 +482,37 @@ mod tests {
         }
     }
 
-    fn primary_feature_mutation(flags: Vec<String>) -> Mutation {
-        Mutation {
-            index: vec!["primary_feature".into()],
-            operation: wa::syncd_mutation::SyncdOperation::Set,
-            action_value: Some({
-                let mut proto = wa::SyncActionValue::default();
-                proto.primary_feature = waproto::protobuf::MessageField::some({
-                    let mut proto = wa::sync_action_value::PrimaryFeature::default();
-                    proto.flags = flags;
-                    proto
-                });
-                proto
-            }),
-        }
-    }
-
-    #[tokio::test]
-    async fn primary_feature_dispatch_persists_flag_bits() {
-        for (flags, expected) in [
-            (
-                vec!["link_preview".to_string(), "other".to_string()],
-                AccountSettingWrite::PrimaryLinkPreviewFlags {
-                    link_preview: true,
-                    hq_thumbnail: false,
-                    at_ms: 0,
-                },
-            ),
-            (
-                vec![
-                    "link_preview".to_string(),
-                    "link_preview_hq_thumbnail".to_string(),
-                ],
-                AccountSettingWrite::PrimaryLinkPreviewFlags {
-                    link_preview: true,
-                    hq_thumbnail: true,
-                    at_ms: 0,
-                },
-            ),
-            (
-                vec!["other".to_string()],
-                AccountSettingWrite::PrimaryLinkPreviewFlags {
-                    link_preview: false,
-                    hq_thumbnail: false,
-                    at_ms: 0,
-                },
-            ),
-        ] {
-            let m = primary_feature_mutation(flags);
-            let (outcome, _, writes) = run_writes(&m).await;
-            // Persisted bits only: the outcome later dispatchers report
-            // is unchanged.
-            assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
-            assert_eq!(writes, vec![expected]);
-        }
-    }
-
-    #[tokio::test]
-    async fn disable_link_previews_dispatch_persists_each_applied_value() {
-        for disabled in [true, false, true] {
-            let m = set_mutation({
-                let mut proto = wa::SyncActionValue::default();
-                proto.privacy_setting_disable_link_previews_action =
-                    waproto::protobuf::MessageField::some({
-                        let mut proto =
-                            wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default(
-                            );
-                        proto.is_previews_disabled = Some(disabled);
-                        proto
-                    });
-                proto
-            });
-            let (_, _, writes) = run_writes(&m).await;
-            assert_eq!(
-                writes,
-                vec![AccountSettingWrite::LinkPreviewsDisabled { disabled, at_ms: 0 }]
-            );
-        }
-
-        // A malformed repeat applies nothing and persists nothing.
+    #[test]
+    fn stale_preference_write_emits_no_event() {
+        // The persisted record already holds a newer choice. The mutation
+        // is stale, so dispatch skips it instead of emitting an event that
+        // contradicts the getter.
         let m = set_mutation({
             let mut proto = wa::SyncActionValue::default();
             proto.privacy_setting_disable_link_previews_action =
                 waproto::protobuf::MessageField::some({
                     let mut proto =
                         wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default();
-                    proto.is_previews_disabled = None;
+                    proto.is_previews_disabled = Some(false);
                     proto
                 });
+            proto.timestamp = Some(1000);
             proto
         });
-        let (outcome, _, writes) = run_writes(&m).await;
+        let (outcome, events) = run_current(&m, &|| Some((true, 2000)));
         assert_eq!(
             outcome,
-            AppStateDispatchOutcome::Malformed("DisableLinkPreviewsUpdate")
+            AppStateDispatchOutcome::Skipped("stale-disable-link-previews")
         );
-        assert!(writes.is_empty());
+        assert!(events.is_empty());
+
+        // Unknown persisted state (no hook installed) keeps the event.
+        let (outcome, events) = run_current(&m, &|| None);
+        assert_eq!(
+            outcome,
+            AppStateDispatchOutcome::Event("DisableLinkPreviewsUpdate")
+        );
+        assert_eq!(events.len(), 1);
     }
 
     #[tokio::test]
@@ -700,14 +568,14 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn other_kinds_are_not_claimed() {
+    #[test]
+    fn other_kinds_are_not_claimed() {
         let m = Mutation {
             index: vec!["setting_pushName".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some(wa::SyncActionValue::default()),
         };
-        let (outcome, events) = run(&m).await;
+        let (outcome, events) = run(&m);
         assert_eq!(outcome, AppStateDispatchOutcome::Unclaimed);
         assert!(events.is_empty());
     }

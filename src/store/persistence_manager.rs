@@ -1322,7 +1322,8 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetSignedPreKeyRotationBaseline(_)
         | DeviceCommand::SetReadReceiptsDisabled(_)
         | DeviceCommand::SetLinkPreviewsDisabled { .. }
-        | DeviceCommand::SetPrimaryLinkPreviewFlags { .. } => false,
+        | DeviceCommand::SetPrimaryLinkPreviewFlags { .. }
+        | DeviceCommand::MarkLinkPreviewSettingsBootstrapped => false,
     }
 }
 
@@ -2093,6 +2094,31 @@ impl PersistenceManager {
         self.flush().await
     }
 
+    pub(crate) async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.process_command(DeviceCommand::SetLinkPreviewsDisabled { disabled, at_ms })
+            .await;
+        self.flush().await
+    }
+
+    pub(crate) async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.process_command(DeviceCommand::SetPrimaryLinkPreviewFlags {
+            link_preview,
+            hq_thumbnail,
+            at_ms,
+        })
+        .await;
+        self.flush().await
+    }
+
     pub async fn read_chat_labels(
         &self,
     ) -> Result<wacore::types::labels::ChatLabelsView, StoreError> {
@@ -2114,6 +2140,24 @@ impl AppStateMutationPersistence for PersistenceManager {
         action: &waproto::whatsapp::sync_action_value::StatusPrivacyAction,
     ) -> Result<(), StoreError> {
         self.persist_status_privacy(action).await
+    }
+
+    async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_link_previews_disabled(disabled, at_ms).await
+    }
+
+    async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
+            .await
     }
 }
 

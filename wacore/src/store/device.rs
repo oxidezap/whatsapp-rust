@@ -412,9 +412,11 @@ pub struct Device {
     /// Primary link-preview feature bits from the last synced
     /// `primary_feature` flag list: bit 0 once any list has synced,
     /// bit 1 when `link_preview` was present, bit 2 when
-    /// `link_preview_hq_thumbnail` was present. Only these bits are
-    /// retained instead of the whole list, because readers only branch
-    /// on them and the connected client's retained heap is gated.
+    /// `link_preview_hq_thumbnail` was present, bit 3 once the one-time
+    /// startup backfill for accounts upgraded after this field existed
+    /// has run. Only these bits are retained instead of the whole list,
+    /// because readers only branch on them and the connected client's
+    /// retained heap is gated.
     #[serde(default)]
     pub primary_link_preview_flags: u8,
     /// Sync timestamp (ms) of the flag bits above.
@@ -905,6 +907,11 @@ impl Device {
         }
     }
 
+    /// Whether the one-time startup backfill for these settings has run.
+    pub fn link_preview_bootstrapped(&self) -> bool {
+        self.primary_link_preview_flags & 0b1000 != 0
+    }
+
     /// Record primary flag bits (`link_preview`, HQ) at `at_ms`, with the
     /// same older-write guard as the preference. Returns whether it applied.
     pub fn record_primary_link_preview_flags(
@@ -918,8 +925,10 @@ impl Device {
         {
             return false;
         }
-        self.primary_link_preview_flags =
-            0b001 | if link_preview { 0b010 } else { 0 } | if hq_thumbnail { 0b100 } else { 0 };
+        self.primary_link_preview_flags = (self.primary_link_preview_flags & 0b1000)
+            | 0b001
+            | if link_preview { 0b010 } else { 0 }
+            | if hq_thumbnail { 0b100 } else { 0 };
         self.primary_link_preview_flags_at_ms = at_ms;
         true
     }

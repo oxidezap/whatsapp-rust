@@ -84,6 +84,9 @@ pub enum DeviceCommand {
         hq_thumbnail: bool,
         at_ms: i64,
     },
+    /// Mark the one-time startup backfill for link-preview settings done,
+    /// so accounts whose setting never existed do not resync every start.
+    MarkLinkPreviewSettingsBootstrapped,
 }
 
 impl std::fmt::Debug for DeviceCommand {
@@ -151,6 +154,9 @@ impl std::fmt::Debug for DeviceCommand {
                 .field("link_preview", link_preview)
                 .field("hq_thumbnail", hq_thumbnail)
                 .field("at_ms", at_ms)
+                .finish(),
+            Self::MarkLinkPreviewSettingsBootstrapped => f
+                .debug_tuple("MarkLinkPreviewSettingsBootstrapped")
                 .finish(),
         }
     }
@@ -268,6 +274,9 @@ fn apply_command_with_clock(
             at_ms,
         } => {
             device.record_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms);
+        }
+        DeviceCommand::MarkLinkPreviewSettingsBootstrapped => {
+            device.primary_link_preview_flags |= 0b1000;
         }
     }
 }
