@@ -56,7 +56,9 @@ pub use blocking::{Blocking, BlockingError, BlocklistEntry};
 
 pub use bots::{
     BotDefault, BotList, BotListEntry, BotListSection, BotListVersion, BotSectionDisplayType,
-    BotSectionType, BotTheme, BotThemeMode, Bots,
+    BotSectionType, BotTheme, BotThemeMode, Bots, HatchBotProfile, HatchIdentityUpdate,
+    HatchMetadataError, HatchSecureMedia, HatchSecureMediaType, MUSE_BOT_USER, is_muse_bot_jid,
+    muse_bot_jid, parse_hatch_identity_update,
 };
 
 pub use business::{
