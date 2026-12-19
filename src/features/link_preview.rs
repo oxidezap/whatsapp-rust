@@ -19,7 +19,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use wa::message::peer_data_operation_request_response_message::peer_data_operation_result::LinkPreviewResponse as PdoLinkPreviewResponse;
 use wacore::stats::HeapSize;
-use wacore::types::link_preview::{LinkPreview, LinkPreviewError};
+use wacore::types::link_preview::{
+    FetchOptions, HqThumbnail, LinkPreview, LinkPreviewError, LinkPreviewGenerator,
+};
 use waproto::whatsapp as wa;
 
 /// Primary feature flag advertising link preview generation.
@@ -618,6 +620,56 @@ impl Client {
             }
         }
     }
+
+    /// Generate a preview with a caller-supplied fetcher instead of asking
+    /// the primary. The fetcher decides how the URL is fetched, subject to
+    /// its own SSRF policy.
+    ///
+    /// When the fetcher returns original image bytes for an HQ thumbnail,
+    /// this uploads them and fills in the CDN metadata. An upload that
+    /// fails only drops the HQ thumbnail; the rest of the preview stands.
+    /// Bytes returned without this call in between stay unuploaded, and
+    /// attaching such a preview to a message ignores them.
+    pub async fn generate_link_preview_with<G: LinkPreviewGenerator>(
+        &self,
+        generator: &G,
+        url: &str,
+        options: FetchOptions,
+    ) -> Result<LinkPreview, LinkPreviewError> {
+        let url = url.trim();
+        if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(LinkPreviewError::InvalidUrl(url.to_string()));
+        }
+        let mut preview = generator.generate_link_preview(url, &options).await?;
+        if options.include_hq_thumbnail
+            && let Some(bytes) = preview.hq_thumbnail_bytes.take()
+        {
+            let skeleton = preview.hq_thumbnail.take();
+            let uploaded = self
+                .upload(
+                    bytes,
+                    wacore::download::MediaType::LinkThumbnail,
+                    crate::UploadOptions::default(),
+                )
+                .await;
+            if let Ok(upload) = uploaded {
+                preview.hq_thumbnail = Some(
+                    HqThumbnail::builder()
+                        .direct_path(upload.direct_path)
+                        .thumb_hash(upload.file_sha256.to_vec())
+                        .enc_thumb_hash(upload.file_enc_sha256.to_vec())
+                        .media_key(upload.media_key.to_vec())
+                        .media_key_timestamp_ms(upload.media_key_timestamp.saturating_mul(1000))
+                        .maybe_width(skeleton.as_ref().and_then(|s| s.width))
+                        .maybe_height(skeleton.as_ref().and_then(|s| s.height))
+                        .build(),
+                );
+            }
+        } else {
+            preview.hq_thumbnail_bytes = None;
+        }
+        Ok(preview)
+    }
 }
 
 #[cfg(test)]
@@ -926,6 +978,97 @@ mod tests {
 
         client.link_preview_state().fail(&claim.entry());
         assert_eq!(client.memory_report().await.link_preview_pending, 0);
+    }
+
+    struct FakeGenerator {
+        preview: LinkPreview,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkPreviewGenerator for FakeGenerator {
+        async fn generate_link_preview(
+            &self,
+            _url: &str,
+            _options: &FetchOptions,
+        ) -> Result<LinkPreview, LinkPreviewError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.preview.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_with_returns_the_fetcher_preview_untouched_without_bytes() {
+        let client = crate::test_utils::create_test_client().await;
+        let generator = FakeGenerator {
+            preview: LinkPreview::builder()
+                .url("https://example.com/a")
+                .title("Fetched")
+                .jpeg_thumbnail(vec![0xFF, 0xD8])
+                .build(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let preview = client
+            .generate_link_preview_with(
+                &generator,
+                "https://example.com/a",
+                FetchOptions::default(),
+            )
+            .await
+            .expect("fetcher preview");
+        assert_eq!(preview.title.as_deref(), Some("Fetched"));
+        assert_eq!(
+            preview.jpeg_thumbnail.as_deref(),
+            Some([0xFF, 0xD8].as_slice())
+        );
+        assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn generate_with_drops_hq_bytes_when_upload_fails() {
+        let client = crate::test_utils::create_test_client().await;
+        let generator = FakeGenerator {
+            preview: LinkPreview::builder()
+                .url("https://example.com/a")
+                .title("Fetched")
+                .hq_thumbnail_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0])
+                .hq_thumbnail(
+                    wacore::types::link_preview::HqThumbnail::builder()
+                        .width(640u32)
+                        .height(480u32)
+                        .build(),
+                )
+                .build(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        // The test client has no media connection, so the HQ upload fails.
+        // The preview must survive without HQ and without the raw bytes.
+        let preview = client
+            .generate_link_preview_with(
+                &generator,
+                "https://example.com/a",
+                FetchOptions::default(),
+            )
+            .await
+            .expect("preview survives a failed HQ upload");
+        assert_eq!(preview.title.as_deref(), Some("Fetched"));
+        assert!(preview.hq_thumbnail.is_none());
+        assert!(preview.hq_thumbnail_bytes.is_none());
+    }
+
+    #[tokio::test]
+    async fn generate_with_refuses_invalid_urls_without_calling_the_generator() {
+        let client = crate::test_utils::create_test_client().await;
+        let generator = FakeGenerator {
+            preview: LinkPreview::builder().url("https://example.com/").build(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let error = client
+            .generate_link_preview_with(&generator, "not a url", FetchOptions::default())
+            .await
+            .expect_err("invalid url");
+        assert!(matches!(error, LinkPreviewError::InvalidUrl(_)));
+        assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
     #[tokio::test]

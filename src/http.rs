@@ -35,4 +35,4 @@ pub(crate) const HTTP_STATUS_TOO_MANY_REQUESTS: u16 = 429;
 pub(crate) const HTTP_STATUS_INSUFFICIENT_STORAGE: u16 = 507;
 
 #[cfg(feature = "ureq-client")]
-pub use whatsapp_rust_ureq_http_client::UreqHttpClient;
+pub use whatsapp_rust_ureq_http_client::{UreqHttpClient, UreqLinkPreviewFetcher};

@@ -1,0 +1,1400 @@
+//! A link preview fetcher over a dedicated ureq agent.
+//!
+//! This is deliberately not an `HttpClient` method: `HttpClient` is held as
+//! `Arc<dyn HttpClient>`, so a method there would retain this code in every
+//! binary through the vtable. As a concrete type consumed generically by
+//! `Client::generate_link_preview_with`, it is linked only by callers who
+//! construct it.
+//!
+//! Fetching arbitrary URLs is an SSRF surface, so the guard is structural
+//! rather than a check after the fact. The agent resolves names through a
+//! resolver that returns only public addresses, with the hostname left in
+//! the URI for Host and TLS, so what is validated is what is dialed and a
+//! rebinding answer cannot slip a private address past it. Redirects are
+//! followed manually, one revalidated hop at a time, no proxy from the
+//! environment is consulted, and bodies are capped while streaming. There
+//! is no opt-out switch: a caller who needs a private host runs their own
+//! [`LinkPreviewGenerator`].
+
+use std::io::Read;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+
+use async_trait::async_trait;
+use ureq::http::Uri;
+use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use wacore::types::link_preview::{
+    FetchOptions, HqThumbnail, LinkPreview, LinkPreviewError, LinkPreviewGenerator, LinkPreviewType,
+};
+
+/// Inline JPEG thumbnails are attached verbatim only up to this size.
+/// Anything larger goes through the HQ upload path instead.
+const SMALL_JPEG_MAX_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 5;
+/// Header bytes are capped by ureq itself; 64 KiB matches its default and
+/// is named here so the bound is a decision, not an accident.
+const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
+
+/// Fetches link previews with its own ureq agent and SSRF guard. Build one
+/// only when local fetching is wanted: constructing it is what links this
+/// code into a binary.
+#[derive(Clone)]
+pub struct UreqLinkPreviewFetcher {
+    agent: ureq::Agent,
+}
+
+impl std::fmt::Debug for UreqLinkPreviewFetcher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UreqLinkPreviewFetcher")
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for UreqLinkPreviewFetcher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl UreqLinkPreviewFetcher {
+    pub fn new() -> Self {
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .max_response_header_size(MAX_RESPONSE_HEADER_BYTES)
+            .input_buffer_size(16 * 1024)
+            .output_buffer_size(16 * 1024)
+            .max_idle_connections(2)
+            .max_idle_connections_per_host(1)
+            .tls_config(crate::UreqHttpClient::tls_config_builder().build())
+            .build();
+        Self {
+            agent: ureq::Agent::with_parts(
+                config,
+                DefaultConnector::default(),
+                GuardedResolver::default(),
+            ),
+        }
+    }
+}
+
+#[async_trait]
+impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
+    async fn generate_link_preview(
+        &self,
+        url: &str,
+        options: &FetchOptions,
+    ) -> Result<LinkPreview, LinkPreviewError> {
+        let agent = self.agent.clone();
+        let url = url.to_string();
+        let options = options.clone();
+        // ureq is blocking. The SSRF resolver, the redirect walk and the
+        // body reads all run on this one blocking task, bounded by the
+        // caller's total timeout on every request.
+        tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options))
+            .await
+            .map_err(|error| LinkPreviewError::Failed(error.to_string()))?
+    }
+}
+
+/// A resolver that only ever hands ureq public addresses. If any address
+/// in the answer is not public, the whole resolution fails as "host not
+/// found": handing back the public subset would let a mixed answer steer
+/// the dial to whichever family ureq tries first, and failing closed says
+/// nothing about why beyond the usual shape of a DNS failure.
+type Lookup = dyn Fn(&str, u16) -> std::io::Result<Vec<SocketAddr>> + Send + Sync;
+
+struct GuardedResolver {
+    lookup: Box<Lookup>,
+}
+
+impl std::fmt::Debug for GuardedResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GuardedResolver")
+    }
+}
+
+impl Default for GuardedResolver {
+    fn default() -> Self {
+        Self {
+            lookup: Box::new(|host, port| (host, port).to_socket_addrs().map(Vec::from_iter)),
+        }
+    }
+}
+
+impl Resolver for GuardedResolver {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        _config: &ureq::config::Config,
+        _timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        let authority = uri.authority().ok_or(ureq::Error::HostNotFound)?;
+        let host = authority
+            .host()
+            .strip_prefix('[')
+            .and_then(|rest| rest.strip_suffix(']'))
+            .unwrap_or_else(|| authority.host());
+        let port = authority.port_u16().unwrap_or(match uri.scheme_str() {
+            Some("https") => 443,
+            _ => 80,
+        });
+        let resolved: Vec<SocketAddr> = match host.parse::<IpAddr>() {
+            Ok(ip) => vec![SocketAddr::new(ip, port)],
+            Err(_) => (self.lookup)(host, port).map_err(|_| ureq::Error::HostNotFound)?,
+        };
+        if resolved.is_empty() || resolved.iter().any(|addr| !is_public_ip(addr.ip())) {
+            return Err(ureq::Error::HostNotFound);
+        }
+        let mut addrs = self.empty();
+        for addr in resolved {
+            if addrs.len() >= 16 {
+                break;
+            }
+            addrs.push(addr);
+        }
+        Ok(addrs)
+    }
+}
+
+/// Only globally routable unicast addresses may be dialed. The embedded
+/// IPv4 forms (v4-mapped, NAT64, 6to4) are judged by the address inside
+/// them, and Teredo is refused outright because the IPv4 it embeds is
+/// obfuscated. Ranges outside 2000::/3, the IETF special block
+/// 2001::/23 and the documentation prefix never serve a web page, so
+/// refusing them costs nothing.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_ipv4(v4),
+        IpAddr::V6(v6) => is_public_ipv6(v6),
+    }
+}
+
+fn is_public_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    !(o[0] == 0
+        || o[0] == 10
+        || o[0] == 127
+        || (o[0] == 100 && (64..128).contains(&o[1]))
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224)
+}
+
+fn embedded_ipv4(bytes: [u8; 4]) -> Ipv4Addr {
+    Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3])
+}
+
+fn is_public_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_public_ipv4(v4);
+    }
+    let s = ip.segments();
+    // NAT64 well-known prefix 64:ff9b::/96 carries the IPv4 in the last
+    // 32 bits. The local-use /48 is refused outright.
+    if s[0] == 0x0064 && s[1] == 0xff9b {
+        if s[2] == 0x0001 {
+            return false;
+        }
+        if s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
+            return is_public_ipv4(embedded_ipv4([
+                (s[6] >> 8) as u8,
+                s[6] as u8,
+                (s[7] >> 8) as u8,
+                s[7] as u8,
+            ]));
+        }
+        return false;
+    }
+    // 6to4 2002::/16 carries the IPv4 in segments 1 and 2.
+    if s[0] == 0x2002 {
+        return is_public_ipv4(embedded_ipv4([
+            (s[1] >> 8) as u8,
+            s[1] as u8,
+            (s[2] >> 8) as u8,
+            s[2] as u8,
+        ]));
+    }
+    // Teredo 2001::/32, the IETF special /23 below 2001:0200, documentation
+    // 2001:db8::/32 and the discard prefix 100::/64 are not web servers.
+    if s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8) {
+        return false;
+    }
+    if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
+        return false;
+    }
+    s[0] & 0xe000 == 0x2000
+}
+
+fn parse_http_url(url: &str) -> Result<Uri, LinkPreviewError> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let uri = Uri::try_from(without_fragment)
+        .map_err(|_| LinkPreviewError::InvalidUrl(url.to_string()))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(LinkPreviewError::InvalidUrl(url.to_string()));
+    }
+    let authority = uri
+        .authority()
+        .ok_or_else(|| LinkPreviewError::InvalidUrl(url.to_string()))?;
+    if authority.as_str().contains('@') || authority.host().is_empty() {
+        return Err(LinkPreviewError::InvalidUrl(url.to_string()));
+    }
+    Ok(uri)
+}
+
+struct Fetched {
+    final_url: String,
+    body: Vec<u8>,
+}
+
+fn map_ureq_error(error: ureq::Error) -> LinkPreviewError {
+    match error {
+        ureq::Error::Timeout(_) => LinkPreviewError::Timeout,
+        ureq::Error::Io(cause) if cause.kind() == std::io::ErrorKind::TimedOut => {
+            LinkPreviewError::Timeout
+        }
+        other => LinkPreviewError::Failed(other.to_string()),
+    }
+}
+
+fn remaining(deadline: wacore::time::Instant) -> Result<std::time::Duration, LinkPreviewError> {
+    let left = deadline.saturating_duration_since(wacore::time::Instant::now());
+    if left.is_zero() {
+        Err(LinkPreviewError::Timeout)
+    } else {
+        Ok(left)
+    }
+}
+
+/// One GET with a manual redirect walk. Every hop is revalidated as a URL
+/// and re-resolved through the guarded resolver, and no header this fetch
+/// sends carries authority, so there is nothing sensitive to strip on a
+/// cross-origin hop: the user agent is rebuilt per hop and that is all.
+fn fetch_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    options: &FetchOptions,
+    deadline: wacore::time::Instant,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<Fetched, LinkPreviewError> {
+    let mut current = url.to_string();
+    for hop in 0..=MAX_REDIRECTS {
+        parse_http_url(&current)?;
+        let mut request = agent.get(&current);
+        request = request
+            .config()
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_global(Some(remaining(deadline)?))
+            .build();
+        let response = request
+            .header("User-Agent", &options.user_agent)
+            .header("Accept", accept)
+            .header("Accept-Encoding", "gzip")
+            .call()
+            .map_err(map_ureq_error)?;
+        let status = response.status().as_u16();
+        if [301, 302, 303, 307, 308].contains(&status) {
+            if hop == MAX_REDIRECTS {
+                return Err(LinkPreviewError::Failed("too many redirects".into()));
+            }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| LinkPreviewError::Failed("redirect without location".into()))?;
+            current = resolve_location(&current, location)?;
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(LinkPreviewError::Failed(format!("HTTP status {status}")));
+        }
+        let gzipped = response
+            .headers()
+            .get("content-encoding")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                value
+                    .split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case("gzip"))
+            });
+        let reader: Box<dyn Read + Send> = Box::new(response.into_body().into_reader());
+        let mut limited: Box<dyn Read + Send> = if gzipped {
+            Box::new(flate2::read::GzDecoder::new(reader))
+        } else {
+            reader
+        };
+        let mut body = Vec::new();
+        Read::take(&mut limited, (max_bytes as u64).saturating_add(1))
+            .read_to_end(&mut body)
+            .map_err(|error| LinkPreviewError::Failed(error.to_string()))?;
+        body.truncate(max_bytes);
+        return Ok(Fetched {
+            final_url: current,
+            body,
+        });
+    }
+    Err(LinkPreviewError::Failed("too many redirects".into()))
+}
+
+/// Resolve a `Location` value against the URL that produced it. Covers the
+/// shapes real servers send: absolute, scheme-relative, root-relative,
+/// query-only and plain relative paths with dot segments.
+fn resolve_location(current: &str, location: &str) -> Result<String, LinkPreviewError> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err(LinkPreviewError::Failed("empty redirect location".into()));
+    }
+    let current_uri = parse_http_url(current)?;
+    if let Some(hash) = location.find('#')
+        && hash == 0
+    {
+        return Ok(current.to_string());
+    }
+    if has_scheme(location) {
+        return Ok(location.to_string());
+    }
+    let scheme = current_uri.scheme_str().unwrap_or("http");
+    let authority = current_uri
+        .authority()
+        .map(|a| a.as_str())
+        .unwrap_or_default();
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("{scheme}://{rest}"));
+    }
+    let origin = format!("{scheme}://{authority}");
+    if let Some(query) = location.strip_prefix('?') {
+        return Ok(format!(
+            "{origin}{path}?{query}",
+            path = with_query_prefix(current_uri.path())
+        ));
+    }
+    let (path_part, suffix) = split_suffix(location);
+    if path_part.starts_with('/') {
+        return Ok(format!("{origin}{}{suffix}", normalize_path(path_part)));
+    }
+    let base = current_uri.path();
+    let dir = match base.rfind('/') {
+        Some(at) => &base[..=at],
+        None => "/",
+    };
+    Ok(format!(
+        "{origin}{}{suffix}",
+        normalize_path(&format!("{dir}{path_part}"))
+    ))
+}
+
+fn with_query_prefix(path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    }
+}
+
+fn split_suffix(value: &str) -> (&str, String) {
+    let path_end = value.find(['?', '#']).unwrap_or(value.len());
+    let suffix = value[path_end..].split('#').next().unwrap_or("");
+    (&value[..path_end], suffix.to_string())
+}
+
+fn has_scheme(value: &str) -> bool {
+    let Some(sep) = value.find("://") else {
+        return false;
+    };
+    let scheme = &value[..sep];
+    !scheme.is_empty()
+        && scheme
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+fn normalize_path(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for segment in path.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    let mut normalized = String::from("/");
+    normalized.push_str(&out.join("/"));
+    if (path.ends_with('/') || path.ends_with("/.") || path.ends_with("/.."))
+        && !normalized.ends_with('/')
+    {
+        normalized.push('/');
+    }
+    normalized
+}
+
+#[derive(Default)]
+struct OpenGraph {
+    title: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+    kind: Option<String>,
+    document_title: Option<String>,
+    // Precedence of the value currently held: og: beats twitter:, which
+    // beats a plain meta description. A later tag replaces only a
+    // lower-priority holder, so document order does not decide.
+    title_priority: u8,
+    description_priority: u8,
+    image_priority: u8,
+}
+
+impl OpenGraph {
+    fn absorb_meta(&mut self, key: &str, content: String) {
+        match key {
+            "og:title" if self.title_priority < 2 => {
+                self.title = Some(content);
+                self.title_priority = 2;
+            }
+            "twitter:title" if self.title_priority < 1 => {
+                self.title = Some(content);
+                self.title_priority = 1;
+            }
+            "og:description" if self.description_priority < 2 => {
+                self.description = Some(content);
+                self.description_priority = 2;
+            }
+            "twitter:description" if self.description_priority < 1 => {
+                self.description = Some(content);
+                self.description_priority = 1;
+            }
+            "description" if self.description_priority == 0 => {
+                self.description = Some(content);
+                self.description_priority = 1;
+            }
+            "og:image" if self.image_priority < 2 => {
+                self.image = Some(content);
+                self.image_priority = 2;
+            }
+            "twitter:image" if self.image_priority < 1 => {
+                self.image = Some(content);
+                self.image_priority = 1;
+            }
+            "og:type" => {
+                if self.kind.is_none() {
+                    self.kind = Some(content);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
+    let text = String::from_utf8_lossy(bytes);
+    let lower = text.to_ascii_lowercase();
+    let mut graph = OpenGraph::default();
+    let mut pos = 0usize;
+    while pos < lower.len() {
+        let Some(rel) = lower[pos..].find('<') else {
+            break;
+        };
+        let lt = pos + rel;
+        let rest = &lower[lt..];
+        if rest.starts_with("<!--") {
+            match lower[lt + 4..].find("-->") {
+                Some(end) => pos = lt + 4 + end + 3,
+                None => break,
+            }
+            continue;
+        }
+        if rest.starts_with("</head") {
+            break;
+        }
+        let skip_until = if rest.starts_with("<script") && tag_boundary(lower.as_bytes(), lt + 7) {
+            Some("</script")
+        } else if rest.starts_with("<style") && tag_boundary(lower.as_bytes(), lt + 6) {
+            Some("</style")
+        } else {
+            None
+        };
+        if let Some(close) = skip_until {
+            match lower[lt..].find(close) {
+                Some(rel_close) => {
+                    let after = lt + rel_close + close.len();
+                    pos = lower[after..]
+                        .find('>')
+                        .map_or(lower.len(), |gt| after + gt + 1);
+                }
+                None => break,
+            }
+            continue;
+        }
+        if rest.starts_with("<meta") && tag_boundary(lower.as_bytes(), lt + 5) {
+            let Some(end) = find_tag_close(&lower, lt) else {
+                break;
+            };
+            let attrs = parse_attributes(&text[lt + 5..end]);
+            let key = attr(&attrs, "property").or_else(|| attr(&attrs, "name"));
+            if let (Some(key), Some(content)) = (key, attr(&attrs, "content")) {
+                graph.absorb_meta(&key.to_ascii_lowercase(), decode_entities(content));
+            }
+            pos = end + 1;
+            continue;
+        }
+        if rest.starts_with("<title") && tag_boundary(lower.as_bytes(), lt + 6) {
+            if let Some(gt) = lower[lt..].find('>')
+                && let Some(rel_close) = lower[lt + gt..].find("</title")
+            {
+                let start = lt + gt + 1;
+                let end = lt + gt + rel_close;
+                let value = decode_entities(text[start..end].trim());
+                if !value.is_empty() && graph.document_title.is_none() {
+                    graph.document_title = Some(value);
+                }
+                pos = end;
+                continue;
+            }
+            break;
+        }
+        pos = lt + 1;
+    }
+    graph
+}
+
+fn tag_boundary(bytes: &[u8], at: usize) -> bool {
+    matches!(
+        bytes.get(at),
+        None | Some(b'>')
+            | Some(b'/')
+            | Some(b' ')
+            | Some(b'\t')
+            | Some(b'\n')
+            | Some(b'\r')
+            | Some(b'\x0c')
+    )
+}
+
+fn find_tag_close(lower: &str, lt: usize) -> Option<usize> {
+    let bytes = lower.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = lt;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(q) if byte == q => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(i),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_attributes(input: &str) -> Vec<(String, String)> {
+    let bytes = input.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let name = &input[name_start..i];
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = "";
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let value_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = &input[value_start..i];
+                i = (i + 1).min(bytes.len());
+            } else {
+                let value_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                value = &input[value_start..i];
+            }
+        }
+        if !name.is_empty() {
+            attrs.push((name.to_ascii_lowercase(), value.to_string()));
+        }
+    }
+    attrs
+}
+
+fn attr<'a>(attrs: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    attrs
+        .iter()
+        .find(|(key, _)| key == name)
+        .map(|(_, value)| value.as_str())
+}
+
+fn decode_entities(input: &str) -> String {
+    if !input.contains('&') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let Some(semi) = rest.find(';') else {
+            out.push_str(rest);
+            return out;
+        };
+        let entity = &rest[1..semi];
+        if entity.len() > 12 {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        }
+        match decode_entity(entity) {
+            Some(decoded) => out.push_str(&decoded),
+            None => {
+                out.push('&');
+                out.push_str(entity);
+                out.push(';');
+            }
+        }
+        rest = &rest[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn decode_entity(entity: &str) -> Option<String> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16)
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        return dec
+            .parse::<u32>()
+            .ok()
+            .and_then(char::from_u32)
+            .map(|c| c.to_string());
+    }
+    let named = match entity {
+        "amp" => "&",
+        "lt" => "<",
+        "gt" => ">",
+        "quot" => "\"",
+        "apos" => "'",
+        "nbsp" => "\u{00A0}",
+        "copy" => "©",
+        "reg" => "®",
+        "trade" => "™",
+        "hellip" => "…",
+        "mdash" => "—",
+        "ndash" => "–",
+        "laquo" => "«",
+        "raquo" => "»",
+        "deg" => "°",
+        "plusmn" => "±",
+        "middot" => "·",
+        "bull" => "•",
+        "dagger" => "†",
+        "Dagger" => "‡",
+        "permil" => "‰",
+        "prime" => "′",
+        "Prime" => "″",
+        "lsaquo" => "‹",
+        "rsaquo" => "›",
+        "euro" => "€",
+        "pound" => "£",
+        "yen" => "¥",
+        "cent" => "¢",
+        "curren" => "¤",
+        "brvbar" => "¦",
+        "sect" => "§",
+        "uml" => "¨",
+        "ordf" => "ª",
+        "ordm" => "º",
+        "sup1" => "¹",
+        "sup2" => "²",
+        "sup3" => "³",
+        "frac14" => "¼",
+        "frac12" => "½",
+        "frac34" => "¾",
+        "iquest" => "¿",
+        "iexcl" => "¡",
+        "times" => "×",
+        "divide" => "÷",
+        "minus" => "−",
+        "lowast" => "∗",
+        "radic" => "√",
+        "infin" => "∞",
+        "ne" => "≠",
+        "le" => "≤",
+        "ge" => "≥",
+        "larr" => "←",
+        "uarr" => "↑",
+        "rarr" => "→",
+        "darr" => "↓",
+        "harr" => "↔",
+        "spades" => "♠",
+        "clubs" => "♣",
+        "hearts" => "♥",
+        "diams" => "♦",
+        _ => return None,
+    };
+    Some(named.to_string())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ImageKind {
+    Jpeg,
+    Png,
+    Gif,
+    WebP,
+}
+
+fn sniff_image(bytes: &[u8]) -> Option<(ImageKind, Option<(u32, u32)>)> {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return Some((ImageKind::Jpeg, jpeg_dimensions(bytes)));
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        let dims = if bytes.len() >= 24 {
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            positive_dims(width, height)
+        } else {
+            None
+        };
+        return Some((ImageKind::Png, dims));
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        let dims = if bytes.len() >= 10 {
+            let width = u16::from_le_bytes([bytes[6], bytes[7]]) as u32;
+            let height = u16::from_le_bytes([bytes[8], bytes[9]]) as u32;
+            positive_dims(width, height)
+        } else {
+            None
+        };
+        return Some((ImageKind::Gif, dims));
+    }
+    if bytes.len() >= 21 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some((ImageKind::WebP, webp_dimensions(bytes)));
+    }
+    None
+}
+
+fn positive_dims(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width > 0 && height > 0 {
+        Some((width, height))
+    } else {
+        None
+    }
+}
+
+fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            return None;
+        }
+        let mut marker_at = pos + 1;
+        while marker_at < bytes.len() && bytes[marker_at] == 0xFF {
+            marker_at += 1;
+        }
+        if marker_at >= bytes.len() {
+            return None;
+        }
+        let marker = bytes[marker_at];
+        let segment = marker_at + 1;
+        if marker == 0xDA || marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            if marker == 0xDA {
+                return None;
+            }
+            pos = segment;
+            continue;
+        }
+        if segment + 2 > bytes.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([bytes[segment], bytes[segment + 1]]) as usize;
+        if len < 2 {
+            return None;
+        }
+        let is_sof = matches!(
+            marker,
+            0xC0 | 0xC1
+                | 0xC2
+                | 0xC3
+                | 0xC5
+                | 0xC6
+                | 0xC7
+                | 0xC9
+                | 0xCA
+                | 0xCB
+                | 0xCD
+                | 0xCE
+                | 0xCF
+        );
+        if is_sof && segment + 7 <= bytes.len() {
+            let height = u16::from_be_bytes([bytes[segment + 3], bytes[segment + 4]]) as u32;
+            let width = u16::from_be_bytes([bytes[segment + 5], bytes[segment + 6]]) as u32;
+            return positive_dims(width, height);
+        }
+        pos = segment + len;
+    }
+    None
+}
+
+/// Copy a JPEG dropping APP1 segments, where EXIF metadata lives that a
+/// preview thumbnail has no business carrying. Entropy data after the SOS
+/// marker is copied untouched, and a truncated walk keeps the prefix read
+/// so far rather than failing the whole image.
+fn strip_jpeg_exif(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    out.extend_from_slice(&bytes[..2]);
+    let mut pos = 2usize;
+    while pos + 4 <= bytes.len() {
+        if bytes[pos] != 0xFF {
+            break;
+        }
+        let mut marker_at = pos + 1;
+        while marker_at < bytes.len() && bytes[marker_at] == 0xFF {
+            marker_at += 1;
+        }
+        if marker_at >= bytes.len() {
+            break;
+        }
+        let marker = bytes[marker_at];
+        let segment = marker_at + 1;
+        if marker == 0xDA {
+            out.extend_from_slice(&bytes[pos..]);
+            return out;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+            out.extend_from_slice(&bytes[pos..segment]);
+            pos = segment;
+            continue;
+        }
+        if segment + 2 > bytes.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([bytes[segment], bytes[segment + 1]]) as usize;
+        let end = (segment + len).min(bytes.len());
+        if marker != 0xE1 {
+            out.extend_from_slice(&bytes[pos..end]);
+        }
+        pos = segment + len;
+        if end < segment + len {
+            break;
+        }
+    }
+    // A walk that stops early on malformed framing keeps the copied prefix
+    // rather than guessing at the unread tail.
+    out
+}
+
+fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    // RIFF header is 12 bytes, then a chunk fourcc and its LE size.
+    if bytes.len() < 21 {
+        return None;
+    }
+    let fourcc = &bytes[12..16];
+    let data = &bytes[20..];
+    match fourcc {
+        b"VP8 " if data.len() >= 10 => {
+            let width = u16::from_le_bytes([data[6], data[7]]) as u32 & 0x3FFF;
+            let height = u16::from_le_bytes([data[8], data[9]]) as u32 & 0x3FFF;
+            positive_dims(width, height)
+        }
+        b"VP8L" if data.len() >= 5 && data[0] == 0x2F => {
+            let packed = u32::from_le_bytes([data[1], data[2], data[3], data[4]]);
+            positive_dims(packed & 0x3FFF + 1, (packed >> 14) & 0x3FFF + 1)
+        }
+        b"VP8X" if data.len() >= 10 => {
+            let width = u32::from_le_bytes([data[4], data[5], data[6], 0]) + 1;
+            let height = u32::from_le_bytes([data[7], data[8], data[9], 0]) + 1;
+            positive_dims(width, height)
+        }
+        _ => None,
+    }
+}
+
+fn fetch_preview(
+    agent: &ureq::Agent,
+    url: &str,
+    options: &FetchOptions,
+) -> Result<LinkPreview, LinkPreviewError> {
+    parse_http_url(url)?;
+    let deadline = wacore::time::Instant::now() + options.timeout;
+    let page = fetch_bytes(
+        agent,
+        url,
+        options,
+        deadline,
+        "text/html,application/xhtml+xml",
+        options.max_html_bytes,
+    )?;
+    let graph = parse_open_graph(&page.body);
+
+    let preview_type = match graph.kind.as_deref() {
+        Some(kind) if kind.to_ascii_lowercase().starts_with("video") => LinkPreviewType::Video,
+        _ => LinkPreviewType::None,
+    };
+
+    let mut jpeg_thumbnail: Option<Vec<u8>> = None;
+    let mut hq_thumbnail_bytes: Option<Vec<u8>> = None;
+    let mut hq_thumbnail: Option<HqThumbnail> = None;
+    if let Some(image) = graph.image.as_deref()
+        && let Ok(absolute) = resolve_location(&page.final_url, image)
+        && parse_http_url(&absolute).is_ok()
+        && let Ok(fetched) = fetch_bytes(
+            agent,
+            &absolute,
+            options,
+            deadline,
+            "image/*",
+            options.max_image_bytes,
+        )
+        && let Some((kind, dims)) = sniff_image(&fetched.body)
+    {
+        let jpeg = (kind == ImageKind::Jpeg).then(|| strip_jpeg_exif(&fetched.body));
+        let small_jpeg = dims.is_some().then(|| {
+            jpeg.as_ref()
+                .filter(|bytes| bytes.len() <= SMALL_JPEG_MAX_BYTES)
+        });
+        if let Some(Some(bytes)) = small_jpeg {
+            jpeg_thumbnail = Some(bytes.clone());
+        } else if options.include_hq_thumbnail {
+            let (width, height) = dims.unzip();
+            hq_thumbnail_bytes = Some(jpeg.unwrap_or(fetched.body));
+            hq_thumbnail = Some(
+                HqThumbnail::builder()
+                    .maybe_width(width)
+                    .maybe_height(height)
+                    .build(),
+            );
+        }
+    }
+
+    Ok(LinkPreview::builder()
+        .url(url.to_string())
+        .maybe_title(graph.title.or(graph.document_title))
+        .maybe_description(graph.description)
+        .preview_type(preview_type)
+        .maybe_jpeg_thumbnail(jpeg_thumbnail)
+        .maybe_hq_thumbnail(hq_thumbnail)
+        .maybe_hq_thumbnail_bytes(hq_thumbnail_bytes)
+        .build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    #[test]
+    fn public_ip_classification_rejects_private_and_special_ranges() {
+        for ip in [
+            v4(10, 0, 0, 1),
+            v4(172, 16, 5, 4),
+            v4(192, 168, 1, 1),
+            v4(127, 0, 0, 1),
+            v4(169, 254, 1, 1),
+            v4(100, 64, 0, 1),
+            v4(100, 127, 255, 254),
+            v4(0, 1, 2, 3),
+            v4(192, 0, 2, 1),
+            v4(198, 51, 100, 1),
+            v4(203, 0, 113, 1),
+            v4(198, 18, 0, 1),
+            v4(224, 0, 0, 1),
+            v4(240, 0, 0, 1),
+            v4(255, 255, 255, 255),
+            IpAddr::V6(Ipv6Addr::LOCALHOST),
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            "fe80::1".parse().unwrap(),
+            "fc00::1".parse().unwrap(),
+            "fd12::1".parse().unwrap(),
+            "ff02::1".parse().unwrap(),
+            "2001:db8::1".parse().unwrap(),
+            "100::1".parse().unwrap(),
+            "2001::1".parse().unwrap(),
+            "::ffff:10.0.0.1".parse().unwrap(),
+            "64:ff9b::a00:1".parse().unwrap(),
+            "64:ff9b:1::808:808".parse().unwrap(),
+            "2002:0a00:0001::1".parse().unwrap(),
+            "2001:0:4137:9e76::1".parse().unwrap(),
+        ] {
+            assert!(!is_public_ip(ip), "{ip} must be refused");
+        }
+        for ip in [
+            v4(8, 8, 8, 8),
+            v4(1, 1, 1, 1),
+            "2606:4700:4700::1111".parse().unwrap(),
+            "2001:4860:4860::8888".parse().unwrap(),
+            "::ffff:808:808".parse().unwrap(),
+            "64:ff9b::808:808".parse().unwrap(),
+            "2002:0808:0808::1".parse().unwrap(),
+        ] {
+            assert!(is_public_ip(ip), "{ip} must be public");
+        }
+    }
+
+    #[test]
+    fn resolver_rejects_any_private_answer_and_ip_literals() {
+        let resolver = |addrs: Vec<SocketAddr>| GuardedResolver {
+            lookup: Box::new(move |_, _| Ok(addrs.clone())),
+        };
+        let resolve = |resolver: &GuardedResolver, uri: &str| {
+            resolver.resolve(
+                &Uri::try_from(uri).unwrap(),
+                &ureq::Agent::config_builder().build(),
+                NextTimeout::default(),
+            )
+        };
+        let public: SocketAddr = "8.8.8.8:443".parse().unwrap();
+        let private: SocketAddr = "10.0.0.1:443".parse().unwrap();
+
+        assert!(resolve(&resolver(vec![public]), "https://example.com/").is_ok());
+        assert!(resolve(&resolver(vec![public, private]), "https://example.com/").is_err());
+        assert!(resolve(&resolver(vec![private]), "https://example.com/").is_err());
+        assert!(resolve(&resolver(vec![]), "https://example.com/").is_err());
+        // IP literals are judged without a lookup at all.
+        assert!(resolve(&resolver(vec![public]), "http://127.0.0.1/").is_err());
+        assert!(resolve(&resolver(vec![public]), "http://[::1]/").is_err());
+        assert!(resolve(&resolver(vec![public]), "http://8.8.4.4/").is_ok());
+    }
+
+    #[test]
+    fn url_validation_requires_http_and_rejects_credentials() {
+        assert!(parse_http_url("https://example.com/a?b=1").is_ok());
+        assert!(parse_http_url("http://example.com").is_ok());
+        for bad in [
+            "ftp://example.com/",
+            "https://user:pw@example.com/",
+            "https://user@example.com/",
+            "example.com/no-scheme",
+            "//example.com/scheme-relative",
+            "",
+        ] {
+            assert!(parse_http_url(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn redirect_resolution_covers_relative_shapes() {
+        let base = "https://example.com/a/b/page.html?x=1";
+        let cases = [
+            ("https://other.example/x", "https://other.example/x"),
+            ("//cdn.example/i.jpg", "https://cdn.example/i.jpg"),
+            ("/rooted", "https://example.com/rooted"),
+            ("?y=2", "https://example.com/a/b/page.html?y=2"),
+            ("sibling", "https://example.com/a/b/sibling"),
+            ("../up", "https://example.com/a/up"),
+            ("./here", "https://example.com/a/b/here"),
+            ("../../escape", "https://example.com/escape"),
+        ];
+        for (location, expected) in cases {
+            assert_eq!(
+                resolve_location(base, location).unwrap(),
+                expected,
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_graph_parsing_handles_order_quotes_and_skips() {
+        let html = r#"<html><head>
+            <script>var s = "<meta property='og:title' content='scripted'>";</script>
+            <!-- <meta property="og:title" content="commented"> -->
+            <META CONTENT="Reversed &amp; Co" PROPERTY="og:title">
+            <meta property='og:description' content='It&#8217;s fine &#x1F600;'>
+            <meta name="twitter:title" content="Twitter loses">
+            <meta content="/img/hero.jpg" property="og:image">
+            <style>.x{content:"<meta property=og:title content=styled>"}</style>
+            </head><body><meta property="og:title" content="too late"></body></html>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Reversed & Co"));
+        assert_eq!(graph.description.as_deref(), Some("It’s fine 😀"));
+        assert_eq!(graph.image.as_deref(), Some("/img/hero.jpg"));
+    }
+
+    #[test]
+    fn open_graph_falls_back_to_twitter_and_title_tag() {
+        let html = "<head><title> Doc &lt;Title&gt; </title><meta name=\"twitter:description\" content=\"TD\"></head>";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title, None);
+        assert_eq!(graph.document_title.as_deref(), Some("Doc <Title>"));
+        assert_eq!(graph.description.as_deref(), Some("TD"));
+    }
+
+    #[test]
+    fn entities_decode_named_and_numeric() {
+        assert_eq!(decode_entities("a &amp; b"), "a & b");
+        assert_eq!(decode_entities("&#233;&#xE9;"), "éé");
+        assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
+        assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
+        assert_eq!(decode_entities("plain"), "plain");
+    }
+
+    fn minimal_jpeg() -> Vec<u8> {
+        // SOI, APP0, APP1 (fake EXIF), SOF0 2x3, SOS + entropy bytes.
+        let mut bytes = vec![0xFF, 0xD8];
+        let app0: [u8; 4] = [0xFF, 0xE0, 0x00, 0x04];
+        bytes.extend_from_slice(&app0);
+        bytes.extend_from_slice(b"AB");
+        let app1_payload = b"Exif\0\0secret-padding";
+        bytes.extend_from_slice(&[0xFF, 0xE1]);
+        bytes.extend_from_slice(&((app1_payload.len() + 2) as u16).to_be_bytes());
+        bytes.extend_from_slice(app1_payload);
+        bytes.extend_from_slice(&[0xFF, 0xC0]);
+        bytes.extend_from_slice(&[0x00, 0x08, 0x08, 0x00, 0x03, 0x00, 0x02]);
+        bytes.extend_from_slice(&[0x01]);
+        bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x02, 0x11, 0x22]);
+        bytes
+    }
+
+    #[test]
+    fn jpeg_dimensions_and_exif_strip() {
+        let jpeg = minimal_jpeg();
+        assert_eq!(jpeg_dimensions(&jpeg), Some((2, 3)));
+        let stripped = strip_jpeg_exif(&jpeg);
+        assert!(!stripped.windows(4).any(|w| w == b"Exif"));
+        assert!(stripped.starts_with(&[0xFF, 0xD8, 0xFF, 0xE0]));
+        assert_eq!(jpeg_dimensions(&stripped), Some((2, 3)));
+        assert!(stripped.ends_with(&[0x11, 0x22]));
+    }
+
+    #[test]
+    fn image_sniffing_reads_dimensions_without_decoding() {
+        let mut png = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&[0, 0, 0, 13]);
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&640u32.to_be_bytes());
+        png.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(sniff_image(&png), Some((ImageKind::Png, Some((640, 480)))));
+
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&320u16.to_le_bytes());
+        gif.extend_from_slice(&200u16.to_le_bytes());
+        assert_eq!(sniff_image(&gif), Some((ImageKind::Gif, Some((320, 200)))));
+
+        let mut webp = b"RIFF".to_vec();
+        webp.extend_from_slice(&[0u8; 4]);
+        webp.extend_from_slice(b"WEBP");
+        webp.extend_from_slice(b"VP8X");
+        webp.extend_from_slice(&10u32.to_le_bytes());
+        webp.extend_from_slice(&[0u8; 4]);
+        webp.extend_from_slice(&799u32.to_le_bytes()[..3]);
+        webp.extend_from_slice(&599u32.to_le_bytes()[..3]);
+        assert_eq!(
+            sniff_image(&webp),
+            Some((ImageKind::WebP, Some((800, 600))))
+        );
+        assert_eq!(sniff_image(b"not an image"), None);
+    }
+
+    struct LoopbackResolver(SocketAddr);
+
+    impl std::fmt::Debug for LoopbackResolver {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("LoopbackResolver")
+        }
+    }
+
+    impl Resolver for LoopbackResolver {
+        fn resolve(
+            &self,
+            uri: &Uri,
+            _config: &ureq::config::Config,
+            _timeout: NextTimeout,
+        ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+            let mut addrs = self.empty();
+            let port = uri.authority().and_then(|a| a.port_u16()).unwrap_or(80);
+            addrs.push(SocketAddr::new(self.0.ip(), port));
+            Ok(addrs)
+        }
+    }
+
+    fn test_agent(loopback: SocketAddr) -> ureq::Agent {
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .build();
+        ureq::Agent::with_parts(
+            config,
+            DefaultConnector::default(),
+            LoopbackResolver(loopback),
+        )
+    }
+
+    fn http_response(status: &str, headers: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+        let mut out = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        )
+        .into_bytes();
+        for (key, value) in headers {
+            out.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn serve_script(script: Vec<(String, Vec<u8>)>) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().unwrap().port();
+        let handle = thread::spawn(move || {
+            for (expected_path, response) in script {
+                let (mut stream, _) = listener.accept().expect("accept");
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf);
+                assert!(
+                    request.contains(&format!("GET {expected_path} ")),
+                    "expected GET {expected_path}, got: {}",
+                    request.lines().next().unwrap_or_default()
+                );
+                stream.write_all(&response).unwrap();
+            }
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn fetch_preview_walks_redirects_and_attaches_small_jpeg() {
+        let jpeg = minimal_jpeg();
+        let html = format!(
+            "<html><head><title>Doc</title><meta property=\"og:title\" content=\"OG Title\">\
+             <meta property=\"og:image\" content=\"/img.jpg\"></head></html>"
+        );
+        let (port, server) = serve_script(vec![
+            (
+                "/start".into(),
+                http_response("302 Found", &[("Location", "/page")], b""),
+            ),
+            (
+                "/page".into(),
+                http_response("200 OK", &[("Content-Type", "text/html")], html.as_bytes()),
+            ),
+            (
+                "/img.jpg".into(),
+                http_response("200 OK", &[("Content-Type", "image/jpeg")], &jpeg),
+            ),
+        ]);
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let url = format!("http://127.0.0.1:{port}/start");
+        // LoopbackResolver drives every host to the listener port taken
+        // from the URI authority, so the port in the URL is what matters.
+        let preview = fetch_preview(&agent, &url, &FetchOptions::default()).expect("preview fetch");
+        server.join().expect("server");
+        assert_eq!(preview.title.as_deref(), Some("OG Title"));
+        let thumb = preview
+            .jpeg_thumbnail
+            .expect("small jpeg attached verbatim");
+        assert!(!thumb.windows(4).any(|w| w == b"Exif"), "EXIF stripped");
+        assert!(preview.hq_thumbnail_bytes.is_none());
+    }
+
+    #[test]
+    fn fetch_preview_html_cap_truncates_before_meta_tags() {
+        let html = "<head><meta property=\"og:title\" content=\"T\">\
+                    <meta property=\"og:image\" content=\"big.jpg\"></head>";
+        // One scripted response only: with the meta tags truncated away the
+        // client must not go looking for an image.
+        let (port, server) = serve_script(vec![(
+            "/page".into(),
+            http_response("200 OK", &[("Content-Type", "text/html")], html.as_bytes()),
+        )]);
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let mut options = FetchOptions::default();
+        options.max_html_bytes = 16;
+        // A 16-byte HTML cap truncates before the meta tags. The fetch
+        // still completes and degrades to an empty preview.
+        let preview = fetch_preview(&agent, &format!("http://127.0.0.1:{port}/page"), &options)
+            .expect("capped fetch completes");
+        server.join().expect("server");
+        assert_eq!(preview.title, None);
+    }
+
+    #[test]
+    fn fetch_preview_returns_hq_bytes_for_large_jpeg_within_caps() {
+        let mut big_jpeg = minimal_jpeg();
+        big_jpeg.extend(std::iter::repeat_n(0xAB, SMALL_JPEG_MAX_BYTES + 16));
+        let html = "<head><meta property=\"og:title\" content=\"T\">\
+                    <meta property=\"og:image\" content=\"big.jpg\"></head>";
+        let (port, server) = serve_script(vec![
+            (
+                "/page".into(),
+                http_response("200 OK", &[("Content-Type", "text/html")], html.as_bytes()),
+            ),
+            (
+                "/big.jpg".into(),
+                http_response("200 OK", &[("Content-Type", "image/jpeg")], &big_jpeg),
+            ),
+        ]);
+        let agent = test_agent("127.0.0.1:0".parse().unwrap());
+        let preview = fetch_preview(
+            &agent,
+            &format!("http://127.0.0.1:{port}/page"),
+            &FetchOptions::default(),
+        )
+        .expect("preview fetch");
+        server.join().expect("server");
+        assert!(preview.jpeg_thumbnail.is_none());
+        let bytes = preview.hq_thumbnail_bytes.expect("hq bytes returned");
+        assert!(!bytes.windows(4).any(|w| w == b"Exif"), "EXIF stripped");
+        let hq = preview.hq_thumbnail.expect("hq skeleton");
+        assert_eq!(hq.width, Some(2));
+        assert_eq!(hq.height, Some(3));
+    }
+}

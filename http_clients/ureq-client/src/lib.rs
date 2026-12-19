@@ -13,6 +13,9 @@ type Result<T> = std::result::Result<T, HttpError>;
 use wacore::net::{HttpClient, HttpRequest, HttpResponse, StreamingHttpResponse, UploadBody};
 use wacore::stats::HttpResourceReport;
 
+mod link_preview;
+pub use link_preview::UreqLinkPreviewFetcher;
+
 /// Strongly typed HTTP error for the ureq-based client.
 #[derive(Debug, Error)]
 #[non_exhaustive]
