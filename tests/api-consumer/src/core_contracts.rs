@@ -8,6 +8,7 @@ use wacore::appstate::keys::ExpandedAppStateKeys;
 use wacore::appstate::patch_decode::{PatchList, PatchSnapshot, WAPatchName};
 use wacore::appstate::processor::ProcessedSnapshot;
 use wacore::appstate_sync::preparation::prepare_snapshot;
+use wacore::messages::MessageUtils;
 use wacore::send::{
     DmStanzaRequest, PairwiseRetryDestination, PairwiseRetryRequest, ResolvedDmDevices,
 };
@@ -108,9 +109,43 @@ pub fn pairwise_retry_request<'a>(
     }
 }
 
+pub fn own_device_retry_wire_bytes(
+    message: &wa::Message,
+    pre_encoded: Option<&[u8]>,
+    destination_jid: &Jid,
+) -> Vec<u8> {
+    MessageUtils::encode_own_device_wire_bytes(message, pre_encoded, destination_jid)
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
     use wacore::session_engine::retry::RetransmissionRoute;
+
+    #[test]
+    fn own_device_retry_wire_bytes_feeds_pairwise_retry_request() {
+        let mut message = wa::Message::default();
+        message.conversation = Some("contract retry".into());
+        let destination: Jid = "15550000020@s.whatsapp.net".parse().unwrap();
+        let own_device: Jid = "15550000010:2@s.whatsapp.net".parse().unwrap();
+
+        let wrapped = own_device_retry_wire_bytes(&message, None, &destination);
+        assert!(!wrapped.is_empty());
+
+        let mut request = pairwise_retry_request(
+            PairwiseRetryDestination::Direct {
+                to: own_device.clone(),
+                recipient: Some(destination),
+            },
+            own_device,
+            &message,
+            "CONTRACT-RETRY-1".into(),
+            1,
+            false,
+        );
+        request.pre_encoded = Some(&wrapped);
+        assert_eq!(request.pre_encoded, Some(wrapped.as_slice()));
+    }
 
     #[test]
     fn group_retry_path_admits_and_publishes_route() {

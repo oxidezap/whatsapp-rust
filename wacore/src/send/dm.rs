@@ -631,6 +631,12 @@ pub struct PairwiseRetryRequest<'a> {
     /// Canonical, unpadded protobuf bytes for `message`, when the caller already
     /// encoded it for persistence or another stanza. Reusing them avoids a
     /// second tree walk and allocation before padding.
+    ///
+    /// Direct `wacore` callers retransmitting a direct message to one of the
+    /// account's own devices should pass the output of
+    /// [`crate::messages::MessageUtils::encode_own_device_wire_bytes`] here
+    /// while keeping `message` unwrapped so stanza and media classification
+    /// match the initial send.
     pub pre_encoded: Option<&'a [u8]>,
     /// Encrypt in the device's PQ session (`<enc session_type="pq">`). Only
     /// a LID device has one; any other device uses its classic session.
