@@ -424,7 +424,13 @@ impl LinkPreviewState {
             let mut map = self.pending.lock().unwrap_or_else(|p| p.into_inner());
             let mut inner = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
             if inner.settled {
-                if owner
+                inner.waiters = inner.waiters.saturating_sub(1);
+                // The last waiter to leave retires the answered ask,
+                // whoever owned it. Otherwise a caller that returns early
+                // (the disabled recheck runs before cache publication)
+                // would strand the response in the pending map past the
+                // cache TTL, ready to be reused by a later claim.
+                if inner.waiters == 0
                     && map
                         .by_stanza
                         .get(&entry.stanza_id)
@@ -432,7 +438,6 @@ impl LinkPreviewState {
                 {
                     map.by_stanza.remove(&entry.stanza_id);
                 }
-                inner.waiters = inner.waiters.saturating_sub(1);
                 false
             } else if owner && !inner.sent {
                 if map
@@ -1085,6 +1090,34 @@ mod tests {
         state.remove_pending(&attached_entry);
         assert_eq!(state.pending_count(), 0);
         assert_eq!(retained_bytes(&state), 0);
+    }
+
+    #[test]
+    fn last_waiter_leaving_retires_an_answered_ask() {
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let attached = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        owner.entry().mark_sent();
+        let mut response = PdoLinkPreviewResponse::default();
+        response.title = Some("T".into());
+        assert!(state.complete("s1", &response, &scope(1)));
+
+        // Owner leaves after the answer (its caller returns through the
+        // disabled recheck without publishing). The attached waiter is
+        // still there, so the answered ask stays claimable for it.
+        state.abandon(&owner.entry(), true);
+        assert_eq!(state.pending_count(), 1);
+
+        // The last waiter leaving retires it instead of stranding the
+        // response in the pending map past the cache TTL.
+        state.abandon(&attached.entry(), false);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
+
+        // A later caller sends anew rather than reusing the old response.
+        let retry = state.claim(key("https://example.com/a"), "s3".into(), &scope(1));
+        assert!(matches!(retry, LinkPreviewClaim::Owner(_)));
+        state.abandon(&retry.entry(), true);
     }
 
     #[test]
