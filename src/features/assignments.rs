@@ -806,6 +806,12 @@ impl ChatAssignments<'_> {
                 live.finalize_generation = None;
                 live.durable_seen = true;
                 live.snapshot_complete = snapshot_complete;
+                if !same_row {
+                    // The durable content changed under this view, so a
+                    // readiness token issued before the reload no longer
+                    // describes the directory a read would serve.
+                    live.generation += 1;
+                }
                 live.retry_reconcile = false;
                 live.prune_state = PruneState::Clean;
                 live.committed_bytes = Some(bytes.clone());
@@ -1489,6 +1495,12 @@ impl ChatAssignments<'_> {
         let Some(mut slot) = self.existing_slot().await else {
             return;
         };
+        if let Some(live) = slot.live.as_mut() {
+            // A landed commit changes the directory the next read
+            // serves, incremental batches included, so the readiness
+            // token must move with it, not only with replacements.
+            live.generation += 1;
+        }
         if let Some(stash) = slot
             .live
             .as_mut()
@@ -2790,6 +2802,22 @@ mod tests {
             second > first,
             "the new snapshot carries a newer generation"
         );
+    }
+
+    #[tokio::test]
+    async fn readiness_generation_advances_on_incremental_commit() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        finish_current(&api).await;
+        let before = complete_generation(api.readiness().await.unwrap()).expect("complete");
+
+        // An incremental batch lands without any replacement snapshot.
+        // The directory is still complete afterwards, but under a newer
+        // generation, so a recheck spanning the commit cannot pass.
+        sync(&client, vec![agent("b", None, false)], false).await;
+        let after = complete_generation(api.readiness().await.unwrap()).expect("complete again");
+        assert!(after > before);
     }
 
     #[tokio::test]
