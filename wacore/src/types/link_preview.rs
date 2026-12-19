@@ -261,6 +261,48 @@ impl Default for FetchOptions {
 ///
 /// This is a separate trait from `HttpClient` on purpose. It is consumed
 /// generically, so a build that never names a generator never links one.
+///
+/// # Writing your own generator
+///
+/// Fetching arbitrary URLs from untrusted message text is an SSRF surface,
+/// and the guard is yours to write. The bundled ureq fetcher refuses
+/// private, loopback, link-local, CGNAT, documentation and other
+/// non-routable addresses including IPv4-mapped and NAT64-embedded forms,
+/// fails the whole resolution when any answer is private, dials only the
+/// validated addresses with the hostname kept for TLS, revalidates every
+/// redirect hop, ignores proxy environment variables, and caps bodies and
+/// total time. Copy that policy, not just the shape: a generator that
+/// resolves through the system resolver and then checks the result still
+/// loses to DNS rebinding. Never follow redirects through a stock HTTP
+/// helper, never send credentials or cookies to redirect targets, and
+/// never offer a switch that turns the address guard off.
+///
+/// A generator that already has metadata needs no fetching at all. Attach
+/// it directly:
+///
+/// ```
+/// use wacore::proto_helpers::MessageBuilderExt;
+/// use wacore::types::link_preview::LinkPreview;
+/// use waproto::whatsapp as wa;
+///
+/// let preview = LinkPreview::builder()
+///     .url("https://example.com/article")
+///     .title("Example")
+///     .build();
+/// let message = wa::Message::text_with_link_preview(
+///     "read https://example.com/article",
+///     Some(preview),
+/// );
+/// assert!(message.extended_text_message.is_set());
+/// ```
+///
+/// For an HQ thumbnail of your own, upload the image with the client's
+/// `MediaType::LinkThumbnail` upload and fill an
+/// [`HqThumbnail`] from the result: direct path, file SHA-256 as the thumb
+/// hash, encrypted SHA-256 as the encrypted thumb hash, the media key and
+/// its timestamp in milliseconds. The bundled fetcher returns original
+/// bytes in `hq_thumbnail_bytes` for exactly this, and
+/// `generate_link_preview_with` performs the upload for you.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 pub trait LinkPreviewGenerator: crate::sync_marker::MaybeSendSync {

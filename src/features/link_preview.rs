@@ -93,6 +93,105 @@ fn minimal_link_preview(url: &str) -> LinkPreview {
         .build()
 }
 
+/// Byte ranges of `text` a link preview must not be generated for: code
+/// spans and fences, and spoiler spans. A URL mentioned inside any of
+/// these is quoted or hidden text, not a link the sender shared.
+fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"```") {
+            let content_start = i + 3;
+            let end = text[content_start..]
+                .find("```")
+                .map_or(text.len(), |rel| content_start + rel + 3);
+            spans.push((i, end));
+            i = end;
+        } else if bytes[i] == b'`' {
+            match text[i + 1..].find('`') {
+                Some(rel) => {
+                    let end = i + 1 + rel + 1;
+                    spans.push((i, end));
+                    i = end;
+                }
+                None => break,
+            }
+        } else if bytes[i..].starts_with(b"||") {
+            match text[i + 2..].find("||") {
+                Some(rel) => {
+                    let end = i + 2 + rel + 2;
+                    spans.push((i, end));
+                    i = end;
+                }
+                None => break,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
+/// The first URL worth previewing in `text`: the first `http://` or
+/// `https://` occurrence outside code and spoiler spans, cut at whitespace
+/// and peeled of trailing sentence punctuation.
+fn first_link_url(text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let excluded = preview_excluded_spans(text);
+    let mut search_from = 0usize;
+    loop {
+        let http_at = lower[search_from..]
+            .find("http://")
+            .map(|rel| search_from + rel);
+        let https_at = lower[search_from..]
+            .find("https://")
+            .map(|rel| search_from + rel);
+        let start = match (http_at, https_at) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        if excluded.iter().any(|(lo, hi)| start >= *lo && start < *hi) {
+            search_from = start + 1;
+            continue;
+        }
+        let rest = &text[start..];
+        let end = rest
+            .find(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
+            })
+            .unwrap_or(rest.len());
+        let mut candidate = &rest[..end];
+        loop {
+            let Some(last) = candidate.chars().last() else {
+                break;
+            };
+            let trim = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
+                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
+                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            candidate = &candidate[..candidate.len() - last.len_utf8()];
+        }
+        let scheme_len = if lower[start..].starts_with("https://") {
+            "https://".len()
+        } else {
+            "http://".len()
+        };
+        if candidate.len() > scheme_len {
+            return Some(candidate.to_string());
+        }
+        search_from = start + 1;
+    }
+}
+
 fn link_domain(url: &str) -> String {
     let after_scheme = url.split("://").nth(1).unwrap_or(url);
     let authority = after_scheme
@@ -672,6 +771,40 @@ impl Client {
         }
         Ok(preview)
     }
+
+    /// Send a text message with a link preview for its first URL generated
+    /// by the primary phone.
+    ///
+    /// This is the opt-in convenience over [`Self::generate_link_preview`]
+    /// plus [`wa::Message::text_with_link_preview`]. When the account has
+    /// previews turned off, when the text carries no usable URL outside
+    /// code and spoiler spans, or when generation fails, this sends plain
+    /// text exactly like [`Self::send_text`] instead of failing the send.
+    /// A failure with [`LinkPreviewOptions::minimal_fallback`] unset still
+    /// degrades to the minimal domain preview here, because a send that
+    /// loses its preview is better than a send that does not happen.
+    pub async fn send_text_with_link_preview(
+        self: &Arc<Self>,
+        to: impl Into<wacore_binary::Jid>,
+        text: impl Into<String>,
+        options: LinkPreviewOptions,
+    ) -> Result<crate::send::SendResult, crate::send::SendError> {
+        let text = text.into();
+        if self.app_state_settings().link_previews_disabled() != Some(true)
+            && let Some(url) = first_link_url(&text)
+        {
+            let mut options = options;
+            options.minimal_fallback = true;
+            if let Ok(preview) = self.generate_link_preview(&url, options).await {
+                let message = <wa::Message as wacore::proto_helpers::MessageBuilderExt>::text_with_link_preview(
+                    text,
+                    Some(preview),
+                );
+                return self.send_message(to, message).await;
+            }
+        }
+        self.send_text(to, text).await
+    }
 }
 
 #[cfg(test)]
@@ -1071,6 +1204,60 @@ mod tests {
             .expect_err("invalid url");
         assert!(matches!(error, LinkPreviewError::InvalidUrl(_)));
         assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn first_link_url_picks_the_first_real_url() {
+        assert_eq!(
+            first_link_url("see https://example.com/a and https://example.com/b").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(first_link_url("no links here"), None);
+        assert_eq!(first_link_url("http://"), None);
+        assert_eq!(
+            first_link_url("go to WWW.EXAMPLE.COM now"),
+            None,
+            "bare hosts get no preview from the convenience path"
+        );
+    }
+
+    #[test]
+    fn first_link_url_skips_code_and_spoiler_spans() {
+        assert_eq!(
+            first_link_url("run `curl https://example.com/a` then https://example.com/b")
+                .as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            first_link_url("||https://example.com/secret|| https://example.com/open").as_deref(),
+            Some("https://example.com/open")
+        );
+        assert_eq!(
+            first_link_url("```\nhttps://example.com/in-fence\n```\nhttps://example.com/after"),
+            Some("https://example.com/after".to_string())
+        );
+        assert_eq!(first_link_url("only `https://example.com/code`"), None);
+        assert_eq!(first_link_url("only ||https://example.com/hidden||"), None);
+    }
+
+    #[test]
+    fn first_link_url_trims_trailing_punctuation() {
+        assert_eq!(
+            first_link_url("look at https://example.com/a.").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("(see https://example.com/a)").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("wiki https://example.com/a_(b) end").as_deref(),
+            Some("https://example.com/a_(b)")
+        );
+        assert_eq!(
+            first_link_url("wow https://example.com/a!").as_deref(),
+            Some("https://example.com/a")
+        );
     }
 
     #[tokio::test]
