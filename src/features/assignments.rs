@@ -434,6 +434,9 @@ pub(crate) struct LiveDirectory {
     pending: Option<PendingAttempt>,
     finalize_generation: Option<u64>,
     durable_seen: bool,
+    /// Set only by an in-session snapshot discharge. Loading a durable
+    /// row never sets it: a partial snapshot can persist the same shape.
+    snapshot_complete: bool,
     retry_reconcile: bool,
     prune_state: PruneState,
     // Captured row bytes: the latest proposal once preparation runs,
@@ -491,6 +494,7 @@ struct CommittedAlternate {
 
 impl LiveDirectory {
     fn new(directory: Directory, durable_version: u64, durable_seen: bool) -> Self {
+        let snapshot_complete = false;
         Self {
             directory,
             version: durable_version,
@@ -500,6 +504,7 @@ impl LiveDirectory {
             pending: None,
             finalize_generation: None,
             durable_seen,
+            snapshot_complete,
             retry_reconcile: false,
             prune_state: PruneState::Clean,
             durable_bytes: None,
@@ -507,6 +512,16 @@ impl LiveDirectory {
             dispatched_clears: HashSet::new(),
             committed_alternates: None,
         }
+    }
+
+    fn is_complete(&self, slot_incomplete: bool, commit_settled: bool) -> bool {
+        self.snapshot_complete
+            && self.pending.is_none()
+            && self.directory.previous.is_none()
+            && self.directory.pending.is_none()
+            && !self.retry_reconcile
+            && !slot_incomplete
+            && commit_settled
     }
 }
 
@@ -612,6 +627,19 @@ fn parse(m: &Mutation) -> Option<Change> {
         chat,
         a.device_agent_id.clone().filter(|s| !s.is_empty()),
     ))
+}
+
+/// Completeness of the synced regular assignments collection.
+///
+/// Only an in-session discharge earns `Complete`; no durable row shape,
+/// login state, or row count does. This is a point-in-time answer:
+/// hosts that need the directory itself should use the `*_if_complete`
+/// reads, which evaluate completeness inside the same lock hold as the
+/// read instead of asking callers to revalidate across two calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChatAssignmentsReadiness {
+    Complete,
+    Incomplete,
 }
 
 /// Linked agents and chat ownership on a WhatsApp Business account with
@@ -779,6 +807,7 @@ impl ChatAssignments<'_> {
                     live.durable_bytes = Some(bytes);
                     return Ok(true);
                 }
+                let snapshot_complete = false;
                 live.directory = directory;
                 live.dispatched_clears.clear();
                 live.version = durable_version;
@@ -787,6 +816,7 @@ impl ChatAssignments<'_> {
                 live.pending = None;
                 live.finalize_generation = None;
                 live.durable_seen = true;
+                live.snapshot_complete = snapshot_complete;
                 live.retry_reconcile = false;
                 live.prune_state = PruneState::Clean;
                 live.committed_bytes = Some(bytes.clone());
@@ -1026,26 +1056,90 @@ impl ChatAssignments<'_> {
         Ok(f(&live.directory))
     }
 
+    /// Point-in-time completeness of the synced regular collection.
+    pub async fn readiness(&self) -> StoreResult<ChatAssignmentsReadiness> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        // Sampled before `ensure_live` borrows the live view; settling
+        // during that await still reads as outstanding, never complete.
+        let slot_incomplete = slot.incomplete;
+        let commit_settled = slot
+            .commit_in_flight
+            .as_ref()
+            .is_none_or(|lease| !lease.is_active());
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        Ok(if live.is_complete(slot_incomplete, commit_settled) {
+            ChatAssignmentsReadiness::Complete
+        } else {
+            ChatAssignmentsReadiness::Incomplete
+        })
+    }
+
+    /// The directory read behind the `*_if_complete` family: completeness
+    /// is evaluated on the live view inside the same slot lock hold the
+    /// read itself uses, so a dispatch landing between a separate
+    /// readiness check and this read cannot split them.
+    async fn read_if_complete<T>(&self, f: impl FnOnce(&Directory) -> T) -> StoreResult<Option<T>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let slot_incomplete = slot.incomplete;
+        let commit_settled = slot
+            .commit_in_flight
+            .as_ref()
+            .is_none_or(|lease| !lease.is_active());
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        Ok(live
+            .is_complete(slot_incomplete, commit_settled)
+            .then(|| f(&live.directory)))
+    }
+
+    fn select_agents(&self, d: &Directory) -> Vec<BusinessAgent> {
+        d.sorted_agents()
+            .iter()
+            .map(|(id, a)| self.describe(id, a))
+            .collect()
+    }
+
+    /// `agents` when the collection is complete, otherwise `None`.
+    pub async fn agents_if_complete(&self) -> StoreResult<Option<Vec<BusinessAgent>>> {
+        self.read_if_complete(|d| self.select_agents(d)).await
+    }
+
+    /// `assigned_agent` when the collection is complete, otherwise
+    /// `None`. The inner value keeps the plain read's meaning.
+    pub async fn assigned_agent_if_complete(
+        &self,
+        jid: &Jid,
+    ) -> StoreResult<Option<Option<BusinessAgent>>> {
+        let chat = jid.to_non_ad();
+        let alt = self.reciprocal_alternate(&chat).await;
+        self.read_if_complete(|d| self.select_assigned_agent(d, &chat, alt.as_deref()))
+            .await
+    }
+
     /// Includes soft-deleted agents until a hard removal arrives.
     pub async fn agents(&self) -> StoreResult<Vec<BusinessAgent>> {
-        self.read(|d| {
-            d.sorted_agents()
-                .iter()
-                .map(|(id, a)| self.describe(id, a))
-                .collect()
-        })
-        .await
+        self.read(|d| self.select_agents(d)).await
     }
 
     /// Returns None for unassigned chats and while the agent record is pending.
+    fn select_assigned_agent(
+        &self,
+        d: &Directory,
+        chat: &Jid,
+        alt: Option<&str>,
+    ) -> Option<BusinessAgent> {
+        let id = d.current(&chat.to_string(), alt)?;
+        Some(self.describe(id, d.agent(id)?))
+    }
+
     pub async fn assigned_agent(&self, jid: &Jid) -> StoreResult<Option<BusinessAgent>> {
         let chat = jid.to_non_ad();
         let alt = self.reciprocal_alternate(&chat).await;
-        self.read(|d| {
-            let id = d.current(&chat.to_string(), alt.as_deref())?;
-            Some(self.describe(id, d.agent(id)?))
-        })
-        .await
+        self.read(|d| self.select_assigned_agent(d, &chat, alt.as_deref()))
+            .await
     }
 
     async fn alternate(&self, chat: &Jid) -> Option<String> {
@@ -1114,13 +1208,7 @@ impl ChatAssignments<'_> {
             || d.entry(key).map(|entry| entry.sequence) > d.entry(other).map(|entry| entry.sequence)
     }
 
-    /// Returns the known agent's chat JIDs in lexical order.
-    pub async fn assigned_chats(&self, id: &str) -> StoreResult<Vec<Jid>> {
-        self.reconcile_abandoned().await?;
-        let mut slot = self.directory().lock().await;
-        let operation = slot.operation.clone();
-        let live = self.ensure_live(&mut slot.live, &operation).await?;
-        let d = &live.directory;
+    async fn collect_assigned_chats(&self, d: &Directory, id: &str) -> Vec<Jid> {
         let mut out = Vec::new();
         if d.agent(id).is_some() {
             for key in d.keys_for_agent(id) {
@@ -1131,7 +1219,37 @@ impl ChatAssignments<'_> {
                 }
             }
         }
-        Ok(out)
+        out
+    }
+
+    /// Returns the known agent's chat JIDs in lexical order.
+    pub async fn assigned_chats(&self, id: &str) -> StoreResult<Vec<Jid>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        let d = &live.directory;
+        Ok(self.collect_assigned_chats(d, id).await)
+    }
+
+    /// `assigned_chats` when the collection is complete, otherwise
+    /// `None`. Completeness and the roster are evaluated under one lock
+    /// hold, including the per-key currency checks the roster needs.
+    pub async fn assigned_chats_if_complete(&self, id: &str) -> StoreResult<Option<Vec<Jid>>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let slot_incomplete = slot.incomplete;
+        let commit_settled = slot
+            .commit_in_flight
+            .as_ref()
+            .is_none_or(|lease| !lease.is_active());
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        if !live.is_complete(slot_incomplete, commit_settled) {
+            return Ok(None);
+        }
+        let d = &live.directory;
+        Ok(Some(self.collect_assigned_chats(d, id).await))
     }
 
     /// Assign or transfer a chat. Supply its LID when available, as for labels.
@@ -1687,6 +1805,7 @@ impl ChatAssignments<'_> {
         current.total = pending.total;
         current.position = 0;
         current.finalize_generation = Some(attempt);
+        current.snapshot_complete = false;
     }
 
     /// The attempt identity a following finalization must match: the
@@ -2192,6 +2311,7 @@ impl ChatAssignments<'_> {
         };
         if discharged {
             current.prune_state = PruneState::Clean;
+            current.snapshot_complete = true;
         } else {
             current.retry_reconcile = true;
         }
@@ -2635,6 +2755,242 @@ mod tests {
         }
         client.chat_assignments().end_operation().await;
         drop(_operation);
+    }
+
+    #[tokio::test]
+    async fn readiness_is_incomplete_before_any_sync() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete,
+            "no slot state may read as complete merely because a client exists"
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn readiness_tracks_snapshot_lifecycle_and_restart() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+
+        sync(&client, vec![agent("a", None, false)], true).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete,
+            "a published but unfinished replacement is not complete"
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
+
+        finish_current(&api).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete,
+            "steady-state readiness checks do not disturb completeness"
+        );
+
+        // An operation arming against the directory makes it incomplete
+        // again until it disarms through its durable commit.
+        let operation = api.begin_operation().await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
+        api.end_operation().await;
+        drop(operation);
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+
+        // Restart on the same backend: a durable row shape alone never
+        // proves completeness. The new client earns it by finishing a
+        // snapshot in-session.
+        drop(client);
+        let client2 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+        let api2 = client2.chat_assignments();
+        assert_eq!(
+            api2.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete
+        );
+        sync(&client2, vec![agent("a", None, false)], true).await;
+        finish_current(&api2).await;
+        assert_eq!(
+            api2.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn typed_reads_stay_incomplete_when_finish_does_not_discharge() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        finish_current(&api).await;
+        assert!(api.agents_if_complete().await.unwrap().is_some());
+
+        // A new replacement begins: completeness is lost until it
+        // discharges, and a finish call for a stale attempt is a no-op
+        // that must not restore the typed reads.
+        sync(&client, vec![agent("b", None, false)], true).await;
+        assert!(api.finish_snapshot(Some(u64::MAX)).await);
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
+
+        finish_current(&api).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn typed_reads_see_incremental_commits_without_resync() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        finish_current(&api).await;
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
+
+        // An incremental batch lands on the completed snapshot. The
+        // typed read serves it directly, with no new snapshot cycle.
+        sync(&client, vec![agent("b", None, false)], false).await;
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn readiness_is_per_client() {
+        let client_a = crate::test_utils::create_test_client().await;
+        let api_a = client_a.chat_assignments();
+        sync(&client_a, vec![agent("a", None, false)], true).await;
+        finish_current(&api_a).await;
+        assert_eq!(
+            api_a.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+
+        let client_b = crate::test_utils::create_test_client().await;
+        assert_eq!(
+            client_b.chat_assignments().readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete
+        );
+        assert_eq!(
+            api_a.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_agent_if_complete_distinguishes_incomplete_from_unassigned() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        let peer: Jid = "peer@s.whatsapp.net".parse().unwrap();
+
+        assert_eq!(api.assigned_agent_if_complete(&peer).await.unwrap(), None);
+
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("peer@s.whatsapp.net", Some("a")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+
+        let assigned = api
+            .assigned_agent_if_complete(&peer)
+            .await
+            .unwrap()
+            .expect("complete");
+        assert_eq!(assigned.as_ref().map(|agent| agent.id.as_str()), Some("a"));
+
+        let other: Jid = "other@s.whatsapp.net".parse().unwrap();
+        assert_eq!(
+            api.assigned_agent_if_complete(&other).await.unwrap(),
+            Some(None),
+            "complete without an assignment keeps the inner None"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_chats_if_complete_preserves_order_and_empty_complete() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+
+        assert_eq!(api.assigned_chats_if_complete("a").await.unwrap(), None);
+
+        sync(
+            &client,
+            vec![
+                agent("a", None, false),
+                chat("zeta@s.whatsapp.net", Some("a")),
+                chat("alpha@s.whatsapp.net", Some("a")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+        assert_eq!(
+            api.assigned_chats_if_complete("a").await.unwrap().unwrap(),
+            vec![
+                "alpha@s.whatsapp.net".parse::<Jid>().unwrap(),
+                "zeta@s.whatsapp.net".parse::<Jid>().unwrap(),
+            ]
+        );
+        assert_eq!(
+            api.assigned_chats_if_complete("unknown").await.unwrap(),
+            Some(vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_is_incomplete_for_unfinished_durable_snapshot() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        sync(&client, vec![agent("a", None, false)], true).await;
+        drop(client);
+
+        let client2 = crate::test_utils::create_test_client_with_backend(backend).await;
+        assert_eq!(
+            client2.chat_assignments().readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Incomplete,
+            "a persisted row carrying an unfinished snapshot is not complete"
+        );
+        assert_eq!(
+            client2
+                .chat_assignments()
+                .agents_if_complete()
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn readiness_complete_for_applied_empty_snapshot() {
+        let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
+        sync(&client, vec![], true).await;
+        finish_current(&api).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap(), Some(vec![]));
+        assert!(api.agents().await.unwrap().is_empty());
     }
 
     #[tokio::test]
