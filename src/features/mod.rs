@@ -122,7 +122,7 @@ pub use groups::{
     PreviousDescription, ReportedGroupMessage, ReportedGroupMessages, SubgroupKind,
 };
 
-pub use assignments::{BusinessAgent, ChatAssignments};
+pub use assignments::{BusinessAgent, ChatAssignments, ChatAssignmentsReadiness};
 pub use labels::{ChatLabelChange, ChatLabelsRebuild, GuardedLabels, LabelWriteOutcome, Labels};
 pub use wacore::types::labels::{
     ChatLabel, ChatLabelMembership, ChatLabelsSyncState, ChatLabelsView,
