@@ -513,6 +513,16 @@ impl LiveDirectory {
             committed_alternates: None,
         }
     }
+
+    fn is_complete(&self, slot_incomplete: bool, commit_settled: bool) -> bool {
+        self.snapshot_complete
+            && self.pending.is_none()
+            && self.directory.previous.is_none()
+            && self.directory.pending.is_none()
+            && !self.retry_reconcile
+            && !slot_incomplete
+            && commit_settled
+    }
 }
 
 /// Held across one sync operation's process, dispatch, and finalization
@@ -621,13 +631,14 @@ fn parse(m: &Mutation) -> Option<Change> {
 
 /// Completeness of the synced regular assignments collection.
 ///
-/// `Complete` carries the live view's generation so a caller can tell
-/// a snapshot finished before its read from one replaced during it.
 /// Only an in-session discharge earns `Complete`; no durable row shape,
-/// login state, or row count does.
+/// login state, or row count does. This is a point-in-time answer:
+/// hosts that need the directory itself should use the `*_if_complete`
+/// reads, which evaluate completeness inside the same lock hold as the
+/// read instead of asking callers to revalidate across two calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChatAssignmentsReadiness {
-    Complete { generation: u64 },
+    Complete,
     Incomplete,
 }
 
@@ -806,12 +817,6 @@ impl ChatAssignments<'_> {
                 live.finalize_generation = None;
                 live.durable_seen = true;
                 live.snapshot_complete = snapshot_complete;
-                if !same_row {
-                    // The durable content changed under this view, so a
-                    // readiness token issued before the reload no longer
-                    // describes the directory a read would serve.
-                    live.generation += 1;
-                }
                 live.retry_reconcile = false;
                 live.prune_state = PruneState::Clean;
                 live.committed_bytes = Some(bytes.clone());
@@ -1052,10 +1057,6 @@ impl ChatAssignments<'_> {
     }
 
     /// Point-in-time completeness of the synced regular collection.
-    ///
-    /// The generation lets a caller that reads separately revalidate
-    /// that the snapshot it read is the one it checked, retrying a
-    /// bounded number of times when a replacement lands in between.
     pub async fn readiness(&self) -> StoreResult<ChatAssignmentsReadiness> {
         self.reconcile_abandoned().await?;
         let mut slot = self.directory().lock().await;
@@ -1068,20 +1069,56 @@ impl ChatAssignments<'_> {
             .as_ref()
             .is_none_or(|lease| !lease.is_active());
         let live = self.ensure_live(&mut slot.live, &operation).await?;
-        let complete = live.snapshot_complete
-            && live.pending.is_none()
-            && live.directory.previous.is_none()
-            && live.directory.pending.is_none()
-            && !live.retry_reconcile
-            && !slot_incomplete
-            && commit_settled;
-        Ok(if complete {
-            ChatAssignmentsReadiness::Complete {
-                generation: live.generation,
-            }
+        Ok(if live.is_complete(slot_incomplete, commit_settled) {
+            ChatAssignmentsReadiness::Complete
         } else {
             ChatAssignmentsReadiness::Incomplete
         })
+    }
+
+    /// The directory read behind the `*_if_complete` family: completeness
+    /// is evaluated on the live view inside the same slot lock hold the
+    /// read itself uses, so a dispatch landing between a separate
+    /// readiness check and this read cannot split them.
+    async fn read_if_complete<T>(&self, f: impl FnOnce(&Directory) -> T) -> StoreResult<Option<T>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let slot_incomplete = slot.incomplete;
+        let commit_settled = slot
+            .commit_in_flight
+            .as_ref()
+            .is_none_or(|lease| !lease.is_active());
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        Ok(live
+            .is_complete(slot_incomplete, commit_settled)
+            .then(|| f(&live.directory)))
+    }
+
+    /// `agents` when the collection is complete, otherwise `None`.
+    pub async fn agents_if_complete(&self) -> StoreResult<Option<Vec<BusinessAgent>>> {
+        self.read_if_complete(|d| {
+            d.sorted_agents()
+                .iter()
+                .map(|(id, a)| self.describe(id, a))
+                .collect()
+        })
+        .await
+    }
+
+    /// `assigned_agent` when the collection is complete, otherwise
+    /// `None`. The inner value keeps the plain read's meaning.
+    pub async fn assigned_agent_if_complete(
+        &self,
+        jid: &Jid,
+    ) -> StoreResult<Option<Option<BusinessAgent>>> {
+        let chat = jid.to_non_ad();
+        let alt = self.reciprocal_alternate(&chat).await;
+        self.read_if_complete(|d| {
+            let id = d.current(&chat.to_string(), alt.as_deref())?;
+            Some(self.describe(id, d.agent(id)?))
+        })
+        .await
     }
 
     /// Includes soft-deleted agents until a hard removal arrives.
@@ -1190,6 +1227,36 @@ impl ChatAssignments<'_> {
             }
         }
         Ok(out)
+    }
+
+    /// `assigned_chats` when the collection is complete, otherwise
+    /// `None`. Completeness and the roster are evaluated under one lock
+    /// hold, including the per-key currency checks the roster needs.
+    pub async fn assigned_chats_if_complete(&self, id: &str) -> StoreResult<Option<Vec<Jid>>> {
+        self.reconcile_abandoned().await?;
+        let mut slot = self.directory().lock().await;
+        let operation = slot.operation.clone();
+        let slot_incomplete = slot.incomplete;
+        let commit_settled = slot
+            .commit_in_flight
+            .as_ref()
+            .is_none_or(|lease| !lease.is_active());
+        let live = self.ensure_live(&mut slot.live, &operation).await?;
+        if !live.is_complete(slot_incomplete, commit_settled) {
+            return Ok(None);
+        }
+        let d = &live.directory;
+        let mut out = Vec::new();
+        if d.agent(id).is_some() {
+            for key in d.keys_for_agent(id) {
+                if let Ok(chat) = key.parse()
+                    && self.is_current(d, key, &chat).await
+                {
+                    out.push(chat);
+                }
+            }
+        }
+        Ok(Some(out))
     }
 
     /// Assign or transfer a chat. Supply its LID when available, as for labels.
@@ -1495,12 +1562,6 @@ impl ChatAssignments<'_> {
         let Some(mut slot) = self.existing_slot().await else {
             return;
         };
-        if let Some(live) = slot.live.as_mut() {
-            // A landed commit changes the directory the next read
-            // serves, incremental batches included, so the readiness
-            // token must move with it, not only with replacements.
-            live.generation += 1;
-        }
         if let Some(stash) = slot
             .live
             .as_mut()
@@ -2703,21 +2764,16 @@ mod tests {
         drop(_operation);
     }
 
-    fn complete_generation(readiness: ChatAssignmentsReadiness) -> Option<u64> {
-        match readiness {
-            ChatAssignmentsReadiness::Complete { generation } => Some(generation),
-            ChatAssignmentsReadiness::Incomplete => None,
-        }
-    }
-
     #[tokio::test]
     async fn readiness_is_incomplete_before_any_sync() {
         let client = crate::test_utils::create_test_client().await;
+        let api = client.chat_assignments();
         assert_eq!(
-            client.chat_assignments().readiness().await.unwrap(),
+            api.readiness().await.unwrap(),
             ChatAssignmentsReadiness::Incomplete,
             "no slot state may read as complete merely because a client exists"
         );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -2732,13 +2788,17 @@ mod tests {
             ChatAssignmentsReadiness::Incomplete,
             "a published but unfinished replacement is not complete"
         );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
 
         finish_current(&api).await;
-        let generation = complete_generation(api.readiness().await.unwrap())
-            .expect("finished snapshot is complete");
         assert_eq!(
-            complete_generation(api.readiness().await.unwrap()),
-            Some(generation),
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete,
             "steady-state readiness checks do not disturb completeness"
         );
 
@@ -2747,98 +2807,94 @@ mod tests {
         let operation = api.begin_operation().await;
         assert_eq!(
             api.readiness().await.unwrap(),
-            ChatAssignmentsReadiness::Incomplete,
-            "an armed operation is outstanding work, not a complete view"
+            ChatAssignmentsReadiness::Incomplete
         );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
         api.end_operation().await;
         drop(operation);
         assert_eq!(
-            complete_generation(api.readiness().await.unwrap()),
-            Some(generation)
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
         );
 
         // Restart on the same backend: a durable row shape alone never
-        // proves completeness, because a partial snapshot persisted
-        // between segments can carry the same shape. The new client
-        // earns completeness only by finishing a snapshot in-session.
+        // proves completeness. The new client earns it by finishing a
+        // snapshot in-session.
         drop(client);
         let client2 = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
         let api2 = client2.chat_assignments();
         assert_eq!(
             api2.readiness().await.unwrap(),
-            ChatAssignmentsReadiness::Incomplete,
-            "a cold view after reconnect does not inherit completeness from storage shape"
+            ChatAssignmentsReadiness::Incomplete
         );
         sync(&client2, vec![agent("a", None, false)], true).await;
         finish_current(&api2).await;
-        assert!(
-            complete_generation(api2.readiness().await.unwrap()).is_some(),
-            "finishing a snapshot after reconnect restores completeness"
+        assert_eq!(
+            api2.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
         );
     }
 
     #[tokio::test]
-    async fn readiness_stays_incomplete_when_finish_does_not_discharge() {
+    async fn typed_reads_stay_incomplete_when_finish_does_not_discharge() {
         let client = crate::test_utils::create_test_client().await;
         let api = client.chat_assignments();
         sync(&client, vec![agent("a", None, false)], true).await;
         finish_current(&api).await;
-        let first = complete_generation(api.readiness().await.unwrap()).expect("complete");
+        assert!(api.agents_if_complete().await.unwrap().is_some());
 
         // A new replacement begins: completeness is lost until it
         // discharges, and a finish call for a stale attempt is a no-op
-        // that must not restore it.
+        // that must not restore the typed reads.
         sync(&client, vec![agent("b", None, false)], true).await;
         assert!(api.finish_snapshot(Some(u64::MAX)).await);
         assert_eq!(
             api.readiness().await.unwrap(),
-            ChatAssignmentsReadiness::Incomplete,
-            "a finish that does not discharge its attempt cannot complete"
+            ChatAssignmentsReadiness::Incomplete
         );
+        assert_eq!(api.agents_if_complete().await.unwrap(), None);
 
         finish_current(&api).await;
-        let second = complete_generation(api.readiness().await.unwrap()).expect("complete again");
-        assert!(
-            second > first,
-            "the new snapshot carries a newer generation"
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
         );
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
     }
 
     #[tokio::test]
-    async fn readiness_generation_advances_on_incremental_commit() {
+    async fn typed_reads_see_incremental_commits_without_resync() {
         let client = crate::test_utils::create_test_client().await;
         let api = client.chat_assignments();
         sync(&client, vec![agent("a", None, false)], true).await;
         finish_current(&api).await;
-        let before = complete_generation(api.readiness().await.unwrap()).expect("complete");
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 1);
 
-        // An incremental batch lands without any replacement snapshot.
-        // The directory is still complete afterwards, but under a newer
-        // generation, so a recheck spanning the commit cannot pass.
+        // An incremental batch lands on the completed snapshot. The
+        // typed read serves it directly, with no new snapshot cycle.
         sync(&client, vec![agent("b", None, false)], false).await;
-        let after = complete_generation(api.readiness().await.unwrap()).expect("complete again");
-        assert!(after > before);
+        assert_eq!(api.agents_if_complete().await.unwrap().unwrap().len(), 2);
     }
 
     #[tokio::test]
-    async fn readiness_is_per_client_generation() {
+    async fn readiness_is_per_client() {
         let client_a = crate::test_utils::create_test_client().await;
         let api_a = client_a.chat_assignments();
         sync(&client_a, vec![agent("a", None, false)], true).await;
         finish_current(&api_a).await;
-        let generation_a = complete_generation(api_a.readiness().await.unwrap()).expect("complete");
+        assert_eq!(
+            api_a.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
 
-        // A second client on its own backend shares nothing with the
-        // first, however complete the first is.
         let client_b = crate::test_utils::create_test_client().await;
         assert_eq!(
             client_b.chat_assignments().readiness().await.unwrap(),
             ChatAssignmentsReadiness::Incomplete
         );
         assert_eq!(
-            complete_generation(api_a.readiness().await.unwrap()),
-            Some(generation_a),
-            "the first client's completeness is undisturbed"
+            api_a.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
         );
     }
 
@@ -2855,6 +2911,14 @@ mod tests {
             ChatAssignmentsReadiness::Incomplete,
             "a persisted row carrying an unfinished snapshot is not complete"
         );
+        assert_eq!(
+            client2
+                .chat_assignments()
+                .agents_if_complete()
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
@@ -2863,10 +2927,11 @@ mod tests {
         let api = client.chat_assignments();
         sync(&client, vec![], true).await;
         finish_current(&api).await;
-        assert!(
-            complete_generation(api.readiness().await.unwrap()).is_some(),
-            "an applied snapshot with zero records is genuinely complete"
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
         );
+        assert_eq!(api.agents_if_complete().await.unwrap(), Some(vec![]));
         assert!(api.agents().await.unwrap().is_empty());
     }
 
