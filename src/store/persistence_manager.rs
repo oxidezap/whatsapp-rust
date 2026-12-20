@@ -2240,11 +2240,12 @@ impl PersistenceManager {
         let backend = self.backend_lease();
         let record = Arc::new(next);
         state.uncertain = true;
+        let future_record = Arc::clone(&record);
         state.pending = Some((
             pending_settings_save(Box::pin(async move {
-                backend.save_link_preview_settings(&record).await
+                backend.save_link_preview_settings(&future_record).await
             })),
-            Arc::clone(&record),
+            record,
         ));
         self.finish_link_preview_settings_save_locked(&mut state)
             .await
