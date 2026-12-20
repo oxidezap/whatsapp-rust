@@ -206,12 +206,7 @@ impl MessageBuilderExt for wa::Message {
         proto.extended_text_message = waproto::protobuf::MessageField::some({
             let mut ext = wa::message::ExtendedTextMessage::default();
             ext.text = Some(text.into());
-            ext.matched_text = Some(
-                preview
-                    .matched_text
-                    .clone()
-                    .unwrap_or_else(|| preview.url.clone()),
-            );
+            ext.matched_text = Some(preview.matched_text.unwrap_or(preview.url));
             ext.title = preview.title;
             ext.description = preview.description;
             ext.jpeg_thumbnail = preview.jpeg_thumbnail;
