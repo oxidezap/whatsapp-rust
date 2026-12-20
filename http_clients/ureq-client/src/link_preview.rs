@@ -122,11 +122,15 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
                 "link preview deadline timer is unavailable".into(),
             ));
         };
-        if !timer.has_capacity() {
+        // Reserve the timer slot before submitting work. Admission is
+        // the one moment the cap can refuse cleanly: once a wait is
+        // queued, losing the registration race would leave its deadline
+        // with no wakeup while the task sits in the blocking pool queue.
+        let Some(registration) = timer.reserve(deadline) else {
             return Err(LinkPreviewError::Failed(
                 "link preview deadline timer is saturated".into(),
             ));
-        }
+        };
         let task =
             tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline));
         // The deadline also bounds the wait for a worker. A saturated
@@ -140,7 +144,7 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
             task,
             deadline,
             timer,
-            registration: None,
+            registration: Some(registration),
         }
         .await
     }
@@ -154,7 +158,8 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
 /// constructor panics on a runtime built without timers and aborts the
 /// process outright under the release profile's `panic = "abort"`.
 struct SharedTimer {
-    registrations: std::sync::Mutex<BTreeMap<(wacore::time::Instant, u64), std::task::Waker>>,
+    registrations:
+        std::sync::Mutex<BTreeMap<(wacore::time::Instant, u64), Option<std::task::Waker>>>,
     changed: std::sync::Condvar,
     next_id: AtomicU64,
 }
@@ -195,25 +200,17 @@ impl SharedTimer {
         Some(timer)
     }
 
-    fn arm(
-        &self,
-        existing: Option<TimerRegistration>,
-        deadline: wacore::time::Instant,
-        waker: &std::task::Waker,
-    ) -> Option<TimerRegistration> {
+    /// Claim a registration slot for a deadline the caller is about to
+    /// submit work under. The slot starts without a waker and `arm`
+    /// fills it in at poll time. Refusing here is the only cap check:
+    /// it runs under the registration lock at admission, so concurrent
+    /// callers cannot race past it the way a separate capacity probe
+    /// followed by a later insert could.
+    fn reserve(&self, deadline: wacore::time::Instant) -> Option<TimerRegistration> {
         let mut registrations = self
             .registrations
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(key) = existing
-            && let Some(slot) = registrations.get_mut(&key)
-        {
-            *slot = waker.clone();
-            return Some(key);
-        }
-        // The cap is enforced here, under the same lock as the insert,
-        // because the caller-side capacity check races other callers
-        // registering at the same moment.
         if registrations.len() >= MAX_TIMER_REGISTRATIONS {
             return None;
         }
@@ -222,18 +219,41 @@ impl SharedTimer {
             self.next_id
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         );
-        registrations.insert(key, waker.clone());
+        registrations.insert(key, None);
         drop(registrations);
         self.changed.notify_one();
         Some(key)
     }
 
-    fn has_capacity(&self) -> bool {
-        self.registrations
+    fn arm(
+        &self,
+        existing: Option<TimerRegistration>,
+        deadline: wacore::time::Instant,
+        waker: &std::task::Waker,
+    ) -> TimerRegistration {
+        let mut registrations = self
+            .registrations
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len()
-            < MAX_TIMER_REGISTRATIONS
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(key) = existing
+            && let Some(slot) = registrations.get_mut(&key)
+        {
+            *slot = Some(waker.clone());
+            return key;
+        }
+        // The reserved entry is gone only when the timer already fired
+        // it, and DeadlineWait checks the deadline before arming, so a
+        // fresh insert here never needs to re-check the cap the
+        // reservation already enforced.
+        let key = (
+            deadline,
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        registrations.insert(key, Some(waker.clone()));
+        drop(registrations);
+        self.changed.notify_one();
+        key
     }
 
     fn cancel(&self, key: TimerRegistration) {
@@ -275,7 +295,9 @@ fn timer_thread(timer: std::sync::Arc<SharedTimer>) {
             if due_at > now {
                 break;
             }
-            if let Some((_, waker)) = registrations.pop_first() {
+            if let Some((_, waker)) = registrations.pop_first()
+                && let Some(waker) = waker
+            {
                 due.push(waker);
             }
         }
@@ -335,10 +357,8 @@ impl Future for DeadlineWait {
                     this.task.abort();
                     return Poll::Ready(Err(LinkPreviewError::Timeout));
                 }
-                // A full timer leaves this wait unregistered. The task
-                // poll above still wakes on completion, and the task
-                // checks the same deadline once it runs.
-                this.registration = this.timer.arm(this.registration, this.deadline, cx.waker());
+                this.registration =
+                    Some(this.timer.arm(this.registration, this.deadline, cx.waker()));
                 Poll::Pending
             }
         }
@@ -1586,7 +1606,11 @@ mod tests {
                 let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes)));
                 let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(60);
-                let registration = timer.arm(None, deadline, &waker).expect("slot available");
+                let reservation = timer
+                    .reserve(deadline)
+                    .expect("slot available below the cap");
+                let registration = timer.arm(Some(reservation), deadline, &waker);
+                assert_eq!(registration, reservation);
                 let wait = DeadlineWait {
                     task,
                     deadline,
@@ -1628,21 +1652,19 @@ mod tests {
         for _ in 0..MAX_TIMER_REGISTRATIONS {
             keys.push(
                 timer
-                    .arm(None, deadline, &waker)
+                    .reserve(deadline)
                     .expect("slot available below the cap"),
             );
         }
-        assert!(!timer.has_capacity(), "a full timer reports no capacity");
         assert!(
-            timer.arm(None, deadline, &waker).is_none(),
-            "arm refuses a new registration at the cap"
+            timer.reserve(deadline).is_none(),
+            "reserve refuses a new slot at the cap"
         );
-        let first = keys.pop().expect("one registration");
+        let first = keys.pop().expect("one reservation");
         timer.cancel(first);
-        assert!(timer.has_capacity(), "cancelling frees a slot");
         let extra = timer
-            .arm(None, deadline, &waker)
-            .expect("arm accepts a registration after a cancellation");
+            .reserve(deadline)
+            .expect("reserve accepts a slot after a cancellation");
         timer.cancel(extra);
         for key in keys {
             timer.cancel(key);
@@ -1662,9 +1684,7 @@ mod tests {
         let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes.clone())));
         let now = wacore::time::Instant::now();
 
-        let key = timer
-            .arm(None, now + std::time::Duration::from_secs(60), &waker)
-            .expect("slot available");
+        let key = timer.arm(None, now + std::time::Duration::from_secs(60), &waker);
         timer.cancel(key);
         assert!(
             timer
@@ -1675,7 +1695,7 @@ mod tests {
             "cancel removes the registration"
         );
 
-        let _due = timer.arm(None, now, &waker).expect("slot available");
+        let _due = timer.arm(None, now, &waker);
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while wakes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(
