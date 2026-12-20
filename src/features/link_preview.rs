@@ -168,16 +168,18 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = *hi;
             continue;
         }
-        let mut end = rest
+        // The next excluded span can begin inside the candidate with no
+        // delimiter in between. Searching only up to its start keeps the
+        // excluded text out of the candidate and keeps repeated rejected
+        // candidates from rescanning the whole remaining suffix.
+        let bound = excluded.get(span).map_or(rest.len(), |(lo, _)| {
+            lo.saturating_sub(start).min(rest.len())
+        });
+        let end = rest[..bound]
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
             })
-            .unwrap_or(rest.len());
-        if let Some((lo, _)) = excluded.get(span) {
-            // The next excluded span can begin inside the candidate with
-            // no delimiter in between. Its text is not part of the URL.
-            end = end.min(lo.saturating_sub(start));
-        }
+            .unwrap_or(bound);
         let mut candidate = &rest[..end];
         // Count each bracket kind once and decrement as trailing closers
         // come off. Recounting per removal makes a long run of unmatched
@@ -627,17 +629,22 @@ struct PendingGuard<'a> {
     owner: bool,
 }
 
-/// Marks the ask sent at socket handoff: the frame is written by the
-/// socket worker even if this caller is cancelled afterwards, so from
-/// that point the ask belongs to whoever is still waiting on it. If the
-/// write then fails, dropping this observer settles the ask empty so
-/// attached waiters wake at once instead of waiting out their timeouts
-/// on a request that never reached the phone.
+/// Marks the ask sent when the socket queues the frame: the sender
+/// task writes the queued frame even if this caller is cancelled
+/// afterwards, so from that point the ask belongs to whoever is still
+/// waiting on it. If the write then fails, dropping this observer
+/// settles the ask empty so attached waiters wake at once instead of
+/// waiting out their timeouts on a request that never reached the
+/// phone.
 struct SentMarkingObserver {
     entry: Arc<PendingLinkPreview>,
 }
 
 impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
+    fn queued(&self) {
+        self.entry.mark_sent();
+    }
+
     fn sending(&self) {
         self.entry.mark_sent();
     }
@@ -973,7 +980,11 @@ impl Client {
     /// this uploads them and fills in the CDN metadata. An upload that
     /// fails only drops the HQ thumbnail; the rest of the preview stands.
     /// Bytes returned without this call in between stay unuploaded, and
-    /// attaching such a preview to a message ignores them.
+    /// attaching such a preview to a message ignores them. The upload
+    /// runs between the two preference checks above and below it. A
+    /// toggle landing while the upload is preparing or transferring
+    /// does not stop that transfer, but the finished preview is still
+    /// withheld, and the uploaded bytes stay unreferenced.
     pub async fn generate_link_preview_with<G: LinkPreviewGenerator>(
         &self,
         generator: &G,
@@ -1900,6 +1911,11 @@ mod tests {
             first_link_url("https://example.com/a`secret`").as_deref(),
             Some("https://example.com/a")
         );
+        assert_eq!(
+            first_link_url(&"http://`x`".repeat(4)),
+            None,
+            "repeated scheme-only candidates bounded by code spans find no URL"
+        );
     }
 
     #[test]
@@ -1929,6 +1945,41 @@ mod tests {
         assert_eq!(
             first_link_url("https://example.com/a[b] end").as_deref(),
             Some("https://example.com/a[b]")
+        );
+    }
+
+    #[test]
+    fn queued_observer_transfers_the_ask_before_the_write() {
+        let state = LinkPreviewState::default();
+        let queued_claim = state.claim(key("https://example.com/a"), "s-queued".into(), &scope(1));
+        let queued_entry = queued_claim.entry();
+        let observer = SentMarkingObserver {
+            entry: Arc::clone(&queued_entry),
+        };
+        <SentMarkingObserver as wacore::socket::noise_socket::SendObserver>::queued(&observer);
+        // The observer lives in the queued job from here on. Forgetting
+        // it stands in for that job holding it until the write settles.
+        std::mem::forget(observer);
+        state.abandon(&queued_entry, true);
+        assert!(
+            !queued_entry
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .settled,
+            "a queued ask transfers to its waiters instead of retiring empty"
+        );
+
+        let plain_claim = state.claim(key("https://example.com/a"), "s-plain".into(), &scope(1));
+        let plain_entry = plain_claim.entry();
+        state.abandon(&plain_entry, true);
+        assert!(
+            plain_entry
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .settled,
+            "an ask that never reached the socket retires empty"
         );
     }
 
