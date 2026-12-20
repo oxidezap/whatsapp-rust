@@ -754,6 +754,8 @@ pub struct InMemoryBackend {
     pending_delete_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
     #[cfg(any(test, feature = "test-util"))]
     link_preview_settings_save_gate: std::sync::Mutex<Option<Arc<LinkPreviewSettingsSaveGate>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    link_preview_settings_load_gate: std::sync::Mutex<Option<Arc<LinkPreviewSettingsSaveGate>>>,
     /// Count of `put_sessions_batch` calls. Test hook (see `test-util`): lets a
     /// harness prove receive-path flush coalescing (N receives collapse to fewer
     /// batch writes). Gated so normal builds carry neither the field nor the
@@ -977,6 +979,16 @@ impl InMemoryBackend {
             .unwrap_or_else(|p| p.into_inner()) = Some(gate);
     }
 
+    /// Park the next settings load after it reads, so a test can
+    /// cancel a reload while it is still in flight.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn park_link_preview_settings_load(&self, gate: Arc<LinkPreviewSettingsSaveGate>) {
+        *self
+            .link_preview_settings_load_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
     /// Create a new, empty in-memory store.
     pub fn new() -> Self {
         Self {
@@ -993,6 +1005,8 @@ impl InMemoryBackend {
             pending_delete_gate: std::sync::Mutex::new(None),
             #[cfg(any(test, feature = "test-util"))]
             link_preview_settings_save_gate: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            link_preview_settings_load_gate: std::sync::Mutex::new(None),
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
@@ -2976,13 +2990,26 @@ impl DeviceStore for InMemoryBackend {
     }
 
     async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
-        Ok(self
+        let loaded = self
             .state
             .lock()
             .await
             .link_preview_settings
             .as_deref()
-            .cloned())
+            .cloned();
+        #[cfg(any(test, feature = "test-util"))]
+        let gate = self
+            .link_preview_settings_load_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = gate {
+            let release = gate.release.listen();
+            gate.entered.notify(1);
+            release.await;
+        }
+        Ok(loaded)
     }
 
     async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {

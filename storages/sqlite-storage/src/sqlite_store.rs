@@ -6934,9 +6934,7 @@ impl DeviceStore for SqliteStore {
         SqliteStore::load_device_data_for_device(self, self.device_id).await
     }
 
-    async fn load_link_preview_settings(
-        &self,
-    ) -> Result<Option<wacore::store::StoredLinkPreviewSettings>> {
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
         let device_id = self.device_id;
         let row = self
             .read_query(move |conn| {
@@ -6949,7 +6947,7 @@ impl DeviceStore for SqliteStore {
                 .map_err(database_error)
             })
             .await?;
-        Ok(row.map(|row| wacore::store::StoredLinkPreviewSettings {
+        Ok(row.map(|row| StoredLinkPreviewSettings {
             disabled: row.disabled,
             disabled_at_ms: row.disabled_at_ms,
             flags: u8::try_from(row.flags).unwrap_or(0),
@@ -6957,10 +6955,7 @@ impl DeviceStore for SqliteStore {
         }))
     }
 
-    async fn save_link_preview_settings(
-        &self,
-        settings: &wacore::store::StoredLinkPreviewSettings,
-    ) -> Result<()> {
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
         let device_id = self.device_id;
         let disabled = settings.disabled;
         let disabled_at_ms = settings.disabled_at_ms;
