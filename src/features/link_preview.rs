@@ -298,11 +298,18 @@ impl PendingLinkPreview {
             return false;
         }
         // When both sides know the phone identity it decides, even
-        // under an equal label. Only an absent identity on either side
-        // falls back to the account label.
+        // under an equal label. Different labels are accepted only for
+        // the one-way pn-to-lid label transition, never between two
+        // distinct lid labels. Only an absent identity on either side
+        // falls back to the account label, and an empty label never
+        // counts as an identity.
         match (&self.pn_user, &scope.pn_user) {
-            (Some(entry_pn), Some(scope_pn)) => entry_pn == scope_pn,
-            _ => self.account == scope.account,
+            (Some(entry_pn), Some(scope_pn)) => {
+                entry_pn == scope_pn
+                    && (self.account == scope.account
+                        || (self.account.starts_with("pn:") && scope.account.starts_with("lid:")))
+            }
+            _ => !self.account.is_empty() && self.account == scope.account,
         }
     }
 
@@ -428,16 +435,16 @@ impl LinkPreviewState {
             return LinkPreviewClaim::Attached(Arc::clone(entry));
         }
         if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS {
-            // Entries from an older generation or account can never
-            // complete against this scope, so they stop counting toward
-            // the limit here instead of blocking new work until their
-            // waiters time out. Retire them first, waking their waiters.
-            // A settled entry keeps its response for the waiters already
-            // waking on it and is only unlinked.
+            // Entries from an older generation can never complete
+            // against this scope, so they stop counting toward the
+            // limit here instead of blocking new work until their
+            // waiters time out. Retire only those: a claimant whose own
+            // scope is stale must never retire newer-generation work
+            // that is still live on the current connection.
             let stale: Vec<String> = map
                 .by_stanza
                 .values()
-                .filter(|entry| !entry.scope_matches(scope))
+                .filter(|entry| entry.generation < scope.generation)
                 .map(|entry| entry.stanza_id.clone())
                 .collect();
             for stanza_id in stale {
@@ -731,8 +738,7 @@ impl Client {
             .map(|boxed| &**boxed)
     }
 
-    fn link_preview_account(&self) -> String {
-        let device = self.persistence_manager.get_device_snapshot();
+    fn account_label(device: &crate::store::Device) -> String {
         if let Some(lid) = device.lid.as_ref() {
             format!("lid:{}", lid.user)
         } else if let Some(pn) = device.pn.as_ref() {
@@ -742,18 +748,21 @@ impl Client {
         }
     }
 
+    fn link_preview_account(&self) -> String {
+        Self::account_label(&self.persistence_manager.get_device_snapshot())
+    }
+
     fn link_preview_scope(&self) -> LinkPreviewScope {
+        // One authenticated snapshot feeds both fields, so the label
+        // and the phone identity can never come from different device
+        // versions straddling a SetLid update.
+        let device = self.persistence_manager.get_device_snapshot();
         LinkPreviewScope {
-            account: self.link_preview_account(),
+            account: Self::account_label(&device),
             generation: self
                 .connection_generation
                 .load(std::sync::atomic::Ordering::Acquire),
-            pn_user: self
-                .persistence_manager
-                .get_device_snapshot()
-                .pn
-                .as_ref()
-                .map(|pn| pn.user.to_string()),
+            pn_user: device.pn.as_ref().map(|pn| pn.user.to_string()),
         }
     }
 
@@ -889,9 +898,18 @@ impl Client {
         let stanza_id = self.generate_message_id().as_str().to_string();
         let claim = state.claim(key.clone(), stanza_id.clone(), &scope);
         if matches!(claim, LinkPreviewClaim::Rejected) {
-            return if self.link_previews_now_disabled() {
-                Err(LinkPreviewError::Disabled)
-            } else if options.minimal_fallback {
+            if self.link_previews_now_disabled() {
+                return Err(LinkPreviewError::Disabled);
+            }
+            // Another waiter may have published this URL while this
+            // caller was resolving its timeout, the same race the
+            // owner path rechecks after claiming.
+            if let Some(cached) =
+                state.cache_get(&key, &scope.account, self.runtime.monotonic_time())
+            {
+                return Ok((*cached).clone());
+            }
+            return if options.minimal_fallback {
                 Ok(minimal_link_preview(url))
             } else {
                 Err(LinkPreviewError::Failed(
@@ -2131,6 +2149,43 @@ mod tests {
             ),
             "an equal label never overrides a different known phone identity"
         );
+
+        let lid_claim_scope = LinkPreviewScope {
+            account: "lid:111222333".into(),
+            generation: 1,
+            pn_user: Some("15551234567".to_string()),
+        };
+        let lid_claim = state.claim(
+            key("https://example.com/d"),
+            "s-lid-label".into(),
+            &lid_claim_scope,
+        );
+        assert!(matches!(lid_claim, LinkPreviewClaim::Owner(_)));
+        let other_lid_scope = LinkPreviewScope {
+            account: "lid:999888777".into(),
+            generation: 1,
+            pn_user: Some("15551234567".to_string()),
+        };
+        assert!(
+            !state.complete(
+                "s-lid-label",
+                &PdoLinkPreviewResponse::default(),
+                &other_lid_scope
+            ),
+            "two distinct lid labels never match, even with the same phone identity"
+        );
+
+        let empty_scope = LinkPreviewScope {
+            account: String::new(),
+            generation: 1,
+            pn_user: None,
+        };
+        let empty_claim = state.claim(key("https://example.com/e"), "s-empty".into(), &empty_scope);
+        assert!(matches!(empty_claim, LinkPreviewClaim::Owner(_)));
+        assert!(
+            !state.complete("s-empty", &PdoLinkPreviewResponse::default(), &empty_scope),
+            "empty labels never count as the same account"
+        );
     }
 
     #[test]
@@ -2184,6 +2239,38 @@ mod tests {
             assert!(inner.settled, "stale entry settles empty");
             assert!(inner.response.is_none(), "stale entry holds no response");
         }
+
+        // A claimant captured under the older generation must not retire
+        // live newer-generation work to make room for itself.
+        let newer_state = LinkPreviewState::default();
+        let mut newer_first = None;
+        for index in 0..MAX_PENDING_LINK_PREVIEWS {
+            let claim = newer_state.claim(
+                key(&format!("https://example.com/{index}")),
+                format!("s-{index}"),
+                &scope(2),
+            );
+            assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
+            if index == 0 {
+                newer_first = Some(claim.entry());
+            }
+        }
+        let stale_claim =
+            newer_state.claim(key("https://example.com/new"), "s-stale".into(), &scope(1));
+        assert!(
+            matches!(stale_claim, LinkPreviewClaim::Rejected),
+            "a stale claimant is rejected at capacity"
+        );
+        assert_eq!(newer_state.pending_count(), MAX_PENDING_LINK_PREVIEWS);
+        let newer_first = newer_first.expect("newer entry captured");
+        assert!(
+            !newer_first
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .settled,
+            "live newer-generation work stays pending"
+        );
     }
 
     #[tokio::test]
