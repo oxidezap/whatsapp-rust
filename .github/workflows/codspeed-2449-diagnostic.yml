@@ -23,7 +23,7 @@ env:
 
 jobs:
   benchmarks:
-    name: encode_rtp paired simulation
+    name: encode_rtp paired walltime
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     steps:
@@ -60,73 +60,71 @@ jobs:
         with:
           tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
 
-      - name: Arm diag0 head build
-        run: |
-          git fetch --no-tags --depth=1 origin refs/pull/2449/head
-          git checkout --detach 33c4a31ee4b173cd9f51456adb3ac75464ff2c03
-          sed -i 's/fn encode_rtp(/fn encode_rtp_diag0(/' wacore/benches/voip_benchmark.rs
-          grep -n 'fn encode_rtp_diag0' wacore/benches/voip_benchmark.rs
-          git rev-parse HEAD
-          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
-
-      - name: Arm diag0 head run
-        id: run_diag0
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+      - name: Pass 1 base
         env:
-          MBX_DISABLE: "1"
-        with:
-          mode: simulation
-          runner-version: "5.8.0"
-          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag0
-
-      - name: Arm diag0 provenance
-        run: |
-          echo "arm diag0 head 33c4a31ee4b173cd9f51456adb3ac75464ff2c03 run-id ${{ steps.run_diag0.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Arm diag1 base build
+          CODSPEED_PROFILE_FOLDER: ${{ github.workspace }}/diag-artifacts/pass1-base
         run: |
           git checkout -- wacore/benches/voip_benchmark.rs
           git fetch --no-tags --depth=1 origin 7fc347d6f88b2089183ec57ef50a79c81ff489d6
           git checkout --detach 7fc347d6f88b2089183ec57ef50a79c81ff489d6
-          sed -i 's/fn encode_rtp(/fn encode_rtp_diag1(/' wacore/benches/voip_benchmark.rs
-          grep -n 'fn encode_rtp_diag1' wacore/benches/voip_benchmark.rs
           git rev-parse HEAD
-          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed build --locked -m walltime -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed run -m walltime -p wacore --bench voip_benchmark framing::encode_rtp
+          find target/codspeed diag-artifacts/pass1-base -name '*.json' 2>/dev/null | head -n 20
 
-      - name: Arm diag1 base run
-        id: run_diag1
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+      - name: Pass 2 head
         env:
-          MBX_DISABLE: "1"
-        with:
-          mode: simulation
-          runner-version: "5.8.0"
-          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag1
-
-      - name: Arm diag1 provenance
-        run: |
-          echo "arm diag1 base 7fc347d6f88b2089183ec57ef50a79c81ff489d6 run-id ${{ steps.run_diag1.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
-
-      - name: Arm diag2 head build
+          CODSPEED_PROFILE_FOLDER: ${{ github.workspace }}/diag-artifacts/pass2-head
         run: |
           git checkout -- wacore/benches/voip_benchmark.rs
           git fetch --no-tags --depth=1 origin refs/pull/2449/head
           git checkout --detach 33c4a31ee4b173cd9f51456adb3ac75464ff2c03
-          sed -i 's/fn encode_rtp(/fn encode_rtp_diag2(/' wacore/benches/voip_benchmark.rs
-          grep -n 'fn encode_rtp_diag2' wacore/benches/voip_benchmark.rs
           git rev-parse HEAD
-          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed build --locked -m walltime -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed run -m walltime -p wacore --bench voip_benchmark framing::encode_rtp
+          find target/codspeed diag-artifacts/pass2-head -name '*.json' 2>/dev/null | head -n 20
 
-      - name: Arm diag2 head run
-        id: run_diag2
-        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+      - name: Pass 3 base
         env:
-          MBX_DISABLE: "1"
-        with:
-          mode: simulation
-          runner-version: "5.8.0"
-          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag2
-
-      - name: Arm diag2 provenance
+          CODSPEED_PROFILE_FOLDER: ${{ github.workspace }}/diag-artifacts/pass3-base
         run: |
-          echo "arm diag2 head 33c4a31ee4b173cd9f51456adb3ac75464ff2c03 run-id ${{ steps.run_diag2.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
+          git checkout -- wacore/benches/voip_benchmark.rs
+          git fetch --no-tags --depth=1 origin 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git checkout --detach 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git rev-parse HEAD
+          cargo codspeed build --locked -m walltime -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed run -m walltime -p wacore --bench voip_benchmark framing::encode_rtp
+          find target/codspeed diag-artifacts/pass3-base -name '*.json' 2>/dev/null | head -n 20
+
+      - name: Pass 4 head
+        env:
+          CODSPEED_PROFILE_FOLDER: ${{ github.workspace }}/diag-artifacts/pass4-head
+        run: |
+          git checkout -- wacore/benches/voip_benchmark.rs
+          git fetch --no-tags --depth=1 origin refs/pull/2449/head
+          git checkout --detach 33c4a31ee4b173cd9f51456adb3ac75464ff2c03
+          git rev-parse HEAD
+          cargo codspeed build --locked -m walltime -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed run -m walltime -p wacore --bench voip_benchmark framing::encode_rtp
+          find target/codspeed diag-artifacts/pass4-head -name '*.json' 2>/dev/null | head -n 20
+
+      - name: Pass 5 base
+        env:
+          CODSPEED_PROFILE_FOLDER: ${{ github.workspace }}/diag-artifacts/pass5-base
+        run: |
+          git checkout -- wacore/benches/voip_benchmark.rs
+          git fetch --no-tags --depth=1 origin 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git checkout --detach 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git rev-parse HEAD
+          cargo codspeed build --locked -m walltime -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+          cargo codspeed run -m walltime -p wacore --bench voip_benchmark framing::encode_rtp
+          find target/codspeed diag-artifacts/pass5-base -name '*.json' 2>/dev/null | head -n 20
+
+      - name: Upload walltime artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: rtp-walltime-paired
+          path: diag-artifacts
+          retention-days: 14
+          if-no-files-found: warn
