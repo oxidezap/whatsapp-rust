@@ -1045,7 +1045,7 @@ impl Client {
                         peer: true,
                         send_observer: Some(Box::new(SentMarkingObserver {
                             entry: Arc::clone(&entry),
-                            client: std::sync::Weak::downgrade(self),
+                            client: Arc::downgrade(self),
                         })),
                         ..Default::default()
                     },
@@ -1524,6 +1524,7 @@ mod tests {
         {
             let observer = SentMarkingObserver {
                 entry: Arc::clone(&owner.entry()),
+                client: std::sync::Weak::new(),
             };
             observer.sending();
         }

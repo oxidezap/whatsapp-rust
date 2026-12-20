@@ -725,6 +725,16 @@ const MAX_SENT_MESSAGES: usize = 4096;
 /// write-behind high-water mark, so a burst that fills both still fits.
 const MAX_MSG_SECRETS: usize = 8192;
 
+/// One-shot parking point for settings saves under test. The save
+/// applies its write, signals `entered`, then waits for `release`, so a
+/// test can cancel the caller between the storage commit and the
+/// manager-side publication that follows the save returning.
+#[cfg(any(test, feature = "test-util"))]
+pub struct LinkPreviewSettingsSaveGate {
+    pub entered: event_listener::Event,
+    pub release: event_listener::Event,
+}
+
 /// In-memory implementation of the full [`Backend`] trait.
 ///
 /// Thread-safe and runtime-agnostic (uses [`async_lock::Mutex`]).
@@ -743,7 +753,7 @@ pub struct InMemoryBackend {
     #[cfg(any(test, feature = "test-util"))]
     pending_delete_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
     #[cfg(any(test, feature = "test-util"))]
-    link_preview_settings_save_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    link_preview_settings_save_gate: std::sync::Mutex<Option<Arc<LinkPreviewSettingsSaveGate>>>,
     /// Count of `put_sessions_batch` calls. Test hook (see `test-util`): lets a
     /// harness prove receive-path flush coalescing (N receives collapse to fewer
     /// batch writes). Gated so normal builds carry neither the field nor the
@@ -956,11 +966,11 @@ impl InMemoryBackend {
         self.fail_pending_delete.store(3, Ordering::Relaxed);
     }
 
-    /// Park the next settings save at a barrier before it applies, so a
-    /// test can hold one writer inside its save while another writer
-    /// attempts to run.
+    /// Park the next settings save after it applies, so a test can
+    /// hold one writer between its storage commit and its return
+    /// while another writer attempts to run.
     #[cfg(any(test, feature = "test-util"))]
-    pub fn park_link_preview_settings_save(&self, gate: Arc<async_lock::Barrier>) {
+    pub fn park_link_preview_settings_save(&self, gate: Arc<LinkPreviewSettingsSaveGate>) {
         *self
             .link_preview_settings_save_gate
             .lock()
@@ -2976,16 +2986,19 @@ impl DeviceStore for InMemoryBackend {
     }
 
     async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        self.state.lock().await.link_preview_settings = Some(Box::new(settings.clone()));
         #[cfg(any(test, feature = "test-util"))]
-        if let Some(gate) = self
+        let gate = self
             .link_preview_settings_save_gate
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .take()
-        {
-            gate.wait().await;
+            .take();
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = gate {
+            let release = gate.release.listen();
+            gate.entered.notify(1);
+            release.await;
         }
-        self.state.lock().await.link_preview_settings = Some(Box::new(settings.clone()));
         Ok(())
     }
 
