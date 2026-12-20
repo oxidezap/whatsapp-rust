@@ -2468,5 +2468,16 @@ mod tests {
             sniff_image(&good_vp8),
             Some((ImageKind::WebP, Some((320, 240))))
         );
+
+        // An interframe VP8 (frame-tag low bit set) must not yield
+        // dimensions even with a valid start code, so only keyframes parse.
+        let mut interframe_vp8 = b"RIFF".to_vec();
+        interframe_vp8.extend_from_slice(&[0u8; 4]);
+        interframe_vp8.extend_from_slice(b"WEBPVP8 ");
+        interframe_vp8.extend_from_slice(&10u32.to_le_bytes());
+        interframe_vp8.extend_from_slice(&[0x01, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        interframe_vp8.extend_from_slice(&320u16.to_le_bytes());
+        interframe_vp8.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(sniff_image(&interframe_vp8), Some((ImageKind::WebP, None)));
     }
 }
