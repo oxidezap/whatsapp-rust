@@ -422,6 +422,31 @@ impl LinkPreviewState {
             return LinkPreviewClaim::Attached(Arc::clone(entry));
         }
         if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS {
+            // Entries from an older generation or account can never
+            // complete against this scope, so they stop counting toward
+            // the limit here instead of blocking new work until their
+            // waiters time out. Retire them first, waking their waiters.
+            // A settled entry keeps its response for the waiters already
+            // waking on it and is only unlinked.
+            let stale: Vec<String> = map
+                .values()
+                .filter(|entry| !entry.scope_matches(scope))
+                .map(|entry| entry.stanza_id.clone())
+                .collect();
+            for stanza_id in stale {
+                if let Some(entry) = map.remove(&stanza_id) {
+                    let settled = entry
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .settled;
+                    if !settled {
+                        entry.settle_without_response();
+                    }
+                }
+            }
+        }
+        if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS {
             return LinkPreviewClaim::Rejected;
         }
         let entry = Arc::new(PendingLinkPreview {
@@ -2100,6 +2125,38 @@ mod tests {
             matches!(attached, LinkPreviewClaim::Attached(_)),
             "coalescing onto an admitted ask still works at capacity"
         );
+    }
+
+    #[test]
+    fn stale_generation_entries_do_not_block_new_claims() {
+        let state = LinkPreviewState::default();
+        let mut first_entry = None;
+        for index in 0..MAX_PENDING_LINK_PREVIEWS {
+            let claim = state.claim(
+                key(&format!("https://example.com/{index}")),
+                format!("s-{index}"),
+                &scope(1),
+            );
+            assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
+            if index == 0 {
+                first_entry = Some(claim.entry());
+            }
+        }
+        let fresh = state.claim(key("https://example.com/new"), "s-gen2".into(), &scope(2));
+        assert!(
+            matches!(fresh, LinkPreviewClaim::Owner(_)),
+            "a new generation is admitted once stale entries retire"
+        );
+        assert_eq!(state.pending_count(), 1);
+        let first_entry = first_entry.expect("first entry captured");
+        {
+            let inner = first_entry
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(inner.settled, "stale entry settles empty");
+            assert!(inner.response.is_none(), "stale entry holds no response");
+        }
     }
 
     #[tokio::test]
