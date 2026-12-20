@@ -4191,6 +4191,15 @@ mod tests {
             out
         }
 
+        // Pure tag rule: well-formed 32-bit tags decode, while field 0 and
+        // tags above u32::MAX (including ones that would alias a valid field
+        // when truncated) are rejected.
+        assert_eq!(decode_tag(1u64 << 3), Some((1, 0)));
+        assert_eq!(decode_tag(u64::from(u32::MAX)), Some((536_870_911, 7)));
+        assert_eq!(decode_tag(0), None);
+        assert_eq!(decode_tag((((1u64 << 32) | 2) << 3) | 2), None);
+        assert_eq!(decode_tag(1u64 << 32), None);
+
         // Top-level FieldWalker: tag aliasing NCT_SALT (field 19) or field 0 must error.
         let aliased_nct = raw_ld_field(
             (((1u64 << 32) | u64::from(tags::history_sync::NCT_SALT)) << 3)
@@ -4268,17 +4277,42 @@ mod tests {
         field0_lid.extend_from_slice(&[0x00, 0x00]);
         assert!(extract_lid_mapping(&field0_lid).is_none());
 
-        // extract_conversation_fields: aliased ID tag must not be treated as conversation ID,
-        // and field-0 tag stops the walk before later fields.
+        // extract_conversation_fields: a complete conversation (id + tc_token
+        // + tc_token_timestamp) yields a candidate, pinning the fields the
+        // extractor requires; the tag rule itself is pinned by the pure
+        // decode_tag assertions above.
+        let emit_timestamp = |out: &mut Vec<u8>| {
+            emit_varint(
+                out,
+                ((tags::conversation::TC_TOKEN_TIMESTAMP << 3) | wire_type::VARINT) as u64,
+            );
+            emit_varint(out, 1_700_000_000);
+        };
+        let mut valid_conv = Vec::new();
+        emit_len_field(
+            &mut valid_conv,
+            tags::conversation::ID,
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(&mut valid_conv, tags::conversation::TC_TOKEN, b"tok");
+        emit_timestamp(&mut valid_conv);
+        let mut records = Vec::new();
+        let mut sink = FilteredRecordSink(|_: HistoryMsgSecretRecordRef<'_>| true);
+        let mut lid_mappings = Vec::new();
+        let candidate =
+            extract_conversation_fields(&valid_conv, 0, &mut records, &mut sink, &mut lid_mappings)
+                .expect("complete conversation must yield a tc-token candidate");
+        assert_eq!(candidate.id.as_str(), "5511999999999@s.whatsapp.net");
+        assert_eq!(candidate.tc_token.as_slice(), b"tok");
+        assert_eq!(candidate.tc_token_timestamp, 1_700_000_000);
+
+        // Aliased ID tag must not be treated as conversation ID.
         let mut aliased_conv = raw_ld_field(
             (((1u64 << 32) | u64::from(tags::conversation::ID)) << 3)
                 | u64::from(wire_type::LENGTH_DELIMITED),
             b"5511999999999@s.whatsapp.net",
         );
         emit_len_field(&mut aliased_conv, tags::conversation::TC_TOKEN, b"tok");
-        let mut records = Vec::new();
-        let mut sink = FilteredRecordSink(|_: HistoryMsgSecretRecordRef<'_>| true);
-        let mut lid_mappings = Vec::new();
         assert!(
             extract_conversation_fields(
                 &aliased_conv,

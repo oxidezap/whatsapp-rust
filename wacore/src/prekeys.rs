@@ -152,6 +152,17 @@ pub fn try_compute_pq_key_bundle_digest<'a, E>(
     Ok(hasher.finalize().into())
 }
 
+/// Schema wire type for a `PreKeyRecordStructure` field, if known: `id` is
+/// varint (0), `publicKey`/`privateKey` are length-delimited (2). Unknown
+/// fields carry no expectation and keep skip-by-wire-type handling.
+fn expected_prekey_wire_type(field_number: u32) -> Option<u32> {
+    match field_number {
+        1 => Some(0),
+        2 | 3 => Some(2),
+        _ => None,
+    }
+}
+
 /// Extract the `publicKey` field (tag 2) from a protobuf-encoded
 /// PreKeyRecordStructure without a full prost decode.
 ///
@@ -173,6 +184,11 @@ pub fn extract_prekey_public_key(record: &[u8]) -> Option<&[u8]> {
             return None;
         }
         let wire_type = tag & 0x7;
+        // Fail closed on a known field with a mismatched wire type, matching
+        // the reference decoder; unknown fields are skipped by wire type.
+        if expected_prekey_wire_type(field_number).is_some_and(|e| e != wire_type) {
+            return None;
+        }
         pos += consumed;
         match wire_type {
             // varint
@@ -759,6 +775,74 @@ mod tests {
             waproto::whatsapp::PreKeyRecordStructure::decode_from_slice(&bad_wire[..]).is_err()
         );
         assert_eq!(extract_prekey_public_key(&bad_wire), None);
+
+        fn encode_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        // Unknown fields keep protobuf forward compatibility: well-formed
+        // unknown fields of every framable wire type are skipped and the
+        // valid record behind them still yields its public key.
+        let unknown_prefixes: Vec<Vec<u8>> = vec![
+            {
+                let mut v = encode_varint(99 << 3);
+                v.push(0x2A);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 2);
+                v.push(0x01);
+                v.push(0xAA);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 1);
+                v.extend_from_slice(&[0u8; 8]);
+                v
+            },
+            {
+                let mut v = encode_varint((99 << 3) | 5);
+                v.extend_from_slice(&[0u8; 4]);
+                v
+            },
+        ];
+        for prefix in unknown_prefixes {
+            let mut with_unknown = prefix;
+            with_unknown.extend_from_slice(&record);
+            assert!(
+                waproto::whatsapp::PreKeyRecordStructure::decode_from_slice(&with_unknown).is_ok(),
+                "reference decoder must accept well-formed unknown fields"
+            );
+            assert_eq!(
+                extract_prekey_public_key(&with_unknown),
+                Some(public_key.as_slice())
+            );
+        }
+    }
+
+    #[test]
+    fn expected_prekey_wire_type_matches_schema() {
+        // whatsapp.proto PreKeyRecordStructure: id=1 uint32 (varint),
+        // publicKey=2 / privateKey=3 bytes (length-delimited). Field 0 is
+        // invalid and any other field is unknown, so neither carries an
+        // expectation.
+        assert_eq!(expected_prekey_wire_type(1), Some(0));
+        assert_eq!(expected_prekey_wire_type(2), Some(2));
+        assert_eq!(expected_prekey_wire_type(3), Some(2));
+        assert_eq!(expected_prekey_wire_type(0), None);
+        assert_eq!(expected_prekey_wire_type(99), None);
     }
 
     fn mock_device_key() -> &'static KeyPair {
