@@ -684,6 +684,19 @@ struct SentMarkingObserver {
 }
 
 impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
+    fn should_discard(&self) -> bool {
+        // The frame is still queued but nobody is waiting for its
+        // answer any more. Sending it would only spend a phone request
+        // nobody can consume, and a later caller must start a fresh ask
+        // instead of racing this orphaned frame.
+        let inner = self
+            .entry
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        inner.waiters == 0 && inner.response.is_none() && !inner.written
+    }
+
     fn queued(&self) {
         self.entry.mark_sent();
     }
@@ -892,6 +905,11 @@ impl Client {
         }
 
         let timeout = self.resolve_link_preview_timeout(&options).await;
+        // The await can suspend across an account identity change.
+        // Recapture so the claim, cache lookups, and publication below
+        // all use the identity current at send time, not the one from
+        // before the wait.
+        let scope = self.link_preview_scope();
         // The deadline starts before preflight and sending, so session
         // setup time counts against the same budget as the wait.
         let deadline = self.runtime.monotonic_time() + timeout;
@@ -2101,6 +2119,33 @@ mod tests {
             );
         }
         assert_eq!(plain_state.pending_count(), 0);
+    }
+
+    #[test]
+    fn observer_discards_the_frame_only_when_no_waiter_remains() {
+        use wacore::socket::noise_socket::SendObserver as _;
+        let state = LinkPreviewState::default();
+        let claim = state.claim(key("https://example.com/a"), "s-discard".into(), &scope(1));
+        let entry = claim.entry();
+        let observer = SentMarkingObserver {
+            entry: Arc::clone(&entry),
+        };
+        observer.queued();
+        assert!(
+            !observer.should_discard(),
+            "the owner still waits, so the queued frame must send"
+        );
+        let _attached = state.claim(key("https://example.com/a"), "s-attached".into(), &scope(1));
+        state.abandon(&entry, true);
+        assert!(
+            !observer.should_discard(),
+            "an attached waiter keeps the queued frame useful after the owner leaves"
+        );
+        state.abandon(&entry, false);
+        assert!(
+            observer.should_discard(),
+            "with no waiter left, the queued frame is discarded instead of sent"
+        );
     }
 
     #[test]
