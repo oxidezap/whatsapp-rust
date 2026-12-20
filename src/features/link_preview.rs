@@ -171,22 +171,42 @@ fn first_link_url(text: &str) -> Option<String> {
             search_from = *hi;
             continue;
         }
-        let end = rest
+        let mut end = rest
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
             })
             .unwrap_or(rest.len());
+        if let Some((lo, _)) = excluded.get(span) {
+            // The next excluded span can begin inside the candidate with
+            // no delimiter in between. Its text is not part of the URL.
+            end = end.min(lo.saturating_sub(start));
+        }
         let mut candidate = &rest[..end];
+        // Count each bracket kind once and decrement as trailing closers
+        // come off. Recounting per removal makes a long run of unmatched
+        // closers quadratic in the candidate length.
+        let open_parens = candidate.matches('(').count();
+        let mut close_parens = candidate.matches(')').count();
+        let open_brackets = candidate.matches('[').count();
+        let mut close_brackets = candidate.matches(']').count();
+        let open_braces = candidate.matches('{').count();
+        let mut close_braces = candidate.matches('}').count();
         while let Some(last) = candidate.chars().last() {
             let trim = match last {
                 '.' | ',' | ';' | ':' | '!' | '?' => true,
-                ')' => candidate.matches('(').count() < candidate.matches(')').count(),
-                ']' => candidate.matches('[').count() < candidate.matches(']').count(),
-                '}' => candidate.matches('{').count() < candidate.matches('}').count(),
+                ')' => open_parens < close_parens,
+                ']' => open_brackets < close_brackets,
+                '}' => open_braces < close_braces,
                 _ => false,
             };
             if !trim {
                 break;
+            }
+            match last {
+                ')' => close_parens -= 1,
+                ']' => close_brackets -= 1,
+                '}' => close_braces -= 1,
+                _ => {}
             }
             candidate = &candidate[..candidate.len() - last.len_utf8()];
         }
@@ -1035,7 +1055,14 @@ impl Client {
         {
             let mut options = options;
             options.minimal_fallback = true;
-            if let Ok(preview) = self.generate_link_preview(&url, options).await {
+            if let Ok(preview) = self.generate_link_preview(&url, options).await
+                && !self.link_previews_now_disabled()
+            {
+                // The generate call checked the preference before it
+                // returned. Check again at handoff, so a toggle that
+                // landed during generation sends plain text instead of
+                // the attached preview. Manual attach through
+                // text_with_link_preview stays ungated by design.
                 let message = <wa::Message as wacore::proto_helpers::MessageBuilderExt>::text_with_link_preview(
                     text,
                     Some(preview),
@@ -1779,6 +1806,16 @@ mod tests {
                 .as_deref(),
             Some("https://example.com/open")
         );
+        // An excluded span attached to the URL with no delimiter between
+        // them ends the candidate where the span begins.
+        assert_eq!(
+            first_link_url("https://example.com/a||secret||").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("https://example.com/a`secret`").as_deref(),
+            Some("https://example.com/a")
+        );
     }
 
     #[test]
@@ -1798,6 +1835,16 @@ mod tests {
         assert_eq!(
             first_link_url("wow https://example.com/a!").as_deref(),
             Some("https://example.com/a")
+        );
+        // A long run of unmatched closers trims to the bare URL, and a
+        // balanced trailing pair stays.
+        assert_eq!(
+            first_link_url(&format!("https://example.com/a{} end", ")".repeat(64))).as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("https://example.com/a[b] end").as_deref(),
+            Some("https://example.com/a[b]")
         );
     }
 
