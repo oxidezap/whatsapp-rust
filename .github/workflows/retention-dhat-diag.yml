@@ -54,44 +54,44 @@ jobs:
           HEAD_REVISION: 47096dd457d7d5972a0db05f9d7e7d8c676e1c6e
         run: |
           set -euo pipefail
-          mkdir -p .retention-diag-out/harness/connected_idle .retention-diag-out/harness/fixture
+          mkdir -p retention-diag-out/harness/connected_idle retention-diag-out/harness/fixture
           mbx build --locked -p whatsapp-xtask
-          cp target/debug/whatsapp-xtask .retention-diag-out/compare
-          cp examples/connected_idle_dhat.rs .retention-diag-out/harness/
-          cp examples/connected_idle.rs .retention-diag-out/harness/
-          cp examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs .retention-diag-out/harness/connected_idle/
-          cp src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/{util,ping_pong,offline_replay}.rs .retention-diag-out/harness/fixture/
+          cp target/debug/whatsapp-xtask retention-diag-out/compare
+          cp examples/connected_idle_dhat.rs retention-diag-out/harness/
+          cp examples/connected_idle.rs retention-diag-out/harness/
+          cp examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs retention-diag-out/harness/connected_idle/
+          cp src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/{util,ping_pong,offline_replay}.rs retention-diag-out/harness/fixture/
           git merge-base --is-ancestor "$HEAD_REVISION" HEAD
           mbx build --locked --profile profiling -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle_dhat
-          cp target/profiling/examples/connected_idle_dhat .retention-diag-out/head-bin
+          cp target/profiling/examples/connected_idle_dhat retention-diag-out/head-bin
       - name: Build base scratch harness on the same runner
         env:
           BASE_REVISION: a40b9b6f9bb18d2093bebd99b293a94275846c6e
         run: |
           set -euo pipefail
           git checkout --detach "$BASE_REVISION"
-          cp .retention-diag-out/harness/connected_idle_dhat.rs examples/connected_idle_dhat.rs
-          cp .retention-diag-out/harness/connected_idle.rs examples/connected_idle.rs
-          cp .retention-diag-out/harness/connected_idle/*.rs examples/connected_idle/
-          cp .retention-diag-out/harness/fixture/bench_support.rs src/bench_support.rs
-          cp .retention-diag-out/harness/fixture/connected_idle.rs src/bench_support/connected_idle.rs
-          cp .retention-diag-out/harness/fixture/{util,ping_pong,offline_replay}.rs src/bench_support/connected_idle/
-          .retention-diag-out/compare ci adapt-retention-harness
+          cp retention-diag-out/harness/connected_idle_dhat.rs examples/connected_idle_dhat.rs
+          cp retention-diag-out/harness/connected_idle.rs examples/connected_idle.rs
+          cp retention-diag-out/harness/connected_idle/*.rs examples/connected_idle/
+          cp retention-diag-out/harness/fixture/bench_support.rs src/bench_support.rs
+          cp retention-diag-out/harness/fixture/connected_idle.rs src/bench_support/connected_idle.rs
+          cp retention-diag-out/harness/fixture/{util,ping_pong,offline_replay}.rs src/bench_support/connected_idle/
+          retention-diag-out/compare ci adapt-retention-harness
           cargo add -p whatsapp-rust --dev --target 'cfg(not(target_arch = "wasm32"))' parking_lot@=0.13.0
           cargo add -p whatsapp-rust --dev --target 'cfg(not(target_arch = "wasm32"))' --rename parking_lot_012 parking_lot@=0.12.5
           mbx build --locked --profile profiling -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle_dhat
-          cp target/profiling/examples/connected_idle_dhat .retention-diag-out/base-bin
+          cp target/profiling/examples/connected_idle_dhat retention-diag-out/base-bin
       - name: Run paired SQLite activity allocations
         run: |
           set -euo pipefail
-          mkdir -p .retention-diag-out/head-run .retention-diag-out/base-run
-          (cd .retention-diag-out/head-run && "$GITHUB_WORKSPACE/.retention-diag-out/head-bin" --child sqlite activity > sample.stdout 2> sample.stderr)
-          (cd .retention-diag-out/base-run && "$GITHUB_WORKSPACE/.retention-diag-out/base-bin" --child sqlite activity > sample.stdout 2> sample.stderr)
-          cp .retention-diag-out/head-run/dhat.out.json .retention-diag-out/head.json
-          cp .retention-diag-out/base-run/dhat.out.json .retention-diag-out/base.json
+          mkdir -p retention-diag-out/head-run retention-diag-out/base-run
+          (cd retention-diag-out/head-run && "$GITHUB_WORKSPACE/retention-diag-out/head-bin" --child sqlite activity > sample.stdout 2> sample.stderr)
+          (cd retention-diag-out/base-run && "$GITHUB_WORKSPACE/retention-diag-out/base-bin" --child sqlite activity > sample.stdout 2> sample.stderr)
+          cp retention-diag-out/head-run/dhat.out.json retention-diag-out/head.json
+          cp retention-diag-out/base-run/dhat.out.json retention-diag-out/base.json
       - name: Preserve DHAT site profiles
         uses: actions/upload-artifact@v7
         with:
           name: retention-dhat-sites
-          path: .retention-diag-out/*.json
+          path: retention-diag-out/*.json
           if-no-files-found: error
