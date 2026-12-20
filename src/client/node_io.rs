@@ -2180,8 +2180,13 @@ impl Client {
                 if bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
                     && bg_client.is_socket_connected()
                 {
-                    let snapshot = bg_client.persistence_manager.get_device_snapshot();
-                    if !snapshot.link_preview_bootstrapped() {
+                    let settings = bg_client
+                        .persistence_manager
+                        .link_preview_settings_snapshot();
+                    if !settings
+                        .as_deref()
+                        .is_some_and(|settings| settings.link_preview_bootstrapped())
+                    {
                         let has_regular_version = bg_client
                             .persistence_manager
                             .backend_lease()
@@ -2198,12 +2203,15 @@ impl Client {
                                 .await
                             {
                                 Ok(report) if report.all_synced() => {
-                                    bg_client
+                                    if let Err(e) = bg_client
                                         .persistence_manager
-                                        .process_command(
-                                            DeviceCommand::MarkLinkPreviewSettingsBootstrapped,
-                                        )
-                                        .await;
+                                        .mark_link_preview_settings_bootstrapped()
+                                        .await
+                                    {
+                                        debug!(
+                                            "Link-preview settings backfill marker failed; will retry next startup: {e}"
+                                        );
+                                    }
                                 }
                                 Ok(_) => debug!(
                                     "Link-preview settings backfill still stale; will retry next startup"

@@ -138,7 +138,7 @@ const SQLITE_MIGRATIONS: &[SqliteMigration] = &[
     ),
     sqlite_migration!(
         "20261219000000",
-        "2026-12-19-000000_add_device_link_previews_disabled"
+        "2026-12-19-000000_add_link_preview_settings"
     ),
 ];
 

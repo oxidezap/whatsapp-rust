@@ -398,30 +398,6 @@ pub struct Device {
     /// modes and custom lists are never silently widened to a default.
     #[serde(with = "status_privacy_serde", default)]
     pub status_privacy: Option<Arc<wa::sync_action_value::StatusPrivacyAction>>,
-    /// Last authoritative disable-link-previews preference from app-state
-    /// sync. `None` means sync has never established it in this account's
-    /// history, which is not the same as previews turned on. Persisted
-    /// because collections resume from saved versions after a restart
-    /// without redispatching unchanged mutations.
-    #[serde(default)]
-    pub link_previews_disabled: Option<bool>,
-    /// Sync timestamp (ms) of the value above, so an older write arriving
-    /// after a newer one cannot regress the preference. Zero when unset.
-    #[serde(default)]
-    pub link_previews_disabled_at_ms: i64,
-    /// Primary link-preview feature bits from the last synced
-    /// `primary_feature` flag list: bit 0 once any list has synced,
-    /// bit 1 when `link_preview` was present, bit 2 when
-    /// `link_preview_hq_thumbnail` was present, bit 3 once the one-time
-    /// startup backfill for accounts upgraded after this field existed
-    /// has run. Only these bits are retained instead of the whole list,
-    /// because readers only branch on them and the connected client's
-    /// retained heap is gated.
-    #[serde(default)]
-    pub primary_link_preview_flags: u8,
-    /// Sync timestamp (ms) of the flag bits above.
-    #[serde(default)]
-    pub primary_link_preview_flags_at_ms: i64,
     /// Server cert chain cached from the last successful XX (or XX-fallback)
     /// handshake. Enables Noise IK on the next connect by exposing
     /// `leaf.key` as the server's static public key, and lets us reject
@@ -672,10 +648,6 @@ impl Device {
             nct_salt: None,
             nct_salt_sync_seen: false,
             status_privacy: None,
-            link_previews_disabled: None,
-            link_previews_disabled_at_ms: 0,
-            primary_link_preview_flags: 0,
-            primary_link_preview_flags_at_ms: 0,
             server_cert_chain: None,
             login_counter: 0,
             lid_migrated: false,
@@ -846,10 +818,6 @@ impl Device {
             nct_salt: None,
             nct_salt_sync_seen: false,
             status_privacy: None,
-            link_previews_disabled: None,
-            link_previews_disabled_at_ms: 0,
-            primary_link_preview_flags: 0,
-            primary_link_preview_flags_at_ms: 0,
             server_cert_chain: None,
             login_counter: 0,
             lid_migrated: false,
@@ -879,58 +847,6 @@ impl Device {
     /// `!!(m() && getMaybeMeDevicePn())`.
     pub fn is_registered(&self) -> bool {
         self.pn.is_some()
-    }
-
-    /// Record the preference at `at_ms`. Returns whether the write applied:
-    /// a write older than the stored timestamp is ignored, so a re-sync
-    /// replay or a setter racing a newer remote toggle cannot regress it.
-    pub fn record_link_previews_disabled(&mut self, disabled: bool, at_ms: i64) -> bool {
-        if self.link_previews_disabled.is_some() && at_ms < self.link_previews_disabled_at_ms {
-            return false;
-        }
-        self.link_previews_disabled = Some(disabled);
-        self.link_previews_disabled_at_ms = at_ms;
-        true
-    }
-
-    /// The primary's link-preview support from its last synced flag list:
-    /// `(link_preview, link_preview_hq_thumbnail)` present bits, or `None`
-    /// when no list has synced yet.
-    pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
-        if self.primary_link_preview_flags & 0b001 != 0 {
-            Some((
-                self.primary_link_preview_flags & 0b010 != 0,
-                self.primary_link_preview_flags & 0b100 != 0,
-            ))
-        } else {
-            None
-        }
-    }
-
-    /// Whether the one-time startup backfill for these settings has run.
-    pub fn link_preview_bootstrapped(&self) -> bool {
-        self.primary_link_preview_flags & 0b1000 != 0
-    }
-
-    /// Record primary flag bits (`link_preview`, HQ) at `at_ms`, with the
-    /// same older-write guard as the preference. Returns whether it applied.
-    pub fn record_primary_link_preview_flags(
-        &mut self,
-        link_preview: bool,
-        hq_thumbnail: bool,
-        at_ms: i64,
-    ) -> bool {
-        if self.primary_link_preview_flags & 0b001 != 0
-            && at_ms < self.primary_link_preview_flags_at_ms
-        {
-            return false;
-        }
-        self.primary_link_preview_flags = (self.primary_link_preview_flags & 0b1000)
-            | 0b001
-            | if link_preview { 0b010 } else { 0 }
-            | if hq_thumbnail { 0b100 } else { 0 };
-        self.primary_link_preview_flags_at_ms = at_ms;
-        true
     }
 
     pub fn set_device_props(&mut self, o: DevicePropsOverride) {

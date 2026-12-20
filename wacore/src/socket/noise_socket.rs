@@ -828,7 +828,7 @@ mod tests {
             }
         }
         struct GateTransport {
-            release: std::sync::Mutex<Option<async_channel::Receiver<()>>>,
+            release: Mutex<Option<async_channel::Receiver<()>>>,
         }
         #[async_trait]
         impl Transport for GateTransport {
@@ -853,7 +853,7 @@ mod tests {
         let socket = Arc::new(NoiseSocket::new(
             Arc::new(TestRuntime),
             Arc::new(GateTransport {
-                release: std::sync::Mutex::new(Some(release_rx)),
+                release: Mutex::new(Some(release_rx)),
             }),
             NoiseCipher::new(&key).expect("32-byte key"),
             NoiseCipher::new(&key).expect("32-byte key"),

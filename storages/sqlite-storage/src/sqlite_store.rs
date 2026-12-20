@@ -196,14 +196,6 @@ struct DeviceRow {
     server_client_expiration: Option<String>,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     status_privacy: Option<Vec<u8>>,
-    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
-    link_previews_disabled: Option<bool>,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    link_previews_disabled_at_ms: i64,
-    #[diesel(sql_type = diesel::sql_types::Integer)]
-    primary_link_preview_flags: i32,
-    #[diesel(sql_type = diesel::sql_types::BigInt)]
-    primary_link_preview_flags_at_ms: i64,
     #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Binary>)]
     mobile_session_binding: crate::bounded_mobile_binding::GuardedMobileBinding,
 }
@@ -221,6 +213,18 @@ pub struct StoredDeviceSummary {
     pub lid: Option<Jid>,
     pub push_name: String,
     pub linked: bool,
+}
+
+#[derive(diesel::QueryableByName)]
+struct LinkPreviewSettingsRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
+    disabled: Option<bool>,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    disabled_at_ms: i64,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    flags: i32,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    flags_at_ms: i64,
 }
 
 /// A freshly generated [`CoreDevice`] laid out as one row of `device`.
@@ -264,10 +268,6 @@ struct FreshDeviceRow {
     read_receipts_disabled: bool,
     server_client_expiration: Option<String>,
     status_privacy: Option<Vec<u8>>,
-    link_previews_disabled: Option<bool>,
-    link_previews_disabled_at_ms: i64,
-    primary_link_preview_flags: i32,
-    primary_link_preview_flags_at_ms: i64,
     mobile_session_binding: Option<Vec<u8>>,
 }
 
@@ -311,10 +311,6 @@ impl FreshDeviceRow {
                 .transpose()
                 .map_err(|e| StoreError::Serialization(Box::new(e)))?,
             status_privacy: None,
-            link_previews_disabled: None,
-            link_previews_disabled_at_ms: 0,
-            primary_link_preview_flags: 0,
-            primary_link_preview_flags_at_ms: 0,
         })
     }
 
@@ -356,10 +352,6 @@ impl FreshDeviceRow {
             .status_privacy
             .as_ref()
             .map(|v| wacore::store::device::status_privacy_serde::to_bytes(v));
-        row.link_previews_disabled = supplied.link_previews_disabled;
-        row.link_previews_disabled_at_ms = supplied.link_previews_disabled_at_ms;
-        row.primary_link_preview_flags = i32::from(supplied.primary_link_preview_flags);
-        row.primary_link_preview_flags_at_ms = supplied.primary_link_preview_flags_at_ms;
         Ok(row)
     }
 
@@ -394,10 +386,6 @@ impl FreshDeviceRow {
             read_receipts_disabled: self.read_receipts_disabled,
             server_client_expiration: self.server_client_expiration.as_deref(),
             status_privacy: self.status_privacy.as_deref(),
-            link_previews_disabled: self.link_previews_disabled,
-            link_previews_disabled_at_ms: self.link_previews_disabled_at_ms,
-            primary_link_preview_flags: self.primary_link_preview_flags,
-            primary_link_preview_flags_at_ms: self.primary_link_preview_flags_at_ms,
             mobile_session_binding: self.mobile_session_binding.as_deref(),
         }
         .execute(conn)
@@ -444,6 +432,7 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "kyber_prekeys",
     "kyber_state",
     "lid_pn_mapping",
+    "link_preview_settings",
     "msg_secrets",
     "pending_inbound_messages",
     "prekeys",
@@ -2592,10 +2581,6 @@ impl SqliteStore {
         let next_pre_key_id = device_data.next_pre_key_id as i32;
         let first_unupload_pre_key_id = device_data.first_unupload_pre_key_id as i32;
         let server_has_prekeys = device_data.server_has_prekeys;
-        let link_previews_disabled = device_data.link_previews_disabled;
-        let link_previews_disabled_at_ms = device_data.link_previews_disabled_at_ms;
-        let primary_link_preview_flags = i32::from(device_data.primary_link_preview_flags);
-        let primary_link_preview_flags_at_ms = device_data.primary_link_preview_flags_at_ms;
         let nct_salt: Option<Arc<[u8]>> = device_data.nct_salt.as_deref().map(Arc::from);
         let status_privacy: Option<Arc<[u8]>> = device_data.status_privacy.as_ref().map(|action| {
             Arc::from(wacore::store::device::status_privacy_serde::to_bytes(
@@ -2671,10 +2656,6 @@ impl SqliteStore {
                     nct_salt: nct_salt.as_deref(),
                     mobile_session_binding: mobile_session_binding.as_deref(),
                     status_privacy: status_privacy.as_deref(),
-                    link_previews_disabled,
-                    link_previews_disabled_at_ms,
-                    primary_link_preview_flags,
-                    primary_link_preview_flags_at_ms,
                     server_cert_chain: server_cert_chain.as_deref(),
                     login_counter,
                     lid_migrated,
@@ -2746,10 +2727,6 @@ impl SqliteStore {
                     nct_salt: None::<&[u8]>,
                     mobile_session_binding: None::<&[u8]>,
                     status_privacy: None::<&[u8]>,
-                    link_previews_disabled: None::<bool>,
-                    link_previews_disabled_at_ms: 0,
-                    primary_link_preview_flags: 0,
-                    primary_link_preview_flags_at_ms: 0,
                     server_cert_chain: None::<&[u8]>,
                     login_counter: 0i32,
                     lid_migrated: false,
@@ -3019,11 +2996,6 @@ impl SqliteStore {
                 server_has_prekeys: row.server_has_prekeys,
                 nct_salt: row.nct_salt,
                 nct_salt_sync_seen: false,
-                link_previews_disabled: row.link_previews_disabled,
-                link_previews_disabled_at_ms: row.link_previews_disabled_at_ms,
-                primary_link_preview_flags: u8::try_from(row.primary_link_preview_flags)
-                    .unwrap_or(0),
-                primary_link_preview_flags_at_ms: row.primary_link_preview_flags_at_ms,
                 status_privacy: row.status_privacy.as_deref().and_then(|bytes| {
                     match wacore::store::device::status_privacy_serde::from_bytes(bytes) {
                         Ok(action) => Some(Arc::new(action)),
@@ -6960,6 +6932,55 @@ impl DeviceStore for SqliteStore {
 
     async fn load(&self) -> Result<Option<CoreDevice>> {
         SqliteStore::load_device_data_for_device(self, self.device_id).await
+    }
+
+    async fn load_link_preview_settings(
+        &self,
+    ) -> Result<Option<wacore::store::StoredLinkPreviewSettings>> {
+        let device_id = self.device_id;
+        let row = self
+            .read_query(move |conn| {
+                diesel::sql_query(
+                    "SELECT disabled, disabled_at_ms, flags, flags_at_ms FROM link_preview_settings WHERE device_id = ?",
+                )
+                .bind::<diesel::sql_types::Integer, _>(device_id)
+                .get_result::<LinkPreviewSettingsRow>(conn)
+                .optional()
+                .map_err(database_error)
+            })
+            .await?;
+        Ok(row.map(|row| wacore::store::StoredLinkPreviewSettings {
+            disabled: row.disabled,
+            disabled_at_ms: row.disabled_at_ms,
+            flags: u8::try_from(row.flags).unwrap_or(0),
+            flags_at_ms: row.flags_at_ms,
+        }))
+    }
+
+    async fn save_link_preview_settings(
+        &self,
+        settings: &wacore::store::StoredLinkPreviewSettings,
+    ) -> Result<()> {
+        let device_id = self.device_id;
+        let disabled = settings.disabled;
+        let disabled_at_ms = settings.disabled_at_ms;
+        let flags = i32::from(settings.flags);
+        let flags_at_ms = settings.flags_at_ms;
+        self.with_retry("save_link_preview_settings", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::sql_query(
+                    "INSERT INTO link_preview_settings (device_id, disabled, disabled_at_ms, flags, flags_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET disabled = excluded.disabled, disabled_at_ms = excluded.disabled_at_ms, flags = excluded.flags, flags_at_ms = excluded.flags_at_ms",
+                )
+                .bind::<diesel::sql_types::Integer, _>(device_id)
+                .bind::<diesel::sql_types::Nullable<diesel::sql_types::Bool>, _>(disabled)
+                .bind::<diesel::sql_types::BigInt, _>(disabled_at_ms)
+                .bind::<diesel::sql_types::Integer, _>(flags)
+                .bind::<diesel::sql_types::BigInt, _>(flags_at_ms)
+                .execute(conn)
+                .map(|_| ())
+            })
+        })
+        .await
     }
 
     async fn exists(&self) -> Result<bool> {
@@ -11264,21 +11285,6 @@ mod tests {
             .any(|v| v.to_string().as_str() > "20261105000000")
         {
             conn.revert_last_migration(MIGRATIONS).unwrap();
-        }
-        // The fixture inserts through the current row shape, which names
-        // the link-preview columns. Their migration is newer than the
-        // rollback target, so it was just reverted above. Re-add them
-        // (the diesel ledger still records the migration as reverted, so
-        // the mobile migration stays the revert target) for the inserts.
-        {
-            use diesel::connection::SimpleConnection as _;
-            conn.batch_execute(
-                "ALTER TABLE device ADD COLUMN link_previews_disabled BOOL;
-                 ALTER TABLE device ADD COLUMN link_previews_disabled_at_ms BIGINT NOT NULL DEFAULT 0;
-                 ALTER TABLE device ADD COLUMN primary_link_preview_flags INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE device ADD COLUMN primary_link_preview_flags_at_ms BIGINT NOT NULL DEFAULT 0",
-            )
-            .unwrap();
         }
         for id in [141, 142] {
             let mut source = CoreDevice::new();

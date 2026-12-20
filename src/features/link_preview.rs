@@ -681,6 +681,7 @@ struct PendingGuard<'a> {
 /// phone.
 struct SentMarkingObserver {
     entry: Arc<PendingLinkPreview>,
+    client: std::sync::Weak<Client>,
 }
 
 impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
@@ -689,12 +690,25 @@ impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
         // answer any more. Sending it would only spend a phone request
         // nobody can consume, and a later caller must start a fresh ask
         // instead of racing this orphaned frame.
-        let inner = self
-            .entry
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        inner.waiters == 0 && inner.response.is_none() && !inner.written
+        let no_waiter = {
+            let inner = self
+                .entry
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            inner.waiters == 0 && inner.response.is_none() && !inner.written
+        };
+        if no_waiter {
+            return true;
+        }
+        // Revalidated at dequeue, after preflight: a generation change
+        // or an opt-out landing while sessions were established must
+        // not let this frame reach the phone under the new connection.
+        if let Some(client) = self.client.upgrade() {
+            return client.link_previews_now_disabled()
+                || client.link_preview_scope().generation != self.entry.generation;
+        }
+        false
     }
 
     fn queued(&self) {
@@ -761,6 +775,7 @@ impl Client {
         }
     }
 
+    #[cfg(test)]
     fn link_preview_account(&self) -> String {
         Self::account_label(&self.persistence_manager.get_device_snapshot())
     }
@@ -898,6 +913,7 @@ impl Client {
             include_hq,
         };
         let scope = self.link_preview_scope();
+        let captured_generation = scope.generation;
         let now = self.runtime.monotonic_time();
         let state = self.link_preview_state();
         if let Some(cached) = state.cache_get(&key, &scope.account, now) {
@@ -910,6 +926,42 @@ impl Client {
         // all use the identity current at send time, not the one from
         // before the wait.
         let scope = self.link_preview_scope();
+        // A generation change during the wait means the connection, and
+        // possibly the account, was replaced. This URL was asked about
+        // under the old generation, so it must not be retargeted at the
+        // new connection's primary. The authenticated pn-to-lid label
+        // change keeps the generation and stays allowed.
+        if scope.generation != captured_generation {
+            return if self.link_previews_now_disabled() {
+                Err(LinkPreviewError::Disabled)
+            } else if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::Failed(
+                    "connection changed while preparing the link preview ask".into(),
+                ))
+            };
+        }
+        // Preference and synced flags are re-read for the effective
+        // account, so a toggle or flag list landing during the wait
+        // still gates this ask before anything is claimed or sent.
+        if self.link_previews_now_disabled() {
+            return Err(LinkPreviewError::Disabled);
+        }
+        let support = self.primary_link_preview_support();
+        if !support.is_none_or(|(link_preview, _)| link_preview) {
+            return if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::UnsupportedByPrimary)
+            };
+        }
+        let include_hq =
+            options.include_hq_thumbnail && support.is_none_or(|(_, hq_thumbnail)| hq_thumbnail);
+        let key = LinkPreviewKey {
+            url: url.to_string(),
+            include_hq,
+        };
         // The deadline starts before preflight and sending, so session
         // setup time counts against the same budget as the wait.
         let deadline = self.runtime.monotonic_time() + timeout;
@@ -963,6 +1015,9 @@ impl Client {
                     Ok((*cached).clone())
                 };
             }
+            if self.link_previews_now_disabled() {
+                return Err(LinkPreviewError::Disabled);
+            }
             // The same deadline bounds the send itself. Session preflight
             // inside the send can otherwise wait on a separate long budget
             // while the preview caller's timeout has already expired.
@@ -970,6 +1025,9 @@ impl Client {
             let send = wacore::runtime::timeout(&*self.runtime, remaining, async {
                 let peer_target =
                     crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
+                if self.link_preview_scope().generation != scope.generation {
+                    return Err(crate::client::ClientError::StaleConnectionGeneration);
+                }
                 self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
                     .await?;
                 let msg = link_preview_request_message(url, include_hq);
@@ -981,6 +1039,7 @@ impl Client {
                         peer: true,
                         send_observer: Some(Box::new(SentMarkingObserver {
                             entry: Arc::clone(&entry),
+                            client: std::sync::Weak::downgrade(self),
                         })),
                         ..Default::default()
                     },
@@ -1564,11 +1623,9 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: true,
-                at_ms: 120_000,
-            })
-            .await;
+            .persist_link_previews_disabled(true, 120_000)
+            .await
+            .expect("persist disabled setting");
         let options = LinkPreviewOptions {
             minimal_fallback: true,
             ..Default::default()
@@ -1589,12 +1646,9 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetPrimaryLinkPreviewFlags {
-                link_preview: false,
-                hq_thumbnail: false,
-                at_ms: 120_000,
-            })
-            .await;
+            .persist_primary_link_preview_flags(false, false, 120_000)
+            .await
+            .expect("persist primary flags");
         let error = client
             .generate_link_preview("https://example.com/a", LinkPreviewOptions::default())
             .await
@@ -1792,11 +1846,9 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             self.client
                 .persistence_manager
-                .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                    disabled: true,
-                    at_ms: 200_000,
-                })
-                .await;
+                .persist_link_previews_disabled(true, 200_000)
+                .await
+                .expect("persist disabled setting");
             Ok(self.preview.clone())
         }
     }
@@ -1831,11 +1883,9 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: true,
-                at_ms: 200_000,
-            })
-            .await;
+            .persist_link_previews_disabled(true, 200_000)
+            .await
+            .expect("persist disabled setting");
         assert!(client.link_previews_now_disabled());
         let preview = LinkPreview::builder()
             .url("https://example.com/a")
@@ -1928,11 +1978,9 @@ mod tests {
         let client = crate::test_utils::create_test_client().await;
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: true,
-                at_ms: 120_000,
-            })
-            .await;
+            .persist_link_previews_disabled(true, 120_000)
+            .await
+            .expect("persist disabled setting");
         let generator = FakeGenerator {
             preview: LinkPreview::builder().url("https://example.com/").build(),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -2129,6 +2177,7 @@ mod tests {
         let entry = claim.entry();
         let observer = SentMarkingObserver {
             entry: Arc::clone(&entry),
+            client: std::sync::Weak::new(),
         };
         observer.queued();
         assert!(

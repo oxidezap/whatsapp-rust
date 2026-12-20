@@ -164,16 +164,14 @@ impl<'a> AppStateSettings<'a> {
             .send_app_state_action(&schemas::DISABLE_LINK_PREVIEWS, &[], &value)
             .await;
         // The send re-syncs app state before returning, and that re-sync can
-        // apply a newer choice from another device. The device record's
+        // apply a newer choice from another device. The settings record's
         // timestamp guard keeps this older write from regressing it.
         if result.is_ok() {
             self.client
                 .persistence_manager
-                .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                    disabled,
-                    at_ms,
-                })
-                .await;
+                .persist_link_previews_disabled(disabled, at_ms)
+                .await
+                .map_err(|error| AppStateError::Internal(Box::new(error)))?;
         }
         result
     }
@@ -182,14 +180,15 @@ impl<'a> AppStateSettings<'a> {
     /// established by app-state sync or by this client's own setter. `None`
     /// until either has said anything, which is not the same as off.
     ///
-    /// The value is persisted on the device record and read back from the
-    /// device snapshot, because app-state collections resume from saved
-    /// versions after a restart without redispatching unchanged mutations.
+    /// The value is persisted in the link-preview settings record and
+    /// read back from its snapshot, because app-state collections resume
+    /// from saved versions after a restart without redispatching
+    /// unchanged mutations.
     pub fn link_previews_disabled(&self) -> Option<bool> {
         self.client
             .persistence_manager
-            .get_device_snapshot()
-            .link_previews_disabled
+            .link_preview_settings_snapshot()
+            .and_then(|settings| settings.disabled)
     }
 
     /// Set "Keep chats archived" for this account and its linked devices.
@@ -218,13 +217,13 @@ impl Client {
     /// The primary phone's link-preview support from its last synced
     /// `primary_feature` flag list: `(link_preview, link_preview_hq_thumbnail)`
     /// presence, or `None` until the first such mutation arrives. Only
-    /// these two bits are retained, persisted on the device record, because
+    /// these two bits are retained, persisted in the settings record, because
     /// retaining the whole flag list would grow every connected client's
     /// heap for a capability advertisement readers only branch on.
     pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
         self.persistence_manager
-            .get_device_snapshot()
-            .primary_link_preview_support()
+            .link_preview_settings_snapshot()
+            .and_then(|settings| settings.primary_link_preview_support())
     }
 }
 
@@ -544,19 +543,14 @@ mod tests {
 
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: true,
-                at_ms: 1_700_000_000_000,
-            })
-            .await;
+            .persist_link_previews_disabled(true, 1_700_000_000_000)
+            .await
+            .expect("persist disabled setting");
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetPrimaryLinkPreviewFlags {
-                link_preview: true,
-                hq_thumbnail: false,
-                at_ms: 1_700_000_000_000,
-            })
-            .await;
+            .persist_primary_link_preview_flags(true, false, 1_700_000_000_000)
+            .await
+            .expect("persist primary flags");
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(true)
@@ -566,11 +560,9 @@ mod tests {
         // An older write must not regress the persisted value.
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: false,
-                at_ms: 1_699_827_200_000,
-            })
-            .await;
+            .persist_link_previews_disabled(false, 1_699_827_200_000)
+            .await
+            .expect("persist disabled setting");
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(true)
@@ -578,11 +570,9 @@ mod tests {
 
         client
             .persistence_manager
-            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
-                disabled: false,
-                at_ms: 1_700_172_800_000,
-            })
-            .await;
+            .persist_link_previews_disabled(false, 1_700_172_800_000)
+            .await
+            .expect("persist disabled setting");
         assert_eq!(
             client.app_state_settings().link_previews_disabled(),
             Some(false)

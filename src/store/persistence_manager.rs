@@ -86,6 +86,11 @@ pub struct PersistenceManager {
     /// `get_device_snapshot` into an Arc refcount bump instead of a full
     /// Device clone (the snapshot is read on every inbound message).
     device_snapshot: std::sync::RwLock<Arc<Device>>,
+    /// Link-preview settings snapshot, loaded from the backend at
+    /// startup and replaced only after a durable save succeeds. `None`
+    /// is the never-stored state: no preference and no synced flag list
+    /// yet, kept allocation-free until either is first written.
+    link_preview_settings: std::sync::RwLock<Option<Arc<wacore::store::StoredLinkPreviewSettings>>>,
     /// Paired-account revision: advances only when a publication changes
     /// the paired PN/LID or replaces the signed account material, so a
     /// scope captured before a round trip away and back stays retired
@@ -626,7 +631,11 @@ impl PersistenceManager {
 
         match Self::restore(backend.clone()).await? {
             Some(manager) => Ok(manager),
-            None => Ok(Self::with_device(backend.clone(), Device::new(backend))),
+            None => {
+                let mut manager = Self::with_device(backend.clone(), Device::new(backend));
+                manager.load_link_preview_settings().await?;
+                Ok(manager)
+            }
         }
     }
 
@@ -638,7 +647,9 @@ impl PersistenceManager {
             core,
             backend: backend.clone(),
         };
-        Ok(Some(Self::with_device(backend, device)))
+        let mut manager = Self::with_device(backend, device);
+        manager.load_link_preview_settings().await?;
+        Ok(Some(manager))
     }
 
     fn with_device(backend: Arc<dyn Backend>, device: Device) -> Self {
@@ -649,6 +660,7 @@ impl PersistenceManager {
             device: Arc::new(RwLock::new(device)),
             lazy_slots: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
+            link_preview_settings: std::sync::RwLock::new(None),
             account_revision: AtomicU32::new(0),
             backend: BackendLease::new(backend),
             save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
@@ -722,7 +734,9 @@ impl PersistenceManager {
             core: device,
             backend: backend.clone(),
         };
-        Ok(Self::with_device(backend, device))
+        let mut manager = Self::with_device(backend, device);
+        manager.load_link_preview_settings().await?;
+        Ok(manager)
     }
 
     /// Atomically import already registered primary credentials into a fresh namespace.
@@ -1320,10 +1334,7 @@ fn command_changes_paired_identity(command: &DeviceCommand) -> bool {
         | DeviceCommand::SetServerClientExpiration(_)
         | DeviceCommand::SetSignedPreKey { .. }
         | DeviceCommand::SetSignedPreKeyRotationBaseline(_)
-        | DeviceCommand::SetReadReceiptsDisabled(_)
-        | DeviceCommand::SetLinkPreviewsDisabled { .. }
-        | DeviceCommand::SetPrimaryLinkPreviewFlags { .. }
-        | DeviceCommand::MarkLinkPreviewSettingsBootstrapped => false,
+        | DeviceCommand::SetReadReceiptsDisabled(_) => false,
     }
 }
 
@@ -2094,14 +2105,56 @@ impl PersistenceManager {
         self.flush().await
     }
 
+    async fn load_link_preview_settings(&mut self) -> Result<(), StoreError> {
+        let loaded = self.backend.load_link_preview_settings().await?;
+        *self
+            .link_preview_settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded.map(Arc::new);
+        Ok(())
+    }
+
+    pub(crate) fn link_preview_settings_snapshot(
+        &self,
+    ) -> Option<Arc<wacore::store::StoredLinkPreviewSettings>> {
+        self.link_preview_settings
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Apply one guarded settings write durably, then publish it. A
+    /// stale write the guard rejects saves nothing. A backend save
+    /// failure propagates and publishes nothing, so readers never see
+    /// state that a restart would lose.
+    async fn persist_link_preview_settings(
+        &self,
+        apply: impl FnOnce(&mut wacore::store::StoredLinkPreviewSettings) -> bool,
+    ) -> Result<(), StoreError> {
+        let mut next = self
+            .link_preview_settings_snapshot()
+            .map(|snapshot| (*snapshot).clone())
+            .unwrap_or_default();
+        if !apply(&mut next) {
+            return Ok(());
+        }
+        self.backend.save_link_preview_settings(&next).await?;
+        *self
+            .link_preview_settings
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(next));
+        Ok(())
+    }
+
     pub(crate) async fn persist_link_previews_disabled(
         &self,
         disabled: bool,
         at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.process_command(DeviceCommand::SetLinkPreviewsDisabled { disabled, at_ms })
-            .await;
-        self.flush().await
+        self.persist_link_preview_settings(|settings| {
+            settings.record_link_previews_disabled(disabled, at_ms)
+        })
+        .await
     }
 
     pub(crate) async fn persist_primary_link_preview_flags(
@@ -2110,13 +2163,15 @@ impl PersistenceManager {
         hq_thumbnail: bool,
         at_ms: i64,
     ) -> Result<(), StoreError> {
-        self.process_command(DeviceCommand::SetPrimaryLinkPreviewFlags {
-            link_preview,
-            hq_thumbnail,
-            at_ms,
+        self.persist_link_preview_settings(|settings| {
+            settings.record_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
         })
-        .await;
-        self.flush().await
+        .await
+    }
+
+    pub(crate) async fn mark_link_preview_settings_bootstrapped(&self) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(|settings| settings.mark_link_preview_bootstrapped())
+            .await
     }
 
     pub async fn read_chat_labels(

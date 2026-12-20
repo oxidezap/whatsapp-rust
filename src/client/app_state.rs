@@ -9176,10 +9176,13 @@ impl Client {
             let outcome =
                 crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(
                     &|| {
-                        let snapshot = self.persistence_manager.get_device_snapshot();
-                        snapshot
-                            .link_previews_disabled
-                            .map(|disabled| (disabled, snapshot.link_previews_disabled_at_ms))
+                        self.persistence_manager
+                            .link_preview_settings_snapshot()
+                            .and_then(|settings| {
+                                settings
+                                    .disabled
+                                    .map(|disabled| (disabled, settings.disabled_at_ms))
+                            })
                     },
                     || self.runtime.wall_time_utc(),
                     &self.core.event_bus,

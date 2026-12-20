@@ -68,10 +68,16 @@ diesel::table! {
         push_name -> Text,
         status_privacy -> Nullable<Binary>,
         mobile_session_binding -> Nullable<Binary>,
-        link_previews_disabled -> Nullable<Bool>,
-        link_previews_disabled_at_ms -> BigInt,
-        primary_link_preview_flags -> Integer,
-        primary_link_preview_flags_at_ms -> BigInt,
+    }
+}
+
+diesel::table! {
+    link_preview_settings (device_id) {
+        device_id -> Integer,
+        disabled -> Nullable<Bool>,
+        disabled_at_ms -> BigInt,
+        flags -> Integer,
+        flags_at_ms -> BigInt,
     }
 }
 
@@ -227,6 +233,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     kyber_prekeys,
     kyber_state,
     lid_pn_mapping,
+    link_preview_settings,
     msg_secrets,
     pending_inbound_messages,
     prekeys,

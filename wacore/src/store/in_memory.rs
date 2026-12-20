@@ -583,6 +583,7 @@ struct InMemoryState {
 
     // --- Device ---
     device: Option<Device>,
+    link_preview_settings: Option<Box<crate::store::StoredLinkPreviewSettings>>,
 }
 
 impl InMemoryState {
@@ -2923,6 +2924,7 @@ impl DeviceStore for InMemoryBackend {
             || !state.tc_tokens.is_empty()
             || !state.sent_messages.is_empty()
             || !state.pending_inbound.is_empty()
+            || state.link_preview_settings.is_some()
             || state.message_secrets.as_deref().is_some_and(|secrets| {
                 !secrets.rows.is_empty()
                     || secrets
@@ -2946,6 +2948,26 @@ impl DeviceStore for InMemoryBackend {
 
     async fn load(&self) -> Result<Option<Device>> {
         Ok(self.state.lock().await.device.clone())
+    }
+
+    async fn load_link_preview_settings(
+        &self,
+    ) -> Result<Option<crate::store::StoredLinkPreviewSettings>> {
+        Ok(self
+            .state
+            .lock()
+            .await
+            .link_preview_settings
+            .as_deref()
+            .cloned())
+    }
+
+    async fn save_link_preview_settings(
+        &self,
+        settings: &crate::store::StoredLinkPreviewSettings,
+    ) -> Result<()> {
+        self.state.lock().await.link_preview_settings = Some(Box::new(settings.clone()));
+        Ok(())
     }
 
     async fn exists(&self) -> Result<bool> {

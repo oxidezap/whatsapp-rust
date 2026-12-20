@@ -19,3 +19,4 @@ pub use device::{CachedNoiseCert, CachedServerCertChain, Device, DevicePropsOver
 pub use in_memory::InMemoryBackend;
 pub use persistence::PersistenceManager;
 pub use signal_cache::SignalStoreCache;
+pub use traits::StoredLinkPreviewSettings;
