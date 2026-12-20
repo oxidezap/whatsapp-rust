@@ -102,7 +102,7 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
             ));
         }
         let timers_ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            std::mem::drop(tokio::time::timeout(
+            drop(tokio::time::timeout(
                 std::time::Duration::ZERO,
                 std::future::pending::<()>(),
             ));
