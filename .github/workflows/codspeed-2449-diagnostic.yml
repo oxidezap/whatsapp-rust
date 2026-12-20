@@ -1,0 +1,130 @@
+name: CodSpeed 2449 diagnostic
+
+on:
+  push:
+    branches: ["diag/2449-paired-sim"]
+    paths: [".github/workflows/codspeed-2449-diagnostic.yml"]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: codspeed-2449-paired-sim-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  PROTOC_VERSION: "3.25.3"
+  MALLOC_ARENA_MAX: "1"
+  MALLOC_MMAP_THRESHOLD_: "131072"
+  MALLOC_TRIM_THRESHOLD_: "131072"
+  MALLOC_TOP_PAD_: "131072"
+
+jobs:
+  benchmarks:
+    name: encode_rtp paired simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-toolchain
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-core
+          incremental: 'false'
+          wrap-cargo: 'true'
+
+      - name: Key the libc6-dbg cache on the installed libc6
+        id: libc6
+        run: mbx xt ci workflow libc-version
+
+      - name: Cache the libc6-dbg package
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/libc6-dbg
+          key: libc6-dbg-${{ runner.arch }}-${{ steps.libc6.outputs.version }}
+
+      - name: Bound apt and pre-install libc6-dbg
+        env:
+          LIBC6_VERSION: ${{ steps.libc6.outputs.version }}
+        run: mbx xt ci workflow install-libc-debug
+
+      - name: Install tools (protoc, cargo-codspeed)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
+
+      - name: Arm A base build
+        run: |
+          git fetch --no-tags --depth=1 origin 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git checkout --detach 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          sed -i 's/fn encode_rtp(/fn encode_rtp_diag0(/' wacore/benches/voip_benchmark.rs
+          grep -n 'fn encode_rtp_diag0' wacore/benches/voip_benchmark.rs
+          git rev-parse HEAD
+          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+
+      - name: Arm A base run
+        id: run_a
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        env:
+          MBX_DISABLE: "1"
+        with:
+          mode: simulation
+          runner-version: "5.8.0"
+          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag0
+
+      - name: Arm A provenance
+        run: |
+          echo "arm A base 7fc347d6f88b2089183ec57ef50a79c81ff489d6 run-id ${{ steps.run_a.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Arm B head build
+        run: |
+          git fetch --no-tags --depth=1 origin refs/pull/2449/head
+          git checkout --detach 33c4a31ee4b173cd9f51456adb3ac75464ff2c03
+          sed -i 's/fn encode_rtp(/fn encode_rtp_diag1(/' wacore/benches/voip_benchmark.rs
+          grep -n 'fn encode_rtp_diag1' wacore/benches/voip_benchmark.rs
+          git rev-parse HEAD
+          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+
+      - name: Arm B head run
+        id: run_b
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        env:
+          MBX_DISABLE: "1"
+        with:
+          mode: simulation
+          runner-version: "5.8.0"
+          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag1
+
+      - name: Arm B provenance
+        run: |
+          echo "arm B head 33c4a31ee4b173cd9f51456adb3ac75464ff2c03 run-id ${{ steps.run_b.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Arm A2 base build
+        run: |
+          git fetch --no-tags --depth=1 origin 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          git checkout --detach 7fc347d6f88b2089183ec57ef50a79c81ff489d6
+          sed -i 's/fn encode_rtp(/fn encode_rtp_diag2(/' wacore/benches/voip_benchmark.rs
+          grep -n 'fn encode_rtp_diag2' wacore/benches/voip_benchmark.rs
+          git rev-parse HEAD
+          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+
+      - name: Arm A2 base run
+        id: run_a2
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        env:
+          MBX_DISABLE: "1"
+        with:
+          mode: simulation
+          runner-version: "5.8.0"
+          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp_diag2
+
+      - name: Arm A2 provenance
+        run: |
+          echo "arm A2 base 7fc347d6f88b2089183ec57ef50a79c81ff489d6 run-id ${{ steps.run_a2.outputs.run-id }}" | tee -a "$GITHUB_STEP_SUMMARY"
