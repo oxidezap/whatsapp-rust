@@ -276,7 +276,10 @@ pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
             report_blocks.append(&mut parsed);
         }
 
-        if matches!(packet_type, RTCP_PT_RTPFB | RTCP_PT_PSFB) && packet.len() >= 12 {
+        if matches!(packet_type, RTCP_PT_RTPFB | RTCP_PT_PSFB) {
+            if packet.len() < 12 {
+                return None;
+            }
             let fmt = if raw_count & 0x10 != 0 {
                 uses_whatsapp_profile_extension = true;
                 raw_count & 0x0f
@@ -296,7 +299,11 @@ pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
             }
             // FIR commonly leaves the media-source field zero and names targets in 8-byte FCI rows.
             if packet_type == RTCP_PT_PSFB && fmt == 4 {
-                for fci in packet[12..].as_chunks::<8>().0.iter() {
+                let (chunks, remainder) = packet[12..].as_chunks::<8>();
+                if !remainder.is_empty() {
+                    return None;
+                }
+                for fci in chunks {
                     referenced_ssrcs.push(u32::from_be_bytes(fci[..4].try_into().ok()?));
                 }
             }
@@ -2547,5 +2554,27 @@ mod tests {
         let mut sdes = build_source_description(1, b"00000@pj000000.org");
         *sdes.last_mut().unwrap() = 1;
         assert!(summarize_rtcp(&sdes).is_none());
+    }
+
+    #[test]
+    fn truncated_feedback_packets_are_rejected() {
+        // RFC 4585 §6.1: RTPFB and PSFB require a 12-byte common header (including media SSRC).
+        assert!(summarize_rtcp(&[0x81, RTCP_PT_RTPFB, 0, 1, 0, 0, 0, 1]).is_none());
+        assert!(summarize_rtcp(&[0x81, RTCP_PT_PSFB, 0, 1, 0, 0, 0, 1]).is_none());
+
+        // Padding that eats into the 4-byte media SSRC leaves only 8 bytes and must be rejected.
+        let mut padded_short = vec![0xa1, RTCP_PT_RTPFB, 0, 4];
+        padded_short.extend_from_slice(&1u32.to_be_bytes());
+        padded_short.extend_from_slice(&2u32.to_be_bytes());
+        padded_short.extend_from_slice(&[0, 10, 0, 0]);
+        padded_short.extend_from_slice(&[0, 0, 0, 12]);
+        assert!(summarize_rtcp(&padded_short).is_none());
+
+        // RFC 5104 §4.3.1.1: FIR FCI entries are 8 bytes each; a 4-byte trailing entry is invalid.
+        let mut truncated_fir = vec![0x84, RTCP_PT_PSFB, 0, 3];
+        truncated_fir.extend_from_slice(&0x1111_2222u32.to_be_bytes());
+        truncated_fir.extend_from_slice(&0u32.to_be_bytes());
+        truncated_fir.extend_from_slice(&0x5555_6666u32.to_be_bytes());
+        assert!(summarize_rtcp(&truncated_fir).is_none());
     }
 }
