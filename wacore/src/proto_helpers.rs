@@ -166,11 +166,15 @@ pub trait MessageBuilderExt {
 
     /// Text carrying a link preview. With no preview this is plain
     /// [`Self::text`]. An HQ thumbnail that arrived incomplete is left off
-    /// the message and the small inline thumbnail stands alone.
+    /// the message and the small inline thumbnail stands alone. The
+    /// default impl attaches nothing, for types that do not support
+    /// previews.
     fn text_with_link_preview(
         text: impl Into<String>,
-        preview: Option<crate::types::link_preview::LinkPreview>,
-    ) -> wa::Message;
+        _preview: Option<crate::types::link_preview::LinkPreview>,
+    ) -> wa::Message {
+        Self::text(text)
+    }
 }
 
 impl MessageBuilderExt for wa::Message {
