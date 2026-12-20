@@ -259,6 +259,12 @@ impl LinkPreviewKey {
 struct LinkPreviewScope {
     account: String,
     generation: u64,
+    /// Phone-number user from the authenticated device record, when one
+    /// is known. The account label flips from `pn:` to `lid:` when the
+    /// record learns its LID, without changing identity or generation,
+    /// so this is the only evidence accepted for treating the two
+    /// labels as the same account. Absent on either side never matches.
+    pn_user: Option<String>,
 }
 
 struct PendingInner {
@@ -280,15 +286,18 @@ pub(crate) struct PendingLinkPreview {
     stanza_id: String,
     key: LinkPreviewKey,
     account: String,
+    pn_user: Option<String>,
     generation: u64,
-    seq: u64,
     inner: Mutex<PendingInner>,
     settled_event: event_listener::Event,
 }
 
 impl PendingLinkPreview {
     fn scope_matches(&self, scope: &LinkPreviewScope) -> bool {
-        self.account == scope.account && self.generation == scope.generation
+        if self.generation != scope.generation {
+            return false;
+        }
+        self.account == scope.account || (self.pn_user.is_some() && self.pn_user == scope.pn_user)
     }
 
     fn mark_sent(&self) {
@@ -343,12 +352,17 @@ impl PendingLinkPreview {
 enum LinkPreviewClaim {
     Owner(Arc<PendingLinkPreview>),
     Attached(Arc<PendingLinkPreview>),
+    /// The pending map is full. The caller must not send or wait: no
+    /// entry exists for it, and admitted entries are never retired to
+    /// make room.
+    Rejected,
 }
 
 impl LinkPreviewClaim {
     fn entry(&self) -> Arc<PendingLinkPreview> {
         match self {
             Self::Owner(entry) | Self::Attached(entry) => Arc::clone(entry),
+            Self::Rejected => unreachable!("rejected claims have no pending entry"),
         }
     }
 }
@@ -356,7 +370,6 @@ impl LinkPreviewClaim {
 #[derive(Default)]
 struct PendingMap {
     by_stanza: HashMap<String, Arc<PendingLinkPreview>>,
-    next_seq: u64,
 }
 
 struct CacheEntry {
@@ -408,24 +421,15 @@ impl LinkPreviewState {
             inner.waiters = inner.waiters.saturating_add(1);
             return LinkPreviewClaim::Attached(Arc::clone(entry));
         }
-        if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS
-            && let Some(oldest) = map
-                .by_stanza
-                .values()
-                .min_by_key(|entry| entry.seq)
-                .map(Arc::clone)
-        {
-            map.by_stanza.remove(&oldest.stanza_id);
-            oldest.settle_without_response();
+        if map.by_stanza.len() >= MAX_PENDING_LINK_PREVIEWS {
+            return LinkPreviewClaim::Rejected;
         }
-        let seq = map.next_seq;
-        map.next_seq = map.next_seq.saturating_add(1);
         let entry = Arc::new(PendingLinkPreview {
             stanza_id: stanza_id.clone(),
             key,
             account: scope.account.clone(),
+            pn_user: scope.pn_user.clone(),
             generation: scope.generation,
-            seq,
             inner: Mutex::new(PendingInner {
                 settled: false,
                 sent: false,
@@ -712,6 +716,12 @@ impl Client {
             generation: self
                 .connection_generation
                 .load(std::sync::atomic::Ordering::Acquire),
+            pn_user: self
+                .persistence_manager
+                .get_device_snapshot()
+                .pn
+                .as_ref()
+                .map(|pn| pn.user.to_string()),
         }
     }
 
@@ -846,6 +856,17 @@ impl Client {
         let deadline = self.runtime.monotonic_time() + timeout;
         let stanza_id = self.generate_message_id().as_str().to_string();
         let claim = state.claim(key.clone(), stanza_id.clone(), &scope);
+        if matches!(claim, LinkPreviewClaim::Rejected) {
+            return if self.link_previews_now_disabled() {
+                Err(LinkPreviewError::Disabled)
+            } else if options.minimal_fallback {
+                Ok(minimal_link_preview(url))
+            } else {
+                Err(LinkPreviewError::Failed(
+                    "too many link preview requests are already pending".into(),
+                ))
+            };
+        }
         let owner = matches!(claim, LinkPreviewClaim::Owner(_));
         let entry = claim.entry();
         let _guard = PendingGuard {
@@ -1101,6 +1122,7 @@ mod tests {
         LinkPreviewScope {
             account: "pn:15551234567".into(),
             generation,
+            pn_user: Some("15551234567".to_string()),
         }
     }
 
@@ -1990,16 +2012,93 @@ mod tests {
         );
         drop(inner);
 
-        let plain_claim = state.claim(key("https://example.com/a"), "s-plain".into(), &scope(1));
-        let plain_entry = plain_claim.entry();
-        state.abandon(&plain_entry, true);
+        // Isolated control state: the queued scenario above keeps its
+        // completed entry in the first state's map through the attached
+        // claim, and a claim here must not attach to it.
+        let plain_state = LinkPreviewState::default();
+        let plain_claim =
+            plain_state.claim(key("https://example.com/a"), "s-plain".into(), &scope(1));
         assert!(
-            plain_entry
+            matches!(plain_claim, LinkPreviewClaim::Owner(_)),
+            "the control claim owns a fresh entry"
+        );
+        let plain_entry = plain_claim.entry();
+        plain_state.abandon(&plain_entry, true);
+        {
+            let inner = plain_entry
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert!(
+                inner.settled,
+                "an ask that never reached the socket retires empty"
+            );
+            assert!(
+                inner.response.is_none(),
+                "the retired ask holds no response"
+            );
+        }
+        assert_eq!(plain_state.pending_count(), 0);
+    }
+
+    #[test]
+    fn pn_to_lid_transition_preserves_the_in_flight_ask() {
+        let state = LinkPreviewState::default();
+        let claim = state.claim(key("https://example.com/a"), "s-lid".into(), &scope(1));
+        assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
+        let lid_scope = LinkPreviewScope {
+            account: "lid:999888777".into(),
+            generation: 1,
+            pn_user: Some("15551234567".to_string()),
+        };
+        assert!(
+            state.complete("s-lid", &PdoLinkPreviewResponse::default(), &lid_scope),
+            "the same phone identity in the same generation completes across the label change"
+        );
+
+        let other_claim = state.claim(key("https://example.com/b"), "s-other".into(), &scope(1));
+        let other_entry = other_claim.entry();
+        let wrong_pn_scope = LinkPreviewScope {
+            account: "lid:999888777".into(),
+            generation: 1,
+            pn_user: Some("19998887777".to_string()),
+        };
+        assert!(
+            !state.complete(
+                "s-other",
+                &PdoLinkPreviewResponse::default(),
+                &wrong_pn_scope
+            ),
+            "a different phone identity never completes the ask"
+        );
+        assert!(
+            other_entry
                 .inner
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .settled,
-            "an ask that never reached the socket retires empty"
+            "the mismatched answer retires the ask empty"
+        );
+    }
+
+    #[test]
+    fn claim_at_capacity_rejects_without_evicting_admitted_work() {
+        let state = LinkPreviewState::default();
+        for index in 0..MAX_PENDING_LINK_PREVIEWS {
+            let claim = state.claim(
+                key(&format!("https://example.com/{index}")),
+                format!("s-{index}"),
+                &scope(1),
+            );
+            assert!(matches!(claim, LinkPreviewClaim::Owner(_)));
+        }
+        let rejected = state.claim(key("https://example.com/new"), "s-new".into(), &scope(1));
+        assert!(matches!(rejected, LinkPreviewClaim::Rejected));
+        assert_eq!(state.pending_count(), MAX_PENDING_LINK_PREVIEWS);
+        let attached = state.claim(key("https://example.com/0"), "s-again".into(), &scope(1));
+        assert!(
+            matches!(attached, LinkPreviewClaim::Attached(_)),
+            "coalescing onto an admitted ask still works at capacity"
         );
     }
 
