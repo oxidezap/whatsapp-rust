@@ -132,8 +132,10 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
         // The deadline also bounds the wait for a worker. A saturated
         // blocking pool would otherwise hold the caller past the budget
         // even though the task itself checks the same deadline once it
-        // starts. Dropping the wait on timeout leaves the task to finish
-        // its bounded work in the background.
+        // starts. On timeout the wait aborts the task handle, which
+        // removes work that has not started yet from the pool queue. Work
+        // already running keeps its internal deadline and its result is
+        // discarded.
         DeadlineWait {
             task,
             deadline,
@@ -283,7 +285,11 @@ fn timer_thread(timer: std::sync::Arc<SharedTimer>) {
 }
 
 /// Bounds the wait for a blocking fetch task by a deadline registered
-/// with the shared timer.
+/// with the shared timer. Cancelling the wait, by timeout or by drop,
+/// aborts the task handle. For a blocking task that has not started yet
+/// the abort removes it from the pool queue so it never runs. A task
+/// already running cannot be interrupted this way; it keeps the
+/// internal work deadline and its result is discarded.
 struct DeadlineWait {
     task: tokio::task::JoinHandle<Result<LinkPreview, LinkPreviewError>>,
     deadline: wacore::time::Instant,
@@ -320,6 +326,7 @@ impl Future for DeadlineWait {
                     .is_zero()
                 {
                     this.cancel_registration();
+                    this.task.abort();
                     return Poll::Ready(Err(LinkPreviewError::Timeout));
                 }
                 this.registration =
@@ -333,6 +340,7 @@ impl Future for DeadlineWait {
 impl Drop for DeadlineWait {
     fn drop(&mut self) {
         self.cancel_registration();
+        self.task.abort();
     }
 }
 
@@ -1491,6 +1499,105 @@ mod tests {
         assert!(
             elapsed < std::time::Duration::from_millis(250),
             "caller must not wait for the queued worker, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn deadline_wait_timeout_aborts_queued_work_before_it_starts() {
+        // The single blocking worker stays busy past the deadline, so the
+        // dummy job is still queued when the wait times out. Aborting the
+        // handle must remove it from the queue instead of letting it run
+        // after the caller already gave up.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = runtime.block_on({
+            let started = std::sync::Arc::clone(&started);
+            async move {
+                let occupier = tokio::task::spawn_blocking(|| {
+                    thread::sleep(std::time::Duration::from_millis(300));
+                });
+                let job_started = std::sync::Arc::clone(&started);
+                let task = tokio::task::spawn_blocking(move || {
+                    job_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(LinkPreview::builder().url("https://example.com/").build())
+                });
+                let timer = shared_timer().expect("shared timer starts");
+                let wait = DeadlineWait {
+                    task,
+                    deadline: wacore::time::Instant::now() + std::time::Duration::from_millis(30),
+                    timer,
+                    registration: None,
+                };
+                let result = wait.await;
+                let _ = occupier.await;
+                result
+            }
+        });
+        assert!(
+            matches!(result, Err(LinkPreviewError::Timeout)),
+            "queued wait must time out, got {result:?}"
+        );
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "aborted queued work must never start"
+        );
+    }
+
+    #[test]
+    fn deadline_wait_drop_aborts_and_deregisters() {
+        struct CountWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime.block_on({
+            let started = std::sync::Arc::clone(&started);
+            async move {
+                let occupier = tokio::task::spawn_blocking(|| {
+                    thread::sleep(std::time::Duration::from_millis(300));
+                });
+                let job_started = std::sync::Arc::clone(&started);
+                let task = tokio::task::spawn_blocking(move || {
+                    job_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    Ok(LinkPreview::builder().url("https://example.com/").build())
+                });
+                let timer = shared_timer().expect("shared timer starts");
+                let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+                let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes)));
+                let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(60);
+                let registration = timer.arm(None, deadline, &waker);
+                let wait = DeadlineWait {
+                    task,
+                    deadline,
+                    timer: std::sync::Arc::clone(&timer),
+                    registration: Some(registration),
+                };
+                drop(wait);
+                assert!(
+                    timer
+                        .registrations
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .is_empty(),
+                    "drop must deregister synchronously"
+                );
+                let _ = occupier.await;
+            }
+        });
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !started.load(std::sync::atomic::Ordering::SeqCst),
+            "work aborted on drop must never start"
         );
     }
 
