@@ -6935,6 +6935,9 @@ impl DeviceStore for SqliteStore {
     }
 
     async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        if std::env::var_os("DIAG_STUB_SETTINGS").is_some() {
+            return Ok(None);
+        }
         let device_id = self.device_id;
         let row = self
             .read_query(move |conn| {
@@ -6956,6 +6959,9 @@ impl DeviceStore for SqliteStore {
     }
 
     async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        if std::env::var_os("DIAG_STUB_SETTINGS").is_some() {
+            return Ok(());
+        }
         let device_id = self.device_id;
         let disabled = settings.disabled;
         let disabled_at_ms = settings.disabled_at_ms;
