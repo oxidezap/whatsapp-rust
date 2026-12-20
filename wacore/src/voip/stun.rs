@@ -421,7 +421,7 @@ pub fn is_allocate_error(data: &[u8]) -> bool {
 }
 
 pub fn is_whatsapp_pong(data: &[u8], transaction_id: Option<&[u8]>) -> bool {
-    if !is_stun_packet(data) || stun_message_type(data) != Some(MSG_WHATSAPP_PONG) {
+    if !is_complete_stun(data) || stun_message_type(data) != Some(MSG_WHATSAPP_PONG) {
         return false;
     }
     match transaction_id {
@@ -1071,5 +1071,42 @@ mod tests {
         assert!(is_whatsapp_pong(&pong, None));
         let wrong_tx = [0u8; 12];
         assert!(!is_whatsapp_pong(&pong, Some(&wrong_tx)));
+    }
+
+    #[test]
+    fn pong_rejects_malformed_stun_framing() {
+        let tx = [0x42u8; 12];
+        let mut valid_pong = build_whatsapp_ping(&tx).to_vec();
+        valid_pong[0..2].copy_from_slice(&MSG_WHATSAPP_PONG.to_be_bytes());
+
+        // Truncated packet (only message type, no full 20-byte header).
+        assert!(!is_whatsapp_pong(&valid_pong[..2], None));
+        assert!(!is_whatsapp_pong(&valid_pong[..2], Some(&[])));
+
+        // Wrong STUN magic cookie must fail even when transaction ID matches.
+        let mut bad_cookie = valid_pong.clone();
+        bad_cookie[4] ^= 0xff;
+        assert!(!is_whatsapp_pong(&bad_cookie, Some(&tx)));
+        assert!(!is_whatsapp_pong(&bad_cookie, None));
+
+        // Declared body length exceeding available bytes (truncated body).
+        let mut truncated_body = valid_pong.clone();
+        truncated_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        assert!(!is_whatsapp_pong(&truncated_body, Some(&tx)));
+        assert!(!is_whatsapp_pong(&truncated_body, None));
+
+        // Declared body length not aligned to 4 bytes.
+        let mut unaligned_body = valid_pong.clone();
+        unaligned_body[2..4].copy_from_slice(&1u16.to_be_bytes());
+        unaligned_body.push(0xaa);
+        assert!(!is_whatsapp_pong(&unaligned_body, Some(&tx)));
+        assert!(!is_whatsapp_pong(&unaligned_body, None));
+
+        // Valid pong with 4-byte-aligned body still matches.
+        let mut with_body = valid_pong;
+        with_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        with_body.extend_from_slice(&[0u8; 4]);
+        assert!(is_whatsapp_pong(&with_body, Some(&tx)));
+        assert!(is_whatsapp_pong(&with_body, None));
     }
 }
