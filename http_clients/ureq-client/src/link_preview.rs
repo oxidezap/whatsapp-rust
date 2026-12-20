@@ -122,6 +122,11 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
                 "link preview deadline timer is unavailable".into(),
             ));
         };
+        if !timer.has_capacity() {
+            return Err(LinkPreviewError::Failed(
+                "link preview deadline timer is saturated".into(),
+            ));
+        }
         let task =
             tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline));
         // The deadline also bounds the wait for a worker. A saturated
@@ -151,6 +156,12 @@ struct SharedTimer {
     changed: std::sync::Condvar,
     next_id: AtomicU64,
 }
+
+/// Upper bound on simultaneous deadline registrations. One registration
+/// exists per in-flight wait and leaves on settle, drop, or firing, so
+/// the map drains by itself. The cap only guards against accumulation
+/// from callers holding many waits open at once.
+const MAX_TIMER_REGISTRATIONS: usize = 256;
 
 type TimerRegistration = (wacore::time::Instant, u64);
 
@@ -207,6 +218,14 @@ impl SharedTimer {
         drop(registrations);
         self.changed.notify_one();
         key
+    }
+
+    fn has_capacity(&self) -> bool {
+        self.registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len()
+            < MAX_TIMER_REGISTRATIONS
     }
 
     fn cancel(&self, key: TimerRegistration) {
@@ -1473,6 +1492,31 @@ mod tests {
             elapsed < std::time::Duration::from_millis(250),
             "caller must not wait for the queued worker, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn shared_timer_registration_count_is_capped() {
+        struct CountWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let timer = SharedTimer::start().expect("timer thread starts");
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes)));
+        let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(60);
+        let mut keys = Vec::new();
+        for _ in 0..MAX_TIMER_REGISTRATIONS {
+            keys.push(timer.arm(None, deadline, &waker));
+        }
+        assert!(!timer.has_capacity(), "a full timer reports no capacity");
+        let first = keys.pop().expect("one registration");
+        timer.cancel(first);
+        assert!(timer.has_capacity(), "cancelling frees a slot");
+        for key in keys {
+            timer.cancel(key);
+        }
     }
 
     #[test]
