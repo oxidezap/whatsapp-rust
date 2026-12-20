@@ -102,6 +102,11 @@ pub trait SendObserver: crate::sync_marker::MaybeSendSync {
         false
     }
 
+    /// Called once this frame's job is queued with the sender task,
+    /// before any worker picks it up. Not called when the enqueue
+    /// itself is cancelled or the channel is closed.
+    fn queued(&self) {}
+
     /// Called immediately before the frame's transport write begins.
     fn sending(&self);
     /// Called after that write succeeds, even if the caller was cancelled.
@@ -116,13 +121,13 @@ struct SendJob {
 
 struct ObservedSendJob {
     job: SendJob,
-    observer: Option<Box<dyn SendObserver>>,
+    observer: Option<Arc<dyn SendObserver>>,
 }
 
 type SendWaiter = (
     oneshot::Sender<SendResult>,
     usize,
-    Option<Box<dyn SendObserver>>,
+    Option<Arc<dyn SendObserver>>,
 );
 
 /// Observer for plaintext frames sent over the wire before encryption.
@@ -566,6 +571,8 @@ impl NoiseSocket {
     ) -> std::result::Result<oneshot::Receiver<SendResult>, EncryptSendError> {
         let (response_tx, response_rx) = oneshot::channel();
 
+        let observer: Option<Arc<dyn SendObserver>> = observer.map(Arc::from);
+        let queued_observer = observer.clone();
         let job = ObservedSendJob {
             job: SendJob {
                 plaintext,
@@ -576,6 +583,9 @@ impl NoiseSocket {
 
         if let Err(_send_err) = self.send_job_tx.send(job).await {
             return Err(EncryptSendError::channel_closed());
+        }
+        if let Some(observer) = &queued_observer {
+            observer.queued();
         }
 
         Ok(response_rx)
@@ -772,7 +782,7 @@ mod tests {
                         plaintext: bytes::Bytes::from_static(b"payload"),
                         response_tx,
                     },
-                    observer,
+                    observer: observer.map(Arc::from),
                 })
                 .ok()
                 .unwrap();
