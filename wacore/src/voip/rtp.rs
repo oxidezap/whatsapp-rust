@@ -425,6 +425,9 @@ pub fn plain_rtp_payload(packet: &[u8]) -> Option<&[u8]> {
     let mut payload = packet.get(header_len..)?;
     if packet[0] & 0x20 != 0 {
         let padding = usize::from(*payload.last()?);
+        if padding == 0 {
+            return None;
+        }
         payload = payload.get(..payload.len().checked_sub(padding)?)?;
     }
     (!payload.is_empty()).then_some(payload)
@@ -1347,6 +1350,20 @@ mod tests {
             video_extension: None,
         });
         assert_eq!(plain_rtp_payload(&header_only), None);
+
+        // RFC 3550 §5.1: padding count includes itself, so zero is invalid when P is set.
+        let mut zero_padding = encode_rtp_header(&RtpHeader {
+            marker: false,
+            payload_type: RTP_PAYLOAD_TYPE_MLOW_SEPARATE,
+            sequence_number: 10,
+            timestamp: 1920,
+            ssrc: 0x1234_5678,
+            extension_word: None,
+            video_extension: None,
+        });
+        zero_padding[0] |= 0x20;
+        zero_padding.extend([0x50, 1, 2, 0]);
+        assert_eq!(plain_rtp_payload(&zero_padding), None);
     }
 
     #[test]
