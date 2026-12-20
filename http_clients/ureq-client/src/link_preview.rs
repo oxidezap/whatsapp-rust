@@ -200,7 +200,7 @@ impl SharedTimer {
         existing: Option<TimerRegistration>,
         deadline: wacore::time::Instant,
         waker: &std::task::Waker,
-    ) -> TimerRegistration {
+    ) -> Option<TimerRegistration> {
         let mut registrations = self
             .registrations
             .lock()
@@ -209,7 +209,13 @@ impl SharedTimer {
             && let Some(slot) = registrations.get_mut(&key)
         {
             *slot = waker.clone();
-            return key;
+            return Some(key);
+        }
+        // The cap is enforced here, under the same lock as the insert,
+        // because the caller-side capacity check races other callers
+        // registering at the same moment.
+        if registrations.len() >= MAX_TIMER_REGISTRATIONS {
+            return None;
         }
         let key = (
             deadline,
@@ -219,7 +225,7 @@ impl SharedTimer {
         registrations.insert(key, waker.clone());
         drop(registrations);
         self.changed.notify_one();
-        key
+        Some(key)
     }
 
     fn has_capacity(&self) -> bool {
@@ -329,8 +335,10 @@ impl Future for DeadlineWait {
                     this.task.abort();
                     return Poll::Ready(Err(LinkPreviewError::Timeout));
                 }
-                this.registration =
-                    Some(this.timer.arm(this.registration, this.deadline, cx.waker()));
+                // A full timer leaves this wait unregistered. The task
+                // poll above still wakes on completion, and the task
+                // checks the same deadline once it runs.
+                this.registration = this.timer.arm(this.registration, this.deadline, cx.waker());
                 Poll::Pending
             }
         }
@@ -1571,11 +1579,14 @@ mod tests {
                     job_started.store(true, std::sync::atomic::Ordering::SeqCst);
                     Ok(LinkPreview::builder().url("https://example.com/").build())
                 });
-                let timer = shared_timer().expect("shared timer starts");
+                // A dedicated timer instance keeps this assertion about
+                // this wait only, unaffected by registrations that other
+                // tests hold on the process-wide timer in parallel.
+                let timer = SharedTimer::start().expect("timer thread starts");
                 let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes)));
                 let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(60);
-                let registration = timer.arm(None, deadline, &waker);
+                let registration = timer.arm(None, deadline, &waker).expect("slot available");
                 let wait = DeadlineWait {
                     task,
                     deadline,
@@ -1615,12 +1626,24 @@ mod tests {
         let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(60);
         let mut keys = Vec::new();
         for _ in 0..MAX_TIMER_REGISTRATIONS {
-            keys.push(timer.arm(None, deadline, &waker));
+            keys.push(
+                timer
+                    .arm(None, deadline, &waker)
+                    .expect("slot available below the cap"),
+            );
         }
         assert!(!timer.has_capacity(), "a full timer reports no capacity");
+        assert!(
+            timer.arm(None, deadline, &waker).is_none(),
+            "arm refuses a new registration at the cap"
+        );
         let first = keys.pop().expect("one registration");
         timer.cancel(first);
         assert!(timer.has_capacity(), "cancelling frees a slot");
+        let extra = timer
+            .arm(None, deadline, &waker)
+            .expect("arm accepts a registration after a cancellation");
+        timer.cancel(extra);
         for key in keys {
             timer.cancel(key);
         }
@@ -1639,7 +1662,9 @@ mod tests {
         let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes.clone())));
         let now = wacore::time::Instant::now();
 
-        let key = timer.arm(None, now + std::time::Duration::from_secs(60), &waker);
+        let key = timer
+            .arm(None, now + std::time::Duration::from_secs(60), &waker)
+            .expect("slot available");
         timer.cancel(key);
         assert!(
             timer
@@ -1650,7 +1675,7 @@ mod tests {
             "cancel removes the registration"
         );
 
-        let _due = timer.arm(None, now, &waker);
+        let _due = timer.arm(None, now, &waker).expect("slot available");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while wakes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             assert!(
