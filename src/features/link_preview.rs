@@ -1668,6 +1668,12 @@ mod tests {
     #[tokio::test]
     async fn pdo_dispatch_completes_the_pending_ask_it_answers() {
         let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetId(Some(
+                wacore_binary::Jid::pn("15551234567"),
+            )))
+            .await;
         let claim = client.link_preview_state().claim(
             key("https://example.com/a"),
             "s-dispatch".into(),
