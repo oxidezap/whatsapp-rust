@@ -1190,7 +1190,10 @@ fn sniff_image(bytes: &[u8]) -> Option<(ImageKind, Option<(u32, u32)>)> {
         return Some((ImageKind::Jpeg, jpeg_dimensions(bytes)));
     }
     if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let dims = if bytes.len() >= 24 {
+        let dims = if bytes.len() >= 24
+            && &bytes[12..16] == b"IHDR"
+            && u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) == 13
+        {
             let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
             let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
             positive_dims(width, height)
@@ -1238,10 +1241,10 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         }
         let marker = bytes[marker_at];
         let segment = marker_at + 1;
-        if marker == 0xDA || marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
-            if marker == 0xDA {
-                return None;
-            }
+        if marker == 0xDA || marker == 0xD9 {
+            return None;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
             pos = segment;
             continue;
         }
@@ -1267,12 +1270,15 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
                 | 0xCE
                 | 0xCF
         );
-        if is_sof && segment + 7 <= bytes.len() {
+        if is_sof {
+            if len < 7 || segment + 7 > bytes.len() {
+                return None;
+            }
             let height = u16::from_be_bytes([bytes[segment + 3], bytes[segment + 4]]) as u32;
             let width = u16::from_be_bytes([bytes[segment + 5], bytes[segment + 6]]) as u32;
             return positive_dims(width, height);
         }
-        pos = segment + len;
+        pos = segment.checked_add(len)?;
     }
     None
 }
@@ -1282,10 +1288,13 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
 /// marker is copied untouched, and a truncated walk keeps the prefix read
 /// so far rather than failing the whole image.
 fn strip_jpeg_exif(bytes: &[u8]) -> Vec<u8> {
+    if bytes.len() < 2 {
+        return bytes.to_vec();
+    }
     let mut out = Vec::with_capacity(bytes.len());
     out.extend_from_slice(&bytes[..2]);
     let mut pos = 2usize;
-    while pos + 4 <= bytes.len() {
+    while pos + 2 <= bytes.len() {
         if bytes[pos] != 0xFF {
             break;
         }
@@ -1302,7 +1311,11 @@ fn strip_jpeg_exif(bytes: &[u8]) -> Vec<u8> {
             out.extend_from_slice(&bytes[pos..]);
             return out;
         }
-        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD9).contains(&marker) {
+        if marker == 0xD9 {
+            out.extend_from_slice(&bytes[pos..segment]);
+            return out;
+        }
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
             out.extend_from_slice(&bytes[pos..segment]);
             pos = segment;
             continue;
@@ -1311,12 +1324,16 @@ fn strip_jpeg_exif(bytes: &[u8]) -> Vec<u8> {
             break;
         }
         let len = u16::from_be_bytes([bytes[segment], bytes[segment + 1]]) as usize;
-        let end = (segment + len).min(bytes.len());
+        if len < 2 {
+            break;
+        }
+        let next = segment.saturating_add(len);
+        let end = next.min(bytes.len());
         if marker != 0xE1 {
             out.extend_from_slice(&bytes[pos..end]);
         }
-        pos = segment + len;
-        if end < segment + len {
+        pos = end;
+        if end < next {
             break;
         }
     }
@@ -1331,9 +1348,11 @@ fn webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         return None;
     }
     let fourcc = &bytes[12..16];
-    let data = &bytes[20..];
+    let chunk_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]) as usize;
+    let chunk_len = chunk_size.min(bytes.len() - 20);
+    let data = &bytes[20..20 + chunk_len];
     match fourcc {
-        b"VP8 " if data.len() >= 10 => {
+        b"VP8 " if data.len() >= 10 && data[0] & 0x01 == 0 && data[3..6] == [0x9D, 0x01, 0x2A] => {
             let width = u16::from_le_bytes([data[6], data[7]]) as u32 & 0x3FFF;
             let height = u16::from_le_bytes([data[8], data[9]]) as u32 & 0x3FFF;
             positive_dims(width, height)
@@ -2365,6 +2384,89 @@ mod tests {
         assert!(
             matches!(error, LinkPreviewError::Timeout),
             "body timeout must stay a Timeout, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn jpeg_dimensions_rejects_truncated_sof_and_stops_at_eoi() {
+        // SOF0 claiming len=4 (too short for height/width) followed by trailing bytes
+        // that would otherwise be misread as dimensions.
+        let mut short_sof = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x04, 0x08, 0x00];
+        short_sof.extend_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(jpeg_dimensions(&short_sof), None);
+
+        // EOI before any SOF must stop scanning instead of reading trailing data.
+        let mut after_eoi = vec![0xFF, 0xD8, 0xFF, 0xD9];
+        after_eoi.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x08, 0x08, 0x00, 0x03, 0x00, 0x02, 0x01]);
+        assert_eq!(jpeg_dimensions(&after_eoi), None);
+    }
+
+    #[test]
+    fn strip_jpeg_exif_stops_on_invalid_length_and_preserves_eoi() {
+        // Segment length < 2 is invalid in JPEG; must not emit a truncated marker.
+        let bad_len = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x02];
+        assert_eq!(strip_jpeg_exif(&bad_len), vec![0xFF, 0xD8]);
+
+        let bad_len_one = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0xFF, 0xDA, 0x00, 0x02];
+        assert_eq!(strip_jpeg_exif(&bad_len_one), vec![0xFF, 0xD8]);
+
+        // Trailing 2-byte EOI marker must be preserved instead of dropped.
+        let metadata_only_with_eoi = vec![
+            0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x06, b'E', b'x', b'i', b'f', 0xFF, 0xD9,
+        ];
+        assert_eq!(
+            strip_jpeg_exif(&metadata_only_with_eoi),
+            vec![0xFF, 0xD8, 0xFF, 0xD9]
+        );
+    }
+
+    #[test]
+    fn sniff_image_validates_png_ihdr_and_webp_chunk_framing() {
+        // PNG whose first chunk is not IHDR must not fabricate dimensions.
+        let mut wrong_chunk = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        wrong_chunk.extend_from_slice(&13u32.to_be_bytes());
+        wrong_chunk.extend_from_slice(b"tEXt");
+        wrong_chunk.extend_from_slice(&640u32.to_be_bytes());
+        wrong_chunk.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(sniff_image(&wrong_chunk), Some((ImageKind::Png, None)));
+
+        // PNG with invalid IHDR length (!= 13) must not report dimensions.
+        let mut short_ihdr = vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A];
+        short_ihdr.extend_from_slice(&4u32.to_be_bytes());
+        short_ihdr.extend_from_slice(b"IHDR");
+        short_ihdr.extend_from_slice(&640u32.to_be_bytes());
+        short_ihdr.extend_from_slice(&480u32.to_be_bytes());
+        assert_eq!(sniff_image(&short_ihdr), Some((ImageKind::Png, None)));
+
+        // WebP VP8X declaring chunk_size < 10 must not read past the chunk.
+        let mut short_vp8x = b"RIFF".to_vec();
+        short_vp8x.extend_from_slice(&[0u8; 4]);
+        short_vp8x.extend_from_slice(b"WEBPVP8X");
+        short_vp8x.extend_from_slice(&4u32.to_le_bytes());
+        short_vp8x.extend_from_slice(&[0u8; 4]);
+        short_vp8x.extend_from_slice(&799u32.to_le_bytes()[..3]);
+        short_vp8x.extend_from_slice(&599u32.to_le_bytes()[..3]);
+        assert_eq!(sniff_image(&short_vp8x), Some((ImageKind::WebP, None)));
+
+        // WebP lossy VP8 without the 0x9D 0x01 0x2A keyframe start code must be rejected,
+        // while a valid VP8 keyframe parses its dimensions.
+        let mut bad_vp8 = b"RIFF".to_vec();
+        bad_vp8.extend_from_slice(&[0u8; 4]);
+        bad_vp8.extend_from_slice(b"WEBPVP8 ");
+        bad_vp8.extend_from_slice(&10u32.to_le_bytes());
+        bad_vp8.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0xF0, 0x00]);
+        assert_eq!(sniff_image(&bad_vp8), Some((ImageKind::WebP, None)));
+
+        let mut good_vp8 = b"RIFF".to_vec();
+        good_vp8.extend_from_slice(&[0u8; 4]);
+        good_vp8.extend_from_slice(b"WEBPVP8 ");
+        good_vp8.extend_from_slice(&10u32.to_le_bytes());
+        good_vp8.extend_from_slice(&[0x00, 0x00, 0x00, 0x9D, 0x01, 0x2A]);
+        good_vp8.extend_from_slice(&320u16.to_le_bytes());
+        good_vp8.extend_from_slice(&240u16.to_le_bytes());
+        assert_eq!(
+            sniff_image(&good_vp8),
+            Some((ImageKind::WebP, Some((320, 240))))
         );
     }
 }
