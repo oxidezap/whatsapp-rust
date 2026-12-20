@@ -61,7 +61,7 @@ jobs:
           cp examples/connected_idle.rs .retention-diag-out/harness/
           cp examples/connected_idle/allocator.rs examples/connected_idle/process_locks.rs .retention-diag-out/harness/connected_idle/
           cp src/bench_support.rs src/bench_support/connected_idle.rs src/bench_support/connected_idle/{util,ping_pong,offline_replay}.rs .retention-diag-out/harness/fixture/
-          test "$(git rev-parse HEAD)" = "$HEAD_REVISION"
+          git merge-base --is-ancestor "$HEAD_REVISION" HEAD
           mbx build --locked --profile profiling -p whatsapp-rust --no-default-features --features bench-harness,sqlite-storage-bundled --example connected_idle_dhat
           cp target/profiling/examples/connected_idle_dhat .retention-diag-out/head-bin
       - name: Build base scratch harness on the same runner
