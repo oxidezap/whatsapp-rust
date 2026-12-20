@@ -1988,6 +1988,7 @@ mod tests {
             inner.response.is_some(),
             "observer drop must not clear the completed answer"
         );
+        drop(inner);
 
         let plain_claim = state.claim(key("https://example.com/a"), "s-plain".into(), &scope(1));
         let plain_entry = plain_claim.entry();
