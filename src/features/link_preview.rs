@@ -297,7 +297,13 @@ impl PendingLinkPreview {
         if self.generation != scope.generation {
             return false;
         }
-        self.account == scope.account || (self.pn_user.is_some() && self.pn_user == scope.pn_user)
+        // When both sides know the phone identity it decides, even
+        // under an equal label. Only an absent identity on either side
+        // falls back to the account label.
+        match (&self.pn_user, &scope.pn_user) {
+            (Some(entry_pn), Some(scope_pn)) => entry_pn == scope_pn,
+            _ => self.account == scope.account,
+        }
     }
 
     fn mark_sent(&self) {
@@ -429,12 +435,13 @@ impl LinkPreviewState {
             // A settled entry keeps its response for the waiters already
             // waking on it and is only unlinked.
             let stale: Vec<String> = map
+                .by_stanza
                 .values()
                 .filter(|entry| !entry.scope_matches(scope))
                 .map(|entry| entry.stanza_id.clone())
                 .collect();
             for stanza_id in stale {
-                if let Some(entry) = map.remove(&stanza_id) {
+                if let Some(entry) = map.by_stanza.remove(&stanza_id) {
                     let settled = entry
                         .inner
                         .lock()
@@ -2103,6 +2110,26 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .settled,
             "the mismatched answer retires the ask empty"
+        );
+
+        let same_label_claim = state.claim(
+            key("https://example.com/c"),
+            "s-same-label".into(),
+            &scope(1),
+        );
+        assert!(matches!(same_label_claim, LinkPreviewClaim::Owner(_)));
+        let same_label_wrong_pn = LinkPreviewScope {
+            account: "pn:15551234567".into(),
+            generation: 1,
+            pn_user: Some("19998887777".to_string()),
+        };
+        assert!(
+            !state.complete(
+                "s-same-label",
+                &PdoLinkPreviewResponse::default(),
+                &same_label_wrong_pn
+            ),
+            "an equal label never overrides a different known phone identity"
         );
     }
 
