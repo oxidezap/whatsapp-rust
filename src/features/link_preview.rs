@@ -223,6 +223,10 @@ struct PendingInner {
     /// attached waiters fail fast. After it, the phone may still answer
     /// the original stanza, so the ask transfers to remaining waiters.
     sent: bool,
+    /// The socket write itself succeeded, as opposed to merely starting.
+    /// A handoff whose write then fails must settle the ask: no answer
+    /// can arrive for a frame that never reached the phone.
+    written: bool,
     response: Option<Arc<PdoLinkPreviewResponse>>,
     waiters: usize,
 }
@@ -244,6 +248,24 @@ impl PendingLinkPreview {
 
     fn mark_sent(&self) {
         self.inner.lock().unwrap_or_else(|p| p.into_inner()).sent = true;
+    }
+
+    fn mark_written(&self) {
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).written = true;
+    }
+
+    /// Settle empty when the socket dropped the frame after handoff but
+    /// before a successful write. No answer can arrive for it, so waking
+    /// attached waiters now beats their timeouts.
+    fn settle_send_failed(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.settled || !inner.sent || inner.written {
+            return;
+        }
+        inner.settled = true;
+        inner.response = None;
+        drop(inner);
+        self.settled_event.notify(usize::MAX);
     }
 
     /// Settle with no response: the owner could not send, the answer
@@ -362,6 +384,7 @@ impl LinkPreviewState {
             inner: Mutex::new(PendingInner {
                 settled: false,
                 sent: false,
+                written: false,
                 response: None,
                 waiters: 1,
             }),
@@ -570,7 +593,10 @@ struct PendingGuard<'a> {
 
 /// Marks the ask sent at socket handoff: the frame is written by the
 /// socket worker even if this caller is cancelled afterwards, so from
-/// that point the ask belongs to whoever is still waiting on it.
+/// that point the ask belongs to whoever is still waiting on it. If the
+/// write then fails, dropping this observer settles the ask empty so
+/// attached waiters wake at once instead of waiting out their timeouts
+/// on a request that never reached the phone.
 struct SentMarkingObserver {
     entry: Arc<PendingLinkPreview>,
 }
@@ -581,7 +607,13 @@ impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
     }
 
     fn sent(&self) {
-        self.entry.mark_sent();
+        self.entry.mark_written();
+    }
+}
+
+impl Drop for SentMarkingObserver {
+    fn drop(&mut self) {
+        self.entry.settle_send_failed();
     }
 }
 
@@ -1235,6 +1267,33 @@ mod tests {
         );
         state.abandon(&attached.entry(), false);
         assert_eq!(state.pending_count(), 0);
+    }
+
+    #[test]
+    fn failed_write_after_handoff_settles_attached_waiters() {
+        use wacore::socket::noise_socket::SendObserver as _;
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let attached = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+
+        // Handoff happened, then the socket dropped the observer without
+        // a successful write. Attached waiters settle empty at once.
+        {
+            let observer = SentMarkingObserver {
+                entry: Arc::clone(&owner.entry()),
+            };
+            observer.sending();
+        }
+        let attached_entry = attached.entry();
+        {
+            let inner = attached_entry.inner.lock().unwrap();
+            assert!(inner.settled);
+            assert!(inner.response.is_none());
+        }
+        state.abandon(&owner.entry(), true);
+        state.abandon(&attached_entry, false);
+        assert_eq!(state.pending_count(), 0);
+        assert_eq!(retained_bytes(&state), 0);
     }
 
     #[test]
