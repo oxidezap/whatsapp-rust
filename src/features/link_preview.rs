@@ -1949,7 +1949,7 @@ mod tests {
     }
 
     #[test]
-    fn queued_observer_transfers_the_ask_before_the_write() {
+    fn queued_observer_transfers_the_ask_and_drop_settles_it() {
         let state = LinkPreviewState::default();
         let queued_claim = state.claim(key("https://example.com/a"), "s-queued".into(), &scope(1));
         let queued_entry = queued_claim.entry();
@@ -1957,10 +1957,15 @@ mod tests {
             entry: Arc::clone(&queued_entry),
         };
         <SentMarkingObserver as wacore::socket::noise_socket::SendObserver>::queued(&observer);
-        // The observer lives in the queued job from here on. Forgetting
-        // it stands in for that job holding it until the write settles.
-        std::mem::forget(observer);
+        // An attached waiter keeps the transferred ask pending after
+        // the owner leaves, with the original stanza still completing.
+        let _attached = state.claim(key("https://example.com/a"), "s-waiter".into(), &scope(1));
         state.abandon(&queued_entry, true);
+        assert_eq!(
+            state.pending_count(),
+            1,
+            "the original entry stays pending for its waiter"
+        );
         assert!(
             !queued_entry
                 .inner
@@ -1968,6 +1973,20 @@ mod tests {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .settled,
             "a queued ask transfers to its waiters instead of retiring empty"
+        );
+        assert!(
+            state.complete("s-queued", &PdoLinkPreviewResponse::default(), &scope(1)),
+            "the phone answer still finds the transferred entry"
+        );
+        drop(observer);
+        let inner = queued_entry
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(inner.settled, "the completed ask stays settled");
+        assert!(
+            inner.response.is_some(),
+            "observer drop must not clear the completed answer"
         );
 
         let plain_claim = state.claim(key("https://example.com/a"), "s-plain".into(), &scope(1));
