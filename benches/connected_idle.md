@@ -87,6 +87,26 @@ Boolean arguments mean `false = InMemoryBackend`, `true = file-backed SQLite`.
   measurements, **not retained heap, elapsed idle or RSS**. They never sleep for
   a minute or advance virtual time inside a simulated CPU region.
 
+The SQLite `activity_peak[true]` Memory peak varies across runner CPUs for
+identical source, while total allocated stays constant. At one SHA
+(`b05534f`), the main-push run measured 1,835,459 B on an AMD EPYC 9V74 with
+four allocating workers, and two dispatched runs each measured the modal
+2,002,577 B on an Intel Xeon 6975P-C with two allocating workers. Totals were
+18.60 to 18.69 MB and about 37,920 calls in all three runs. Earlier main runs
+mostly measured the same modal peak, with occasional lower peaks down to
+1,835,459 B. The `[false]` control peak is exact at 1,995,779 B on the Intel
+Xeon 6973P-C, the Intel Xeon 6975P-C and the AMD EPYC 9V74. Memory
+flamegraphs are cumulative by allocation stack, not a peak timeline:
+pending-inbound SQLite inserts run on Tokio blocking threads in every run,
+with the same total volume split across a different number of workers.
+CodSpeed documents concurrent allocation order across threads as a variance
+source for this instrument. Treat cross-hardware peak flips as environment
+noise: compare this peak only between runs on the same CPU model, and use
+total allocated, allocation count and the `[false]` peak as controls. Which
+phase overlaps at the peak instant is a hypothesis, not established by the
+cumulative profiles. This note documents the variance without changing the
+measured workload and does not establish a causal effect of CPU family.
+
 ## Deterministic lifecycle tests
 
 ```sh
