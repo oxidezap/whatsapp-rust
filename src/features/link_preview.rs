@@ -127,29 +127,50 @@ fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
 /// `https://` occurrence outside code and spoiler spans, cut at whitespace
 /// and peeled of trailing sentence punctuation.
 fn first_link_url(text: &str) -> Option<String> {
-    let lower = text.to_ascii_lowercase();
     let excluded = preview_excluded_spans(text);
+    let bytes = text.as_bytes();
     let mut search_from = 0usize;
-    loop {
-        let http_at = lower[search_from..]
-            .find("http://")
-            .map(|rel| search_from + rel);
-        let https_at = lower[search_from..]
-            .find("https://")
-            .map(|rel| search_from + rel);
-        let start = match (http_at, https_at) {
-            (Some(a), Some(b)) => a.min(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => return None,
+    // Excluded spans come out of the sweep in order and never overlap, so
+    // one cursor advancing past finished spans replaces a fresh lookup
+    // from the first span for every candidate.
+    let mut span = 0usize;
+    while search_from < bytes.len() {
+        // One pass over the remaining bytes finds the next scheme
+        // candidate of either form, instead of searching the suffix once
+        // per scheme and restarting after every excluded span.
+        let Some(rel) = bytes[search_from..]
+            .iter()
+            .position(|byte| *byte == b'h' || *byte == b'H')
+        else {
+            return None;
         };
-        if let Some((_, hi)) = excluded.iter().find(|(lo, hi)| start >= *lo && start < *hi) {
+        let start = search_from + rel;
+        let rest = &text[start..];
+        let scheme_len = if rest
+            .get(.."https://".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        {
+            "https://".len()
+        } else if rest
+            .get(.."http://".len())
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+        {
+            "http://".len()
+        } else {
+            search_from = start + 1;
+            continue;
+        };
+        while span < excluded.len() && start >= excluded[span].1 {
+            span += 1;
+        }
+        if let Some((lo, hi)) = excluded.get(span)
+            && start >= *lo
+        {
             // Skip the whole span. Restarting one byte later would rescan
-            // the suffix for every URL-shaped word inside it.
+            // it for every URL-shaped word inside.
             search_from = *hi;
             continue;
         }
-        let rest = &text[start..];
         let end = rest
             .find(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | '"' | '\'')
@@ -169,16 +190,12 @@ fn first_link_url(text: &str) -> Option<String> {
             }
             candidate = &candidate[..candidate.len() - last.len_utf8()];
         }
-        let scheme_len = if lower[start..].starts_with("https://") {
-            "https://".len()
-        } else {
-            "http://".len()
-        };
         if candidate.len() > scheme_len {
             return Some(candidate.to_string());
         }
         search_from = start + 1;
     }
+    None
 }
 
 fn link_domain(url: &str) -> String {
@@ -208,6 +225,15 @@ fn link_domain(url: &str) -> String {
 struct LinkPreviewKey {
     url: String,
     include_hq: bool,
+}
+
+impl LinkPreviewKey {
+    /// Retained storage of one key copy, the struct plus its URL string.
+    /// The cache stores two copies per entry, as the map key and as the
+    /// eviction queue slot, and charges both to the byte budget.
+    fn charged_bytes(&self) -> usize {
+        size_of::<LinkPreviewKey>() + self.url.len()
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -517,7 +543,7 @@ impl LinkPreviewState {
         preview: Arc<LinkPreview>,
         now: wacore::time::Instant,
     ) {
-        let bytes = preview.heap_bytes() + size_of::<LinkPreview>();
+        let bytes = preview.heap_bytes() + size_of::<LinkPreview>() + 2 * key.charged_bytes();
         if bytes > MAX_LINK_PREVIEW_CACHE_BYTES {
             return;
         }
@@ -558,19 +584,12 @@ impl LinkPreviewState {
             .len()
     }
 
-    /// `(entries, charged bytes)` for the memory report. The eviction
-    /// queue's own storage is charged with the entries it indexes.
+    /// `(entries, charged bytes)` for the memory report. The charged
+    /// bytes already cover both stored key copies, as charged at insert,
+    /// so the report reads the budget counter directly.
     pub(crate) fn cache_stats(&self) -> (usize, usize) {
         let cache = self.cache.lock().unwrap_or_else(|p| p.into_inner());
-        let queue_bytes: usize = cache
-            .order
-            .iter()
-            .map(|key| size_of::<LinkPreviewKey>() + key.url.len())
-            .sum();
-        (
-            cache.entries.len(),
-            cache.total_bytes.saturating_add(queue_bytes),
-        )
+        (cache.entries.len(), cache.total_bytes)
     }
 }
 
@@ -927,6 +946,12 @@ impl Client {
     /// the primary. The fetcher decides how the URL is fetched, subject to
     /// its own SSRF policy.
     ///
+    /// The turned-off account setting gates this path exactly like the
+    /// primary path: it refuses before the fetcher runs, and a toggle that
+    /// lands while the fetcher is answering stops the HQ upload and the
+    /// return. Attaching a preview the caller already holds through
+    /// `Message::text_with_link_preview` is separate and stays ungated.
+    ///
     /// When the fetcher returns original image bytes for an HQ thumbnail,
     /// this uploads them and fills in the CDN metadata. An upload that
     /// fails only drops the HQ thumbnail; the rest of the preview stands.
@@ -942,7 +967,16 @@ impl Client {
         if url.is_empty() || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
             return Err(LinkPreviewError::InvalidUrl(url.to_string()));
         }
-        let mut preview = generator.generate_link_preview(url, &options).await?;
+        if self.link_previews_now_disabled() {
+            return Err(LinkPreviewError::Disabled);
+        }
+        let generated = generator.generate_link_preview(url, &options).await;
+        // A disable applied while the fetcher ran governs this call too,
+        // ahead of the fetcher's own outcome, as on the primary path.
+        if self.link_previews_now_disabled() {
+            return Err(LinkPreviewError::Disabled);
+        }
+        let mut preview = generated?;
         if options.include_hq_thumbnail
             && let Some(bytes) = preview.hq_thumbnail_bytes.take()
         {
@@ -969,6 +1003,11 @@ impl Client {
             }
         } else {
             preview.hq_thumbnail_bytes = None;
+        }
+        // A toggle that landed during the upload likewise keeps the
+        // finished preview from reaching the caller.
+        if self.link_previews_now_disabled() {
+            return Err(LinkPreviewError::Disabled);
         }
         Ok(preview)
     }
@@ -1308,6 +1347,14 @@ mod tests {
             now,
         );
         let (_, first_bytes) = state.cache_stats();
+        let url = "https://example.com/a";
+        assert_eq!(
+            first_bytes,
+            test_preview(url).heap_bytes()
+                + size_of::<LinkPreview>()
+                + 2 * (size_of::<LinkPreviewKey>() + url.len()),
+            "both stored key copies count against the byte budget"
+        );
         for _ in 0..200 {
             state.cache_put(
                 key("https://example.com/a"),
@@ -1652,6 +1699,36 @@ mod tests {
         assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn generate_with_refuses_disabled_account_without_calling_the_generator() {
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: true,
+                at_ms: 120_000,
+            })
+            .await;
+        let generator = FakeGenerator {
+            preview: LinkPreview::builder().url("https://example.com/").build(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let error = client
+            .generate_link_preview_with(
+                &generator,
+                "https://example.com/a",
+                FetchOptions::default(),
+            )
+            .await
+            .expect_err("disabled previews refuse");
+        assert!(matches!(error, LinkPreviewError::Disabled), "{error:?}");
+        assert_eq!(
+            generator.calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the fetcher must not run for a turned-off account"
+        );
+    }
+
     #[test]
     fn first_link_url_picks_the_first_real_url() {
         assert_eq!(
@@ -1660,6 +1737,10 @@ mod tests {
         );
         assert_eq!(first_link_url("no links here"), None);
         assert_eq!(first_link_url("http://"), None);
+        assert_eq!(
+            first_link_url("See HTTPS://example.com/A").as_deref(),
+            Some("HTTPS://example.com/A")
+        );
         assert_eq!(
             first_link_url("go to WWW.EXAMPLE.COM now"),
             None,
@@ -1688,6 +1769,13 @@ mod tests {
         // is still excluded and the open URL wins.
         assert_eq!(
             first_link_url("stray ` then ||https://example.com/hidden|| https://example.com/open")
+                .as_deref(),
+            Some("https://example.com/open")
+        );
+        // Many excluded spans in a row still leave the visible URL after
+        // them as the pick.
+        assert_eq!(
+            first_link_url("run `http://x` then `http://y` then https://example.com/open")
                 .as_deref(),
             Some("https://example.com/open")
         );
