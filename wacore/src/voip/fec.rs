@@ -140,7 +140,7 @@ impl FecHeader {
     /// Parse a repair header from the start of a repair payload, with the header's length.
     ///
     /// `None` for a retransmission (R=1), a fixed-offset mask (F=1), any number of protected
-    /// streams but one, or a mask whose last `k` bit is missing.
+    /// streams but one, a mask whose last `k` bit is missing, or an empty mask.
     pub fn parse(data: &[u8]) -> Option<(Self, usize)> {
         let fixed = data.get(..FEC_FIXED_LEN + FEC_STREAM_LEN)?;
         if fixed[0] & 0xc0 != 0 || fixed[8] != 1 {
@@ -180,6 +180,9 @@ impl FecHeader {
                 mask |= ((bits >> position) & 1) << index;
                 index += 1;
             }
+        }
+        if mask == 0 {
+            return None;
         }
         offset += len;
         Some((
@@ -721,6 +724,30 @@ mod tests {
             mask: 1 << 109,
         };
         assert!(!too_wide.write_into(&mut Vec::new()));
+    }
+
+    #[test]
+    fn parse_rejects_empty_mask_across_all_block_lengths() {
+        let mut base = [0u8; 18];
+        base[8] = 1; // SSRC count = 1
+        base[12..16].copy_from_slice(&0x0102_0304u32.to_be_bytes());
+        base[16..18].copy_from_slice(&100u16.to_be_bytes());
+
+        // 1-block (2-byte), 2-block (6-byte), and 3-block (14-byte) masks with k=1 on the final
+        // block and every mask bit zero.
+        let empty_masks: [&[u8]; 3] = [
+            &[0x80, 0x00],
+            &[0x00, 0x00, 0x80, 0x00, 0x00, 0x00],
+            &[
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            ],
+        ];
+        for mask_bytes in empty_masks {
+            let mut payload = Vec::with_capacity(base.len() + mask_bytes.len());
+            payload.extend_from_slice(&base);
+            payload.extend_from_slice(mask_bytes);
+            assert_eq!(FecHeader::parse(&payload), None);
+        }
     }
 
     #[test]

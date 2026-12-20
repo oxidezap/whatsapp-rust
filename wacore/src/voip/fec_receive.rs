@@ -662,4 +662,21 @@ mod tests {
         assert_eq!(fec.pending.front().unwrap().1, repairs[1]);
         assert_eq!(fec.take_stats().repairs_insufficient, 1);
     }
+
+    #[test]
+    fn empty_mask_repair_is_ignored_without_counting_received_or_mismatched() {
+        let mut fec = InboundFec::default();
+        fec.arrive(0, 100, packet(100, &[1]));
+
+        let mut payload = vec![0u8; 20];
+        payload[8] = 1; // SSRC count = 1
+        payload[12..16].copy_from_slice(&SSRC.to_be_bytes());
+        payload[16..18].copy_from_slice(&100u16.to_be_bytes());
+        payload[18] = 0x80; // k=1, mask=0
+
+        assert!(fec.repair(1, SSRC, &payload).is_empty());
+        let stats = fec.take_stats();
+        assert_eq!(stats.repairs_received, 0);
+        assert_eq!(stats.parity_mismatched, 0);
+    }
 }
