@@ -164,7 +164,7 @@ fn child(backend: &str, mode: &str) -> Result<Run> {
         .enable_all()
         .build()?;
     let mut run = rt.block_on(async {
-        let profiler = dhat::Profiler::new_heap_profile();
+        let profiler = dhat::Profiler::new_heap();
         let mut samples = Vec::with_capacity(7);
         allocator::reset_peak();
         samples.push(sample("runtime_baseline", start, None).await?);
