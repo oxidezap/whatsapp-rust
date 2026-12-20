@@ -756,6 +756,7 @@ pub const WATCHED: &[abprops::AbProp] = &[
     abprops::web::MESSAGE_EDIT_WINDOW_DURATION_SECONDS,
     abprops::web::MESSAGE_YOURSELF_EDIT_WINDOW_IS_FOREVER_ENABLED,
     abprops::web::AI_HATCH_INTEGRATION_BOT_PROFILE,
+    abprops::web::LINK_PREVIEW_WAIT_TIME,
     stale::PRIVACY_TOKEN_ONLY_CHECK_LID,
     stale::PROFILE_PIC_PRIVACY_TOKEN,
 ];
