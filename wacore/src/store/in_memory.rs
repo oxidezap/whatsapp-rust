@@ -583,7 +583,7 @@ struct InMemoryState {
 
     // --- Device ---
     device: Option<Device>,
-    link_preview_settings: Option<Box<crate::store::StoredLinkPreviewSettings>>,
+    link_preview_settings: Option<Box<StoredLinkPreviewSettings>>,
 }
 
 impl InMemoryState {
@@ -742,6 +742,8 @@ pub struct InMemoryBackend {
     skip_pending_delete_failures: AtomicU32,
     #[cfg(any(test, feature = "test-util"))]
     pending_delete_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    link_preview_settings_save_gate: std::sync::Mutex<Option<Arc<async_lock::Barrier>>>,
     /// Count of `put_sessions_batch` calls. Test hook (see `test-util`): lets a
     /// harness prove receive-path flush coalescing (N receives collapse to fewer
     /// batch writes). Gated so normal builds carry neither the field nor the
@@ -954,6 +956,17 @@ impl InMemoryBackend {
         self.fail_pending_delete.store(3, Ordering::Relaxed);
     }
 
+    /// Park the next settings save at a barrier before it applies, so a
+    /// test can hold one writer inside its save while another writer
+    /// attempts to run.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn park_link_preview_settings_save(&self, gate: Arc<async_lock::Barrier>) {
+        *self
+            .link_preview_settings_save_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(gate);
+    }
+
     /// Create a new, empty in-memory store.
     pub fn new() -> Self {
         Self {
@@ -968,6 +981,8 @@ impl InMemoryBackend {
             skip_pending_delete_failures: AtomicU32::new(0),
             #[cfg(any(test, feature = "test-util"))]
             pending_delete_gate: std::sync::Mutex::new(None),
+            #[cfg(any(test, feature = "test-util"))]
+            link_preview_settings_save_gate: std::sync::Mutex::new(None),
             next_device_id: AtomicI32::new(1),
             #[cfg(any(test, feature = "test-util"))]
             session_batch_writes: AtomicU32::new(0),
@@ -2950,9 +2965,7 @@ impl DeviceStore for InMemoryBackend {
         Ok(self.state.lock().await.device.clone())
     }
 
-    async fn load_link_preview_settings(
-        &self,
-    ) -> Result<Option<crate::store::StoredLinkPreviewSettings>> {
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
         Ok(self
             .state
             .lock()
@@ -2962,10 +2975,16 @@ impl DeviceStore for InMemoryBackend {
             .cloned())
     }
 
-    async fn save_link_preview_settings(
-        &self,
-        settings: &crate::store::StoredLinkPreviewSettings,
-    ) -> Result<()> {
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        #[cfg(any(test, feature = "test-util"))]
+        if let Some(gate) = self
+            .link_preview_settings_save_gate
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            gate.wait().await;
+        }
         self.state.lock().await.link_preview_settings = Some(Box::new(settings.clone()));
         Ok(())
     }

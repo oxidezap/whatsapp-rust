@@ -1018,6 +1018,15 @@ impl Client {
             if self.link_previews_now_disabled() {
                 return Err(LinkPreviewError::Disabled);
             }
+            if self.link_preview_scope().generation != scope.generation {
+                return if options.minimal_fallback {
+                    Ok(minimal_link_preview(url))
+                } else {
+                    Err(LinkPreviewError::Failed(
+                        "connection changed while preparing the link preview ask".into(),
+                    ))
+                };
+            }
             // The same deadline bounds the send itself. Session preflight
             // inside the send can otherwise wait on a separate long budget
             // while the preview caller's timeout has already expired.
@@ -1025,9 +1034,6 @@ impl Client {
             let send = wacore::runtime::timeout(&*self.runtime, remaining, async {
                 let peer_target =
                     crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
-                if self.link_preview_scope().generation != scope.generation {
-                    return Err(crate::client::ClientError::StaleConnectionGeneration);
-                }
                 self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
                     .await?;
                 let msg = link_preview_request_message(url, include_hq);
@@ -1493,6 +1499,7 @@ mod tests {
         // is cancelled next, so the ask transfers instead of settling.
         SentMarkingObserver {
             entry: Arc::clone(&entry),
+            client: std::sync::Weak::new(),
         }
         .sending();
         state.abandon(&entry, true);
@@ -2105,6 +2112,7 @@ mod tests {
         let queued_entry = queued_claim.entry();
         let observer = SentMarkingObserver {
             entry: Arc::clone(&queued_entry),
+            client: std::sync::Weak::new(),
         };
         <SentMarkingObserver as wacore::socket::noise_socket::SendObserver>::queued(&observer);
         // An attached waiter keeps the transferred ask pending after

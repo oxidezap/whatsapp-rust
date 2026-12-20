@@ -91,6 +91,11 @@ pub struct PersistenceManager {
     /// is the never-stored state: no preference and no synced flag list
     /// yet, kept allocation-free until either is first written.
     link_preview_settings: std::sync::RwLock<Option<Arc<wacore::store::StoredLinkPreviewSettings>>>,
+    /// Serializes settings writers across the whole
+    /// read-guard-save-publish sequence. Without it, two concurrent
+    /// writers merge into the same stale snapshot and the later whole
+    /// record save silently drops the earlier writer's field.
+    link_preview_settings_write: Mutex<()>,
     /// Paired-account revision: advances only when a publication changes
     /// the paired PN/LID or replaces the signed account material, so a
     /// scope captured before a round trip away and back stays retired
@@ -661,6 +666,7 @@ impl PersistenceManager {
             lazy_slots: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
             link_preview_settings: std::sync::RwLock::new(None),
+            link_preview_settings_write: Mutex::new(()),
             account_revision: AtomicU32::new(0),
             backend: BackendLease::new(backend),
             save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
@@ -2131,6 +2137,7 @@ impl PersistenceManager {
         &self,
         apply: impl FnOnce(&mut wacore::store::StoredLinkPreviewSettings) -> bool,
     ) -> Result<(), StoreError> {
+        let _write_guard = self.link_preview_settings_write.lock().await;
         let mut next = self
             .link_preview_settings_snapshot()
             .map(|snapshot| (*snapshot).clone())
@@ -2427,6 +2434,71 @@ mod tests {
                 .primary_state
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_settings_writes_keep_both_fields_and_newer_preference() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        let manager = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
+
+        // The preference writer parks inside its backend save while the
+        // flags writer attempts its own write. Serialization must make
+        // the flags writer merge into the published preference record
+        // instead of overwriting it with a stale whole record.
+        let gate = Arc::new(async_lock::Barrier::new(2));
+        backend.park_link_preview_settings_save(Arc::clone(&gate));
+        let preference_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(true, 200).await })
+        };
+        let flags_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move {
+                manager
+                    .persist_primary_link_preview_flags(true, false, 100)
+                    .await
+            })
+        };
+        let _ = gate.wait().await;
+        preference_writer.await.unwrap().unwrap();
+        flags_writer.await.unwrap().unwrap();
+        let snapshot = manager
+            .link_preview_settings_snapshot()
+            .expect("settings stored");
+        assert_eq!(snapshot.disabled, Some(true));
+        assert_eq!(snapshot.disabled_at_ms, 200);
+        assert_eq!(snapshot.primary_link_preview_support(), Some((true, false)));
+        let reloaded = backend
+            .load_link_preview_settings()
+            .await
+            .unwrap()
+            .expect("settings stored");
+        assert_eq!(reloaded, *snapshot);
+
+        // Two preference writes racing at different timestamps: the
+        // newer one wins after reload, whichever acquires the writer
+        // lock first, and the flags from the first round survive.
+        let gate = Arc::new(async_lock::Barrier::new(2));
+        backend.park_link_preview_settings_save(Arc::clone(&gate));
+        let older_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(false, 100).await })
+        };
+        let newer_writer = {
+            let manager = Arc::clone(&manager);
+            tokio::spawn(async move { manager.persist_link_previews_disabled(true, 300).await })
+        };
+        let _ = gate.wait().await;
+        older_writer.await.unwrap().unwrap();
+        newer_writer.await.unwrap().unwrap();
+        let reloaded = backend
+            .load_link_preview_settings()
+            .await
+            .unwrap()
+            .expect("settings stored");
+        assert_eq!(reloaded.disabled, Some(true));
+        assert_eq!(reloaded.disabled_at_ms, 300);
+        assert_eq!(reloaded.primary_link_preview_support(), Some((true, false)));
     }
 
     /// Publication parks on the device lock. Retiring the generation
