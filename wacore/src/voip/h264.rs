@@ -52,6 +52,13 @@ pub fn nal_unit_type(nal: &[u8]) -> u8 {
     nal.first().map(|b| b & 0x1f).unwrap_or(0)
 }
 
+/// RFC 6184 §5.4: single NAL unit types carried in RTP are 1..=23 (0 is unspecified and 24..=31
+/// are RTP aggregation/fragmentation packetization types).
+#[inline]
+fn is_single_nal_type(unit_type: u8) -> bool {
+    (1..=23).contains(&unit_type)
+}
+
 /// `first_mb_in_slice` of a VCL NAL: the first Exp-Golomb code of the slice
 /// header, 0 on a picture's first slice and nonzero after it. Returns `None`
 /// when the NAL is too short to read or carries no decodable code.
@@ -740,15 +747,23 @@ impl H264Depacketizer {
         self.last_packet_picture = None;
         // A FU-A fragment after the first, which only continues a NAL.
         let fu_fragment = nal_unit_type(payload) == NAL_TYPE_FU_A
-            && payload.get(1).is_some_and(|header| header & 0x80 == 0);
+            && payload
+                .get(1)
+                .is_some_and(|header| header & 0x80 == 0 && is_single_nal_type(header & 0x1f));
         // The next fragment of the NAL being rebuilt: a new picture cannot begin mid-NAL.
-        let continues_fu = fu_fragment && self.fu_active && seq == self.fu_next_seq;
+        let continues_fu = fu_fragment
+            && self.fu_active
+            && seq == self.fu_next_seq
+            && self
+                .fu_buf
+                .first()
+                .is_some_and(|b| b & 0x1f == payload[1] & 0x1f);
         // A slice after a picture's first. First slices and parameter sets are what a picture
         // begins with, so they still mark a boundary whose marker was lost.
         let later_slice = match nal_unit_type(payload) {
             1 | 2 | NAL_TYPE_IDR => first_mb_in_slice(payload).is_some_and(|mb| mb > 0),
             NAL_TYPE_STAP_A => stap_only_later_slices(payload),
-            NAL_TYPE_FU_A if payload.get(1).is_some_and(|h| h & 0x80 != 0) => {
+            NAL_TYPE_FU_A if payload.get(1).is_some_and(|h| h & 0xc0 == 0x80) => {
                 matches!(payload[1] & 0x1f, 1 | 2 | NAL_TYPE_IDR)
                     && first_mb_in_slice(&payload[1..]).is_some_and(|mb| mb > 0)
             }
@@ -872,12 +887,18 @@ impl H264Depacketizer {
                         break;
                     }
                     let (nal, tail) = rest.split_at(len);
+                    rest = tail;
+                    // RFC 6184 §5.7.1: a STAP-A must carry only single NAL units (types 1..=23),
+                    // never type 0 or nested aggregation/fragmentation units (24..=31).
+                    if !is_single_nal_type(nal_unit_type(nal)) {
+                        malformed = true;
+                        continue;
+                    }
                     self.append_nal(nal);
                     appended = true;
-                    rest = tail;
                 }
-                // A header alone, a zero or lying length, or a stray trailing byte: the packet
-                // carried something it could not deliver.
+                // A header alone, a zero or lying length, an invalid inner NAL type, or a stray
+                // trailing byte: the packet carried something it could not deliver.
                 if malformed || !appended || !rest.is_empty() {
                     self.note_unusable_payload();
                 }
@@ -886,38 +907,51 @@ impl H264Depacketizer {
                 let fu_header = payload[1];
                 let start = fu_header & 0x80 != 0;
                 let end = fu_header & 0x40 != 0;
-                if start {
+                let fu_type = fu_header & 0x1f;
+                // RFC 6184 §5.8: S and E MUST NOT both be set in the same FU header, and the
+                // fragmented NAL unit type must be a single NAL unit type (1..=23).
+                if (start && end) || !is_single_nal_type(fu_type) {
                     self.drop_partial_fu(FuDrop::Unterminated);
-                    self.fu_active = true;
-                    self.fu_buf.push((payload[0] & 0xe0) | (fu_header & 0x1f));
-                } else if self.fu_active && seq != self.fu_next_seq {
-                    // A lost (or reordered) fragment: the bytes on hand no longer
-                    // form a prefix of the NAL, so emitting them would hand the
-                    // decoder a truncated slice. Drop the partial instead.
-                    self.drop_partial_fu(FuDrop::SequenceGap);
-                }
-                if self.fu_active {
-                    self.fu_next_seq = seq.wrapping_add(1);
-                    if self.fu_buf.len() + payload.len() > H264_MAX_AU_BYTES {
-                        self.drop_partial_fu(FuDrop::Oversize);
-                    } else {
-                        self.fu_buf.extend_from_slice(&payload[2..]);
-                        if end {
-                            let nal = std::mem::take(&mut self.fu_buf);
-                            self.fu_active = false;
-                            self.append_nal(&nal);
-                            self.fu_buf = nal; // reuse the allocation
-                            self.fu_buf.clear();
+                    self.note_unusable_payload();
+                } else {
+                    if start {
+                        self.drop_partial_fu(FuDrop::Unterminated);
+                        self.fu_active = true;
+                        self.fu_buf.push((payload[0] & 0xe0) | fu_type);
+                    } else if self.fu_active {
+                        if seq != self.fu_next_seq {
+                            // A lost (or reordered) fragment: the bytes on hand no longer
+                            // form a prefix of the NAL, so emitting them would hand the
+                            // decoder a truncated slice. Drop the partial instead.
+                            self.drop_partial_fu(FuDrop::SequenceGap);
+                        } else if self.fu_buf.first().is_none_or(|b| b & 0x1f != fu_type) {
+                            // Continuation fragment disagrees with the start fragment's NAL type.
+                            self.drop_partial_fu(FuDrop::Unterminated);
                         }
                     }
-                } else {
-                    // A middle fragment with no start on record means the start was
-                    // lost: ignore it and wait for the next start bit.
-                    self.stats.fu_orphan_fragments =
-                        self.stats.fu_orphan_fragments.saturating_add(1);
+                    if self.fu_active {
+                        self.fu_next_seq = seq.wrapping_add(1);
+                        if self.fu_buf.len() + payload.len() - 2 > H264_MAX_AU_BYTES {
+                            self.drop_partial_fu(FuDrop::Oversize);
+                        } else {
+                            self.fu_buf.extend_from_slice(&payload[2..]);
+                            if end {
+                                let nal = std::mem::take(&mut self.fu_buf);
+                                self.fu_active = false;
+                                self.append_nal(&nal);
+                                self.fu_buf = nal; // reuse the allocation
+                                self.fu_buf.clear();
+                            }
+                        }
+                    } else {
+                        // A middle fragment with no start on record means the start was
+                        // lost: ignore it and wait for the next start bit.
+                        self.stats.fu_orphan_fragments =
+                            self.stats.fu_orphan_fragments.saturating_add(1);
+                    }
                 }
             }
-            t if (1..=23).contains(&t) => {
+            t if is_single_nal_type(t) => {
                 self.drop_partial_fu(FuDrop::Unterminated);
                 self.append_nal(payload);
             }
@@ -2422,6 +2456,84 @@ mod tests {
         }
         let _ = d.push(10, 1000, &stap, false);
         assert_eq!(d.take_stats().payload_unusable, 0);
+    }
+
+    #[test]
+    fn fua_rejects_simultaneous_start_and_end_bits() {
+        let mut d = H264Depacketizer::default();
+        // RFC 6184 §5.8: S and E MUST NOT both be set in the same FU header.
+        let both_se = [0x60 | NAL_TYPE_FU_A, 0x80 | 0x40 | NAL_TYPE_IDR, 0xaa, 0xbb];
+        assert_eq!(d.push(0, 1000, &both_se, true), None);
+        assert_eq!(d.take_stats().payload_unusable, 1);
+
+        // A valid subsequent single NAL still flushes cleanly.
+        let valid = nal(1, 20);
+        assert_eq!(
+            d.push(1, 2000, &valid, true),
+            Some((2000, au_from_nals(&[valid])))
+        );
+    }
+
+    #[test]
+    fn fua_rejects_invalid_inner_nal_types() {
+        for bad_type in [0u8, NAL_TYPE_STAP_A, NAL_TYPE_FU_A, 31] {
+            let mut d = H264Depacketizer::default();
+            let start = [0x60 | NAL_TYPE_FU_A, 0x80 | bad_type, 0xaa, 0xbb];
+            let end = [0x60 | NAL_TYPE_FU_A, 0x40 | bad_type, 0xcc, 0xdd];
+            assert_eq!(d.push(0, 1000, &start, false), None, "type {bad_type}");
+            assert_eq!(d.push(1, 1000, &end, true), None, "type {bad_type}");
+            assert_eq!(
+                d.take_stats().payload_unusable,
+                2,
+                "both malformed FU-A fragments with type {bad_type} must be counted unusable"
+            );
+        }
+    }
+
+    #[test]
+    fn fua_drops_partial_when_continuation_type_changes() {
+        let mut d = H264Depacketizer::default();
+        let start = [0x60 | NAL_TYPE_FU_A, 0x80 | NAL_TYPE_IDR, 0xaa, 0xbb];
+        let mismatched_end = [0x60 | NAL_TYPE_FU_A, 0x40 | 1, 0xcc, 0xdd];
+        assert_eq!(d.push(0, 1000, &start, false), None);
+        assert_eq!(d.push(1, 1000, &mismatched_end, true), None);
+        let stats = d.take_stats();
+        assert_eq!(stats.fu_dropped_unterminated, 1);
+        assert_eq!(stats.fu_orphan_fragments, 1);
+    }
+
+    #[test]
+    fn stapa_rejects_invalid_inner_nal_types() {
+        // STAP-A carrying only invalid inner NAL types (0, nested STAP-A, nested FU-A)
+        // must emit nothing and count as unusable.
+        for bad_nal in [
+            &[0x00, 0x11][..],
+            &[0x60 | NAL_TYPE_STAP_A, 0x22],
+            &[0x60 | NAL_TYPE_FU_A, 0x85, 0x33],
+        ] {
+            let mut d = H264Depacketizer::default();
+            let mut stap = vec![0x60 | NAL_TYPE_STAP_A];
+            stap.extend_from_slice(&(bad_nal.len() as u16).to_be_bytes());
+            stap.extend_from_slice(bad_nal);
+            assert_eq!(d.push(0, 1000, &stap, true), None);
+            assert_eq!(d.take_stats().payload_unusable, 1);
+        }
+
+        // Mixed STAP-A: keep valid single NALs, drop invalid nested NALs, and flag unusable.
+        let sps = nal(7, 6);
+        let nested_fua = [0x60 | NAL_TYPE_FU_A, 0x85, 0x33];
+        let mut stap = vec![0x60 | NAL_TYPE_STAP_A];
+        stap.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        stap.extend_from_slice(&sps);
+        stap.extend_from_slice(&(nested_fua.len() as u16).to_be_bytes());
+        stap.extend_from_slice(&nested_fua);
+
+        let mut d = H264Depacketizer::default();
+        assert_eq!(
+            d.push(0, 1000, &stap, true),
+            Some((1000, au_from_nals(&[sps])))
+        );
+        assert_eq!(d.take_stats().payload_unusable, 1);
     }
 
     #[test]
