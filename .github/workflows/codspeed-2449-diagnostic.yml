@@ -1,0 +1,74 @@
+name: CodSpeed 2449 diagnostic
+
+on:
+  push:
+    branches: ["diag/2449-*"]
+    paths: [".github/workflows/codspeed-2449-diagnostic.yml"]
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: codspeed-2449-diagnostic-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: never
+  PROTOC_VERSION: "3.25.3"
+  MALLOC_ARENA_MAX: "1"
+  MALLOC_MMAP_THRESHOLD_: "131072"
+  MALLOC_TRIM_THRESHOLD_: "131072"
+  MALLOC_TOP_PAD_: "131072"
+
+jobs:
+  benchmarks:
+    name: encode_rtp simulation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/rust-toolchain
+
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-codspeed-core
+          incremental: 'false'
+          wrap-cargo: 'true'
+
+      - name: Key the libc6-dbg cache on the installed libc6
+        id: libc6
+        run: mbx xt ci workflow libc-version
+
+      - name: Cache the libc6-dbg package
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/libc6-dbg
+          key: libc6-dbg-${{ runner.arch }}-${{ steps.libc6.outputs.version }}
+
+      - name: Bound apt and pre-install libc6-dbg
+        env:
+          LIBC6_VERSION: ${{ steps.libc6.outputs.version }}
+        run: mbx xt ci workflow install-libc-debug
+
+      - name: Install tools (protoc, cargo-codspeed)
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }},cargo-codspeed@5.0.2
+
+      - name: Build the benchmark target
+        run: |
+          cargo codspeed build --locked -m simulation -p wacore --bench voip_benchmark --features voip-mlow,bench-internals,wacore/mobile
+
+      - name: Run the benchmark
+        uses: CodSpeedHQ/action@ca909ca8b60401c041f627a1d9117aa90dce9524 # v5.8.1
+        env:
+          MBX_DISABLE: "1"
+        with:
+          mode: simulation
+          runner-version: "5.8.0"
+          run: cargo codspeed run -p wacore --bench voip_benchmark framing::encode_rtp
