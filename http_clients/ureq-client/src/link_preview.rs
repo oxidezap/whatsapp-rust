@@ -16,8 +16,13 @@
 //! is no opt-out switch: a caller who needs a private host runs their own
 //! [`LinkPreviewGenerator`].
 
+use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::Read;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs};
+use std::pin::Pin;
+use std::sync::atomic::AtomicU64;
+use std::task::{Context, Poll};
 
 use async_trait::async_trait;
 use ureq::http::Uri;
@@ -41,8 +46,10 @@ const MAX_RESPONSE_HEADER_BYTES: usize = 64 * 1024;
 ///
 /// Requires a current Tokio runtime. Generation runs on
 /// `tokio::task::spawn_blocking`, and without a runtime in context it
-/// returns a typed error instead of panicking. Hosts driving previews from
-/// a non-Tokio executor need their own `LinkPreviewGenerator`.
+/// returns a typed error instead of panicking. The wait deadline is
+/// enforced by a shared timer thread owned by this crate, so the runtime
+/// needs no timer driver. Hosts driving previews from a non-Tokio
+/// executor need their own `LinkPreviewGenerator`.
 #[derive(Clone)]
 pub struct UreqLinkPreviewFetcher {
     agent: ureq::Agent,
@@ -91,49 +98,222 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
         url: &str,
         options: &FetchOptions,
     ) -> Result<LinkPreview, LinkPreviewError> {
-        // spawn_blocking panics without a current Tokio runtime, and the
-        // timeout below panics when that runtime was built without timers.
-        // Report both instead: this fetcher is blocking by construction,
-        // and a host driving it from a non-Tokio executor needs its own
+        // spawn_blocking panics without a current Tokio runtime. Report
+        // that instead: this fetcher is blocking by construction, and a
+        // host driving it from a non-Tokio executor needs its own
         // LinkPreviewGenerator.
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(LinkPreviewError::Failed(
                 "UreqLinkPreviewFetcher requires a Tokio runtime".into(),
             ));
         }
-        let timers_ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            drop(tokio::time::timeout(
-                std::time::Duration::ZERO,
-                std::future::pending::<()>(),
-            ));
-        }))
-        .is_ok();
-        if !timers_ready {
-            return Err(LinkPreviewError::Failed(
-                "UreqLinkPreviewFetcher requires a Tokio runtime with timers enabled".into(),
-            ));
-        }
         let agent = self.agent.clone();
         let url = url.to_string();
         let options = options.clone();
-        // The deadline starts at this async boundary, so time queued
-        // behind a busy blocking pool counts against the caller's budget
-        // instead of restarting the clock inside the task. ureq is
-        // blocking, and the SSRF resolver, redirect walk and body reads
-        // all run on that one task under this deadline.
+        // The deadline starts at this async boundary, before the blocking
+        // task is submitted, so time queued behind a busy blocking pool
+        // counts against the caller's budget instead of restarting the
+        // clock inside the task. ureq is blocking, and the SSRF resolver,
+        // redirect walk and body reads all run on that one task under
+        // this deadline.
         let deadline = wacore::time::Instant::now() + options.timeout;
+        let Some(timer) = shared_timer() else {
+            return Err(LinkPreviewError::Failed(
+                "link preview deadline timer is unavailable".into(),
+            ));
+        };
         let task =
             tokio::task::spawn_blocking(move || fetch_preview(&agent, &url, &options, deadline));
         // The deadline also bounds the wait for a worker. A saturated
         // blocking pool would otherwise hold the caller past the budget
         // even though the task itself checks the same deadline once it
-        // starts. Dropping the await on timeout leaves the task to finish
+        // starts. Dropping the wait on timeout leaves the task to finish
         // its bounded work in the background.
-        let remaining = deadline.saturating_duration_since(wacore::time::Instant::now());
-        tokio::time::timeout(remaining, task)
-            .await
-            .map_err(|_| LinkPreviewError::Timeout)?
-            .map_err(|error| LinkPreviewError::Failed(error.to_string()))?
+        DeadlineWait {
+            task,
+            deadline,
+            timer,
+            registration: None,
+        }
+        .await
+    }
+}
+
+/// One timer thread per process, started on first fetch. Waiting fetches
+/// register a waker against their deadline and cancel the registration
+/// when they settle or are dropped, so a finished fetch leaves nothing
+/// behind and an idle timer sleeps on a condvar. A shared thread keeps
+/// the deadline enforcement off the Tokio timer driver, whose timeout
+/// constructor panics on a runtime built without timers and aborts the
+/// process outright under the release profile's `panic = "abort"`.
+struct SharedTimer {
+    registrations: std::sync::Mutex<BTreeMap<(wacore::time::Instant, u64), std::task::Waker>>,
+    changed: std::sync::Condvar,
+    next_id: AtomicU64,
+}
+
+type TimerRegistration = (wacore::time::Instant, u64);
+
+static SHARED_TIMER: std::sync::Mutex<Option<std::sync::Arc<SharedTimer>>> =
+    std::sync::Mutex::new(None);
+
+fn shared_timer() -> Option<std::sync::Arc<SharedTimer>> {
+    let mut slot = SHARED_TIMER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if slot.is_none() {
+        *slot = SharedTimer::start();
+    }
+    slot.clone()
+}
+
+impl SharedTimer {
+    fn start() -> Option<std::sync::Arc<Self>> {
+        let timer = std::sync::Arc::new(Self {
+            registrations: std::sync::Mutex::new(BTreeMap::new()),
+            changed: std::sync::Condvar::new(),
+            next_id: AtomicU64::new(1),
+        });
+        let thread_timer = std::sync::Arc::clone(&timer);
+        std::thread::Builder::new()
+            .name("wa-link-preview-deadline".to_string())
+            .spawn(move || timer_thread(thread_timer))
+            .ok()?;
+        Some(timer)
+    }
+
+    fn arm(
+        &self,
+        existing: Option<TimerRegistration>,
+        deadline: wacore::time::Instant,
+        waker: &std::task::Waker,
+    ) -> TimerRegistration {
+        let mut registrations = self
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(key) = existing
+            && let Some(slot) = registrations.get_mut(&key)
+        {
+            *slot = waker.clone();
+            return key;
+        }
+        let key = (
+            deadline,
+            self.next_id
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        );
+        registrations.insert(key, waker.clone());
+        drop(registrations);
+        self.changed.notify_one();
+        key
+    }
+
+    fn cancel(&self, key: TimerRegistration) {
+        let mut registrations = self
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        registrations.remove(&key);
+        drop(registrations);
+        self.changed.notify_one();
+    }
+}
+
+fn timer_thread(timer: std::sync::Arc<SharedTimer>) {
+    let mut registrations = timer
+        .registrations
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    loop {
+        let Some((&(earliest, _), _)) = registrations.first_key_value() else {
+            registrations = timer
+                .changed
+                .wait(registrations)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            continue;
+        };
+        let now = wacore::time::Instant::now();
+        if earliest > now {
+            let wait = earliest.saturating_duration_since(now);
+            registrations = timer
+                .changed
+                .wait_timeout(registrations, wait)
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .0;
+            continue;
+        }
+        let mut due = Vec::new();
+        while let Some((&(due_at, _), _)) = registrations.first_key_value() {
+            if due_at > now {
+                break;
+            }
+            if let Some((_, waker)) = registrations.pop_first() {
+                due.push(waker);
+            }
+        }
+        drop(registrations);
+        for waker in due {
+            waker.wake();
+        }
+        registrations = timer
+            .registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+}
+
+/// Bounds the wait for a blocking fetch task by a deadline registered
+/// with the shared timer.
+struct DeadlineWait {
+    task: tokio::task::JoinHandle<Result<LinkPreview, LinkPreviewError>>,
+    deadline: wacore::time::Instant,
+    timer: std::sync::Arc<SharedTimer>,
+    registration: Option<TimerRegistration>,
+}
+
+impl DeadlineWait {
+    fn cancel_registration(&mut self) {
+        if let Some(key) = self.registration.take() {
+            self.timer.cancel(key);
+        }
+    }
+}
+
+impl Future for DeadlineWait {
+    type Output = Result<LinkPreview, LinkPreviewError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match Pin::new(&mut this.task).poll(cx) {
+            Poll::Ready(Ok(result)) => {
+                this.cancel_registration();
+                Poll::Ready(result)
+            }
+            Poll::Ready(Err(error)) => {
+                this.cancel_registration();
+                Poll::Ready(Err(LinkPreviewError::Failed(error.to_string())))
+            }
+            Poll::Pending => {
+                if this
+                    .deadline
+                    .saturating_duration_since(wacore::time::Instant::now())
+                    .is_zero()
+                {
+                    this.cancel_registration();
+                    return Poll::Ready(Err(LinkPreviewError::Timeout));
+                }
+                this.registration =
+                    Some(this.timer.arm(this.registration, this.deadline, cx.waker()));
+                Poll::Pending
+            }
+        }
+    }
+}
+
+impl Drop for DeadlineWait {
+    fn drop(&mut self) {
+        self.cancel_registration();
     }
 }
 
@@ -1260,23 +1440,81 @@ mod tests {
     }
 
     #[test]
-    fn fetcher_without_timers_errors_instead_of_panicking() {
+    fn fetcher_without_timers_still_bounds_the_wait() {
         // A current-thread runtime built without enable_time has no timer
-        // driver. Constructing the deadline timeout would panic there, so
-        // the fetcher must report a typed error before submitting work.
+        // driver, and constructing a Tokio timeout there would panic. The
+        // shared timer thread enforces the deadline instead, so a fetch
+        // queued behind a busy blocking worker still settles as Timeout
+        // at the deadline, with queue time counted.
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
             .build()
             .expect("runtime without timers");
         let fetcher = UreqLinkPreviewFetcher::new();
-        let options = FetchOptions::default();
-        let result = runtime.block_on(async {
-            fetcher
+        let mut options = FetchOptions::default();
+        options.timeout = std::time::Duration::from_millis(30);
+        let (result, elapsed) = runtime.block_on(async {
+            let occupier = tokio::task::spawn_blocking(|| {
+                thread::sleep(std::time::Duration::from_millis(300));
+            });
+            let started = wacore::time::Instant::now();
+            let result = fetcher
                 .generate_link_preview("https://example.com/", &options)
-                .await
+                .await;
+            let elapsed = started.elapsed();
+            let _ = occupier.await;
+            (result, elapsed)
         });
         assert!(
-            matches!(&result, Err(LinkPreviewError::Failed(message)) if message.contains("timers")),
-            "timer-less runtime must be a typed error, got {result:?}"
+            matches!(result, Err(LinkPreviewError::Timeout)),
+            "queued fetch must time out at the deadline without timers, got {result:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(250),
+            "caller must not wait for the queued worker, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn shared_timer_cancel_and_fire_leave_no_registration() {
+        struct CountWake(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+        impl std::task::Wake for CountWake {
+            fn wake(self: std::sync::Arc<Self>) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        let timer = SharedTimer::start().expect("timer thread starts");
+        let wakes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let waker = std::task::Waker::from(std::sync::Arc::new(CountWake(wakes.clone())));
+        let now = wacore::time::Instant::now();
+
+        let key = timer.arm(None, now + std::time::Duration::from_secs(60), &waker);
+        timer.cancel(key);
+        assert!(
+            timer
+                .registrations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "cancel removes the registration"
+        );
+
+        let _due = timer.arm(None, now, &waker);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while wakes.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "due registration must fire"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            timer
+                .registrations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty(),
+            "firing removes the registration"
         );
     }
 
@@ -1334,10 +1572,10 @@ mod tests {
         let options = FetchOptions::default();
         let mut future = Box::pin(fetcher.generate_link_preview("https://example.com/", &options));
         let waker = std::task::Waker::noop();
-        let mut cx = std::task::Context::from_waker(waker);
+        let mut cx = Context::from_waker(waker);
         let matched = matches!(
             future.as_mut().poll(&mut cx),
-            std::task::Poll::Ready(Err(LinkPreviewError::Failed(message)))
+            Poll::Ready(Err(LinkPreviewError::Failed(message)))
                 if message.contains("Tokio")
         );
         assert!(
