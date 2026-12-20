@@ -1043,6 +1043,13 @@ impl Client {
     /// A failure with [`LinkPreviewOptions::minimal_fallback`] unset still
     /// degrades to the minimal domain preview here, because a send that
     /// loses its preview is better than a send that does not happen.
+    ///
+    /// The preference is rechecked at handoff to the send pipeline. Once
+    /// the message enters that pipeline, preparation and encryption run
+    /// without another preference check, so this helper does not strip a
+    /// preview from a message already handed off. Attaching a preview
+    /// explicitly through `Message::text_with_link_preview` is separate
+    /// and is not gated by the account preference at all.
     pub async fn send_text_with_link_preview(
         self: &Arc<Self>,
         to: impl Into<wacore_binary::Jid>,
@@ -1655,6 +1662,86 @@ mod tests {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(self.preview.clone())
         }
+    }
+
+    /// A fetcher that turns previews off mid-flight, the way a toggle
+    /// synced from another device would land during generation.
+    struct TogglingGenerator {
+        client: Arc<Client>,
+        preview: LinkPreview,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl LinkPreviewGenerator for TogglingGenerator {
+        async fn generate_link_preview(
+            &self,
+            _url: &str,
+            _options: &FetchOptions,
+        ) -> Result<LinkPreview, LinkPreviewError> {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.client
+                .persistence_manager
+                .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                    disabled: true,
+                    at_ms: 200_000,
+                })
+                .await;
+            Ok(self.preview.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn generate_with_opt_out_during_generation_skips_the_upload() {
+        let client = crate::test_utils::create_test_client().await;
+        let generator = TogglingGenerator {
+            client: Arc::clone(&client),
+            preview: LinkPreview::builder()
+                .url("https://example.com/a")
+                .title("Fetched")
+                .hq_thumbnail_bytes(vec![0xFF, 0xD8, 0xFF, 0xE0])
+                .hq_thumbnail(HqThumbnail::builder().width(640u32).height(480u32).build())
+                .build(),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let error = client
+            .generate_link_preview_with(
+                &generator,
+                "https://example.com/a",
+                FetchOptions::default(),
+            )
+            .await
+            .expect_err("opt-out during generation refuses");
+        assert!(matches!(error, LinkPreviewError::Disabled), "{error:?}");
+        assert_eq!(generator.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn manual_attach_ignores_the_account_preference() {
+        let client = crate::test_utils::create_test_client().await;
+        client
+            .persistence_manager
+            .process_command(wacore::store::DeviceCommand::SetLinkPreviewsDisabled {
+                disabled: true,
+                at_ms: 200_000,
+            })
+            .await;
+        assert!(client.link_previews_now_disabled());
+        let preview = LinkPreview::builder()
+            .url("https://example.com/a")
+            .title("Manual")
+            .build();
+        let message =
+            <wa::Message as wacore::proto_helpers::MessageBuilderExt>::text_with_link_preview(
+                "see https://example.com/a",
+                Some(preview),
+            );
+        let ext = message
+            .extended_text_message
+            .as_option()
+            .expect("manual preview attaches");
+        assert_eq!(ext.title.as_deref(), Some("Manual"));
+        assert_eq!(ext.matched_text.as_deref(), Some("https://example.com/a"));
     }
 
     #[tokio::test]
