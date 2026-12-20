@@ -255,15 +255,10 @@ impl DeviceStore for ProbeBackend {
     async fn create(&self) -> Result<i32> {
         self.backend.create().await
     }
-    async fn load_link_preview_settings(
-        &self,
-    ) -> Result<Option<wacore::store::StoredLinkPreviewSettings>> {
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
         self.backend.load_link_preview_settings().await
     }
-    async fn save_link_preview_settings(
-        &self,
-        settings: &wacore::store::StoredLinkPreviewSettings,
-    ) -> Result<()> {
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
         self.backend.save_link_preview_settings(settings).await
     }
 }

@@ -2565,8 +2565,8 @@ mod tests {
         // the flags writer merge into the published preference record
         // instead of overwriting it with a stale whole record.
         let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
-            entered: event_listener::Event::new(),
-            release: event_listener::Event::new(),
+            entered: Event::new(),
+            release: Event::new(),
         });
         backend.park_link_preview_settings_save(Arc::clone(&gate));
         let entered = gate.entered.listen();
@@ -2603,8 +2603,8 @@ mod tests {
         // newer one wins after reload, whichever acquires the writer
         // lock first, and the flags from the first round survive.
         let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
-            entered: event_listener::Event::new(),
-            release: event_listener::Event::new(),
+            entered: Event::new(),
+            release: Event::new(),
         });
         backend.park_link_preview_settings_save(Arc::clone(&gate));
         let entered = gate.entered.listen();
@@ -2635,8 +2635,8 @@ mod tests {
         let backend = Arc::new(wacore::store::InMemoryBackend::new());
         let manager = Arc::new(PersistenceManager::new(backend.clone()).await.unwrap());
         let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
-            entered: event_listener::Event::new(),
-            release: event_listener::Event::new(),
+            entered: Event::new(),
+            release: Event::new(),
         });
         backend.park_link_preview_settings_save(Arc::clone(&gate));
         let entered = gate.entered.listen();
@@ -2697,8 +2697,8 @@ mod tests {
             .link_preview_settings_uncertain
             .store(true, Ordering::SeqCst);
         let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
-            entered: event_listener::Event::new(),
-            release: event_listener::Event::new(),
+            entered: Event::new(),
+            release: Event::new(),
         });
         backend.park_link_preview_settings_load(Arc::clone(&gate));
         let entered = gate.entered.listen();
