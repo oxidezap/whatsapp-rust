@@ -1,0 +1,447 @@
+{
+  "schema_version": 3,
+  "base_revision": "a40b9b6f9bb18d2093bebd99b293a94275846c6e",
+  "head_revision": "67f45067a9508748b36577e4e2a26ff9200a39cf",
+  "base_executable": "/home/runner/work/whatsapp-rust/whatsapp-rust/.retention-out/base",
+  "head_executable": "/home/runner/work/whatsapp-rust/whatsapp-rust/.retention-out/head",
+  "base_executable_sha256": "11590e5c923519b1cf99bbf15104f92cd4671ae19c228fb20f5c42a66016f790",
+  "head_executable_sha256": "1adc85f778f17f954b69993f0fb30f2eab84b3d73205bbcd6e624b2b5669f60a",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n",
+  "os": "linux",
+  "arch": "x86_64",
+  "cpu": "INTEL(R) XEON(R) PLATINUM 8573C",
+  "kernel": "7.0.0-1020-azure",
+  "repeats": 3,
+  "parallel_streams": 4,
+  "scope": "requested Rust heap after real connected idle; peak and Linux RSS are diagnostic; CPU/allocation work remains in CodSpeed",
+  "results": [
+    {
+      "harness_sha256": "4064e23c277851c1f7580ee5048825f7f14a2e0ab53ba0106cca977c75ea1150",
+      "backend": "memory",
+      "mode": "control",
+      "checkpoints": [
+        {
+          "checkpoint": "after_61s",
+          "base_retained_bytes": {
+            "numerator": 231412,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 231684,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 272,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 193426,
+              "peak": 497315,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 193426,
+              "peak": 497317,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 193426,
+              "peak": 497304,
+              "rss_anon_kib": 952
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 193562,
+              "peak": 497821,
+              "rss_anon_kib": 948
+            },
+            {
+              "live": 193562,
+              "peak": 497832,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 193562,
+              "peak": 497819,
+              "rss_anon_kib": 952
+            }
+          ]
+        },
+        {
+          "checkpoint": "after_maintenance",
+          "base_retained_bytes": {
+            "numerator": 234758,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 235030,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 272,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 195099,
+              "peak": 497315,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 195099,
+              "peak": 497317,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 195099,
+              "peak": 497304,
+              "rss_anon_kib": 952
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 195235,
+              "peak": 497821,
+              "rss_anon_kib": 948
+            },
+            {
+              "live": 195235,
+              "peak": 497832,
+              "rss_anon_kib": 952
+            },
+            {
+              "live": 195235,
+              "peak": 497819,
+              "rss_anon_kib": 952
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "harness_sha256": "4064e23c277851c1f7580ee5048825f7f14a2e0ab53ba0106cca977c75ea1150",
+      "backend": "memory",
+      "mode": "activity",
+      "checkpoints": [
+        {
+          "checkpoint": "after_61s",
+          "base_retained_bytes": {
+            "numerator": 708764,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 709100,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 336,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 432103,
+              "peak": 4724379,
+              "rss_anon_kib": 2980
+            },
+            {
+              "live": 432103,
+              "peak": 4724379,
+              "rss_anon_kib": 2984
+            },
+            {
+              "live": 432103,
+              "peak": 4724379,
+              "rss_anon_kib": 2976
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 432271,
+              "peak": 4724651,
+              "rss_anon_kib": 2988
+            },
+            {
+              "live": 432271,
+              "peak": 4724651,
+              "rss_anon_kib": 2984
+            },
+            {
+              "live": 432271,
+              "peak": 4724651,
+              "rss_anon_kib": 2980
+            }
+          ]
+        },
+        {
+          "checkpoint": "after_maintenance",
+          "base_retained_bytes": {
+            "numerator": 711822,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 712158,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 336,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 433632,
+              "peak": 4724379,
+              "rss_anon_kib": 2980
+            },
+            {
+              "live": 433632,
+              "peak": 4724379,
+              "rss_anon_kib": 2984
+            },
+            {
+              "live": 433632,
+              "peak": 4724379,
+              "rss_anon_kib": 2976
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 433800,
+              "peak": 4724651,
+              "rss_anon_kib": 2988
+            },
+            {
+              "live": 433800,
+              "peak": 4724651,
+              "rss_anon_kib": 2984
+            },
+            {
+              "live": 433800,
+              "peak": 4724651,
+              "rss_anon_kib": 2980
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "harness_sha256": "4064e23c277851c1f7580ee5048825f7f14a2e0ab53ba0106cca977c75ea1150",
+      "backend": "sqlite",
+      "mode": "control",
+      "checkpoints": [
+        {
+          "checkpoint": "after_61s",
+          "base_retained_bytes": {
+            "numerator": 107056,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 107248,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 192,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 131245,
+              "peak": 434426,
+              "rss_anon_kib": 1744
+            },
+            {
+              "live": 131248,
+              "peak": 434431,
+              "rss_anon_kib": 1748
+            },
+            {
+              "live": 131248,
+              "peak": 434431,
+              "rss_anon_kib": 1752
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 131344,
+              "peak": 434895,
+              "rss_anon_kib": 1756
+            },
+            {
+              "live": 131344,
+              "peak": 434895,
+              "rss_anon_kib": 1752
+            },
+            {
+              "live": 131344,
+              "peak": 434906,
+              "rss_anon_kib": 1756
+            }
+          ]
+        },
+        {
+          "checkpoint": "after_maintenance",
+          "base_retained_bytes": {
+            "numerator": 110402,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 110594,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 192,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 132918,
+              "peak": 434426,
+              "rss_anon_kib": 1744
+            },
+            {
+              "live": 132921,
+              "peak": 434431,
+              "rss_anon_kib": 1748
+            },
+            {
+              "live": 132921,
+              "peak": 434431,
+              "rss_anon_kib": 1752
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 133017,
+              "peak": 434895,
+              "rss_anon_kib": 1756
+            },
+            {
+              "live": 133017,
+              "peak": 434895,
+              "rss_anon_kib": 1752
+            },
+            {
+              "live": 133017,
+              "peak": 434906,
+              "rss_anon_kib": 1756
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "harness_sha256": "4064e23c277851c1f7580ee5048825f7f14a2e0ab53ba0106cca977c75ea1150",
+      "backend": "sqlite",
+      "mode": "activity",
+      "checkpoints": [
+        {
+          "checkpoint": "after_61s",
+          "base_retained_bytes": {
+            "numerator": 433352,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 434648,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 1296,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 294394,
+              "peak": 4602865,
+              "rss_anon_kib": 3736
+            },
+            {
+              "live": 294397,
+              "peak": 4602868,
+              "rss_anon_kib": 3740
+            },
+            {
+              "live": 294397,
+              "peak": 4602868,
+              "rss_anon_kib": 3744
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 295045,
+              "peak": 4602964,
+              "rss_anon_kib": 3740
+            },
+            {
+              "live": 295045,
+              "peak": 4602964,
+              "rss_anon_kib": 3748
+            },
+            {
+              "live": 295045,
+              "peak": 4602964,
+              "rss_anon_kib": 3744
+            }
+          ]
+        },
+        {
+          "checkpoint": "after_maintenance",
+          "base_retained_bytes": {
+            "numerator": 436410,
+            "denominator": 2
+          },
+          "head_retained_bytes": {
+            "numerator": 437706,
+            "denominator": 2
+          },
+          "delta_bytes": {
+            "numerator": 1296,
+            "denominator": 2
+          },
+          "regression": true,
+          "base_samples": [
+            {
+              "live": 295923,
+              "peak": 4602865,
+              "rss_anon_kib": 3736
+            },
+            {
+              "live": 295926,
+              "peak": 4602868,
+              "rss_anon_kib": 3740
+            },
+            {
+              "live": 295926,
+              "peak": 4602868,
+              "rss_anon_kib": 3744
+            }
+          ],
+          "head_samples": [
+            {
+              "live": 296574,
+              "peak": 4602964,
+              "rss_anon_kib": 3740
+            },
+            {
+              "live": 296574,
+              "peak": 4602964,
+              "rss_anon_kib": 3748
+            },
+            {
+              "live": 296574,
+              "peak": 4602964,
+              "rss_anon_kib": 3744
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

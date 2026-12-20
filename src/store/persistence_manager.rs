@@ -87,6 +87,19 @@ struct LazySlots {
     >,
 }
 
+/// Writer-side state for link-preview settings: a retained save that a
+/// cancelled caller left unfinished, plus whether the snapshot may lag
+/// storage and must reload before the next merge. Grouped behind the
+/// one async mutex that serializes writers, so idle managers carry a
+/// single inline lock instead of a lock per concern.
+struct LinkPreviewSettingsWriteState {
+    pending: Option<(
+        PendingSettingsSave,
+        Arc<wacore::store::StoredLinkPreviewSettings>,
+    )>,
+    uncertain: bool,
+}
+
 /// Managed device mutations publish a cached snapshot and schedule persistence.
 /// Reading a snapshot does not give access to the manager's writable lock:
 ///
@@ -109,25 +122,13 @@ pub struct PersistenceManager {
     /// startup and replaced only after a durable save succeeds. `None`
     /// is the never-stored state: no preference and no synced flag list
     /// yet, kept allocation-free until either is first written.
-    link_preview_settings:
-        Arc<std::sync::RwLock<Option<Arc<wacore::store::StoredLinkPreviewSettings>>>>,
+    link_preview_settings: std::sync::Mutex<Option<Arc<wacore::store::StoredLinkPreviewSettings>>>,
     /// Serializes settings writers across the whole
-    /// read-guard-save-publish sequence. Without it, two concurrent
-    /// writers merge into the same stale snapshot and the later whole
-    /// record save silently drops the earlier writer's field.
-    link_preview_settings_write: Mutex<()>,
-    /// A settings save initiated by a caller that was then cancelled
-    /// stays retained here, like `pending_save` for device saves, so
-    /// the next writer resumes it instead of merging onto a stale
-    /// snapshot. The save future owns the backend lease and the
-    /// settings lock handle, and publishes only after its save lands.
-    link_preview_settings_save: Mutex<Option<PendingSettingsSave>>,
-    /// Set before a save is driven and cleared only after its
-    /// publication. Stays set when that save fails or its caller is
-    /// cancelled, marking the snapshot as possibly behind storage so
-    /// the next writer reloads instead of overwriting committed data
-    /// it never saw.
-    link_preview_settings_uncertain: AtomicBool,
+    /// read-guard-save-publish sequence and owns the retained save
+    /// between them, like `pending_save` for device saves. Without it,
+    /// two concurrent writers merge into the same stale snapshot and
+    /// the later whole record save silently drops the earlier field.
+    link_preview_settings_write: Mutex<LinkPreviewSettingsWriteState>,
     /// Paired-account revision: advances only when a publication changes
     /// the paired PN/LID or replaces the signed account material, so a
     /// scope captured before a round trip away and back stays retired
@@ -697,10 +698,11 @@ impl PersistenceManager {
             device: Arc::new(RwLock::new(device)),
             lazy_slots: std::sync::OnceLock::new(),
             device_snapshot: std::sync::RwLock::new(snapshot),
-            link_preview_settings: Arc::new(std::sync::RwLock::new(None)),
-            link_preview_settings_write: Mutex::new(()),
-            link_preview_settings_save: Mutex::new(None),
-            link_preview_settings_uncertain: AtomicBool::new(false),
+            link_preview_settings: std::sync::Mutex::new(None),
+            link_preview_settings_write: Mutex::new(LinkPreviewSettingsWriteState {
+                pending: None,
+                uncertain: false,
+            }),
             account_revision: AtomicU32::new(0),
             backend: BackendLease::new(backend),
             save_state: AtomicU8::new(DeviceSaveState::Clean as u8),
@@ -2181,7 +2183,7 @@ impl PersistenceManager {
         let loaded = self.backend.load_link_preview_settings().await?;
         *self
             .link_preview_settings
-            .write()
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = loaded.map(Arc::new);
         Ok(())
     }
@@ -2190,7 +2192,7 @@ impl PersistenceManager {
         &self,
     ) -> Option<Arc<wacore::store::StoredLinkPreviewSettings>> {
         self.link_preview_settings
-            .read()
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
     }
@@ -2204,12 +2206,13 @@ impl PersistenceManager {
         &self,
         write: LinkPreviewSettingsWrite,
     ) -> Result<(), StoreError> {
-        let _write_guard = self.link_preview_settings_write.lock().await;
+        let mut state = self.link_preview_settings_write.lock().await;
         // A previous caller cancelled mid-save may have left its save
-        // retained below. Finish it first so this write merges onto
-        // published state, never onto the snapshot it started from.
-        self.finish_link_preview_settings_save().await?;
-        let mut next = if self.link_preview_settings_uncertain.load(Ordering::SeqCst) {
+        // retained in the write state. Finish it first so this write
+        // merges onto published state, never onto its starting snapshot.
+        self.finish_link_preview_settings_save_locked(&mut state)
+            .await?;
+        let mut next = if state.uncertain {
             // That save failed or its outcome is otherwise ambiguous.
             // Reload storage truth before merging, and publish it even
             // if this write then turns out stale, so getters heal
@@ -2222,10 +2225,9 @@ impl PersistenceManager {
             let published = loaded.clone().map(Arc::new);
             *self
                 .link_preview_settings
-                .write()
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = published;
-            self.link_preview_settings_uncertain
-                .store(false, Ordering::SeqCst);
+            state.uncertain = false;
             loaded.unwrap_or_default()
         } else {
             self.link_preview_settings_snapshot()
@@ -2236,21 +2238,16 @@ impl PersistenceManager {
             return Ok(());
         }
         let backend = self.backend_lease();
-        let settings_lock = Arc::clone(&self.link_preview_settings);
-        let record = next.clone();
-        self.link_preview_settings_uncertain
-            .store(true, Ordering::SeqCst);
-        {
-            let mut pending = self.link_preview_settings_save.lock().await;
-            *pending = Some(pending_settings_save(Box::pin(async move {
-                backend.save_link_preview_settings(&record).await?;
-                *settings_lock
-                    .write()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(record));
-                Ok(())
-            })));
-        }
-        self.finish_link_preview_settings_save().await
+        let record = Arc::new(next);
+        state.uncertain = true;
+        state.pending = Some((
+            pending_settings_save(Box::pin(async move {
+                backend.save_link_preview_settings(&record).await
+            })),
+            Arc::clone(&record),
+        ));
+        self.finish_link_preview_settings_save_locked(&mut state)
+            .await
     }
 
     /// Drive a retained settings save to completion, mirroring
@@ -2258,16 +2255,22 @@ impl PersistenceManager {
     /// settles, so cancelling this caller cannot split the save from
     /// its publication. Only a successful finish clears the uncertain
     /// flag the save was started under.
-    async fn finish_link_preview_settings_save(&self) -> Result<(), StoreError> {
-        let mut pending = self.link_preview_settings_save.lock().await;
-        let Some(save) = pending.as_mut() else {
+    async fn finish_link_preview_settings_save_locked(
+        &self,
+        state: &mut LinkPreviewSettingsWriteState,
+    ) -> Result<(), StoreError> {
+        let Some((save, record)) = state.pending.as_mut() else {
             return Ok(());
         };
+        let record = Arc::clone(record);
         let result = save.await;
-        *pending = None;
+        state.pending = None;
         if result.is_ok() {
-            self.link_preview_settings_uncertain
-                .store(false, Ordering::SeqCst);
+            state.uncertain = false;
+            *self
+                .link_preview_settings
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(record);
         }
         result
     }
@@ -2691,11 +2694,9 @@ mod tests {
         // cancelling that reload must not clear the mark.
         *manager
             .link_preview_settings
-            .write()
+            .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
-        manager
-            .link_preview_settings_uncertain
-            .store(true, Ordering::SeqCst);
+        manager.link_preview_settings_write.lock().await.uncertain = true;
         let gate = Arc::new(wacore::store::in_memory::LinkPreviewSettingsSaveGate {
             entered: Event::new(),
             release: Event::new(),
@@ -2717,9 +2718,7 @@ mod tests {
             "the reload was cancelled while parked in storage"
         );
         assert!(
-            manager
-                .link_preview_settings_uncertain
-                .load(Ordering::SeqCst),
+            manager.link_preview_settings_write.lock().await.uncertain,
             "a cancelled reload keeps the mark set for the next writer"
         );
         gate.release.notify(1);
