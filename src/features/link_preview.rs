@@ -69,14 +69,6 @@ impl From<crate::send::SendError> for LinkPreviewError {
     }
 }
 
-fn map_pdo_error(error: crate::pdo::PdoError) -> LinkPreviewError {
-    match error {
-        crate::pdo::PdoError::Client(client) => client.into(),
-        crate::pdo::PdoError::Send(send) => send.into(),
-        other => LinkPreviewError::Failed(other.to_string()),
-    }
-}
-
 /// The smallest preview that still renders as a link card: the domain as
 /// the title and the URL as the description. This is the whole fallback,
 /// matching what WA Web attaches when generation fails.
@@ -576,6 +568,23 @@ struct PendingGuard<'a> {
     owner: bool,
 }
 
+/// Marks the ask sent at socket handoff: the frame is written by the
+/// socket worker even if this caller is cancelled afterwards, so from
+/// that point the ask belongs to whoever is still waiting on it.
+struct SentMarkingObserver {
+    entry: Arc<PendingLinkPreview>,
+}
+
+impl wacore::socket::noise_socket::SendObserver for SentMarkingObserver {
+    fn sending(&self) {
+        self.entry.mark_sent();
+    }
+
+    fn sent(&self) {
+        self.entry.mark_sent();
+    }
+}
+
 impl Drop for PendingGuard<'_> {
     fn drop(&mut self) {
         self.state.abandon(&self.entry, self.owner);
@@ -770,6 +779,20 @@ impl Client {
             owner,
         };
         if owner {
+            // Another waiter may have published the cache while this
+            // caller was resolving its timeout. Recheck after claiming so
+            // the race cannot send a duplicate ask.
+            if let Some(cached) =
+                state.cache_get(&key, &scope.account, self.runtime.monotonic_time())
+            {
+                state.remove_pending(&entry);
+                entry.settle_without_response();
+                return if self.link_previews_now_disabled() {
+                    Err(LinkPreviewError::Disabled)
+                } else {
+                    Ok((*cached).clone())
+                };
+            }
             // The same deadline bounds the send itself. Session preflight
             // inside the send can otherwise wait on a separate long budget
             // while the preview caller's timeout has already expired.
@@ -777,9 +800,22 @@ impl Client {
             let send = wacore::runtime::timeout(&*self.runtime, remaining, async {
                 let peer_target =
                     crate::pdo::self_peer_target(&self.persistence_manager.get_device_snapshot())?;
+                self.ensure_e2e_sessions(std::slice::from_ref(&peer_target))
+                    .await?;
                 let msg = link_preview_request_message(url, include_hq);
-                self.send_peer_message_with_id(peer_target, &msg, &stanza_id)
-                    .await
+                self.send_message_impl(
+                    peer_target,
+                    &msg,
+                    crate::send::SendPipelineOptions {
+                        request_id: Some(&stanza_id),
+                        peer: true,
+                        send_observer: Some(Box::new(SentMarkingObserver {
+                            entry: Arc::clone(&entry),
+                        })),
+                        ..Default::default()
+                    },
+                )
+                .await
             })
             .await;
             match send {
@@ -798,10 +834,10 @@ impl Client {
                     } else if options.minimal_fallback {
                         Ok(minimal_link_preview(url))
                     } else {
-                        Err(map_pdo_error(error))
+                        Err(error.into())
                     };
                 }
-                Ok(Ok(())) => {}
+                Ok(Ok(_)) => {}
             }
             entry.mark_sent();
         }
@@ -827,6 +863,10 @@ impl Client {
             LinkPreviewWait::TimedOut => {
                 if self.link_previews_now_disabled() {
                     Err(LinkPreviewError::Disabled)
+                } else if let Some(cached) =
+                    state.cache_get(&key, &scope.account, self.runtime.monotonic_time())
+                {
+                    Ok((*cached).clone())
                 } else if options.minimal_fallback {
                     Ok(minimal_link_preview(url))
                 } else {
@@ -836,6 +876,10 @@ impl Client {
             LinkPreviewWait::Failed | LinkPreviewWait::Shutdown => {
                 if self.link_previews_now_disabled() {
                     Err(LinkPreviewError::Disabled)
+                } else if let Some(cached) =
+                    state.cache_get(&key, &scope.account, self.runtime.monotonic_time())
+                {
+                    Ok((*cached).clone())
                 } else if options.minimal_fallback {
                     Ok(minimal_link_preview(url))
                 } else {
@@ -1162,6 +1206,34 @@ mod tests {
         drop(inner);
         state.remove_pending(&entry);
         state.abandon(&entry, true);
+        assert_eq!(state.pending_count(), 0);
+    }
+
+    #[test]
+    fn socket_handoff_marks_the_ask_sent_for_transfer() {
+        use wacore::socket::noise_socket::SendObserver as _;
+        let state = LinkPreviewState::default();
+        let owner = state.claim(key("https://example.com/a"), "s1".into(), &scope(1));
+        let attached = state.claim(key("https://example.com/a"), "s2".into(), &scope(1));
+        let entry = owner.entry();
+        // Before handoff, an owner leaving settles the ask empty.
+        let early = state.claim(key("https://example.com/early"), "s3".into(), &scope(1));
+        state.abandon(&early.entry(), true);
+        assert_eq!(state.pending_count(), 1);
+
+        // At handoff the socket worker owns the frame even if this caller
+        // is cancelled next, so the ask transfers instead of settling.
+        SentMarkingObserver {
+            entry: Arc::clone(&entry),
+        }
+        .sending();
+        state.abandon(&entry, true);
+        assert_eq!(
+            state.pending_count(),
+            1,
+            "handed-off ask survives its owner while a waiter remains"
+        );
+        state.abandon(&attached.entry(), false);
         assert_eq!(state.pending_count(), 0);
     }
 
