@@ -2171,17 +2171,17 @@ impl Client {
                 // before the persisted link-preview settings existed.
                 // Their saved cursor means incremental sync will never
                 // redeliver the unchanged setting or flag list, so replay
-                // the collection snapshot once. The bootstrapped bit keeps
-                // accounts whose setting was never toggled from resyncing
-                // on every startup.
+                // the collection snapshot once. Eligibility is the
+                // bootstrapped marker alone: a partially populated record
+                // (flags synced, preference never toggled, or a replay
+                // that failed halfway) still needs the replay, and the
+                // marker stops accounts whose setting was never toggled
+                // from resyncing on every startup.
                 if bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
                     && bg_client.is_socket_connected()
                 {
                     let snapshot = bg_client.persistence_manager.get_device_snapshot();
-                    let never_established = snapshot.link_previews_disabled.is_none()
-                        && snapshot.primary_link_preview_support().is_none()
-                        && !snapshot.link_preview_bootstrapped();
-                    if never_established {
+                    if !snapshot.link_preview_bootstrapped() {
                         let has_regular_version = bg_client
                             .persistence_manager
                             .backend_lease()

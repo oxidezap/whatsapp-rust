@@ -91,13 +91,26 @@ impl LinkPreviewGenerator for UreqLinkPreviewFetcher {
         url: &str,
         options: &FetchOptions,
     ) -> Result<LinkPreview, LinkPreviewError> {
-        // spawn_blocking panics without a current Tokio runtime. Report
-        // that instead: this fetcher is blocking by construction, and a
-        // host driving it from a non-Tokio executor needs its own
+        // spawn_blocking panics without a current Tokio runtime, and the
+        // timeout below panics when that runtime was built without timers.
+        // Report both instead: this fetcher is blocking by construction,
+        // and a host driving it from a non-Tokio executor needs its own
         // LinkPreviewGenerator.
         if tokio::runtime::Handle::try_current().is_err() {
             return Err(LinkPreviewError::Failed(
                 "UreqLinkPreviewFetcher requires a Tokio runtime".into(),
+            ));
+        }
+        let timers_ready = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::mem::drop(tokio::time::timeout(
+                std::time::Duration::ZERO,
+                std::future::pending::<()>(),
+            ));
+        }))
+        .is_ok();
+        if !timers_ready {
+            return Err(LinkPreviewError::Failed(
+                "UreqLinkPreviewFetcher requires a Tokio runtime with timers enabled".into(),
             ));
         }
         let agent = self.agent.clone();
@@ -1234,6 +1247,27 @@ mod tests {
         assert!(resolve(&resolver(vec![public]), "http://127.0.0.1/").is_err());
         assert!(resolve(&resolver(vec![public]), "http://[::1]/").is_err());
         assert!(resolve(&resolver(vec![public]), "http://8.8.4.4/").is_ok());
+    }
+
+    #[test]
+    fn fetcher_without_timers_errors_instead_of_panicking() {
+        // A current-thread runtime built without enable_time has no timer
+        // driver. Constructing the deadline timeout would panic there, so
+        // the fetcher must report a typed error before submitting work.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime without timers");
+        let fetcher = UreqLinkPreviewFetcher::new();
+        let options = FetchOptions::default();
+        let result = runtime.block_on(async {
+            fetcher
+                .generate_link_preview("https://example.com/", &options)
+                .await
+        });
+        assert!(
+            matches!(&result, Err(LinkPreviewError::Failed(message)) if message.contains("timers")),
+            "timer-less runtime must be a typed error, got {result:?}"
+        );
     }
 
     #[test]

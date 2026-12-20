@@ -100,8 +100,13 @@ pub(crate) fn dispatch_app_state_setting_mutation_outcome_with_clock(
     {
         // The precommit hook already persisted before the cursor moved.
         // If it rejected this write as stale, the snapshot holds a newer
-        // timestamp and emitting would contradict the getter.
-        if current_disabled().is_some_and(|(_, current_ms)| current_ms > ts) {
+        // timestamp, or the same timestamp with a different value (the
+        // guard applies same-timestamp writes in arrival order, so an
+        // equal-timestamp disagreement means this entry lost), and
+        // emitting would contradict the getter.
+        if current_disabled().is_some_and(|(current, current_ms)| {
+            current_ms > ts || (current_ms == ts && current != disabled)
+        }) {
             return AppStateDispatchOutcome::Skipped("stale-disable-link-previews");
         }
         event_bus.dispatch(Event::DisableLinkPreviewsUpdate(
@@ -505,6 +510,22 @@ mod tests {
             AppStateDispatchOutcome::Skipped("stale-disable-link-previews")
         );
         assert!(events.is_empty());
+
+        // Equal timestamps with a different stored value: this mutation
+        // lost the arrival-order tiebreak in the record guard, so it must
+        // not emit either. The matching value at the same timestamp does.
+        let (outcome, events) = run_current(&m, &|| Some((true, 1000)));
+        assert_eq!(
+            outcome,
+            AppStateDispatchOutcome::Skipped("stale-disable-link-previews")
+        );
+        assert!(events.is_empty());
+        let (outcome, events) = run_current(&m, &|| Some((false, 1000)));
+        assert_eq!(
+            outcome,
+            AppStateDispatchOutcome::Event("DisableLinkPreviewsUpdate")
+        );
+        assert_eq!(events.len(), 1);
 
         // Unknown persisted state (no hook installed) keeps the event.
         let (outcome, events) = run_current(&m, &|| None);
