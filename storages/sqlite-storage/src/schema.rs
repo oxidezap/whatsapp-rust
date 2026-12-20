@@ -72,6 +72,16 @@ diesel::table! {
 }
 
 diesel::table! {
+    link_preview_settings (device_id) {
+        device_id -> Integer,
+        disabled -> Nullable<Bool>,
+        disabled_at_ms -> BigInt,
+        flags -> Integer,
+        flags_at_ms -> BigInt,
+    }
+}
+
+diesel::table! {
     identities (address, device_id) {
         address -> Text,
         key -> Binary,
@@ -223,6 +233,7 @@ diesel::allow_tables_to_appear_in_same_query!(
     kyber_prekeys,
     kyber_state,
     lid_pn_mapping,
+    link_preview_settings,
     msg_secrets,
     pending_inbound_messages,
     prekeys,

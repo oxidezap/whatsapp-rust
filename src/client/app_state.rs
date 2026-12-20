@@ -517,6 +517,27 @@ impl AppStateMutationPersistence for AppStateClientPersistence {
         self.persistence.persist_status_privacy(action).await
     }
 
+    async fn persist_link_previews_disabled(
+        &self,
+        disabled: bool,
+        at_ms: i64,
+    ) -> wacore::store::error::Result<()> {
+        self.persistence
+            .persist_link_previews_disabled(disabled, at_ms)
+            .await
+    }
+
+    async fn persist_primary_link_preview_flags(
+        &self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> wacore::store::error::Result<()> {
+        self.persistence
+            .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
+            .await
+    }
+
     async fn persist_lid_pn_mappings(
         &self,
         mappings: Vec<(String, String)>,
@@ -9153,7 +9174,17 @@ impl Client {
                 return report("favorites", m, outcome, effect_detail);
             }
             let outcome =
-                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(||self.runtime.wall_time_utc(),
+                crate::features::app_state_settings::dispatch_app_state_setting_mutation_outcome_with_clock(
+                    &|| {
+                        self.persistence_manager
+                            .link_preview_settings_snapshot()
+                            .and_then(|settings| {
+                                settings
+                                    .disabled
+                                    .map(|disabled| (disabled, settings.disabled_at_ms))
+                            })
+                    },
+                    || self.runtime.wall_time_utc(),
                     &self.core.event_bus,
                     m,
                     event_full_sync,

@@ -530,6 +530,9 @@ pub use types::history_sync_admission::{
 };
 pub use types::history_sync_durability::{HistorySyncDurabilityHook, HistorySyncKey};
 pub use types::retry_admission::{RetryAdmission, RetryContext, RetryDecision};
+pub use wacore::types::link_preview::{
+    HqThumbnail, LinkPreview, LinkPreviewError, LinkPreviewType,
+};
 pub mod download;
 pub mod error;
 pub use error::{ErrorChainExt, ServerRejection, Sources};
@@ -644,12 +647,12 @@ pub use features::{
     GroupParticipantDetails, GroupParticipantOptions, GroupPictureEntry, GroupProfilePicture,
     GroupProfilePictureOutcome, GroupSubject, Groups, GrowthLockInfo, HistorySharePreparation,
     ImporterAddress, InviteInfoError, IsOnWhatsAppResult, JoinGroupResult, Labels,
-    LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult, MediaReupload,
-    MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode, MemberLinkMode,
-    MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest, MessageEditError,
-    MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec, MexError,
-    MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse, NackReason,
-    NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
+    LinkPreviewOptions, LinkSubgroupOptions, LinkSubgroupsResult, MediaDeletion, MediaRetryResult,
+    MediaReupload, MediaReuploadError, MediaReuploadPhase, MediaReuploadRequest, MemberAddMode,
+    MemberLinkMode, MemberShareHistoryMode, MembershipApprovalMode, MembershipRequest,
+    MessageEditError, MessageRetransmission, Mex, MexDetailedQueryError, MexDetailedQuerySpec,
+    MexError, MexErrorExtensions, MexFatalError, MexGraphQLError, MexRequest, MexResponse,
+    NackReason, NewChatMessageCapping, Newsletter, NewsletterAdminInfo, NewsletterAdminProfile,
     NewsletterError, NewsletterFollower, NewsletterMediaType, NewsletterMessage,
     NewsletterMessageAssociationType, NewsletterMessageType, NewsletterMetadata,
     NewsletterMyAddOns, NewsletterMyPollVote, NewsletterMyReaction, NewsletterPollVote,

@@ -215,6 +215,18 @@ pub struct StoredDeviceSummary {
     pub linked: bool,
 }
 
+#[derive(diesel::QueryableByName)]
+struct LinkPreviewSettingsRow {
+    #[diesel(sql_type = diesel::sql_types::Nullable<diesel::sql_types::Bool>)]
+    disabled: Option<bool>,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    disabled_at_ms: i64,
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    flags: i32,
+    #[diesel(sql_type = diesel::sql_types::BigInt)]
+    flags_at_ms: i64,
+}
+
 /// A freshly generated [`CoreDevice`] laid out as one row of `device`.
 ///
 /// The point of the type is the two callers that must produce identical fresh
@@ -420,6 +432,7 @@ const ACCOUNT_SCOPED_TABLES: &[&str] = &[
     "kyber_prekeys",
     "kyber_state",
     "lid_pn_mapping",
+    "link_preview_settings",
     "msg_secrets",
     "pending_inbound_messages",
     "prekeys",
@@ -6919,6 +6932,50 @@ impl DeviceStore for SqliteStore {
 
     async fn load(&self) -> Result<Option<CoreDevice>> {
         SqliteStore::load_device_data_for_device(self, self.device_id).await
+    }
+
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        let device_id = self.device_id;
+        let row = self
+            .read_query(move |conn| {
+                diesel::sql_query(
+                    "SELECT disabled, disabled_at_ms, flags, flags_at_ms FROM link_preview_settings WHERE device_id = ?",
+                )
+                .bind::<diesel::sql_types::Integer, _>(device_id)
+                .get_result::<LinkPreviewSettingsRow>(conn)
+                .optional()
+                .map_err(database_error)
+            })
+            .await?;
+        Ok(row.map(|row| StoredLinkPreviewSettings {
+            disabled: row.disabled,
+            disabled_at_ms: row.disabled_at_ms,
+            flags: u8::try_from(row.flags).unwrap_or(0),
+            flags_at_ms: row.flags_at_ms,
+        }))
+    }
+
+    async fn save_link_preview_settings(&self, settings: &StoredLinkPreviewSettings) -> Result<()> {
+        let device_id = self.device_id;
+        let disabled = settings.disabled;
+        let disabled_at_ms = settings.disabled_at_ms;
+        let flags = i32::from(settings.flags);
+        let flags_at_ms = settings.flags_at_ms;
+        self.with_retry("save_link_preview_settings", move || {
+            Box::new(move |conn: &mut SqliteConnection| {
+                diesel::sql_query(
+                    "INSERT INTO link_preview_settings (device_id, disabled, disabled_at_ms, flags, flags_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(device_id) DO UPDATE SET disabled = excluded.disabled, disabled_at_ms = excluded.disabled_at_ms, flags = excluded.flags, flags_at_ms = excluded.flags_at_ms",
+                )
+                .bind::<diesel::sql_types::Integer, _>(device_id)
+                .bind::<diesel::sql_types::Nullable<diesel::sql_types::Bool>, _>(disabled)
+                .bind::<diesel::sql_types::BigInt, _>(disabled_at_ms)
+                .bind::<diesel::sql_types::Integer, _>(flags)
+                .bind::<diesel::sql_types::BigInt, _>(flags_at_ms)
+                .execute(conn)
+                .map(|_| ())
+            })
+        })
+        .await
     }
 
     async fn exists(&self) -> Result<bool> {

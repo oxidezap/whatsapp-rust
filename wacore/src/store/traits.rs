@@ -2132,6 +2132,83 @@ pub enum PendingInboundMutation {
     Conflict,
 }
 
+/// Persisted link-preview settings for one account: the
+/// disable-link-previews preference, the primary's synced support bits,
+/// and their millisecond sync timestamps. Kept outside `Device` so the
+/// public device record shape does not grow for preview-only state.
+/// `disabled: None` means app-state sync has never established the
+/// preference, which is not the same as previews turned on. Timestamps
+/// are zero while the matching value is unset.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StoredLinkPreviewSettings {
+    pub disabled: Option<bool>,
+    pub disabled_at_ms: i64,
+    /// Bit 0 once any flag list has synced, bit 1 when `link_preview`
+    /// was present, bit 2 when `link_preview_hq_thumbnail` was present,
+    /// bit 3 once the one-time startup backfill has run.
+    pub flags: u8,
+    pub flags_at_ms: i64,
+}
+
+impl StoredLinkPreviewSettings {
+    /// Record the preference at `at_ms`. Returns whether the write
+    /// applied: a write older than the stored timestamp is ignored, so
+    /// a re-sync replay or a setter racing a newer remote toggle cannot
+    /// regress it.
+    pub fn record_link_previews_disabled(&mut self, disabled: bool, at_ms: i64) -> bool {
+        if self.disabled.is_some() && at_ms < self.disabled_at_ms {
+            return false;
+        }
+        self.disabled = Some(disabled);
+        self.disabled_at_ms = at_ms;
+        true
+    }
+
+    /// The primary's link-preview support from its last synced flag
+    /// list: `(link_preview, link_preview_hq_thumbnail)` presence
+    /// bits, or `None` when no list has synced yet.
+    pub fn primary_link_preview_support(&self) -> Option<(bool, bool)> {
+        if self.flags & 0b001 != 0 {
+            Some((self.flags & 0b010 != 0, self.flags & 0b100 != 0))
+        } else {
+            None
+        }
+    }
+
+    /// Whether the one-time startup backfill for these settings has run.
+    pub fn link_preview_bootstrapped(&self) -> bool {
+        self.flags & 0b1000 != 0
+    }
+
+    pub fn mark_link_preview_bootstrapped(&mut self) -> bool {
+        if self.link_preview_bootstrapped() {
+            return false;
+        }
+        self.flags |= 0b1000;
+        true
+    }
+
+    /// Record primary flag bits (`link_preview`, HQ) at `at_ms`, with
+    /// the same older-write guard as the preference. Returns whether
+    /// it applied.
+    pub fn record_primary_link_preview_flags(
+        &mut self,
+        link_preview: bool,
+        hq_thumbnail: bool,
+        at_ms: i64,
+    ) -> bool {
+        if self.flags & 0b001 != 0 && at_ms < self.flags_at_ms {
+            return false;
+        }
+        self.flags = (self.flags & 0b1000)
+            | 0b001
+            | if link_preview { 0b010 } else { 0 }
+            | if hq_thumbnail { 0b100 } else { 0 };
+        self.flags_at_ms = at_ms;
+        true
+    }
+}
+
 /// Device data persistence operations.
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
@@ -2149,6 +2226,31 @@ pub trait DeviceStore: Send + Sync {
 
     /// Load device data.
     async fn load(&self) -> Result<Option<crate::store::Device>>;
+
+    /// Load the persisted link-preview settings record, when one was
+    /// stored. The default reports none stored. That is truthful only
+    /// alongside the save default below, which refuses instead of
+    /// pretending to persist: a backend on the defaults has never
+    /// stored anything, so unknown is the correct state for it until
+    /// its first save fails loudly instead of losing the preference
+    /// silently.
+    async fn load_link_preview_settings(&self) -> Result<Option<StoredLinkPreviewSettings>> {
+        Ok(None)
+    }
+
+    /// Persist the link-preview settings record durably enough to
+    /// survive a restart. The default refuses rather than reporting
+    /// success for storage that would be lost, so callers surface the
+    /// failure instead of advancing state on a preference that was
+    /// never actually stored.
+    async fn save_link_preview_settings(
+        &self,
+        _settings: &StoredLinkPreviewSettings,
+    ) -> Result<()> {
+        Err(crate::store::error::StoreError::InvalidConfig(
+            "link preview settings storage is unsupported by this backend".into(),
+        ))
+    }
 
     /// Check if a device exists.
     async fn exists(&self) -> Result<bool>;

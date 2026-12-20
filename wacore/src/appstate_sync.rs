@@ -281,6 +281,30 @@ pub trait AppStateMutationPersistence: crate::sync_marker::MaybeSendSync {
     ) -> crate::store::error::Result<()> {
         Ok(())
     }
+
+    /// Persist the disable-link-previews preference from a `regular`
+    /// mutation before advancing the collection cursor. The default
+    /// preserves compatibility with adapters that do not project it.
+    async fn persist_link_previews_disabled(
+        &self,
+        _disabled: bool,
+        _at_ms: i64,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
+
+    /// Persist the primary's link-preview feature bits from a
+    /// `primary_feature` mutation before advancing the collection cursor.
+    /// The default preserves compatibility with adapters that do not
+    /// project them.
+    async fn persist_primary_link_preview_flags(
+        &self,
+        _link_preview: bool,
+        _hq_thumbnail: bool,
+        _at_ms: i64,
+    ) -> crate::store::error::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct WasaRootMutation {
@@ -306,6 +330,75 @@ pub fn status_privacy_action(
         .status_privacy
         .as_option()
         .filter(|action| action.mode.is_some())
+}
+
+/// The disable-link-previews preference from a SET mutation, with the
+/// sync timestamp that established it. A missing flag is not a choice to
+/// report or persist.
+pub fn link_previews_disabled_action(mutation: &Mutation) -> Option<(bool, i64)> {
+    if mutation.operation != wa::syncd_mutation::SyncdOperation::Set
+        || mutation.index.as_slice() != [crate::appstate::schemas::DISABLE_LINK_PREVIEWS.name]
+    {
+        return None;
+    }
+    let disabled = mutation
+        .action_value
+        .as_ref()?
+        .privacy_setting_disable_link_previews_action
+        .as_option()?
+        .is_previews_disabled?;
+    let at_ms = mutation
+        .action_value
+        .as_ref()
+        .and_then(|value| value.timestamp)
+        .unwrap_or(0);
+    Some((disabled, at_ms))
+}
+
+/// The newest preference write in a batch by sync timestamp. A batch can
+/// carry the same setting more than once (snapshot plus patch segments,
+/// recovery replays), and list order is not timestamp order, so the last
+/// entry is not necessarily the newest choice.
+pub fn latest_link_previews_disabled(mutations: &[Mutation]) -> Option<(bool, i64)> {
+    mutations
+        .iter()
+        .filter_map(link_previews_disabled_action)
+        .max_by_key(|(_, at_ms)| *at_ms)
+}
+
+/// The newest primary flag write in a batch by sync timestamp, for the
+/// same reason as [`latest_link_previews_disabled`].
+pub fn latest_primary_link_preview_flags(mutations: &[Mutation]) -> Option<(bool, bool, i64)> {
+    mutations
+        .iter()
+        .filter_map(primary_link_preview_flags_action)
+        .max_by_key(|(_, _, at_ms)| *at_ms)
+}
+
+/// Link-preview support bits from a `primary_feature` SET mutation, with
+/// the sync timestamp of the flag list.
+pub fn primary_link_preview_flags_action(mutation: &Mutation) -> Option<(bool, bool, i64)> {
+    if mutation.operation != wa::syncd_mutation::SyncdOperation::Set
+        || mutation.index.as_slice() != [crate::appstate::schemas::PRIMARY_FEATURE.name]
+    {
+        return None;
+    }
+    let flags = &mutation
+        .action_value
+        .as_ref()?
+        .primary_feature
+        .as_option()?
+        .flags;
+    let at_ms = mutation
+        .action_value
+        .as_ref()
+        .and_then(|value| value.timestamp)
+        .unwrap_or(0);
+    Some((
+        flags.iter().any(|flag| flag == "link_preview"),
+        flags.iter().any(|flag| flag == "link_preview_hq_thumbnail"),
+        at_ms,
+    ))
 }
 
 /// A validated pnForLidChat SET pair, with user addresses in LID and PN namespaces.
@@ -1173,6 +1266,18 @@ impl AppStateProcessor {
         };
         if let Some(action) = mutations.iter().rev().find_map(status_privacy_action) {
             persistence.persist_status_privacy(action).await?;
+        }
+        if let Some((disabled, at_ms)) = latest_link_previews_disabled(mutations) {
+            persistence
+                .persist_link_previews_disabled(disabled, at_ms)
+                .await?;
+        }
+        if let Some((link_preview, hq_thumbnail, at_ms)) =
+            latest_primary_link_preview_flags(mutations)
+        {
+            persistence
+                .persist_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms)
+                .await?;
         }
         let mappings: Vec<_> = mutations
             .iter()
@@ -2732,6 +2837,93 @@ mod snapshot_guard_tests {
         assert!(snapshot_is_stale(5, 5));
         assert!(snapshot_is_stale(5, 3));
         assert!(snapshot_is_stale(5, 0));
+    }
+}
+
+#[cfg(test)]
+mod link_preview_action_tests {
+    use super::*;
+
+    fn set_mutation(index: &str, value: wa::SyncActionValue) -> Mutation {
+        Mutation {
+            index: vec![index.to_string()],
+            operation: wa::syncd_mutation::SyncdOperation::Set,
+            action_value: Some(value),
+        }
+    }
+
+    #[test]
+    fn extracts_disabled_preference_with_timestamp() {
+        let mut value = wa::SyncActionValue::default();
+        value.privacy_setting_disable_link_previews_action =
+            waproto::protobuf::MessageField::some({
+                let mut action =
+                    wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default();
+                action.is_previews_disabled = Some(true);
+                action
+            });
+        value.timestamp = Some(1234);
+        let m = set_mutation("setting_disableLinkPreviews", value);
+        assert_eq!(link_previews_disabled_action(&m), Some((true, 1234)));
+
+        // Absent flag and wrong index are not choices to persist.
+        let mut value = wa::SyncActionValue::default();
+        value.privacy_setting_disable_link_previews_action =
+            waproto::protobuf::MessageField::some({
+                wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default()
+            });
+        let m = set_mutation("setting_disableLinkPreviews", value);
+        assert_eq!(link_previews_disabled_action(&m), None);
+    }
+
+    #[test]
+    fn latest_write_wins_by_timestamp_not_list_order() {
+        let disabled = |value: bool, at_ms: i64| {
+            let mut action_value = wa::SyncActionValue::default();
+            action_value.privacy_setting_disable_link_previews_action =
+                waproto::protobuf::MessageField::some({
+                    let mut action =
+                        wa::sync_action_value::PrivacySettingDisableLinkPreviewsAction::default();
+                    action.is_previews_disabled = Some(value);
+                    action
+                });
+            action_value.timestamp = Some(at_ms);
+            set_mutation("setting_disableLinkPreviews", action_value)
+        };
+        // Newer choice first, older replay second: timestamp order wins.
+        let batch = [disabled(true, 2000), disabled(false, 1000)];
+        assert_eq!(latest_link_previews_disabled(&batch), Some((true, 2000)));
+        let batch = [disabled(false, 1000), disabled(true, 2000)];
+        assert_eq!(latest_link_previews_disabled(&batch), Some((true, 2000)));
+    }
+
+    #[test]
+    fn extracts_primary_flag_bits_with_timestamp() {
+        let mut value = wa::SyncActionValue::default();
+        value.primary_feature = waproto::protobuf::MessageField::some({
+            let mut feature = wa::sync_action_value::PrimaryFeature::default();
+            feature.flags = vec![
+                "link_preview".to_string(),
+                "link_preview_hq_thumbnail".to_string(),
+            ];
+            feature
+        });
+        value.timestamp = Some(99);
+        let m = set_mutation("primary_feature", value);
+        assert_eq!(
+            primary_link_preview_flags_action(&m),
+            Some((true, true, 99))
+        );
+
+        let mut value = wa::SyncActionValue::default();
+        value.primary_feature = waproto::protobuf::MessageField::some({
+            wa::sync_action_value::PrimaryFeature::default()
+        });
+        let m = set_mutation("primary_feature", value);
+        assert_eq!(
+            primary_link_preview_flags_action(&m),
+            Some((false, false, 0))
+        );
     }
 }
 
