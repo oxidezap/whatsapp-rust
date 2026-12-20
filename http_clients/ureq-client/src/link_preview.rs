@@ -811,9 +811,13 @@ fn decode_entities(input: &str) -> String {
         // for ';' would rescan it for every '&' in hostile text with no
         // semicolon in reach, which is quadratic in the cap. Stopping at
         // '&' also decodes `&&amp;` as a literal '&' plus the entity.
+        // Numeric references get a wider window, because a long run of
+        // leading zeros is valid and parses to the same value, while the
+        // longest named entity in the table needs only the narrow window.
         let bytes = rest.as_bytes();
         let semi = if bytes.len() > 1 {
-            let window = &bytes[1..=bytes.len().saturating_sub(1).min(13)];
+            let cap = if bytes.get(1) == Some(&b'#') { 64 } else { 13 };
+            let window = &bytes[1..=bytes.len().saturating_sub(1).min(cap)];
             match window
                 .iter()
                 .position(|byte| *byte == b';' || *byte == b'&')
@@ -1455,6 +1459,10 @@ mod tests {
     fn entities_decode_named_and_numeric() {
         assert_eq!(decode_entities("a &amp; b"), "a & b");
         assert_eq!(decode_entities("&#233;&#xE9;"), "éé");
+        // Long leading zero runs stay inside the numeric window and parse
+        // to the same value.
+        assert_eq!(decode_entities("&#0000000000233;"), "é");
+        assert_eq!(decode_entities("&#x0000000000E9;"), "é");
         assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
         assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
         assert_eq!(decode_entities("plain"), "plain");
