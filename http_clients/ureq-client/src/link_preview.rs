@@ -1701,37 +1701,53 @@ mod tests {
         );
 
         // A wait holding the removed reservation settles as Timeout on
-        // its first poll instead of staying pending.
+        // its first poll instead of staying pending. The single blocking
+        // worker stays occupied behind a channel gate for the whole
+        // poll, so the dummy job is still queued whenever the wait
+        // settles and the outcome depends on poll order, not elapsed
+        // time.
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
             .build()
             .expect("runtime");
-        let (result, elapsed) = runtime.block_on({
+        let job_started = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        runtime.block_on({
             let timer = std::sync::Arc::clone(&timer);
+            let job_started = std::sync::Arc::clone(&job_started);
             async move {
-                let task = tokio::task::spawn_blocking(|| {
-                    thread::sleep(std::time::Duration::from_millis(200));
-                    Ok(LinkPreview::builder().url("https://example.com/").build())
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let occupier = tokio::task::spawn_blocking(move || {
+                    let _ = release_rx.recv();
                 });
-                let wait = DeadlineWait {
+                let task = tokio::task::spawn_blocking({
+                    let job_started = std::sync::Arc::clone(&job_started);
+                    move || {
+                        job_started.store(true, std::sync::atomic::Ordering::SeqCst);
+                        Ok(LinkPreview::builder().url("https://example.com/").build())
+                    }
+                });
+                let mut wait = Box::pin(DeadlineWait {
                     task,
                     deadline,
                     timer,
                     registration: Some(key),
-                };
-                let started = wacore::time::Instant::now();
-                let result = wait.await;
-                (result, started.elapsed())
+                });
+                let mut cx = Context::from_waker(&waker);
+                let polled = wait.as_mut().poll(&mut cx);
+                assert!(
+                    matches!(polled, Poll::Ready(Err(LinkPreviewError::Timeout))),
+                    "missing reservation settles as timeout on first poll, got {polled:?}"
+                );
+                let _ = release_tx.send(());
+                let _ = occupier.await;
             }
         });
-        assert!(
-            matches!(result, Err(LinkPreviewError::Timeout)),
-            "missing reservation settles as timeout, got {result:?}"
-        );
-        assert!(
-            elapsed < std::time::Duration::from_millis(150),
-            "missing reservation must not wait out the task, took {elapsed:?}"
-        );
         assert!(timer.is_empty(), "timed-out wait leaves no registration");
+        thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            !job_started.load(std::sync::atomic::Ordering::SeqCst),
+            "aborted queued work must never start"
+        );
     }
 
     #[test]

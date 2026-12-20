@@ -138,12 +138,9 @@ fn first_link_url(text: &str) -> Option<String> {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
         // per scheme and restarting after every excluded span.
-        let Some(rel) = bytes[search_from..]
+        let rel = bytes[search_from..]
             .iter()
-            .position(|byte| *byte == b'h' || *byte == b'H')
-        else {
-            return None;
-        };
+            .position(|byte| *byte == b'h' || *byte == b'H')?;
         let start = search_from + rel;
         let rest = &text[start..];
         let scheme_len = if rest
