@@ -166,10 +166,14 @@ pub fn extract_prekey_public_key(record: &[u8]) -> Option<&[u8]> {
     let mut pos = 0;
     let mut result: Option<&[u8]> = None;
     while pos < record.len() {
-        let (tag_byte, consumed) = decode_varint(&record[pos..])?;
+        let (tag, consumed) = decode_varint(&record[pos..])?;
+        let tag = u32::try_from(tag).ok()?;
+        let field_number = tag >> 3;
+        if field_number == 0 {
+            return None;
+        }
+        let wire_type = tag & 0x7;
         pos += consumed;
-        let field_number = (tag_byte >> 3) as u32;
-        let wire_type = (tag_byte & 0x7) as u32;
         match wire_type {
             // varint
             0 => {
@@ -642,6 +646,62 @@ mod tests {
         record.extend_from_slice(&max_len);
         record.push(0x00);
         assert_eq!(extract_prekey_public_key(&record), None);
+    }
+
+    #[test]
+    fn extract_prekey_public_key_rejects_invalid_tags() {
+        use waproto::protobuf::Message;
+
+        fn encode_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut b = (v & 0x7F) as u8;
+                v >>= 7;
+                if v != 0 {
+                    b |= 0x80;
+                }
+                out.push(b);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        let valid_record = {
+            let mut proto_ = waproto::whatsapp::PreKeyRecordStructure::default();
+            proto_.id = Some(1);
+            proto_.public_key = Some(vec![0x05u8; 33]);
+            proto_.private_key = Some(vec![0x09u8; 32]);
+            proto_
+        }
+        .encode_to_vec();
+
+        // Tag whose low 32 bits of (tag >> 3) alias field 2 (publicKey).
+        let aliased_tag = (((1u64 << 32) | 2) << 3) | 2;
+        let mut aliased = encode_varint(aliased_tag);
+        aliased.push(4);
+        aliased.extend_from_slice(&[0xAA; 4]);
+        assert!(waproto::whatsapp::PreKeyRecordStructure::decode(&mut aliased.as_slice()).is_err());
+        assert_eq!(extract_prekey_public_key(&aliased), None);
+
+        // Trailing invalid tags after an otherwise valid record must also be rejected:
+        // field 0, first tag above u32::MAX (2^32), and MAX_FIELD_NUMBER + 1.
+        for bad_tag in [0u64, 1u64 << 32, (1u64 << 29) << 3] {
+            let mut malformed = valid_record.clone();
+            malformed.extend_from_slice(&encode_varint(bad_tag));
+            malformed.push(0x00); // varint value 0
+            assert!(
+                waproto::whatsapp::PreKeyRecordStructure::decode(&mut malformed.as_slice())
+                    .is_err(),
+                "prost must reject tag {bad_tag:#x}"
+            );
+            assert_eq!(
+                extract_prekey_public_key(&malformed),
+                None,
+                "extractor must reject tag {bad_tag:#x}"
+            );
+        }
     }
 
     #[test]

@@ -286,8 +286,9 @@ impl<'a> FieldWalker<'a> {
             .ensure(10)
             .map_err(HistorySyncError::DecompressionError)?;
         let (tag, tlen) = read_varint(self.reader.available()).ok_or_else(malformed_varint)?;
-        let field_number = (tag >> 3) as u32;
-        let wire_type_raw = (tag & 0x7) as u32;
+        let (field_number, wire_type_raw) = decode_tag(tag).ok_or_else(|| {
+            HistorySyncError::MalformedProtobuf(format!("invalid protobuf tag: {tag}"))
+        })?;
 
         let (span, payload_start) = match wire_type_raw {
             wire_type::LENGTH_DELIMITED => {
@@ -777,6 +778,22 @@ fn read_varint(data: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
+/// Decode a protobuf field tag into `(field_number, wire_type)`.
+///
+/// Protobuf tags are 32-bit unsigned integers (`field_number << 3 | wire_type`)
+/// with `field_number >= 1` (at most `2^29 - 1`). Rejecting tags above `u32::MAX`
+/// or with field number 0 prevents `(tag >> 3) as u32` from silently truncating
+/// an overflowing tag into a valid field number.
+#[inline(always)]
+fn decode_tag(tag: u64) -> Option<(u32, u32)> {
+    let tag = u32::try_from(tag).ok()?;
+    let field = tag >> 3;
+    if field == 0 {
+        return None;
+    }
+    Some((field, tag & 0x7))
+}
+
 /// Rich error for `?` boundaries around [`read_varint`]; built only on the
 /// (malformed-blob) failure path so the walk loops stay allocation-free.
 #[cold]
@@ -847,9 +864,8 @@ fn extract_own_pushname(data: &[u8], own_user: &str) -> Option<String> {
 
     while pos < data.len() {
         let (tag, bytes_read) = read_varint(data.get(pos..)?)?;
+        let (field_number, wt) = decode_tag(tag)?;
         pos += bytes_read;
-        let field_number = (tag >> 3) as u32;
-        let wt = (tag & 0x7) as u32;
 
         match field_number {
             tags::pushname::ID if wt == wire_type::LENGTH_DELIMITED => {
@@ -1028,9 +1044,8 @@ fn extract_lid_mapping(data: &[u8]) -> Option<HistoryLidMapping> {
 
     while pos < data.len() {
         let (tag, bytes_read) = read_varint(data.get(pos..)?)?;
+        let (field_number, wt) = decode_tag(tag)?;
         pos += bytes_read;
-        let field_number = (tag >> 3) as u32;
-        let wt = (tag & 0x7) as u32;
 
         match field_number {
             tags::phone_number_to_lid_mapping::PN_JID if wt == wire_type::LENGTH_DELIMITED => {
@@ -1375,13 +1390,11 @@ impl<'a> Iterator for FieldIter<'a> {
         // prost decodes the key as u32 and requires field >= 1; mirror both
         // so malformed keys fail like a failed decode instead of truncating
         // into a (possibly mirrored) field number.
-        if tag > u64::from(u32::MAX) || (tag >> 3) == 0 {
+        let Some((field, wt)) = decode_tag(tag) else {
             self.pos = self.data.len();
             return Some(Err(WalkStop::Malformed));
-        }
+        };
         self.pos += br;
-        let field = (tag >> 3) as u32;
-        let wt = (tag & 0x7) as u32;
         match wt {
             wire_type::LENGTH_DELIMITED => {
                 let Some((len, vl)) = read_varint(&self.data[self.pos..]) else {
@@ -1957,9 +1970,10 @@ where
         let Some((tag, br)) = read_varint(&data[pos..]) else {
             break;
         };
+        let Some((field, wt)) = decode_tag(tag) else {
+            break;
+        };
         pos += br;
-        let field = (tag >> 3) as u32;
-        let wt = (tag & 0x7) as u32;
         match (field, wt) {
             (tags::conversation::ID, wire_type::LENGTH_DELIMITED) => {
                 let Some((len, vl)) = read_varint(&data[pos..]) else {
@@ -4164,6 +4178,140 @@ mod tests {
         assert!(
             read_varint(&overflowing).is_none(),
             "10th byte above 0x01 must fail"
+        );
+    }
+
+    #[test]
+    fn wire_walkers_reject_invalid_and_aliased_tags() {
+        fn raw_ld_field(tag: u64, payload: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            emit_varint(&mut out, tag);
+            emit_varint(&mut out, payload.len() as u64);
+            out.extend_from_slice(payload);
+            out
+        }
+
+        // Top-level FieldWalker: tag aliasing NCT_SALT (field 19) or field 0 must error.
+        let aliased_nct = raw_ld_field(
+            (((1u64 << 32) | u64::from(tags::history_sync::NCT_SALT)) << 3)
+                | u64::from(wire_type::LENGTH_DELIMITED),
+            b"spoofed-salt",
+        );
+        let compressed = compress_call_wire(&aliased_nct);
+        assert!(matches!(
+            process_history_sync(compressed, None, false),
+            Err(HistorySyncError::MalformedProtobuf(_))
+        ));
+
+        for bad_tag in [0u64, 1u64 << 32, (1u64 << 29) << 3] {
+            let mut raw = Vec::new();
+            emit_varint(&mut raw, bad_tag);
+            raw.push(0x00); // varint value 0
+            assert!(
+                matches!(
+                    process_history_sync(compress_call_wire(&raw), None, false),
+                    Err(HistorySyncError::MalformedProtobuf(_))
+                ),
+                "FieldWalker must reject tag {bad_tag:#x}"
+            );
+        }
+
+        // extract_own_pushname: aliased ID/PUSHNAME tag or trailing field-0 tag must return None.
+        let mut aliased_pushname = raw_ld_field(
+            (((1u64 << 32) | u64::from(tags::pushname::ID)) << 3)
+                | u64::from(wire_type::LENGTH_DELIMITED),
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(&mut aliased_pushname, tags::pushname::PUSHNAME, b"Spoofed");
+        assert_eq!(
+            extract_own_pushname(&aliased_pushname, "5511999999999"),
+            None
+        );
+
+        let mut field0_pushname = Vec::new();
+        emit_len_field(
+            &mut field0_pushname,
+            tags::pushname::ID,
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(&mut field0_pushname, tags::pushname::PUSHNAME, b"Valid");
+        field0_pushname.extend_from_slice(&[0x00, 0x00]); // field 0, varint 0
+        assert_eq!(
+            extract_own_pushname(&field0_pushname, "5511999999999"),
+            None
+        );
+
+        // extract_lid_mapping: aliased PN_JID tag or trailing field-0 tag must return None.
+        let mut aliased_lid = raw_ld_field(
+            (((1u64 << 32) | u64::from(tags::phone_number_to_lid_mapping::PN_JID)) << 3)
+                | u64::from(wire_type::LENGTH_DELIMITED),
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(
+            &mut aliased_lid,
+            tags::phone_number_to_lid_mapping::LID_JID,
+            b"12345@lid",
+        );
+        assert!(extract_lid_mapping(&aliased_lid).is_none());
+
+        let mut field0_lid = Vec::new();
+        emit_len_field(
+            &mut field0_lid,
+            tags::phone_number_to_lid_mapping::PN_JID,
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(
+            &mut field0_lid,
+            tags::phone_number_to_lid_mapping::LID_JID,
+            b"12345@lid",
+        );
+        field0_lid.extend_from_slice(&[0x00, 0x00]);
+        assert!(extract_lid_mapping(&field0_lid).is_none());
+
+        // extract_conversation_fields: aliased ID tag must not be treated as conversation ID,
+        // and field-0 tag stops the walk before later fields.
+        let mut aliased_conv = raw_ld_field(
+            (((1u64 << 32) | u64::from(tags::conversation::ID)) << 3)
+                | u64::from(wire_type::LENGTH_DELIMITED),
+            b"5511999999999@s.whatsapp.net",
+        );
+        emit_len_field(&mut aliased_conv, tags::conversation::TC_TOKEN, b"tok");
+        let mut records = Vec::new();
+        let mut sink = FilteredRecordSink(|_: HistoryMsgSecretRecordRef<'_>| true);
+        let mut lid_mappings = Vec::new();
+        assert!(
+            extract_conversation_fields(
+                &aliased_conv,
+                0,
+                &mut records,
+                &mut sink,
+                &mut lid_mappings
+            )
+            .is_none()
+        );
+
+        let mut field0_conv = Vec::new();
+        emit_len_field(
+            &mut field0_conv,
+            tags::conversation::ID,
+            b"5511999999999@s.whatsapp.net",
+        );
+        field0_conv.extend_from_slice(&[0x00, 0x00]);
+        emit_len_field(
+            &mut field0_conv,
+            tags::conversation::TC_TOKEN,
+            b"after-bad-tag",
+        );
+        // Walk stops at the field-0 tag, so the trailing tc_token is never read.
+        assert!(
+            extract_conversation_fields(
+                &field0_conv,
+                0,
+                &mut records,
+                &mut sink,
+                &mut lid_mappings
+            )
+            .is_none()
         );
     }
 
