@@ -491,26 +491,28 @@ pub fn parse_rtp_header(data: &[u8]) -> Option<RtpHeader> {
     })
 }
 
-/// Append the encoded header to `out`, so the outbound path reuses one packet
-/// buffer instead of allocating a throwaway header `Vec`. Direct writes, not
-/// zerocopy `IntoBytes`: the latter measured +12% instructions on this 16-byte
-/// header.
-pub fn encode_rtp_header_into(header: &RtpHeader, out: &mut Vec<u8>) {
-    let size = header.byte_size();
+/// Write the encoded header into a zeroed scratch of at least `size` bytes,
+/// computed once by the caller. The owned encoder passes its own allocation
+/// as the scratch, so the formatting stores land in the returned `Vec` instead
+/// of in a stack copy that is then extended from. The append encoder keeps
+/// staging in a scratch array and extending the caller's reusable buffer.
+#[inline]
+fn format_rtp_header<O: AsMut<[u8]>>(header: &RtpHeader, size: usize, out: &mut O) {
+    let out = out.as_mut();
+    debug_assert!(out.len() >= size);
     debug_assert!(header.extension_word.is_none() || header.video_extension.is_none());
-    let mut b = [0u8; WHATSAPP_VIDEO_RTP_HEADER_SIZE];
-    b[0] = RTP_VERSION << 6;
+    out[0] = RTP_VERSION << 6;
     if size > RTP_FIXED_HEADER_LEN {
-        b[0] |= 0x10; // X=1 (WhatsApp 0xdebe extension)
+        out[0] |= 0x10; // X=1 (WhatsApp 0xdebe extension)
     }
-    b[1] = ((header.marker as u8) << 7) | (header.payload_type & 0x7f);
-    b[2..4].copy_from_slice(&header.sequence_number.to_be_bytes());
-    b[4..8].copy_from_slice(&header.timestamp.to_be_bytes());
-    b[8..12].copy_from_slice(&header.ssrc.to_be_bytes());
+    out[1] = ((header.marker as u8) << 7) | (header.payload_type & 0x7f);
+    out[2..4].copy_from_slice(&header.sequence_number.to_be_bytes());
+    out[4..8].copy_from_slice(&header.timestamp.to_be_bytes());
+    out[8..12].copy_from_slice(&header.ssrc.to_be_bytes());
     if size >= 16 {
-        b[12..14].copy_from_slice(&WHATSAPP_RTP_EXTENSION_PROFILE.to_be_bytes());
+        out[12..14].copy_from_slice(&WHATSAPP_RTP_EXTENSION_PROFILE.to_be_bytes());
         // High byte stays zero: current extension blocks are at most three words.
-        b[15] = if header.video_extension.is_some() {
+        out[15] = if header.video_extension.is_some() {
             3
         } else {
             header.extension_word.is_some() as u8
@@ -519,18 +521,29 @@ pub fn encode_rtp_header_into(header: &RtpHeader, out: &mut Vec<u8>) {
     if let Some(extension) = header.video_extension {
         let mut encoded = [0u8; 12];
         extension.encode_into(&mut encoded);
-        b[16..28].copy_from_slice(&encoded);
+        out[16..28].copy_from_slice(&encoded);
     } else if size >= 20
         && let Some(w) = header.extension_word
     {
-        b[16..20].copy_from_slice(&w.to_be_bytes());
+        out[16..20].copy_from_slice(&w.to_be_bytes());
     }
-    out.extend_from_slice(&b[..size]);
+}
+
+/// Append the encoded header to `out`, so the outbound path reuses one packet
+/// buffer instead of allocating a throwaway header `Vec`. Direct writes, not
+/// zerocopy `IntoBytes`: the latter measured +12% instructions on this 16-byte
+/// header.
+pub fn encode_rtp_header_into(header: &RtpHeader, out: &mut Vec<u8>) {
+    let size = header.byte_size();
+    let mut scratch = [0u8; WHATSAPP_VIDEO_RTP_HEADER_SIZE];
+    format_rtp_header(header, size, &mut scratch);
+    out.extend_from_slice(&scratch[..size]);
 }
 
 pub fn encode_rtp_header(header: &RtpHeader) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(header.byte_size());
-    encode_rtp_header_into(header, &mut buf);
+    let size = header.byte_size();
+    let mut buf = vec![0u8; size];
+    format_rtp_header(header, size, &mut buf);
     buf
 }
 
@@ -792,6 +805,39 @@ mod tests {
         let bytes = encode_rtp_header(&h);
         assert_eq!(rtp_header_byte_length(&bytes), Some(16));
         assert_eq!(parse_rtp_header(&bytes), Some(h));
+    }
+
+    #[test]
+    fn owned_and_append_encoders_agree_with_prefix_preserved() {
+        let base = RtpHeader {
+            marker: true,
+            payload_type: 120,
+            sequence_number: 0x1234,
+            timestamp: 0xdead_beef,
+            ssrc: 0x0102_0304,
+            extension_word: None,
+            video_extension: None,
+        };
+        let mut with_word = base;
+        with_word.sequence_number = 0x4321;
+        with_word.extension_word = Some(0x3001_0000);
+        let mut with_video = base;
+        with_video.payload_type = RTP_PAYLOAD_TYPE_H264;
+        with_video.video_extension = Some(VideoRtpExtension {
+            media_frame_info: VIDEO_MEDIA_FRAME_INFO_IDR,
+            initial_bandwidth: 25_000,
+            short_offset: 29,
+            transport_sequence: 41,
+        });
+        for header in [base, with_word, with_video] {
+            let owned = encode_rtp_header(&header);
+            assert_eq!(owned.len(), header.byte_size());
+            let mut appended = vec![0xaa, 0xbb];
+            encode_rtp_header_into(&header, &mut appended);
+            assert_eq!(&appended[..2], &[0xaa, 0xbb]);
+            assert_eq!(&appended[2..], owned.as_slice());
+            assert_eq!(rtp_header_byte_length(&appended[2..]), Some(owned.len()));
+        }
     }
 
     #[test]
