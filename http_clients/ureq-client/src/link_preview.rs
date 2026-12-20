@@ -806,15 +806,21 @@ fn decode_entities(input: &str) -> String {
     while let Some(at) = rest.find('&') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        // Only the bounded prefix can hold a valid entity. Searching the
-        // whole suffix for ';' would rescan it for every '&' in hostile
-        // text with no semicolon in reach, which is quadratic in the cap.
+        // Only the bounded prefix can hold a valid entity, and the search
+        // stops at the next '&' as well as ';'. Searching the whole suffix
+        // for ';' would rescan it for every '&' in hostile text with no
+        // semicolon in reach, which is quadratic in the cap. Stopping at
+        // '&' also decodes `&&amp;` as a literal '&' plus the entity.
         let bytes = rest.as_bytes();
         let semi = if bytes.len() > 1 {
-            bytes[1..=bytes.len().saturating_sub(1).min(13)]
+            let window = &bytes[1..=bytes.len().saturating_sub(1).min(13)];
+            match window
                 .iter()
-                .position(|byte| *byte == b';')
-                .map(|rel| rel + 1)
+                .position(|byte| *byte == b';' || *byte == b'&')
+            {
+                Some(rel) if window[rel] == b';' => Some(rel + 1),
+                _ => None,
+            }
         } else {
             None
         };
@@ -1452,6 +1458,10 @@ mod tests {
         assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
         assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
         assert_eq!(decode_entities("plain"), "plain");
+        // A second '&' ends the candidate: the first is literal, the
+        // second entity still decodes.
+        assert_eq!(decode_entities("&&amp;"), "&&");
+        assert_eq!(decode_entities("&bogus;&amp;"), "&bogus;&");
         // A hostile run of ampersands with one distant semicolon stays
         // literal and scans linearly, not quadratically.
         let hostile = format!("{};", "&".repeat(50_000));
