@@ -898,16 +898,22 @@ impl Client {
         let stanza_id = self.generate_message_id().as_str().to_string();
         let claim = state.claim(key.clone(), stanza_id.clone(), &scope);
         if matches!(claim, LinkPreviewClaim::Rejected) {
-            if self.link_previews_now_disabled() {
-                return Err(LinkPreviewError::Disabled);
-            }
             // Another waiter may have published this URL while this
             // caller was resolving its timeout, the same race the
-            // owner path rechecks after claiming.
+            // owner path rechecks after claiming. The disabled check
+            // runs after the lookup, as on the owner path, so a toggle
+            // landing while the cache lock is waited on still wins.
             if let Some(cached) =
                 state.cache_get(&key, &scope.account, self.runtime.monotonic_time())
             {
-                return Ok((*cached).clone());
+                return if self.link_previews_now_disabled() {
+                    Err(LinkPreviewError::Disabled)
+                } else {
+                    Ok((*cached).clone())
+                };
+            }
+            if self.link_previews_now_disabled() {
+                return Err(LinkPreviewError::Disabled);
             }
             return if options.minimal_fallback {
                 Ok(minimal_link_preview(url))
