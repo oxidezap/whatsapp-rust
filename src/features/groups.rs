@@ -3498,6 +3498,31 @@ impl<'a> Groups<'a> {
             .await
     }
 
+    /// Local roster snapshot without consulting the source: the warm entry,
+    /// unless recovery rejected it, else the persisted blob, unless recovery
+    /// rejected that. Callers that must distinguish a snapshot from a fresh
+    /// consult use this instead of treating a cache hit as proof.
+    pub(crate) async fn routing_snapshot(&self, jid: &Jid) -> Option<Arc<GroupRoutingInfo>> {
+        if let Some(cached) = self.client.get_group_cache().get(jid).await {
+            return if recovery_state::warm_rejected_contains(self.client, jid) {
+                None
+            } else {
+                Some(cached)
+            };
+        }
+        if recovery_state::blob_contains(self.client, jid) {
+            return None;
+        }
+        let blob = self
+            .client
+            .persistence_manager
+            .backend()
+            .get_group_metadata(&jid.to_string())
+            .await
+            .ok()??;
+        serde_json::from_slice(&blob).ok()
+    }
+
     /// Routing view of a group using the requested cache freshness policy.
     ///
     /// A refresh leaves the current snapshot readable while the network request

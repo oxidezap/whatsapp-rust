@@ -1644,6 +1644,17 @@ pub(crate) struct PreparedRetransmission {
     pub(crate) message_id: String,
     pub(crate) retry_count: u8,
     pub(crate) recipient: Option<Jid>,
+    /// Roster state supplied by the caller. `Some` only when it came from an
+    /// authoritative consult in this operation: the `Fresh` branch of
+    /// `fetch_retry_roster`, the history authorization routing adopted in
+    /// the gate, or a test stand-in with the same meaning. The gate trusts
+    /// `Some` as current participation. `None` means no proof was obtained
+    /// yet: a snapshot passthrough from either entrypoint, or a direct
+    /// prepared call without a roster. The gate then consults the source
+    /// once for an eligible external resend, and otherwise only re-reads a
+    /// local snapshot for addressing. A failed eligible consult at the
+    /// receipt entrypoint returns before this request is built, so no
+    /// failure state is encoded here.
     pub(crate) group_info: Option<Arc<wacore::client::context::GroupRoutingInfo>>,
     /// Canonical unpadded protobuf bytes shared with the recent-message cache.
     /// Public retransmissions provide them; the automatic path may fall back
@@ -1653,6 +1664,33 @@ pub(crate) struct PreparedRetransmission {
     /// the gate scans the exact unit the receipt decoded without a
     /// second store read (required on take-only backends).
     pub(crate) audience_envelope: Option<Arc<Vec<u8>>>,
+}
+
+/// Provenance of a retry roster fetch. `Fresh` is constructed only in a
+/// branch that consulted the authoritative source and succeeded in this
+/// operation. `Snapshot` is a local roster that was not consulted, so it
+/// proves nothing about current participation.
+enum RetryRoster {
+    Fresh(Arc<wacore::client::context::GroupRoutingInfo>),
+    Snapshot(Option<Arc<wacore::client::context::GroupRoutingInfo>>),
+}
+
+impl RetryRoster {
+    fn info(&self) -> Option<&Arc<wacore::client::context::GroupRoutingInfo>> {
+        match self {
+            Self::Fresh(info) => Some(info),
+            Self::Snapshot(info) => info.as_ref(),
+        }
+    }
+
+    /// Roster to hand the gate. Only the authoritative branch may mark the
+    /// prepared request as proven; a snapshot stays unproven there.
+    fn into_prepared(self) -> Option<Arc<wacore::client::context::GroupRoutingInfo>> {
+        match self {
+            Self::Fresh(info) => Some(info),
+            Self::Snapshot(_) => None,
+        }
+    }
 }
 
 struct HistoryRetryAuthorization {
@@ -2571,6 +2609,45 @@ impl Client {
         Ok(self.resolve_encryption_jid(requester).await)
     }
 
+    /// One authoritative roster consult for a retry decision, bounded by the
+    /// same owned-marking budget the audience wait uses. A timeout surfaces
+    /// as an IQ timeout error; callers fail closed on it.
+    async fn refresh_retry_roster(
+        &self,
+        chat: &Jid,
+    ) -> Result<Arc<wacore::client::context::GroupRoutingInfo>, crate::GroupError> {
+        let groups = self.groups();
+        let fetch =
+            groups.routing_info_with_freshness_bounded(chat, crate::cache::Freshness::Refresh);
+        match wacore::runtime::timeout(&*self.runtime, crate::send::OWNED_MARKING_WAIT, fetch).await
+        {
+            Ok(result) => result,
+            Err(_) => Err(crate::request::IqError::Timeout.into()),
+        }
+    }
+
+    /// Roster for a retry operation, with provenance built by branch. The
+    /// cache-preferred branch accepts a local snapshot as a snapshot only;
+    /// its miss branch and the refresh branch both consult the source here,
+    /// so a cache change during resolution cannot become proof.
+    async fn fetch_retry_roster(
+        &self,
+        chat: &Jid,
+        freshness: crate::cache::Freshness,
+    ) -> Result<RetryRoster, crate::GroupError> {
+        match freshness {
+            crate::cache::Freshness::Refresh => {
+                Ok(RetryRoster::Fresh(self.refresh_retry_roster(chat).await?))
+            }
+            crate::cache::Freshness::CachePreferred => {
+                match self.groups().routing_snapshot(chat).await {
+                    Some(info) => Ok(RetryRoster::Snapshot(Some(info))),
+                    None => Ok(RetryRoster::Fresh(self.refresh_retry_roster(chat).await?)),
+                }
+            }
+        }
+    }
+
     /// Retransmit a message to one requesting device.
     ///
     /// The client derives the stanza from native protocol data and retains
@@ -2623,7 +2700,7 @@ impl Client {
         }
 
         let encoded = waproto::codec::message_to_vec(&request.message);
-        let (scheduled, has_envelope) = {
+        let (scheduled, has_envelope, caller_audience_hit) = {
             // Check pending before the read: a writer finishing
             // between the two could otherwise be overwritten by the
             // recache below after its envelope landed.
@@ -2636,6 +2713,12 @@ impl Client {
                 || cached
                     .as_deref()
                     .is_some_and(|bytes| strip_group_audience(bytes).is_some());
+            // Cheap caller-side evidence filter over the bytes just read.
+            // The gate rechecks with both requester addresses after its
+            // audience wait, so a miss here only moves the consult there.
+            let caller_audience_hit = cached.as_deref().is_some_and(|bytes| {
+                group_audience_hit(bytes, &[&request.requester]).is_some_and(|(hit, _)| hit)
+            });
             let stored = cached.as_deref().map(|bytes| {
                 let payload = strip_group_audience(bytes).unwrap_or(bytes);
                 crate::features::scheduled::ScheduledRetry::split(payload)
@@ -2654,7 +2737,7 @@ impl Client {
                 }
                 _ => None,
             };
-            (scheduled, has_envelope)
+            (scheduled, has_envelope, caller_audience_hit)
         };
         if wacore::send::contains_group_history_payload(&request.message) {
             if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
@@ -2669,14 +2752,20 @@ impl Client {
         }
 
         let group_info = if matches!(route, RetransmissionRoute::Group) {
-            Some(
-                self.groups()
-                    .routing_info_with_freshness_bounded(
-                        &request.chat,
-                        request.group_metadata_freshness,
-                    )
-                    .await?,
-            )
+            let own = self.persistence_manager.get_device_snapshot();
+            let eligible_for_consult =
+                !wacore::send::contains_group_history_payload(&request.message)
+                    && !is_own_account_jid(&request.requester, own.pn.as_ref(), own.lid.as_ref())
+                    && caller_audience_hit;
+            if request.group_metadata_freshness == crate::cache::Freshness::Refresh
+                || eligible_for_consult
+            {
+                self.fetch_retry_roster(&request.chat, request.group_metadata_freshness)
+                    .await?
+                    .into_prepared()
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -3172,20 +3261,58 @@ impl Client {
         }
         let session_repair = rate_admission.admitted();
 
-        // Fetch group info (cache-first, server on miss) before any
-        // destructive repair: ordinary group authorization below
-        // needs the current participant list, and rotation needs it too.
+        // Fetch group info before any destructive repair: ordinary group
+        // authorization below needs the current participant list, and
+        // rotation needs it too. The cheap eligibility and bound-evidence
+        // filter runs first, so a cold cache on an ineligible receipt never
+        // reaches a consult here. An eligible receipt consults the source
+        // here, so the pre-check below and the common gate both reuse that
+        // one result. A snapshot stays unproven for the gate. An eligible
+        // consult failure denies here, before install or rotation, with no
+        // failure state encoded in the prepared request.
+        let mut prepared_group_info = None;
         let cached_group_info = if info.chat.is_group() {
-            match self.groups().routing_info(&info.chat).await {
-                Ok(gi) => Some(gi),
-                Err(e) => {
-                    log::warn!(
-                        "Failed to fetch group info for retry of msg {} in {}: {e}",
-                        ObservedId::new(&message_id),
-                        info.chat.observe()
-                    );
-                    None
+            let own_snapshot = device_snapshot.pn.as_ref();
+            let own_lid = device_snapshot.lid.as_ref();
+            let caller_hit = match &record.audience_envelope {
+                Some(envelope) => group_audience_hit(envelope, &[&info.requester, &resolved_jid])
+                    .is_some_and(|(hit, _)| hit),
+                None => self
+                    .recent_message_bytes(&info.chat, &message_id)
+                    .await
+                    .as_deref()
+                    .is_some_and(|bytes| {
+                        group_audience_hit(bytes, &[&info.requester, &resolved_jid])
+                            .is_some_and(|(hit, _)| hit)
+                    }),
+            };
+            let eligible_for_consult = !wacore::send::contains_group_history_payload(&original_msg)
+                && !is_own_account_jid(&info.requester, own_snapshot, own_lid)
+                && !is_own_account_jid(&resolved_jid, own_snapshot, own_lid)
+                && caller_hit;
+            if eligible_for_consult {
+                match self
+                    .fetch_retry_roster(&info.chat, crate::cache::Freshness::Refresh)
+                    .await
+                {
+                    Ok(roster) => {
+                        let local = roster.info().cloned();
+                        prepared_group_info = roster.into_prepared();
+                        local
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to fetch group info for retry of msg {} in {}: {e}",
+                            ObservedId::new(&message_id),
+                            info.chat.observe()
+                        );
+                        return Err(RetryReceiptError::Send(
+                            RetryPrepareError::GroupRecipientUnauthorized.into(),
+                        ));
+                    }
                 }
+            } else {
+                self.groups().routing_snapshot(&info.chat).await
             }
         } else {
             None
@@ -3398,7 +3525,7 @@ impl Client {
             message_id,
             retry_count,
             recipient: info.recipient,
-            group_info: cached_group_info,
+            group_info: prepared_group_info,
             pre_encoded: None,
             audience_envelope: record.audience_envelope.clone(),
         })
@@ -3673,6 +3800,45 @@ impl Client {
                     stored.as_ref().map_or(&[][..], |v| v.as_slice())
                 }
             };
+            let requesters = [wire_requester.clone(), encryption_jid.clone()];
+            let own_verified = own_device_verified(&requesters, own.pn.as_ref(), own.lid.as_ref());
+            let audience_hit = group_audience_hit(bytes, &[&wire_requester, &encryption_jid])
+                .is_some_and(|(hit, _)| hit);
+            // Eligibility and bound evidence are settled before any consult.
+            // A supplied roster counts as current only when it came from an
+            // authoritative consult in this operation. Otherwise an external
+            // resend that could still pass gets exactly one consult here,
+            // bounded by the owned-marking budget. A failed consult leaves
+            // participation unproven, so the policy below denies. No session
+            // lock is held here; those are taken later, for encryption. When
+            // no authorization consult is needed, a local snapshot only
+            // fills roster addressing, without consulting.
+            let mut roster_failed = false;
+            if audience_hit && !own_verified && group_info.is_none() {
+                match self.refresh_retry_roster(&chat).await {
+                    Ok(fresh) => group_info = Some(fresh),
+                    Err(error) => {
+                        debug!(
+                            "Group retry roster consult failed for {} in {}: {error}",
+                            ObservedId::new(&message_id),
+                            chat.observe()
+                        );
+                        roster_failed = true;
+                    }
+                }
+            } else if group_info.is_none() {
+                // Addressing only. No consult on this step: when no local
+                // snapshot exists, addressing falls back to the default, as
+                // it did when the caller fetch failed.
+                group_info = self.groups().routing_snapshot(&chat).await;
+            }
+            let participants = if roster_failed {
+                None
+            } else {
+                group_info
+                    .as_deref()
+                    .map(|info| info.participants.as_slice())
+            };
             let authorized = envelope_authorizes(
                 self,
                 bytes,
@@ -3680,9 +3846,7 @@ impl Client {
                 &encryption_jid,
                 own.pn.as_ref(),
                 own.lid.as_ref(),
-                group_info
-                    .as_deref()
-                    .map(|info| info.participants.as_slice()),
+                participants,
                 scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
                 &message,
                 pre_encoded.as_deref().map(|v| &**v),
@@ -6452,7 +6616,10 @@ mod tests {
                 message_id: group_retry_id.to_owned(),
                 retry_count: 1,
                 recipient: None,
-                group_info: None,
+                group_info: Some(Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![f.own_phone.to_non_ad()],
+                    wacore::types::message::AddressingMode::Pn,
+                ))),
                 pre_encoded: Some(pre_encoded),
                 audience_envelope: None,
             })
@@ -6540,7 +6707,10 @@ mod tests {
                 message_id: second_id.to_owned(),
                 retry_count: 1,
                 recipient: None,
-                group_info: None,
+                group_info: Some(Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![f.own_phone.to_non_ad()],
+                    wacore::types::message::AddressingMode::Pn,
+                ))),
                 pre_encoded: None,
                 audience_envelope: None,
             })
@@ -6725,6 +6895,7 @@ mod tests {
                     vec![Jid::pn("15550000099")],
                     wacore::types::message::AddressingMode::Pn,
                 ))),
+                audience_envelope: None,
                 pre_encoded: None,
             })
             .await;
@@ -6732,6 +6903,339 @@ mod tests {
         assert!(
             error.to_string().contains("not a verified recipient"),
             "{error}"
+        );
+    }
+
+    fn synthetic_group_roster_response(id: &str, group: &Jid, participants: &[Jid]) -> Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "result")
+            .attr("id", id)
+            .attr("from", group.to_string())
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Synthetic Roster Group")
+                .attr("addressing_mode", "pn")
+                .children(
+                    participants
+                        .iter()
+                        .map(|participant| {
+                            NodeBuilder::new("participant")
+                                .attr("jid", participant.to_string())
+                                .build()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .build()])
+            .build()
+    }
+
+    fn synthetic_group_roster_error_response(id: &str) -> Node {
+        use wacore_binary::builder::NodeBuilder;
+
+        NodeBuilder::new("iq")
+            .attr("type", "error")
+            .attr("id", id)
+            .children([NodeBuilder::new("error")
+                .attr("code", "500")
+                .attr("text", "synthetic roster failure")
+                .attr("type", "cancel")
+                .build()])
+            .build()
+    }
+
+    async fn answer_group_roster_query(
+        client: &Arc<Client>,
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        from_index: usize,
+        build: impl FnOnce(&str) -> Node,
+    ) {
+        let mut index = from_index;
+        loop {
+            let sent = crate::test_utils::decode_sent_iq(transport, index).await;
+            let node = sent.get();
+            if node.tag == "iq" && node.attrs().optional_string("xmlns").as_deref() == Some("w:g2")
+            {
+                let id = node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("group query carries an id")
+                    .to_string();
+                crate::test_utils::answer_iq(client, &id, &build(&id)).await;
+                return;
+            }
+            index += 1;
+        }
+    }
+
+    async fn count_group_queries(
+        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+        from_index: usize,
+    ) -> usize {
+        let mut count = 0;
+        let mut index = from_index;
+        while index < transport.sent_count() {
+            let sent = crate::test_utils::decode_sent_iq(transport, index).await;
+            let node = sent.get();
+            if node.tag == "iq" && node.attrs().optional_string("xmlns").as_deref() == Some("w:g2")
+            {
+                count += 1;
+            }
+            index += 1;
+        }
+        count
+    }
+
+    fn install_capturing_roster_socket(
+        f: &OwnDeviceRetryFixture,
+    ) -> Arc<crate::transport::mock::CapturingMockTransport> {
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        crate::test_utils::install_iq_test_socket(&f.client, Arc::clone(&transport));
+        transport
+    }
+
+    async fn seed_roster_cache(f: &OwnDeviceRetryFixture, group_jid: &Jid, participants: Vec<Jid>) {
+        f.client
+            .get_group_cache()
+            .insert(
+                group_jid.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    participants,
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
+            .await;
+    }
+
+    fn stale_roster_prepared(
+        f: &OwnDeviceRetryFixture,
+        group_jid: &Jid,
+        group_msg: wa::Message,
+        message_id: &str,
+    ) -> PreparedRetransmission {
+        PreparedRetransmission {
+            scheduled: None,
+            route: RetransmissionRoute::Group,
+            session_policy: RetrySessionPolicy::Classic,
+            chat: group_jid.clone(),
+            wire_requester: f.peer_pn.clone(),
+            encryption_jid: f.peer_pn.clone(),
+            message: Arc::new(group_msg),
+            message_id: message_id.to_owned(),
+            retry_count: 1,
+            recipient: None,
+            // No authoritative proof supplied. The stale roster lives in the
+            // client cache seeded by each test, never in this field.
+            group_info: None,
+            audience_envelope: None,
+            pre_encoded: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_positive_roster_denied_after_fresh_negative_consult() {
+        let f = OwnDeviceRetryFixture::new("ext_fresh_negative").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry stale roster".into());
+            proto
+        };
+        let message_id = "EXT_FRESH_NEGATIVE";
+        assert!(
+            f.client
+                .store_group_audience_record(
+                    &group_jid,
+                    message_id,
+                    &waproto::codec::message_to_vec(&group_msg),
+                    &[f.peer_pn.clone()],
+                )
+                .await
+        );
+        let baseline = transport.sent_count();
+        seed_roster_cache(&f, &group_jid, vec![f.peer_pn.to_non_ad()]).await;
+        let prepared = stale_roster_prepared(&f, &group_jid, group_msg, message_id);
+        let client = Arc::clone(&f.client);
+        let task = tokio::spawn(async move { client.retransmit_message_prepared(prepared).await });
+        let other = Jid::pn("15550000099");
+        answer_group_roster_query(&f.client, &transport, baseline, |id| {
+            synthetic_group_roster_response(id, &group_jid, &[other])
+        })
+        .await;
+        let result = task.await.unwrap();
+        let error = result.expect_err("a fresh roster without the user must deny");
+        assert!(
+            error.to_string().contains("not a verified recipient"),
+            "{error}"
+        );
+        assert_eq!(
+            count_group_queries(&transport, baseline).await,
+            1,
+            "eligible external resend consults the roster source exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_positive_roster_denied_when_fresh_consult_fails() {
+        let f = OwnDeviceRetryFixture::new("ext_fresh_failure").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry roster failure".into());
+            proto
+        };
+        let message_id = "EXT_FRESH_FAILURE";
+        assert!(
+            f.client
+                .store_group_audience_record(
+                    &group_jid,
+                    message_id,
+                    &waproto::codec::message_to_vec(&group_msg),
+                    &[f.peer_pn.clone()],
+                )
+                .await
+        );
+        let baseline = transport.sent_count();
+        seed_roster_cache(&f, &group_jid, vec![f.peer_pn.to_non_ad()]).await;
+        let prepared = stale_roster_prepared(&f, &group_jid, group_msg, message_id);
+        let client = Arc::clone(&f.client);
+        let task = tokio::spawn(async move { client.retransmit_message_prepared(prepared).await });
+        answer_group_roster_query(&f.client, &transport, baseline, |id| {
+            synthetic_group_roster_error_response(id)
+        })
+        .await;
+        let result = task.await.unwrap();
+        let error = result.expect_err("a failed roster consult must fail closed");
+        assert!(
+            error.to_string().contains("not a verified recipient"),
+            "{error}"
+        );
+        assert_eq!(
+            count_group_queries(&transport, baseline).await,
+            1,
+            "failed consult is attempted once, with no cache fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn fresh_positive_consult_allows_despite_stale_negative_roster() {
+        let f = OwnDeviceRetryFixture::new("ext_fresh_positive").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry fresh positive".into());
+            proto
+        };
+        let message_id = "EXT_FRESH_POSITIVE";
+        assert!(
+            f.client
+                .store_group_audience_record(
+                    &group_jid,
+                    message_id,
+                    &waproto::codec::message_to_vec(&group_msg),
+                    &[f.peer_pn.clone()],
+                )
+                .await
+        );
+        let baseline = transport.sent_count();
+        let waiter = f
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", message_id));
+        seed_roster_cache(&f, &group_jid, vec![Jid::pn("15550000099")]).await;
+        let prepared = stale_roster_prepared(&f, &group_jid, group_msg, message_id);
+        let client = Arc::clone(&f.client);
+        let peer = f.peer_pn.clone();
+        let task = tokio::spawn(async move { client.retransmit_message_prepared(prepared).await });
+        answer_group_roster_query(&f.client, &transport, baseline, |id| {
+            synthetic_group_roster_response(id, &group_jid, &[peer])
+        })
+        .await;
+        task.await.unwrap().unwrap();
+        let sent = waiter.await.unwrap();
+        assert_eq!(sent.attrs().required_jid("participant").unwrap(), f.peer_pn);
+        assert_eq!(
+            count_group_queries(&transport, baseline).await,
+            1,
+            "allowed external resend consults the roster source exactly once"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_group_retry_without_evidence_consults_no_roster_source() {
+        let f = OwnDeviceRetryFixture::new("ext_fresh_ineligible").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry ineligible".into());
+            proto
+        };
+        let baseline = transport.sent_count();
+        seed_roster_cache(&f, &group_jid, vec![f.peer_pn.to_non_ad()]).await;
+        let prepared = stale_roster_prepared(&f, &group_jid, group_msg, "EXT_FRESH_INELIGIBLE");
+        let result = f.client.retransmit_message_prepared(prepared).await;
+        let error = result.expect_err("no bound evidence must deny before any consult");
+        assert!(
+            error.to_string().contains("not a verified recipient"),
+            "{error}"
+        );
+        assert_eq!(
+            count_group_queries(&transport, baseline).await,
+            0,
+            "ineligible request must not consult the roster source"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_change_during_roster_resolution_is_not_authoritative_proof() {
+        let f = OwnDeviceRetryFixture::new("ext_roster_provenance").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let baseline = transport.sent_count();
+        let client = Arc::clone(&f.client);
+        let fetch_group = group_jid.clone();
+        let task = tokio::spawn(async move {
+            client
+                .fetch_retry_roster(&fetch_group, crate::cache::Freshness::CachePreferred)
+                .await
+        });
+        // Observing the query frame proves the fetch entered its consult
+        // branch. Changing the cache now, while it is parked on the reply,
+        // must not turn the inserted roster into the result.
+        let mut index = baseline;
+        let query_id = loop {
+            let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+            let node = sent.get();
+            if node.tag == "iq" && node.attrs().optional_string("xmlns").as_deref() == Some("w:g2")
+            {
+                break node
+                    .attrs()
+                    .optional_string("id")
+                    .expect("group query carries an id")
+                    .to_string();
+            }
+            index += 1;
+        };
+        seed_roster_cache(&f, &group_jid, vec![f.peer_pn.to_non_ad()]).await;
+        let other = Jid::pn("15550000099");
+        crate::test_utils::answer_iq(
+            &f.client,
+            &query_id,
+            &synthetic_group_roster_response(&query_id, &group_jid, &[other.clone()]),
+        )
+        .await;
+        let roster = task.await.unwrap().unwrap();
+        let RetryRoster::Fresh(info) = roster else {
+            panic!("a completed consult must be marked fresh by construction");
+        };
+        assert_eq!(
+            info.participants,
+            vec![other],
+            "the mid-resolution cache insert must not become the result"
         );
     }
 

@@ -8558,6 +8558,11 @@ mod tests {
         chat: &Jid,
         sender: &Jid,
         id: &str,
+        roster: Option<(
+            &Arc<crate::transport::mock::CapturingMockTransport>,
+            Vec<Jid>,
+            bool,
+        )>,
     ) -> Arc<Node> {
         let capture =
             client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
@@ -8581,10 +8586,62 @@ mod tests {
             .r#type(crate::types::presence::ReceiptType::Retry)
             .offline(false)
             .build();
-        client
-            .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
-            .await
-            .unwrap();
+        let node_ref = crate::test_utils::node_to_owned_ref(&node);
+        match roster {
+            Some((transport, participants, is_lid)) => {
+                let baseline = transport.sent_count();
+                let handler_client = Arc::clone(client);
+                let task = tokio::spawn(async move {
+                    handler_client
+                        .handle_retry_receipt(&receipt, &node_ref)
+                        .await
+                });
+                let mut index = baseline;
+                loop {
+                    let sent = crate::test_utils::decode_sent_iq(transport, index).await;
+                    let frame = sent.get();
+                    if frame.tag == "iq"
+                        && frame.attrs().optional_string("xmlns").as_deref() == Some("w:g2")
+                    {
+                        let query_id = frame
+                            .attrs()
+                            .optional_string("id")
+                            .expect("group query carries an id")
+                            .to_string();
+                        let response = NodeBuilder::new("iq")
+                            .attr("type", "result")
+                            .attr("id", &query_id)
+                            .attr("from", chat.to_string())
+                            .children([NodeBuilder::new("group")
+                                .attr("id", chat.to_string())
+                                .attr("subject", "Synthetic Roster Group")
+                                .attr("addressing_mode", if is_lid { "lid" } else { "pn" })
+                                .children(
+                                    participants
+                                        .iter()
+                                        .map(|participant| {
+                                            NodeBuilder::new("participant")
+                                                .attr("jid", participant.to_string())
+                                                .build()
+                                        })
+                                        .collect::<Vec<_>>(),
+                                )
+                                .build()])
+                            .build();
+                        crate::test_utils::answer_iq(client, &query_id, &response).await;
+                        break;
+                    }
+                    index += 1;
+                }
+                task.await.unwrap().unwrap();
+            }
+            None => {
+                client
+                    .handle_retry_receipt(&receipt, &node_ref)
+                    .await
+                    .unwrap();
+            }
+        }
         tokio::time::timeout(std::time::Duration::from_secs(3), capture)
             .await
             .unwrap()
@@ -8647,8 +8704,18 @@ mod tests {
             .attr("phash", phash.as_str())
             .build();
         assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
-        let retry =
-            capture_message_retry(client, group, author_lid, sent.message_id.as_str()).await;
+        let retry = capture_message_retry(
+            client,
+            group,
+            author_lid,
+            sent.message_id.as_str(),
+            Some((
+                &fixture.transport,
+                vec![fixture.own_sending.clone(), author_lid.clone()],
+                true,
+            )),
+        )
+        .await;
         let initial_meta = initial.get().get_optional_child("meta").unwrap();
         let retry_meta = retry.get_optional_child("meta").unwrap();
         let (mut initial_meta, mut retry_meta) = (initial_meta.attrs(), retry_meta.attrs());
@@ -9452,7 +9519,7 @@ mod tests {
                 .unwrap(),
             cached
         );
-        let receipt_resend = capture_message_retry(&client, &peer, &peer, id.as_str()).await;
+        let receipt_resend = capture_message_retry(&client, &peer, &peer, id.as_str(), None).await;
         for resend in [public_resend, receipt_resend] {
             assert_eq!(
                 resend.attrs().optional_string("type").as_deref(),
@@ -9591,6 +9658,11 @@ mod tests {
             &fixture.group,
             &fixture.member,
             result.send.message_id.as_str(),
+            Some((
+                &fixture.transport,
+                vec![fixture.own_sending.clone(), fixture.member.clone()],
+                fixture.member.is_lid(),
+            )),
         )
         .await;
         assert_eq!(
@@ -9649,6 +9721,11 @@ mod tests {
             &fixture.group,
             &fixture.member,
             cancelled.send.message_id.as_str(),
+            Some((
+                &fixture.transport,
+                vec![fixture.own_sending.clone(), fixture.member.clone()],
+                fixture.member.is_lid(),
+            )),
         )
         .await;
         assert_eq!(resent.attrs().optional_string("edit").as_deref(), Some("7"));
@@ -10832,17 +10909,55 @@ mod tests {
 
             // Exercise the public API, then the automatic receipt path against
             // the same cached semantic content and group addressing mode.
-            fixture
-                .client
-                .retransmit_message(crate::features::MessageRetransmission::new(
-                    fixture.group.clone(),
-                    fixture.member.clone(),
-                    message.clone(),
-                    crate::MessageId::new(id).unwrap(),
-                    1,
-                ))
-                .await
-                .unwrap();
+            // Each eligible external resend consults the roster source once;
+            // answer those synthetic queries with the current roster.
+            let roster_response = |query_id: &str| {
+                NodeBuilder::new("iq")
+                    .attr("type", "result")
+                    .attr("id", query_id)
+                    .attr("from", fixture.group.to_string())
+                    .children([NodeBuilder::new("group")
+                        .attr("id", fixture.group.to_string())
+                        .attr("subject", "Synthetic Roster Group")
+                        .attr(
+                            "addressing_mode",
+                            if fixture.member.is_lid() { "lid" } else { "pn" },
+                        )
+                        .children([
+                            NodeBuilder::new("participant")
+                                .attr("jid", fixture.own_sending.to_string())
+                                .build(),
+                            NodeBuilder::new("participant")
+                                .attr("jid", fixture.member.to_string())
+                                .build(),
+                        ])
+                        .build()])
+                    .build()
+            };
+            let api_client = Arc::clone(&fixture.client);
+            let api_request = crate::features::MessageRetransmission::new(
+                fixture.group.clone(),
+                fixture.member.clone(),
+                message.clone(),
+                crate::MessageId::new(id).unwrap(),
+                1,
+            );
+            let api_resend =
+                tokio::spawn(async move { api_client.retransmit_message(api_request).await });
+            let api_query = fixture.stanza(1).await;
+            let api_query_id = api_query
+                .get()
+                .attrs()
+                .optional_string("id")
+                .expect("roster query carries an id")
+                .to_string();
+            crate::test_utils::answer_iq(
+                &fixture.client,
+                &api_query_id,
+                &roster_response(&api_query_id),
+            )
+            .await;
+            api_resend.await.unwrap().unwrap();
             let receipt = wacore::types::events::Receipt::builder()
                 .source(crate::types::message::MessageSource {
                     chat: fixture.group.clone(),
@@ -10862,12 +10977,28 @@ mod tests {
                     .attr("count", "1")
                     .build()])
                 .build();
-            fixture
-                .client
-                .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
-                .await
-                .unwrap();
-            for index in [1, 2] {
+            let receipt_client = Arc::clone(&fixture.client);
+            let receipt_node = crate::test_utils::node_to_owned_ref(&node);
+            let receipt_resend = tokio::spawn(async move {
+                receipt_client
+                    .handle_retry_receipt(&receipt, &receipt_node)
+                    .await
+            });
+            let receipt_query = fixture.stanza(3).await;
+            let receipt_query_id = receipt_query
+                .get()
+                .attrs()
+                .optional_string("id")
+                .expect("roster query carries an id")
+                .to_string();
+            crate::test_utils::answer_iq(
+                &fixture.client,
+                &receipt_query_id,
+                &roster_response(&receipt_query_id),
+            )
+            .await;
+            receipt_resend.await.unwrap().unwrap();
+            for index in [2, 4] {
                 let retried = fixture.stanza(index).await;
                 let retried = retried.get();
                 assert_eq!(retried.get_children_by_tag("meta").count(), 1);
@@ -12126,7 +12257,18 @@ mod tests {
             "scheduled classification survives the audience binding"
         );
 
-        let retry = capture_message_retry(client, &fixture.group, &fixture.member, &id).await;
+        let retry = capture_message_retry(
+            client,
+            &fixture.group,
+            &fixture.member,
+            &id,
+            Some((
+                &fixture.transport,
+                vec![fixture.own_sending.clone(), fixture.member.clone()],
+                fixture.member.is_lid(),
+            )),
+        )
+        .await;
         assert!(retry.get_optional_child("enc").is_some());
     }
 
@@ -12203,7 +12345,18 @@ mod tests {
                 crate::retry::strip_group_audience(&bytes).is_some(),
                 "publish {text} record must carry the audience envelope"
             );
-            let retry = capture_message_retry(client, &fixture.group, &fixture.member, &id).await;
+            let retry = capture_message_retry(
+                client,
+                &fixture.group,
+                &fixture.member,
+                &id,
+                Some((
+                    &fixture.transport,
+                    vec![fixture.own_sending.clone(), fixture.member.clone()],
+                    fixture.member.is_lid(),
+                )),
+            )
+            .await;
             assert!(retry.get_optional_child("enc").is_some());
         }
     }
