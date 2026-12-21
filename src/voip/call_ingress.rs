@@ -34,7 +34,6 @@ use super::direct_ingress::{
     learn_offer_identity, reject_is_device_busy, routed_call_sender, send_offer_receipt,
     timeout_terminate_scope,
 };
-use super::direct_control::DirectTeardown;
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
     stale_claim_key, stale_notice_outcome, stale_offer_enc_bytes,
@@ -487,16 +486,6 @@ pub(crate) async fn ingest_stanza_observed(
             call.action.call_id()
         );
     }
-    // Arm local completion before sibling dismissal awaits a write. Cancellation
-    // drops this guard and retires the generation without depending on that I/O.
-    let mut timeout_cleanup = None;
-    if let TimeoutTerminateScope::DirectOutgoingPending(generation) = timeout_scope {
-        timeout_cleanup = Some(DirectTeardown::new(
-            &*host,
-            call.action.call_id(),
-            generation,
-        ));
-    }
     if !apply_answer(
         &host,
         &call,
@@ -602,9 +591,6 @@ pub(crate) async fn ingest_stanza_observed(
         && let Some(generation) = group_transition_generation
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
-        if let Some(cleanup) = timeout_cleanup.as_mut() {
-            cleanup.disarm();
-        }
     } else if matches!(&call.action, CallAction::Reject { .. }
             if !reject_is_device_busy(&call.action)
                 && !host.call_registry().is_group_call(call.action.call_id())
