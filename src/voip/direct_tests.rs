@@ -978,9 +978,14 @@ async fn timeout_still_ends_a_pending_offer_when_another_call_is_active() {
         .await
         .expect("ingress")
         .expect("offer");
-    let other_generation = host.state.registry().insert(
-        wacore::voip_control::CallSession::new_outgoing("OTHER-CALL", peer(), peer()),
-    );
+    let other_generation =
+        host.state
+            .registry()
+            .insert(wacore::voip_control::CallSession::new_outgoing(
+                "OTHER-CALL",
+                peer(),
+                peer(),
+            ));
     direct::timeout(&*host, &offer)
         .await
         .expect("timeout pending offer");

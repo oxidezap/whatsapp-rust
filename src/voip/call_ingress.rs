@@ -28,13 +28,13 @@ use wacore_binary::{Jid, NodeRef, Server};
 use zeroize::Zeroizing;
 
 use super::direct::DirectCallHost;
+use super::direct_control::DirectTeardown;
 use super::direct_ingress::{
     AckOwnership, AnswerAuthorization, PendingOffer, TimeoutTerminateScope, apply_answer,
     apply_video_state, authorize_answer, canonical_call_identity, is_call_service_sender,
     learn_offer_identity, reject_is_device_busy, routed_call_sender, send_offer_receipt,
     timeout_terminate_scope,
 };
-use super::direct_control::DirectTeardown;
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
     stale_claim_key, stale_notice_outcome, stale_offer_enc_bytes,
@@ -474,10 +474,9 @@ pub(crate) async fn ingest_stanza_observed(
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
     let authorized_generation = direct_accept.as_ref().map(|(generation, ..)| *generation);
-    let timeout_scope =
-        authorized_generation.map_or(TimeoutTerminateScope::Other, |generation| {
-            timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
-        });
+    let timeout_scope = authorized_generation.map_or(TimeoutTerminateScope::Other, |generation| {
+        timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
+    });
     if matches!(
         timeout_scope,
         TimeoutTerminateScope::DirectOutgoingAnswered(_)

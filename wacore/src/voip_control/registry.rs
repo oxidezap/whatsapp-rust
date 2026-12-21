@@ -716,9 +716,7 @@ impl CallRegistry {
     }
 
     /// The ringing-offer set. Poison policy as in [`active_calls`](Self::active_calls).
-    fn ringing_calls(
-        &self,
-    ) -> std::sync::MutexGuard<'_, HashMap<String, RingingOfferState>> {
+    fn ringing_calls(&self) -> std::sync::MutexGuard<'_, HashMap<String, RingingOfferState>> {
         self.ringing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3744,7 +3742,9 @@ impl CallRegistry {
         generation: u64,
     ) -> Option<(Jid, Vec<Jid>)> {
         let mut map = self.active_calls();
-        let entry = map.get_mut(call_id).filter(|entry| entry.generation == generation)?;
+        let entry = map
+            .get_mut(call_id)
+            .filter(|entry| entry.generation == generation)?;
         if entry.session.ring_devices.is_empty() {
             return None;
         }
@@ -8747,7 +8747,10 @@ mod tests {
             reg.take_dismiss_targets_if_current("CID", current),
             Some((creator, vec![second_device]))
         );
-        assert!(reg.take_dismiss_targets_if_current("CID", current).is_none());
+        assert!(
+            reg.take_dismiss_targets_if_current("CID", current)
+                .is_none()
+        );
     }
 
     #[test]

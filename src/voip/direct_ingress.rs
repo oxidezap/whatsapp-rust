@@ -8,9 +8,8 @@ use std::sync::Arc;
 use wacore::stanza::call::{
     CAPABILITY_INDEX_MLOW_V1, CapabilityBit, REJECT_REASON_BUSY, REJECT_REASON_ENC,
     TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE,
-    TERMINATE_REASON_TIMEOUT, TerminateParams,
-    VideoStateParams, build_offer_ack_receipt, build_terminate, build_video_state, capability_bit,
-    parse_call_stanza,
+    TERMINATE_REASON_TIMEOUT, TerminateParams, VideoStateParams, build_offer_ack_receipt,
+    build_terminate, build_video_state, capability_bit, parse_call_stanza,
 };
 use wacore::types::call::{CallAction, CallActionTag, IncomingCall, VideoState};
 use wacore::types::group_call::GroupCallDevice;
@@ -193,14 +192,7 @@ pub(crate) async fn apply_answer(
             "call: peer selected audio rates {received_rates:?}, expected {}",
             expected.signaling_rate
         );
-        dismiss_outgoing_siblings(
-            &**client,
-            call,
-            epoch,
-            initial_generation,
-            timeout_scope,
-        )
-        .await;
+        dismiss_outgoing_siblings(&**client, call, epoch, initial_generation, timeout_scope).await;
         if !current() {
             return false;
         }
@@ -444,14 +436,7 @@ pub(crate) async fn apply_answer(
     }
     // Caller-side multi-device dismiss: when one of the callee's devices accepts or
     // rejects an outbound call of ours, tell the rest to stop ringing.
-    dismiss_outgoing_siblings(
-        &**client,
-        call,
-        epoch,
-        initial_generation,
-        timeout_scope,
-    )
-    .await;
+    dismiss_outgoing_siblings(&**client, call, epoch, initial_generation, timeout_scope).await;
     if !current() {
         return false;
     }
@@ -2073,8 +2058,7 @@ mod tests {
         assert_eq!(sent.len(), 1);
         let node = sent[0].as_node_ref();
         assert_eq!(
-            node.get_attr("to")
-                .map(|value| value.as_str().into_owned()),
+            node.get_attr("to").map(|value| value.as_str().into_owned()),
             Some(peer().with_device(2).to_string())
         );
         let terminate = node
@@ -2162,10 +2146,16 @@ mod tests {
         ingesting.abort();
         assert!(ingesting.await.expect_err("cancelled").is_cancelled());
         assert!(
-            host.call_registry().generation_of("DIRECT-INGRESS").is_none(),
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none(),
             "without a replacement the cancelled dismissal must retire its generation"
         );
-        assert!(!host.call_registry().is_current("DIRECT-INGRESS", generation));
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
         assert!(
             ended.load(Ordering::SeqCst),
             "cleanup must signal terminal completion for the authorized generation"
@@ -2176,9 +2166,9 @@ mod tests {
     async fn cancelling_timeout_dismissal_preserves_a_replacement_generation() {
         let host = Host::new();
         let (generation, _ended, ingesting) = gated_timeout_dismissal(&host).await;
-        let replacement = host
-            .call_registry()
-            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        let replacement =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
         ingesting.abort();
         assert!(ingesting.await.expect_err("cancelled").is_cancelled());
         assert_eq!(
@@ -2186,7 +2176,11 @@ mod tests {
             Some(replacement),
             "cleanup for the authorized generation must not retire its replacement"
         );
-        assert!(!host.call_registry().is_current("DIRECT-INGRESS", generation));
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
     }
 
     #[tokio::test]
@@ -2209,7 +2203,11 @@ mod tests {
             .expect("terminate");
         assert!(ingested.notices.is_empty());
         assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
-        assert!(host.call_registry().generation_of("DIRECT-INGRESS").is_none());
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -2226,9 +2224,9 @@ mod tests {
         };
 
         let host = Host::new();
-        let direct = host
-            .call_registry()
-            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        let direct =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
         assert_eq!(
             decide(&host, direct),
             TimeoutTerminateScope::DirectOutgoingPending(direct)
@@ -2239,9 +2237,9 @@ mod tests {
             decide(&host, direct),
             TimeoutTerminateScope::DirectOutgoingAnswered(direct)
         );
-        let replacement = host
-            .call_registry()
-            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        let replacement =
+            host.call_registry()
+                .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
         assert_eq!(decide(&host, direct), TimeoutTerminateScope::Other);
         assert_eq!(
             decide(&host, replacement),
@@ -2269,9 +2267,9 @@ mod tests {
         assert_eq!(decide(&host, group_incoming), TimeoutTerminateScope::Other);
 
         let host = Host::new();
-        let direct_incoming = host
-            .call_registry()
-            .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), own()));
+        let direct_incoming =
+            host.call_registry()
+                .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), own()));
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
         assert_eq!(decide(&host, direct_incoming), TimeoutTerminateScope::Other);
