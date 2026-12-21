@@ -3391,8 +3391,8 @@ impl CallEngine {
     }
 
     fn on_stun(&mut self, now: Millis, pkt: &[u8]) {
-        // Consent freshness (RFC 7675): answer a binding request with a binding success.
-        if stun::stun_message_type(pkt) == Some(stun::MSG_BINDING_REQUEST)
+        // Consent freshness (RFC 7675): answer a complete binding request with a binding success.
+        if stun::is_binding_request(pkt)
             && let Some(req_tx) = stun::stun_transaction_id(pkt)
             && req_tx.len() == 12
         {
@@ -3406,6 +3406,7 @@ impl CallEngine {
                 true,
             );
             self.outbox.push_back(Output::Transmit(Bytes::from(resp)));
+            return;
         }
         let matches_allocation = self
             .allocate_transaction_id
@@ -8098,6 +8099,42 @@ mod tests {
         assert_eq!(transmits.len(), 1, "exactly one binding-success reply");
         if let Output::Transmit(b) = transmits[0] {
             assert_eq!(stun::stun_message_type(b), Some(stun::MSG_BINDING_SUCCESS));
+        }
+    }
+
+    #[test]
+    fn malformed_binding_request_does_not_get_binding_success() {
+        let mut eng = engine(true);
+        eng.start(0, 0);
+        let _ = drain(&mut eng);
+
+        let valid =
+            stun::encode_stun_request(stun::MSG_BINDING_REQUEST, &[7u8; 12], &[], None, false);
+
+        // Wrong STUN magic cookie.
+        let mut bad_cookie = valid.clone();
+        bad_cookie[4] ^= 0xff;
+
+        // Declared body length exceeding available bytes (truncated body).
+        let mut truncated_body = valid.clone();
+        truncated_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+
+        // Declared body length not aligned to 4 bytes.
+        let mut unaligned_body = valid.clone();
+        unaligned_body[2..4].copy_from_slice(&1u16.to_be_bytes());
+        unaligned_body.push(0xaa);
+
+        for (label, pkt) in [
+            ("bad cookie", bad_cookie.as_slice()),
+            ("truncated body", truncated_body.as_slice()),
+            ("unaligned body", unaligned_body.as_slice()),
+        ] {
+            eng.handle_input(1, Input::RelayPacket(pkt));
+            let (outs, _) = drain(&mut eng);
+            assert!(
+                !outs.iter().any(|o| matches!(o, Output::Transmit(_))),
+                "malformed binding request ({label}) must not elicit a binding-success reply"
+            );
         }
     }
 

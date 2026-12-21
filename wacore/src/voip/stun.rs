@@ -408,6 +408,10 @@ fn is_complete_stun(data: &[u8]) -> bool {
     body_len.is_multiple_of(4) && data.len() >= 20 + body_len
 }
 
+pub fn is_binding_request(data: &[u8]) -> bool {
+    is_complete_stun(data) && stun_message_type(data) == Some(MSG_BINDING_REQUEST)
+}
+
 pub fn is_allocate_or_binding_success(data: &[u8]) -> bool {
     is_complete_stun(data)
         && matches!(
@@ -1158,5 +1162,45 @@ mod tests {
         with_body.extend_from_slice(&[0u8; 4]);
         assert!(is_whatsapp_pong(&with_body, Some(&tx)));
         assert!(is_whatsapp_pong(&with_body, None));
+    }
+
+    #[test]
+    fn binding_request_rejects_malformed_stun_framing() {
+        let tx = [0x11u8; 12];
+        let valid = encode_stun_request(MSG_BINDING_REQUEST, &tx, &[], None, false);
+        assert!(is_binding_request(&valid));
+
+        // Short headers.
+        assert!(!is_binding_request(&valid[..2]));
+        assert!(!is_binding_request(&valid[..19]));
+
+        // Non-STUN prefix (top two bits non-zero).
+        let mut non_stun_prefix = valid.clone();
+        non_stun_prefix[0] |= 0x40;
+        assert!(!is_binding_request(&non_stun_prefix));
+
+        // Wrong STUN magic cookie.
+        let mut bad_cookie = valid.clone();
+        bad_cookie[4] ^= 0xff;
+        assert!(!is_binding_request(&bad_cookie));
+
+        // Declared body length exceeding available bytes (truncated body).
+        let mut truncated_body = valid.clone();
+        truncated_body[2..4].copy_from_slice(&4u16.to_be_bytes());
+        assert!(!is_binding_request(&truncated_body));
+
+        // Declared body length not aligned to 4 bytes.
+        let mut unaligned_body = valid.clone();
+        unaligned_body[2..4].copy_from_slice(&1u16.to_be_bytes());
+        unaligned_body.push(0xaa);
+        assert!(!is_binding_request(&unaligned_body));
+
+        // Different STUN message type.
+        let success = encode_stun_request(MSG_BINDING_SUCCESS, &tx, &[], None, false);
+        assert!(!is_binding_request(&success));
+
+        // Valid binding request with 4-byte-aligned body.
+        let with_body = encode_stun_request(MSG_BINDING_REQUEST, &tx, &[], None, true);
+        assert!(is_binding_request(&with_body));
     }
 }
