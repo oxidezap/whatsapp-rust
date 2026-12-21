@@ -900,12 +900,17 @@ pub(crate) fn parse_sender_report_timing(data: &[u8]) -> Option<(u32, u32, u32)>
     let mut timing = None;
     while offset < data.len() {
         let (packet, next_offset) = next_rtcp_member(data, offset)?;
-        if timing.is_none() && packet[1] == RTCP_PT_SR && packet.len() >= 28 {
-            timing = Some((
-                u32::from_be_bytes(packet[4..8].try_into().ok()?),
-                u32::from_be_bytes(packet[8..12].try_into().ok()?),
-                u32::from_be_bytes(packet[12..16].try_into().ok()?),
-            ));
+        if packet[1] == RTCP_PT_SR {
+            // Ask the same layout question `parse_report_blocks` asks in
+            // `summarize_rtcp`, without building blocks timing does not need.
+            report_block_layout(usize::from(packet[0] & 0x1f), packet.len().checked_sub(28)?)?;
+            if timing.is_none() {
+                timing = Some((
+                    u32::from_be_bytes(packet[4..8].try_into().ok()?),
+                    u32::from_be_bytes(packet[8..12].try_into().ok()?),
+                    u32::from_be_bytes(packet[12..16].try_into().ok()?),
+                ));
+            }
         }
         offset = next_offset;
     }
@@ -2417,6 +2422,34 @@ mod tests {
                 1 << 30,
             ))
         );
+    }
+
+    #[test]
+    fn parse_sender_report_timing_keeps_first_valid_sender_report() {
+        let stats = RtcpSenderStats {
+            packets_sent: 0,
+            octets_sent: 0,
+            rtp_timestamp: 0,
+        };
+        let first = build_sender_report(0x1234_5678, &stats, 1_700_000_000_250);
+        let second = build_sender_report(0x8765_4321, &stats, 1_700_000_001_000);
+        let expected = (
+            0x1234_5678,
+            (NTP_UNIX_OFFSET_SECS + 1_700_000_000) as u32,
+            1 << 30,
+        );
+
+        let mut two_reports = first.to_vec();
+        two_reports.extend_from_slice(&second);
+        assert_eq!(parse_sender_report_timing(&two_reports), Some(expected));
+
+        let with_sdes = build_sender_report_with_sdes(
+            0x1234_5678,
+            &stats,
+            1_700_000_000_250,
+            b"00000@pj000000.org",
+        );
+        assert_eq!(parse_sender_report_timing(&with_sdes), Some(expected));
     }
 
     #[test]
