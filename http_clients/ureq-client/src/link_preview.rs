@@ -2068,7 +2068,8 @@ mod tests {
 
     #[test]
     fn open_graph_does_not_open_quoted_values_inside_unquoted_values() {
-        let html = r#"<script></script data-x=don't><meta property="og:title" content="Real"><!-- ' -->"#;
+        let html =
+            r#"<script></script data-x=don't><meta property="og:title" content="Real"><!-- ' -->"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real"));
 
@@ -2081,7 +2082,8 @@ mod tests {
         assert_eq!(graph.document_title.as_deref(), Some("Doc"));
         assert_eq!(graph.title.as_deref(), Some("Real"));
 
-        let html = r#"<meta property="og:title" content=a"b><meta name="description" content="Desc">"#;
+        let html =
+            r#"<meta property="og:title" content=a"b><meta name="description" content="Desc">"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("a\"b"));
         assert_eq!(graph.description.as_deref(), Some("Desc"));
