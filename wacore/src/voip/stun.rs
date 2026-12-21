@@ -449,26 +449,25 @@ struct StunAttrHeader {
 
 /// Parse the STUN attributes after the 20-byte header, borrowing each value.
 pub fn parse_stun_attributes(data: &[u8]) -> Vec<StunAttribute<'_>> {
-    if !is_stun_packet(data) || data.len() < 20 {
+    if !is_complete_stun(data) {
         return Vec::new();
     }
+    let body_len = ((data[2] as usize) << 8) | data[3] as usize;
+    let body = &data[20..20 + body_len];
     let mut attrs = Vec::new();
-    let mut off = 20;
-    // `data.get(off..)` not `&data[off..]`: a truncated final padding can push
-    // `off` past the end, and a bare slice there panics on an untrusted packet.
-    while let Some(rest) = data.get(off..)
-        && let Ok((hdr, _)) = zerocopy::Ref::<_, StunAttrHeader>::from_prefix(rest)
+    let mut off = 0;
+    while let Some(rest) = body.get(off..)
+        && let Ok((hdr, after_hdr)) = zerocopy::Ref::<_, StunAttrHeader>::from_prefix(rest)
     {
         let len = hdr.length.get() as usize;
-        off += 4;
-        if off + len > data.len() {
+        let Some(value) = after_hdr.get(..len) else {
             break;
-        }
+        };
         attrs.push(StunAttribute {
             attr_type: hdr.attr_type.get(),
-            value: &data[off..off + len],
+            value,
         });
-        off += len + pad4(len);
+        off += 4 + len + pad4(len);
     }
     attrs
 }
@@ -1001,19 +1000,70 @@ mod tests {
     }
 
     /// A truncated final padding pushes the cursor past the packet end; the walk
-    /// must stop, not panic slicing `data[off..]` on an untrusted relay packet.
+    /// must reject malformed framing without panicking on an untrusted relay packet.
     #[test]
     fn parse_attributes_truncated_padding_does_not_panic() {
-        // 20-byte STUN header + one attribute: type, length=1, one value byte,
-        // and no padding bytes at all. Consuming it advances off to 28 with only
-        // 25 bytes present.
+        // Missing magic cookie and unaligned trailing attribute with no padding.
         let mut p = vec![0u8; 20];
-        p[0] = 0x00; // STUN-looking first byte
+        p[0] = 0x00;
         p.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0xAB]);
         assert_eq!(p.len(), 25);
-        let attrs = parse_stun_attributes(&p);
+        assert!(parse_stun_attributes(&p).is_empty());
+
+        // Valid magic cookie and 8-byte declared body, but buffer truncated to 25 bytes.
+        let mut truncated = vec![0u8; 20];
+        truncated[2..4].copy_from_slice(&8u16.to_be_bytes());
+        truncated[4..8].copy_from_slice(&STUN_MAGIC.to_be_bytes());
+        truncated.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0xAB]);
+        assert_eq!(truncated.len(), 25);
+        assert!(parse_stun_attributes(&truncated).is_empty());
+    }
+
+    #[test]
+    fn parse_attributes_validates_stun_framing_and_body_bounds() {
+        let mut valid = Vec::new();
+        valid.extend_from_slice(&MSG_ALLOCATE_SUCCESS.to_be_bytes());
+        valid.extend_from_slice(&8u16.to_be_bytes());
+        valid.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        valid.extend_from_slice(&[0x11u8; 12]);
+        valid.extend_from_slice(&[0x40, 0x00, 0x00, 0x02, 0xAA, 0xBB, 0x00, 0x00]);
+
+        let attrs = parse_stun_attributes(&valid);
         assert_eq!(attrs.len(), 1);
-        assert_eq!(attrs[0].value, [0xAB]);
+        assert_eq!(attrs[0].attr_type, ATTR_RELAY_TOKEN);
+        assert_eq!(attrs[0].value, &[0xAA, 0xBB]);
+
+        // Trailing bytes after the declared STUN body must not be parsed as attributes.
+        let mut with_trailing = valid.clone();
+        with_trailing.extend_from_slice(&[0x00, 0x09, 0x00, 0x04, 0x00, 0x00, 0x04, 0x01]);
+        let attrs = parse_stun_attributes(&with_trailing);
+        assert_eq!(attrs.len(), 1);
+        assert_eq!(attrs[0].attr_type, ATTR_RELAY_TOKEN);
+
+        // Wrong magic cookie is rejected.
+        let mut bad_magic = valid.clone();
+        bad_magic[4] ^= 0xff;
+        assert!(parse_stun_attributes(&bad_magic).is_empty());
+
+        // Non-4-byte-aligned body length is rejected.
+        let mut unaligned = valid.clone();
+        unaligned[2..4].copy_from_slice(&6u16.to_be_bytes());
+        assert!(parse_stun_attributes(&unaligned).is_empty());
+
+        // Truncated body (declared length > actual bytes) is rejected.
+        let mut truncated = valid.clone();
+        truncated[2..4].copy_from_slice(&12u16.to_be_bytes());
+        assert!(parse_stun_attributes(&truncated).is_empty());
+
+        // Attribute whose value extends past the declared body into trailing bytes is ignored.
+        let mut spilling = Vec::new();
+        spilling.extend_from_slice(&MSG_ALLOCATE_SUCCESS.to_be_bytes());
+        spilling.extend_from_slice(&8u16.to_be_bytes());
+        spilling.extend_from_slice(&STUN_MAGIC.to_be_bytes());
+        spilling.extend_from_slice(&[0x22u8; 12]);
+        // 4-byte header + 8-byte value = 12 bytes, spilling past the 8-byte declared body.
+        spilling.extend_from_slice(&[0x40, 0x00, 0x00, 0x08, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert!(parse_stun_attributes(&spilling).is_empty());
     }
 
     #[test]
