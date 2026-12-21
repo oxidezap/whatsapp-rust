@@ -34,6 +34,9 @@ pub(crate) struct ProbeBackend {
     pub(crate) second_gate_enabled: Option<Arc<AtomicBool>>,
     pub(crate) fail_before_method: Option<(&'static str, Arc<AtomicBool>)>,
     pub(crate) fail_before_method_2: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Report `get_sent_message` as unsupported, modelling a
+    /// take-only sent-message backend.
+    pub(crate) unsupported_get_sent_message: bool,
     pub(crate) fail_before_reads: Option<Arc<AtomicBool>>,
     /// When true, directory reads report no row and rewrites report
     /// no match, modelling trait-default backends that drop the
@@ -99,6 +102,7 @@ impl ProbeBackend {
                 second_gate_enabled: None,
                 fail_before_method: None,
                 fail_before_method_2: None,
+                unsupported_get_sent_message: false,
                 fail_before_reads: None,
                 drop_directory: Arc::new(AtomicBool::new(false)),
                 fail_sender_key_delete_for: None,

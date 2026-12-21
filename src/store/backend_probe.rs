@@ -32,6 +32,12 @@ macro_rules! forward_methods {
                         "typed account-type call on unsupported backend probe".into(),
                     ));
                 }
+                if stringify!($method) == "get_sent_message" && self.unsupported_get_sent_message {
+                    return Err(wacore::store::error::StoreError::Io(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "synthetic take-only backend",
+                    )));
+                }
                 if self.should_fail_before(stringify!($method)) {
                     return Err(wacore::store::error::StoreError::Io(std::io::Error::other("synthetic failure before commit")));
                 }

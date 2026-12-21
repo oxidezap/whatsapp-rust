@@ -2700,7 +2700,7 @@ impl Client {
         }
 
         let encoded = waproto::codec::message_to_vec(&request.message);
-        let (scheduled, has_envelope, caller_audience_hit) = {
+        let (scheduled, has_envelope, caller_audience_hit, record_read_safely) = {
             // Check pending before the read: a writer finishing
             // between the two could otherwise be overwritten by the
             // recache below after its envelope landed.
@@ -2719,6 +2719,13 @@ impl Client {
             let caller_audience_hit = cached.as_deref().is_some_and(|bytes| {
                 group_audience_hit(bytes, &[&request.requester]).is_some_and(|(hit, _)| hit)
             });
+            // A group recache may only write when the existing
+            // record was positively read. When it was absent or
+            // unreadable (take-only backend, evicted L1), skipping
+            // the write preserves whatever evidence the backend
+            // holds instead of overwriting it sight unseen; the
+            // authorization gate below still fails closed.
+            let record_read_safely = cached.is_some();
             let stored = cached.as_deref().map(|bytes| {
                 let payload = strip_group_audience(bytes).unwrap_or(bytes);
                 crate::features::scheduled::ScheduledRetry::split(payload)
@@ -2737,7 +2744,12 @@ impl Client {
                 }
                 _ => None,
             };
-            (scheduled, has_envelope, caller_audience_hit)
+            (
+                scheduled,
+                has_envelope,
+                caller_audience_hit,
+                record_read_safely,
+            )
         };
         if wacore::send::contains_group_history_payload(&request.message) {
             if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
@@ -2803,6 +2815,7 @@ impl Client {
         if scheduled.is_none()
             && !wacore::send::contains_group_history_payload(&message)
             && !has_envelope_now
+            && (!matches!(route, RetransmissionRoute::Group) || record_read_safely)
         {
             // An existing envelope unit stays untouched; recaching
             // supplied bytes over it would strip its evidence.
@@ -10107,6 +10120,67 @@ mod tests {
         assert!(
             !matches!(err, SendError::Internal(ref inner) if inner.is::<RetryPrepareError>()),
             "PostJoin Notice for a current group member must pass history policy checks, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn public_retransmission_preserves_envelope_on_take_only_backend() {
+        let inner: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::InMemoryBackend::new());
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.backend = Arc::clone(&inner);
+        probe.unsupported_get_sent_message = true;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363021033254971@g.us".parse().unwrap();
+        let participant: Jid = "555000444@lid".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![participant.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
+            .await;
+        let message = hello();
+        let plain = waproto::codec::message_to_vec(&message);
+        let envelope = wrap_group_audience(&plain, std::slice::from_ref(&participant)).unwrap();
+        inner
+            .store_sent_message(&group.to_string(), "TAKEONLY001", &envelope)
+            .await
+            .unwrap();
+
+        // The resend itself may fail later for lack of sender-key
+        // state in this fixture; the evidence must survive regardless.
+        let _ = client
+            .retransmit_message(MessageRetransmission::new(
+                group.clone(),
+                participant.clone(),
+                message,
+                crate::MessageId::new("TAKEONLY001").unwrap(),
+                1,
+            ))
+            .await;
+
+        let mut preserved = false;
+        for _ in 0..1000 {
+            if inner
+                .get_sent_message(&group.to_string(), "TAKEONLY001")
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(envelope.as_slice())
+            {
+                preserved = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            preserved,
+            "a public retransmission must not erase stored audience evidence on a take-only backend"
         );
     }
 
