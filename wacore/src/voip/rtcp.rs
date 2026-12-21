@@ -89,9 +89,31 @@ pub struct RtcpSummary {
 pub use crate::voip_control::MediaRtcpFeedback as RtcpFeedback;
 pub use crate::voip_control::MediaRtcpReportBlock as RtcpReportBlock;
 
-fn parse_sdes_cname_lengths(packet: &[u8], source_count: usize) -> Option<Vec<usize>> {
+fn check_sdes_cname_lengths(
+    packet: &[u8],
+    raw_count: usize,
+    mut cname_lengths: Option<&mut Vec<usize>>,
+) -> Option<bool> {
+    if walk_sdes_cname_lengths(packet, raw_count, &mut cname_lengths).is_some() {
+        return Some(false);
+    }
+    if raw_count & 0x10 == 0 {
+        return None;
+    }
+    // The full-count walk can leave partial lengths behind, so reset before the profile retry.
+    if let Some(lengths) = cname_lengths.as_mut() {
+        lengths.clear();
+    }
+    walk_sdes_cname_lengths(packet, raw_count & 0x0f, &mut cname_lengths)?;
+    Some(true)
+}
+
+fn walk_sdes_cname_lengths(
+    packet: &[u8],
+    source_count: usize,
+    cname_lengths: &mut Option<&mut Vec<usize>>,
+) -> Option<()> {
     let mut cursor = 4usize;
-    let mut cname_lengths = Vec::new();
     for _ in 0..source_count {
         cursor = cursor.checked_add(4)?;
         packet.get(cursor - 4..cursor)?;
@@ -110,13 +132,15 @@ fn parse_sdes_cname_lengths(packet: &[u8], source_count: usize) -> Option<Vec<us
             let item_len = *packet.get(cursor)? as usize;
             cursor += 1;
             packet.get(cursor..cursor.checked_add(item_len)?)?;
-            if item_type == 1 {
-                cname_lengths.push(item_len);
+            if item_type == 1
+                && let Some(lengths) = cname_lengths.as_mut()
+            {
+                lengths.push(item_len);
             }
             cursor += item_len;
         }
     }
-    (cursor == packet.len()).then_some(cname_lengths)
+    (cursor == packet.len()).then_some(())
 }
 
 /// Block strides the formats on this transport produce. Twenty-four is the RFC block, thirty-two
@@ -219,6 +243,37 @@ fn parse_report_blocks(
     Some((reports, uses_whatsapp_profile_extension))
 }
 
+fn next_rtcp_member(data: &[u8], offset: usize) -> Option<(&[u8], usize)> {
+    let header = data.get(offset..offset.checked_add(4)?)?;
+    if (header[0] >> 6) & 0x03 != 2 || !(192..=223).contains(&header[1]) {
+        return None;
+    }
+    let words = u16::from_be_bytes([header[2], header[3]]) as usize + 1;
+    let packet_len = words.checked_mul(4)?;
+    let next_offset = offset.checked_add(packet_len)?;
+    let packet = data.get(offset..next_offset)?;
+    if packet.len() < RTCP_HEADER_LEN {
+        return None;
+    }
+
+    // RTCP padding belongs only to the final compound member and is not FCI.
+    let packet = if packet[0] & 0x20 != 0 {
+        let padding = usize::from(*packet.last()?);
+        if next_offset != data.len()
+            || padding == 0
+            || padding % 4 != 0
+            || padding > packet.len() - RTCP_HEADER_LEN
+        {
+            return None;
+        }
+        &packet[..packet.len() - padding]
+    } else {
+        packet
+    };
+
+    Some((packet, next_offset))
+}
+
 /// Parse a decrypted RTCP compound packet. Referenced SSRCs include SR/RR report blocks and the
 /// media targets of transport/payload feedback (NACK, PLI, FIR).
 pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
@@ -232,31 +287,7 @@ pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
     let mut uses_whatsapp_profile_extension = false;
 
     while offset < data.len() {
-        let header = data.get(offset..offset + 4)?;
-        if (header[0] >> 6) & 0x03 != 2 || !(192..=223).contains(&header[1]) {
-            return None;
-        }
-        let words = u16::from_be_bytes([header[2], header[3]]) as usize + 1;
-        let packet_len = words.checked_mul(4)?;
-        let packet = data.get(offset..offset.checked_add(packet_len)?)?;
-        if packet.len() < RTCP_HEADER_LEN {
-            return None;
-        }
-
-        // RTCP padding belongs only to the final compound member and is not FCI.
-        let packet = if packet[0] & 0x20 != 0 {
-            let padding = usize::from(*packet.last()?);
-            if offset + packet_len != data.len()
-                || padding == 0
-                || padding % 4 != 0
-                || padding > packet.len() - RTCP_HEADER_LEN
-            {
-                return None;
-            }
-            &packet[..packet.len() - padding]
-        } else {
-            packet
-        };
+        let (packet, next_offset) = next_rtcp_member(data, offset)?;
 
         let packet_type = packet[1];
         let raw_count = (packet[0] & 0x1f) as usize;
@@ -310,19 +341,13 @@ pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
         } else if packet_type == RTCP_PT_WA_COMPACT && packet.len() >= 12 {
             referenced_ssrcs.push(u32::from_be_bytes(packet[8..12].try_into().ok()?));
         } else if packet_type == RTCP_PT_SDES {
-            let (parsed, uses_profile) =
-                if let Some(parsed) = parse_sdes_cname_lengths(packet, raw_count) {
-                    (parsed, false)
-                } else if raw_count & 0x10 != 0 {
-                    (parse_sdes_cname_lengths(packet, raw_count & 0x0f)?, true)
-                } else {
-                    return None;
-                };
+            let mut parsed = Vec::new();
+            let uses_profile = check_sdes_cname_lengths(packet, raw_count, Some(&mut parsed))?;
             uses_whatsapp_profile_extension |= uses_profile;
             sdes_cname_lengths.extend(parsed);
         }
 
-        offset += packet_len;
+        offset = next_offset;
     }
 
     referenced_ssrcs.sort_unstable();
@@ -888,23 +913,32 @@ impl RtpReceptionStats {
     }
 }
 
+/// Reads the first SR timing from a compound packet.
+///
+/// The engine runs `summarize_rtcp` first and that summary stays the authority for RR and
+/// feedback bodies. This helper also validates framing, SR layout and SDES bodies while walking.
 pub(crate) fn parse_sender_report_timing(data: &[u8]) -> Option<(u32, u32, u32)> {
     let mut offset = 0usize;
+    let mut timing = None;
     while offset < data.len() {
-        let header = data.get(offset..offset + 4)?;
-        let packet_len =
-            (u16::from_be_bytes([header[2], header[3]]) as usize + 1).checked_mul(4)?;
-        let packet = data.get(offset..offset.checked_add(packet_len)?)?;
-        if header[1] == RTCP_PT_SR && packet.len() >= 28 {
-            return Some((
-                u32::from_be_bytes(packet[4..8].try_into().ok()?),
-                u32::from_be_bytes(packet[8..12].try_into().ok()?),
-                u32::from_be_bytes(packet[12..16].try_into().ok()?),
-            ));
+        let (packet, next_offset) = next_rtcp_member(data, offset)?;
+        if packet[1] == RTCP_PT_SR {
+            // Ask the same layout question `parse_report_blocks` asks in
+            // `summarize_rtcp`, without building blocks timing does not need.
+            report_block_layout(usize::from(packet[0] & 0x1f), packet.len().checked_sub(28)?)?;
+            if timing.is_none() {
+                timing = Some((
+                    u32::from_be_bytes(packet[4..8].try_into().ok()?),
+                    u32::from_be_bytes(packet[8..12].try_into().ok()?),
+                    u32::from_be_bytes(packet[12..16].try_into().ok()?),
+                ));
+            }
+        } else if packet[1] == RTCP_PT_SDES {
+            check_sdes_cname_lengths(packet, usize::from(packet[0] & 0x1f), None)?;
         }
-        offset += packet_len;
+        offset = next_offset;
     }
-    None
+    timing
 }
 
 /// Native WhatsApp streams use eleven random lowercase hex nibbles around a fixed `@pj...org`
@@ -2412,6 +2446,105 @@ mod tests {
                 1 << 30,
             ))
         );
+    }
+
+    #[test]
+    fn parse_sender_report_timing_keeps_first_valid_sender_report() {
+        let stats = RtcpSenderStats {
+            packets_sent: 0,
+            octets_sent: 0,
+            rtp_timestamp: 0,
+        };
+        let first = build_sender_report(0x1234_5678, &stats, 1_700_000_000_250);
+        let second = build_sender_report(0x8765_4321, &stats, 1_700_000_001_000);
+        let expected = (
+            0x1234_5678,
+            (NTP_UNIX_OFFSET_SECS + 1_700_000_000) as u32,
+            1 << 30,
+        );
+
+        let mut two_reports = first.to_vec();
+        two_reports.extend_from_slice(&second);
+        assert_eq!(parse_sender_report_timing(&two_reports), Some(expected));
+
+        let with_sdes = build_sender_report_with_sdes(
+            0x1234_5678,
+            &stats,
+            1_700_000_000_250,
+            b"00000@pj000000.org",
+        );
+        assert_eq!(parse_sender_report_timing(&with_sdes), Some(expected));
+
+        let profile_sdes =
+            build_whatsapp_source_description(0x1234_5678, b"00000@pj000000.org", true);
+        let mut with_profile_sdes = first.to_vec();
+        with_profile_sdes.extend_from_slice(&profile_sdes);
+        assert_eq!(
+            parse_sender_report_timing(&with_profile_sdes),
+            Some(expected)
+        );
+        let summary = summarize_rtcp(&with_profile_sdes).expect("native profile compound parses");
+        assert!(summary.uses_whatsapp_profile_extension);
+    }
+
+    #[test]
+    fn parse_sender_report_timing_rejects_malformed_version_padding_and_compound() {
+        let mut valid_sr = build_sender_report(
+            0x1234_5678,
+            &RtcpSenderStats {
+                packets_sent: 0,
+                octets_sent: 0,
+                rtp_timestamp: 0,
+            },
+            1_700_000_000_250,
+        )
+        .to_vec();
+
+        // Wrong RTCP version (version 0 instead of 2).
+        let mut bad_version = valid_sr.clone();
+        bad_version[0] &= 0x3f;
+        assert_eq!(parse_sender_report_timing(&bad_version), None);
+
+        // Padded SR whose unpadded body is shorter than 28 bytes (NTP fields are padding).
+        let mut padded_short = valid_sr.clone();
+        padded_short[0] |= 0x20;
+        *padded_short.last_mut().unwrap() = 20;
+        assert_eq!(parse_sender_report_timing(&padded_short), None);
+
+        // Padded SR with invalid zero padding length.
+        let mut zero_padding = valid_sr.clone();
+        zero_padding[0] |= 0x20;
+        *zero_padding.last_mut().unwrap() = 0;
+        assert_eq!(parse_sender_report_timing(&zero_padding), None);
+
+        // Padded SR with non-4-byte-aligned padding length.
+        let mut unaligned_padding = valid_sr.clone();
+        unaligned_padding[0] |= 0x20;
+        *unaligned_padding.last_mut().unwrap() = 2;
+        assert_eq!(parse_sender_report_timing(&unaligned_padding), None);
+
+        // Validly padded SR as the final packet still parses after stripping padding.
+        let mut valid_padded = valid_sr.clone();
+        valid_padded[0] |= 0x20;
+        valid_padded[2..4].copy_from_slice(&7u16.to_be_bytes()); // 32 bytes total
+        valid_padded.extend_from_slice(&[0, 0, 0, 4]);
+        assert_eq!(
+            parse_sender_report_timing(&valid_padded),
+            Some((
+                0x1234_5678,
+                (NTP_UNIX_OFFSET_SECS + 1_700_000_000) as u32,
+                1 << 30,
+            ))
+        );
+
+        // Padded SR followed by another compound member violates RFC 3550 §6.1.
+        let mut padded_non_final = valid_padded.clone();
+        padded_non_final.extend_from_slice(&build_empty_source_description(0x1234_5678));
+        assert_eq!(parse_sender_report_timing(&padded_non_final), None);
+
+        // Valid SR followed by a malformed trailing compound member is rejected.
+        valid_sr.extend_from_slice(&[0x00, 202, 0x00, 0x01, 0, 0, 0, 0]);
+        assert_eq!(parse_sender_report_timing(&valid_sr), None);
     }
 
     #[test]
