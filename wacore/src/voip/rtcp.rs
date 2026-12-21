@@ -89,9 +89,31 @@ pub struct RtcpSummary {
 pub use crate::voip_control::MediaRtcpFeedback as RtcpFeedback;
 pub use crate::voip_control::MediaRtcpReportBlock as RtcpReportBlock;
 
-fn parse_sdes_cname_lengths(packet: &[u8], source_count: usize) -> Option<Vec<usize>> {
+fn check_sdes_cname_lengths(
+    packet: &[u8],
+    raw_count: usize,
+    mut cname_lengths: Option<&mut Vec<usize>>,
+) -> Option<bool> {
+    if walk_sdes_cname_lengths(packet, raw_count, &mut cname_lengths).is_some() {
+        return Some(false);
+    }
+    if raw_count & 0x10 == 0 {
+        return None;
+    }
+    // The full-count walk can leave partial lengths behind, so reset before the profile retry.
+    if let Some(lengths) = cname_lengths.as_mut() {
+        lengths.clear();
+    }
+    walk_sdes_cname_lengths(packet, raw_count & 0x0f, &mut cname_lengths)?;
+    Some(true)
+}
+
+fn walk_sdes_cname_lengths(
+    packet: &[u8],
+    source_count: usize,
+    cname_lengths: &mut Option<&mut Vec<usize>>,
+) -> Option<()> {
     let mut cursor = 4usize;
-    let mut cname_lengths = Vec::new();
     for _ in 0..source_count {
         cursor = cursor.checked_add(4)?;
         packet.get(cursor - 4..cursor)?;
@@ -110,13 +132,15 @@ fn parse_sdes_cname_lengths(packet: &[u8], source_count: usize) -> Option<Vec<us
             let item_len = *packet.get(cursor)? as usize;
             cursor += 1;
             packet.get(cursor..cursor.checked_add(item_len)?)?;
-            if item_type == 1 {
-                cname_lengths.push(item_len);
+            if item_type == 1
+                && let Some(lengths) = cname_lengths.as_mut()
+            {
+                lengths.push(item_len);
             }
             cursor += item_len;
         }
     }
-    (cursor == packet.len()).then_some(cname_lengths)
+    (cursor == packet.len()).then_some(())
 }
 
 /// Block strides the formats on this transport produce. Twenty-four is the RFC block, thirty-two
@@ -317,14 +341,8 @@ pub fn summarize_rtcp(data: &[u8]) -> Option<RtcpSummary> {
         } else if packet_type == RTCP_PT_WA_COMPACT && packet.len() >= 12 {
             referenced_ssrcs.push(u32::from_be_bytes(packet[8..12].try_into().ok()?));
         } else if packet_type == RTCP_PT_SDES {
-            let (parsed, uses_profile) =
-                if let Some(parsed) = parse_sdes_cname_lengths(packet, raw_count) {
-                    (parsed, false)
-                } else if raw_count & 0x10 != 0 {
-                    (parse_sdes_cname_lengths(packet, raw_count & 0x0f)?, true)
-                } else {
-                    return None;
-                };
+            let mut parsed = Vec::new();
+            let uses_profile = check_sdes_cname_lengths(packet, raw_count, Some(&mut parsed))?;
             uses_whatsapp_profile_extension |= uses_profile;
             sdes_cname_lengths.extend(parsed);
         }
@@ -895,6 +913,10 @@ impl RtpReceptionStats {
     }
 }
 
+/// Reads the first SR timing from a compound packet.
+///
+/// The engine runs `summarize_rtcp` first and that summary stays the authority for RR and
+/// feedback bodies. This helper also validates framing, SR layout and SDES bodies while walking.
 pub(crate) fn parse_sender_report_timing(data: &[u8]) -> Option<(u32, u32, u32)> {
     let mut offset = 0usize;
     let mut timing = None;
@@ -911,6 +933,8 @@ pub(crate) fn parse_sender_report_timing(data: &[u8]) -> Option<(u32, u32, u32)>
                     u32::from_be_bytes(packet[12..16].try_into().ok()?),
                 ));
             }
+        } else if packet[1] == RTCP_PT_SDES {
+            check_sdes_cname_lengths(packet, usize::from(packet[0] & 0x1f), None)?;
         }
         offset = next_offset;
     }
@@ -2450,6 +2474,17 @@ mod tests {
             b"00000@pj000000.org",
         );
         assert_eq!(parse_sender_report_timing(&with_sdes), Some(expected));
+
+        let profile_sdes =
+            build_whatsapp_source_description(0x1234_5678, b"00000@pj000000.org", true);
+        let mut with_profile_sdes = first.to_vec();
+        with_profile_sdes.extend_from_slice(&profile_sdes);
+        assert_eq!(
+            parse_sender_report_timing(&with_profile_sdes),
+            Some(expected)
+        );
+        let summary = summarize_rtcp(&with_profile_sdes).expect("native profile compound parses");
+        assert!(summary.uses_whatsapp_profile_extension);
     }
 
     #[test]
