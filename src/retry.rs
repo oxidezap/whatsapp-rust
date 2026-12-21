@@ -6686,6 +6686,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn external_group_retry_after_leaving_group_is_denied() {
+        let f = OwnDeviceRetryFixture::new("ext_revoked_group").await;
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry revoked".into());
+            proto
+        };
+        let message_id = "EXT_REVOKED_GROUP";
+        // The requesting device was admitted when the message was sent.
+        assert!(
+            f.client
+                .store_group_audience_record(
+                    &group_jid,
+                    message_id,
+                    &waproto::codec::message_to_vec(&group_msg),
+                    &[f.peer_pn.clone()],
+                )
+                .await
+        );
+        // The current roster no longer contains that user.
+        let result = f
+            .client
+            .retransmit_message_prepared(PreparedRetransmission {
+                scheduled: None,
+                route: RetransmissionRoute::Group,
+                session_policy: RetrySessionPolicy::Classic,
+                chat: group_jid.clone(),
+                wire_requester: f.peer_pn.clone(),
+                encryption_jid: f.peer_pn.clone(),
+                message: Arc::new(group_msg),
+                message_id: message_id.to_owned(),
+                retry_count: 1,
+                recipient: None,
+                group_info: Some(Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![Jid::pn("15550000099")],
+                    wacore::types::message::AddressingMode::Pn,
+                ))),
+                pre_encoded: None,
+            })
+            .await;
+        let error = result.expect_err("original admission alone must not survive leaving");
+        assert!(
+            error.to_string().contains("not a verified recipient"),
+            "{error}"
+        );
+    }
+
     async fn assert_early_receipt_waits_for_pending_audience_write(
         client: &Arc<Client>,
         write_before_release: bool,
