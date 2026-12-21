@@ -315,6 +315,130 @@ impl Policy {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SemverPhase {
+    Full,
+    Skip,
+    Shard { index: usize, count: NonZeroUsize },
+}
+
+impl SemverPhase {
+    pub fn from_parts(
+        skip: bool,
+        index: Option<usize>,
+        count: Option<NonZeroUsize>,
+    ) -> Result<Self> {
+        ensure!(
+            !(skip && index.is_some()),
+            "--skip-semver and semver sharding are mutually exclusive"
+        );
+        ensure!(
+            index.is_some() == count.is_some(),
+            "--semver-shard-index and --semver-shard-count must be set together"
+        );
+        if let Some((index, count)) = index.zip(count) {
+            ensure!(
+                index < count.get(),
+                "semver shard index {index} out of range for count {}",
+                count.get()
+            );
+            return Ok(Self::Shard { index, count });
+        }
+        Ok(if skip { Self::Skip } else { Self::Full })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConsumersPhase {
+    Full,
+    Skip,
+    Shard { index: usize, count: NonZeroUsize },
+}
+
+impl ConsumersPhase {
+    pub fn from_parts(
+        skip: bool,
+        index: Option<usize>,
+        count: Option<NonZeroUsize>,
+    ) -> Result<Self> {
+        ensure!(
+            !(skip && index.is_some()),
+            "--skip-consumers and consumer sharding are mutually exclusive"
+        );
+        ensure!(
+            index.is_some() == count.is_some(),
+            "--consumer-shard-index and --consumer-shard-count must be set together"
+        );
+        if let Some((index, count)) = index.zip(count) {
+            ensure!(
+                index < count.get(),
+                "consumer shard index {index} out of range for count {}",
+                count.get()
+            );
+            return Ok(Self::Shard { index, count });
+        }
+        Ok(if skip { Self::Skip } else { Self::Full })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompatibilityPhases {
+    pub semver: SemverPhase,
+    pub consumers: ConsumersPhase,
+}
+
+fn validate_phases(release: bool, lane: Lane, phases: CompatibilityPhases) -> Result<()> {
+    ensure!(
+        !release
+            || (phases.semver == SemverPhase::Full && phases.consumers == ConsumersPhase::Full),
+        "phase flags must not reduce release coverage"
+    );
+    ensure!(
+        phases.semver == SemverPhase::Full || lane == Lane::Native,
+        "semver sharding applies to the native lane only"
+    );
+    ensure!(
+        phases.consumers == ConsumersPhase::Full || lane == Lane::Wasm,
+        "consumer sharding applies to the wasm lane only"
+    );
+    Ok(())
+}
+
+// `policy.validate` has already established that a missing baseline is the
+// preparing phase, so the split phase flags only apply to a frozen policy.
+// `None` is reserved for shard jobs in that phase: there is no frozen work
+// for them, and the long job runs preparation with full phases instead.
+fn effective_phases(
+    baseline: Option<&str>,
+    phases: CompatibilityPhases,
+) -> Option<CompatibilityPhases> {
+    if baseline.is_none() {
+        if matches!(phases.semver, SemverPhase::Shard { .. })
+            || matches!(phases.consumers, ConsumersPhase::Shard { .. })
+        {
+            return None;
+        }
+        return Some(CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers: ConsumersPhase::Full,
+        });
+    }
+    Some(phases)
+}
+
+fn semver_profiles(profiles: &[Profile], phase: SemverPhase) -> Vec<&Profile> {
+    profiles
+        .iter()
+        .filter(|profile| profile.package != "wacore-derive")
+        .enumerate()
+        .filter(|(position, _)| match phase {
+            SemverPhase::Shard { index, count } => *position % count == index,
+            SemverPhase::Full | SemverPhase::Skip => true,
+        })
+        .map(|(_, profile)| profile)
+        .collect()
+}
+
 fn semver_args(profile: &Profile, baseline: &str) -> Vec<String> {
     let mut args = vec![
         "semver-checks".into(),
@@ -466,6 +590,7 @@ pub fn run(
     toolchain: &str,
     preparing_consumers: PreparingConsumers,
     checkout_build_jobs: Option<NonZeroUsize>,
+    phases: CompatibilityPhases,
 ) -> Result<u8> {
     let policy: Policy = serde_json::from_slice(&std::fs::read(root.join(POLICY))?)?;
     let meta: Value = serde_json::from_slice(
@@ -477,6 +602,16 @@ pub fn run(
         .stdout,
     )?;
     policy.validate(&meta, release)?;
+    validate_phases(release, lane, phases)?;
+    let phases = match effective_phases(policy.baseline.as_deref(), phases) {
+        Some(phases) => phases,
+        None => {
+            println!(
+                "compatibility shard not applicable: preparing policy has no frozen baseline; the long job runs preparation"
+            );
+            return Ok(0);
+        }
+    };
     let consumer_qualification = consumer_qualification(
         root,
         policy.baseline.as_deref(),
@@ -500,13 +635,21 @@ pub fn run(
                 .current_dir(root),
         )?;
         baseline_manifest_contracts(root, baseline, &policy, &meta)?;
-        if lane == Lane::Native {
-            for profile in &policy.profiles {
+        if lane == Lane::Native && phases.semver != SemverPhase::Skip {
+            let selected = semver_profiles(&policy.profiles, phases.semver);
+            if let SemverPhase::Shard { index, count } = phases.semver {
+                ensure!(
+                    !selected.is_empty(),
+                    "semver shard {index}/{count} selected no profiles"
+                );
+                println!(
+                    "compatibility semver shard {index}/{count}: {} profiles against {baseline}",
+                    selected.len()
+                );
+            }
+            for profile in selected {
                 // Proc-macro signatures do not establish expansion compatibility.
                 // Frozen downstream hosts below exercise the emitted implementations.
-                if profile.package == "wacore-derive" {
-                    continue;
-                }
                 println!(
                     "compatibility {}/{} against {baseline}",
                     profile.package, profile.name
@@ -523,10 +666,19 @@ pub fn run(
             "API preparation checks candidate profiles without RC compatibility or release authorization"
         );
     }
+    if matches!(phases.semver, SemverPhase::Shard { .. }) {
+        return Ok(0);
+    }
     // Do not gate intentional pre-1.0 changes against the published 0.7.0 API.
     // Every declared profile must still build after freezing: an old consumer
     // does not necessarily enable every feature that promises MSRV/WASM support.
-    for profile in &policy.profiles {
+    let profiles_to_check: &[Profile] = if matches!(phases.consumers, ConsumersPhase::Shard { .. })
+    {
+        &[]
+    } else {
+        &policy.profiles
+    };
+    for profile in profiles_to_check {
         if lane == Lane::Wasm && !profile.wasm {
             continue;
         }
@@ -555,9 +707,19 @@ pub fn run(
         execute(&mut command)?;
     }
     match consumer_qualification {
-        ConsumerQualification::Frozen(baseline) => {
-            crate::package_consumers::frozen(root, baseline, lane, toolchain)
-        }
+        ConsumerQualification::Frozen(baseline) => match phases.consumers {
+            ConsumersPhase::Full => {
+                crate::package_consumers::frozen(root, baseline, lane, toolchain, None)
+            }
+            ConsumersPhase::Skip => Ok(0),
+            ConsumersPhase::Shard { index, count } => crate::package_consumers::frozen(
+                root,
+                baseline,
+                lane,
+                toolchain,
+                Some((index, count)),
+            ),
+        },
         ConsumerQualification::ApiHosts(head) => {
             println!(
                 "Preparing {lane:?} checkout consumers are delegated to the independent API host CI result at {head}; they were not executed by this job."
@@ -574,6 +736,7 @@ pub fn run(
                 expected_head: None,
             },
             checkout_build_jobs,
+            None,
         ),
     }
 }
@@ -628,6 +791,198 @@ mod tests {
                 matches!(consumer_qualification(absent, Some(&baseline), preparing, Lane::Wasm, "1.95.0").unwrap(), ConsumerQualification::Frozen(value) if value == baseline)
             );
         }
+    }
+    #[test]
+    fn semver_shards_partition_the_real_policy_without_loss_or_duplicates() {
+        let policy: Policy = serde_json::from_str(include_str!("../compatibility.json")).unwrap();
+        let eligible: BTreeSet<(&str, &str)> = policy
+            .profiles
+            .iter()
+            .filter(|profile| profile.package != "wacore-derive")
+            .map(|profile| (profile.package.as_str(), profile.name.as_str()))
+            .collect();
+        assert_eq!(eligible.len(), 27);
+        for count in 1..=5usize {
+            let total = NonZeroUsize::new(count).unwrap();
+            let mut seen = BTreeSet::new();
+            for index in 0..count {
+                for profile in semver_profiles(
+                    &policy.profiles,
+                    SemverPhase::Shard {
+                        index,
+                        count: total,
+                    },
+                ) {
+                    assert!(
+                        seen.insert((profile.package.as_str(), profile.name.as_str())),
+                        "duplicate profile across shards of {count}"
+                    );
+                }
+            }
+            assert_eq!(
+                seen, eligible,
+                "shard count {count} must cover every profile"
+            );
+        }
+        assert_eq!(
+            semver_profiles(&policy.profiles, SemverPhase::Full).len(),
+            eligible.len()
+        );
+    }
+    #[test]
+    fn semver_shard_covers_profiles_added_to_the_policy() {
+        let mut profiles = vec![Profile {
+            package: "sdk".into(),
+            name: "minimal".into(),
+            defaults: false,
+            features: Vec::new(),
+            wasm: true,
+        }];
+        for name in ["added-a", "added-b", "added-c"] {
+            profiles.push(Profile {
+                package: "sdk".into(),
+                name: name.into(),
+                defaults: false,
+                features: Vec::new(),
+                wasm: true,
+            });
+        }
+        let total = NonZeroUsize::new(3).unwrap();
+        let mut seen = BTreeSet::new();
+        for index in 0..3 {
+            for profile in semver_profiles(
+                &profiles,
+                SemverPhase::Shard {
+                    index,
+                    count: total,
+                },
+            ) {
+                assert!(seen.insert(profile.name.as_str()));
+            }
+        }
+        assert_eq!(seen.len(), profiles.len());
+    }
+    #[test]
+    fn semver_phase_flags_cannot_reduce_coverage() {
+        let three = NonZeroUsize::new(3).unwrap();
+        let shard = |index| SemverPhase::Shard {
+            index,
+            count: three,
+        };
+        let consumer_shard = |index| ConsumersPhase::Shard {
+            index,
+            count: three,
+        };
+        let full = CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_semver = |semver| CompatibilityPhases {
+            semver,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_consumers = |consumers| CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers,
+        };
+        assert!(validate_phases(true, Lane::Native, with_semver(SemverPhase::Skip)).is_err());
+        assert!(validate_phases(true, Lane::Native, with_semver(shard(0))).is_err());
+        assert!(validate_phases(true, Lane::Wasm, with_consumers(consumer_shard(0))).is_err());
+        assert!(validate_phases(true, Lane::Wasm, with_consumers(ConsumersPhase::Skip)).is_err());
+        assert!(validate_phases(false, Lane::Msrv, with_semver(shard(0))).is_err());
+        assert!(validate_phases(false, Lane::Wasm, with_semver(SemverPhase::Skip)).is_err());
+        assert!(validate_phases(false, Lane::Native, with_consumers(consumer_shard(0))).is_err());
+        assert!(validate_phases(false, Lane::Msrv, with_consumers(ConsumersPhase::Skip)).is_err());
+        validate_phases(false, Lane::Native, with_semver(SemverPhase::Skip)).unwrap();
+        validate_phases(false, Lane::Native, with_semver(shard(2))).unwrap();
+        validate_phases(false, Lane::Wasm, with_consumers(ConsumersPhase::Skip)).unwrap();
+        validate_phases(false, Lane::Wasm, with_consumers(consumer_shard(1))).unwrap();
+        validate_phases(true, Lane::Native, full).unwrap();
+        validate_phases(true, Lane::Msrv, full).unwrap();
+        validate_phases(true, Lane::Wasm, full).unwrap();
+        assert!(SemverPhase::from_parts(false, Some(0), None).is_err());
+        assert!(SemverPhase::from_parts(false, None, Some(three)).is_err());
+        assert!(SemverPhase::from_parts(false, Some(3), Some(three)).is_err());
+        assert!(SemverPhase::from_parts(true, Some(0), Some(three)).is_err());
+        assert_eq!(
+            SemverPhase::from_parts(true, None, None).unwrap(),
+            SemverPhase::Skip
+        );
+        assert_eq!(
+            SemverPhase::from_parts(false, None, None).unwrap(),
+            SemverPhase::Full
+        );
+        assert_eq!(
+            SemverPhase::from_parts(false, Some(1), Some(three)).unwrap(),
+            shard(1)
+        );
+        assert!(ConsumersPhase::from_parts(false, Some(0), None).is_err());
+        assert!(ConsumersPhase::from_parts(false, None, Some(three)).is_err());
+        assert!(ConsumersPhase::from_parts(false, Some(3), Some(three)).is_err());
+        assert!(ConsumersPhase::from_parts(true, Some(0), Some(three)).is_err());
+        assert_eq!(
+            ConsumersPhase::from_parts(true, None, None).unwrap(),
+            ConsumersPhase::Skip
+        );
+        assert_eq!(
+            ConsumersPhase::from_parts(false, Some(1), Some(three)).unwrap(),
+            consumer_shard(1)
+        );
+    }
+    #[test]
+    fn effective_phases_keep_preparation_on_the_long_job() {
+        let three = NonZeroUsize::new(3).unwrap();
+        let full = CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_semver = |semver| CompatibilityPhases {
+            semver,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_consumers = |consumers| CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers,
+        };
+        let semver_shard = SemverPhase::Shard {
+            index: 0,
+            count: three,
+        };
+        let consumer_shard = ConsumersPhase::Shard {
+            index: 0,
+            count: three,
+        };
+        // Preparing: the long job executes with full phases; only shard
+        // jobs have no frozen work and come back as None.
+        assert_eq!(effective_phases(None, full), Some(full));
+        assert_eq!(
+            effective_phases(None, with_semver(SemverPhase::Skip)),
+            Some(full)
+        );
+        assert_eq!(
+            effective_phases(None, with_consumers(ConsumersPhase::Skip)),
+            Some(full)
+        );
+        assert_eq!(effective_phases(None, with_semver(semver_shard)), None);
+        assert_eq!(effective_phases(None, with_consumers(consumer_shard)), None);
+        // Frozen: the requested phases execute unchanged.
+        assert_eq!(effective_phases(Some("baseline"), full), Some(full));
+        assert_eq!(
+            effective_phases(Some("baseline"), with_semver(SemverPhase::Skip)),
+            Some(with_semver(SemverPhase::Skip))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_consumers(ConsumersPhase::Skip)),
+            Some(with_consumers(ConsumersPhase::Skip))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_semver(semver_shard)),
+            Some(with_semver(semver_shard))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_consumers(consumer_shard)),
+            Some(with_consumers(consumer_shard))
+        );
     }
     #[test]
     fn failed_control_restores_source_and_preserves_spawn_error() {
