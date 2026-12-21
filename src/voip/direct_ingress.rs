@@ -170,7 +170,7 @@ pub(crate) async fn apply_answer(
     nr: &NodeRef<'_>,
     direct_accept: Option<&AuthorizedAnswer>,
     direct_accept_alias: Option<&Jid>,
-    timeout_after_answer: bool,
+    timeout_scope: TimeoutTerminateScope,
 ) -> bool {
     let epoch = client.call_state().epoch();
     let initial_generation = client.call_registry().generation_of(call.action.call_id());
@@ -198,7 +198,7 @@ pub(crate) async fn apply_answer(
             call,
             epoch,
             initial_generation,
-            timeout_after_answer,
+            timeout_scope,
         )
         .await;
         if !current() {
@@ -449,7 +449,7 @@ pub(crate) async fn apply_answer(
         call,
         epoch,
         initial_generation,
-        timeout_after_answer,
+        timeout_scope,
     )
     .await;
     if !current() {
@@ -538,21 +538,45 @@ pub(crate) fn reject_is_device_busy(action: &CallAction) -> bool {
     )
 }
 
-/// Whether a timeout `<terminate>` arrived for a generation whose outgoing answer was
-/// already recorded. A timeout ends only a still-unanswered offer, so it must not tear
-/// down, or dismiss devices for, a call another device has already answered.
-pub(crate) fn timeout_terminate_after_answer(
+/// How a timeout `<terminate>` relates to the generation it arrived for. Only an
+/// outgoing direct call is in scope for the timeout path: a group generation can
+/// also carry an `answering_device`, and incoming or stale generations keep the
+/// normal terminate handling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TimeoutTerminateScope {
+    DirectOutgoingPending,
+    DirectOutgoingAnswered,
+    Other,
+}
+
+/// Classify a timeout `<terminate>` against one generation, decided once by the
+/// ingress lane and reused for dismiss, teardown and dispatch.
+pub(crate) fn timeout_terminate_scope(
     host: &dyn DirectCallHost,
     call_id: &str,
     generation: u64,
     action: &CallAction,
-) -> bool {
-    matches!(action, CallAction::Terminate { reason, .. }
+) -> TimeoutTerminateScope {
+    if !matches!(action, CallAction::Terminate { reason, .. }
         if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT))
-        && host
-            .call_registry()
-            .answering_device_if_current(call_id, generation)
-            .is_some()
+    {
+        return TimeoutTerminateScope::Other;
+    }
+    let registry = host.call_registry();
+    if registry.is_group_call_if_current(call_id, generation)
+        || registry.phase_if_current(call_id, generation).is_none()
+        || !registry.is_outgoing_call(call_id)
+    {
+        return TimeoutTerminateScope::Other;
+    }
+    if registry
+        .answering_device_if_current(call_id, generation)
+        .is_some()
+    {
+        TimeoutTerminateScope::DirectOutgoingAnswered
+    } else {
+        TimeoutTerminateScope::DirectOutgoingPending
+    }
 }
 
 async fn dismiss_outgoing_siblings(
@@ -560,12 +584,12 @@ async fn dismiss_outgoing_siblings(
     call: &IncomingCall,
     epoch: u64,
     generation: Option<u64>,
-    timeout_after_answer: bool,
+    timeout_scope: TimeoutTerminateScope,
 ) {
     if !operation_current(client, call.action.call_id(), epoch, generation) {
         return;
     }
-    if timeout_after_answer {
+    if timeout_scope == TimeoutTerminateScope::DirectOutgoingAnswered {
         return;
     }
     let reason = match &call.action {
@@ -576,7 +600,8 @@ async fn dismiss_outgoing_siblings(
         CallAction::Reject { .. } if reject_is_device_busy(&call.action) => return,
         CallAction::Reject { .. } => TERMINATE_REASON_REJECTED_ELSEWHERE,
         CallAction::Terminate { reason, .. }
-            if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT) =>
+            if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT)
+                && timeout_scope == TimeoutTerminateScope::DirectOutgoingPending =>
         {
             TERMINATE_REASON_TIMEOUT
         }
@@ -2060,6 +2085,71 @@ mod tests {
                 .map(|value| value.as_str().into_owned()),
             Some(own().to_string())
         );
+    }
+
+    #[tokio::test]
+    async fn timeout_terminate_scope_only_matches_direct_outgoing_generations() {
+        let action = CallAction::Terminate {
+            call_id: "DIRECT-INGRESS".to_owned(),
+            call_creator: own(),
+            reason: Some("timeout".to_owned()),
+            duration: None,
+            audio_duration: None,
+        };
+        let decide = |host: &Host, generation: u64| {
+            timeout_terminate_scope(host, "DIRECT-INGRESS", generation, &action)
+        };
+
+        let host = Host::new();
+        let direct = host
+            .call_registry()
+            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        assert_eq!(
+            decide(&host, direct),
+            TimeoutTerminateScope::DirectOutgoingPending
+        );
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(
+            decide(&host, direct),
+            TimeoutTerminateScope::DirectOutgoingAnswered
+        );
+        let replacement = host
+            .call_registry()
+            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        assert_eq!(decide(&host, direct), TimeoutTerminateScope::Other);
+        assert_eq!(
+            decide(&host, replacement),
+            TimeoutTerminateScope::DirectOutgoingPending
+        );
+
+        let host = Host::new();
+        let group_outgoing = host.call_registry().insert_group(CallSession::new_outgoing(
+            "DIRECT-INGRESS",
+            Jid::new("DIRECT-INGRESS", wacore_binary::Server::Call),
+            own(),
+        ));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(decide(&host, group_outgoing), TimeoutTerminateScope::Other);
+
+        let host = Host::new();
+        let group_incoming = host.call_registry().insert_group(CallSession::new_incoming(
+            "DIRECT-INGRESS",
+            Jid::new("DIRECT-INGRESS", wacore_binary::Server::Call),
+            own(),
+        ));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(decide(&host, group_incoming), TimeoutTerminateScope::Other);
+
+        let host = Host::new();
+        let direct_incoming = host
+            .call_registry()
+            .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), own()));
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert_eq!(decide(&host, direct_incoming), TimeoutTerminateScope::Other);
     }
 
     #[tokio::test]

@@ -29,10 +29,10 @@ use zeroize::Zeroizing;
 
 use super::direct::DirectCallHost;
 use super::direct_ingress::{
-    AckOwnership, AnswerAuthorization, PendingOffer, apply_answer, apply_video_state,
-    authorize_answer, canonical_call_identity, is_call_service_sender, learn_offer_identity,
-    reject_is_device_busy, routed_call_sender, send_offer_receipt,
-    timeout_terminate_after_answer,
+    AckOwnership, AnswerAuthorization, PendingOffer, TimeoutTerminateScope, apply_answer,
+    apply_video_state, authorize_answer, canonical_call_identity, is_call_service_sender,
+    learn_offer_identity, reject_is_device_busy, routed_call_sender, send_offer_receipt,
+    timeout_terminate_scope,
 };
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
@@ -469,10 +469,10 @@ pub(crate) async fn ingest_stanza_observed(
     // The generation a decline is authorized against, read before `apply_answer` checks it: a
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
-    let timeout_after_answer = answered_generation.is_some_and(|generation| {
-        timeout_terminate_after_answer(&*host, call.action.call_id(), generation, &call.action)
+    let timeout_scope = answered_generation.map_or(TimeoutTerminateScope::Other, |generation| {
+        timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
     });
-    if timeout_after_answer {
+    if timeout_scope == TimeoutTerminateScope::DirectOutgoingAnswered {
         debug!(
             "call: ignoring timeout terminate for already answered call {}",
             call.action.call_id()
@@ -484,7 +484,7 @@ pub(crate) async fn ingest_stanza_observed(
         nr,
         direct_accept.as_ref(),
         direct_accept_alias.as_ref(),
-        timeout_after_answer,
+        timeout_scope,
     )
     .await
         || !live()
@@ -559,7 +559,7 @@ pub(crate) async fn ingest_stanza_observed(
     // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a
     // decline of a call we placed tears it down here.
     if let CallAction::Terminate { .. } = &call.action
-        && !timeout_after_answer
+        && timeout_scope != TimeoutTerminateScope::DirectOutgoingAnswered
         && let Some(generation) = group_transition_generation
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
@@ -571,7 +571,8 @@ pub(crate) async fn ingest_stanza_observed(
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
     }
-    let mut dispatch_call = !duplicate_active_group_offer && !timeout_after_answer;
+    let mut dispatch_call = !duplicate_active_group_offer
+        && timeout_scope != TimeoutTerminateScope::DirectOutgoingAnswered;
     match &call.action {
         CallAction::GroupUpdate { update }
             if host
