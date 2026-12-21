@@ -365,6 +365,15 @@ pub async fn reject(
     .await
 }
 
+/// End a still-ringing, retained 1:1 offer with `<terminate reason="timeout">`.
+/// The host decides when to time out; this does not schedule a timer.
+pub async fn timeout(
+    host: &dyn DirectCallHost,
+    incoming: &wacore::types::call::IncomingCall,
+) -> Result<(), CallError> {
+    super::direct_control::timeout(host, incoming).await
+}
+
 /// Decline by signaling identifiers alone, as `Voip::reject_call` does natively.
 pub async fn reject_call(
     host: &dyn DirectCallHost,

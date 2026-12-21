@@ -187,6 +187,66 @@ impl Drop for DirectTeardown<'_> {
     }
 }
 
+async fn finish_direct_offer(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    generation: u64,
+    build: impl FnOnce(&str) -> wacore_binary::Node,
+) -> Result<(), CallError> {
+    let epoch = host.call_state().epoch();
+    let _transition = host.lock_answer_transition(call_id).await;
+    host.call_state().ensure_epoch(epoch)?;
+    let stanza = build(&host.generate_request_id());
+    // Consume before the send so a peer terminate during the write cannot report a missed call.
+    if !host
+        .call_registry()
+        .take_current_ringing_offer(call_id, generation)
+    {
+        return Err(CallError::CallEndedDuringSetup);
+    }
+    host.send_node(stanza).await
+}
+
+pub(crate) async fn timeout(
+    host: &dyn DirectCallHost,
+    incoming: &IncomingCall,
+) -> Result<(), CallError> {
+    let CallAction::Offer {
+        call_id,
+        call_creator,
+        group_jid,
+        ..
+    } = &incoming.action
+    else {
+        return Err(CallError::NotAnOffer);
+    };
+    if incoming.group.is_some() || group_jid.is_some() {
+        return Err(CallError::Media("timeout requires a direct offer"));
+    }
+    if call_id.is_empty() {
+        return Err(CallError::EmptyCallId);
+    }
+    let generation = incoming
+        .ringing_generation()
+        .ok_or(CallError::CallEndedDuringSetup)?;
+    if host
+        .call_registry()
+        .is_group_call_if_current(call_id, generation)
+    {
+        return Err(CallError::Media("timeout requires a direct offer"));
+    }
+    finish_direct_offer(host, call_id, generation, |id| {
+        build_terminate(&TerminateParams {
+            call_id,
+            to: &incoming.from,
+            id: Some(id),
+            call_creator,
+            reason: Some("timeout"),
+        })
+    })
+    .await
+}
+
 /// Decline a call. A retained offer (`ringing_generation`) is declined only while it is still the
 /// ringing generation; without one, whatever rings under the call id is dropped.
 pub(crate) async fn reject(
@@ -200,27 +260,14 @@ pub(crate) async fn reject(
     if call_id.is_empty() {
         return Err(CallError::EmptyCallId);
     }
-    let _transition = if direct_offer && ringing_generation.is_some() {
-        let epoch = host.call_state().epoch();
-        let lane = host.lock_answer_transition(call_id).await;
-        host.call_state().ensure_epoch(epoch)?;
-        Some(lane)
-    } else {
-        None
-    };
-    let id = host.generate_request_id();
-    let stanza = build_reject(call_id, peer, call_creator, &id);
-    // Consume the ringing flag BEFORE the async send: a caller <terminate> processed while we await
-    // the send would otherwise hit take_ringing first and surface a phantom missed call for a call
-    // we already declined (WA Web deletes it from _ringingCalls on reject). No-op if never ringing.
+    let build = |id: &str| build_reject(call_id, peer, call_creator, id);
+    if direct_offer && let Some(generation) = ringing_generation {
+        return finish_direct_offer(host, call_id, generation, build).await;
+    }
+    let stanza = build(&host.generate_request_id());
     let registry = host.call_registry();
     if let Some(generation) = ringing_generation {
-        let removed = if direct_offer {
-            registry.take_current_ringing_offer(call_id, generation)
-        } else {
-            registry.reject_ringing_if_current(call_id, generation)
-        };
-        if !removed {
+        if !registry.reject_ringing_if_current(call_id, generation) {
             return Err(CallError::CallEndedDuringSetup);
         }
     } else {
