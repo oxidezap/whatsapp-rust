@@ -1360,6 +1360,21 @@ mod tests {
         assert!(!strip_rtp_padding(&[0xa0], &mut empty));
     }
 
+    // Dispatch is on the P bit alone: with it clear a trailing byte is media even
+    // when it looks like a count, and with it set other header bits do not matter.
+    // Pure parser test over synthetic header metadata and an already-decrypted
+    // payload; it builds no packet and touches no other layer.
+    #[test]
+    fn strip_rtp_padding_dispatches_on_the_p_bit_only() {
+        let mut unpadded = vec![0x41, 0x01, 0x03];
+        assert!(strip_rtp_padding(&[0x80], &mut unpadded));
+        assert_eq!(unpadded, [0x41, 0x01, 0x03]);
+
+        let mut padded = vec![0x41, 0x01, 0x00, 0x03];
+        assert!(strip_rtp_padding(&[0xb3], &mut padded));
+        assert_eq!(padded, [0x41, 0x01]);
+    }
+
     #[test]
     fn a_plain_rtp_payload_skips_the_header_extension_and_padding() {
         // The 16-byte speech header: fixed header plus an empty 0xdebe block.

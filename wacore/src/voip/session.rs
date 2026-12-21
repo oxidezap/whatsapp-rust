@@ -726,7 +726,7 @@ impl MediaPipeline {
             packet,
         )?;
         if !super::rtp::strip_rtp_padding(packet, &mut payload) {
-            return Err(SrtpReceiveError::InvalidPacket);
+            return Err(SrtpReceiveError::InvalidPadding);
         }
         Ok((header, payload))
     }
@@ -826,6 +826,11 @@ pub(crate) enum SrtpReceiveError {
     AuthenticationFailed,
     /// Replay window or stream capacity rejected an authenticated packet.
     Rejected,
+    /// The shared receive step already succeeded, and the media layer then refused
+    /// the packet for malformed RTP padding (RFC 3550 §5.1). Kept distinct from
+    /// `InvalidPacket`, which describes failures of that earlier shared step, so
+    /// callers never have to guess which stage rejected the packet.
+    InvalidPadding,
 }
 
 /// Shared inbound SRTP step for the audio and video pipelines: verify the WARP
@@ -1682,9 +1687,14 @@ impl VideoPipeline {
             Vec::new()
         };
         let piggybacked_audio = super::rtp::split_whatsapp_audio_piggyback(packet, &mut payload);
-        if piggybacked_audio.is_none() && !super::rtp::strip_rtp_padding(packet, &mut payload) {
-            payload.clear();
-        }
+        // Malformed padding on a non-piggybacked packet. The direct path must not hand this
+        // packet to the depacketizer at all: an emptied payload carrying the marker bit
+        // would complete the buffered access unit without this packet's data, which is
+        // not what the marker meant. The held path keeps the authenticated bytes for FEC
+        // parity and drops the packet in `reassemble` instead, so both paths agree on
+        // the media outcome while only the direct path has no repair step to redo it.
+        let invalid_padding =
+            piggybacked_audio.is_none() && !super::rtp::strip_rtp_padding(packet, &mut payload);
         // Counted BEFORE the grace check, and for every authenticated packet including the ones that
         // check ignores. Counting only the stream that replaced the retired one would never expire
         // the grace in the case that matters: a peer that sends one packet on a new SSRC and then
@@ -1756,7 +1766,9 @@ impl VideoPipeline {
         let completed = match held_at {
             None => {
                 let mut completed = Vec::new();
-                self.depacketize(packet, &header, &payload, &mut completed);
+                if !invalid_padding {
+                    self.depacketize(packet, &header, &payload, &mut completed);
+                }
                 completed
             }
             Some(now_ms) => {
@@ -4465,13 +4477,13 @@ mod tests {
         let zero_pad = protect_padded_srtp(&tx.send_keys, &header(3), 0, &[0x48, 0x11, 0x00]);
         assert_eq!(
             rx.unprotect_audio_checked(&zero_pad),
-            Err(SrtpReceiveError::InvalidPacket)
+            Err(SrtpReceiveError::InvalidPadding)
         );
 
         let oversized_pad = protect_padded_srtp(&tx.send_keys, &header(4), 0, &[0x48, 0x11, 0x05]);
         assert_eq!(
             rx.unprotect_audio_checked(&oversized_pad),
-            Err(SrtpReceiveError::InvalidPacket)
+            Err(SrtpReceiveError::InvalidPadding)
         );
     }
 
@@ -4512,5 +4524,141 @@ mod tests {
         assert_eq!(audio, None);
         assert_eq!(payload_len, nal.len());
         assert_eq!(held_aus, vec![(90_000, expected_au, None)]);
+    }
+
+    // Padded recovery at the post-validation seam the engine drives: plaintext packets
+    // (already-received payloads paired with synthetic headers, no protected packet
+    // built here) carry valid padding, one is lost, and the repair payload rebuilds
+    // it through `repair_video`. The recovered access unit must equal the known
+    // original bytes, and only appear once the repair lands.
+    #[test]
+    fn padded_plaintext_repair_rebuilds_the_lost_packet_byte_for_byte() {
+        use crate::voip::fec::encode_fec_payload;
+
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let ssrc = 0x5566_7788u32;
+        rx.depacketizer_ssrc = Some(ssrc);
+
+        let au = video_au(6000);
+        let mut packetized = PacketizedAu::default();
+        packetize_au(&au, &mut packetized);
+        assert!(
+            packetized.len() >= 5,
+            "the AU must span at least five packets"
+        );
+        let plains: Vec<Vec<u8>> = packetized
+            .iter()
+            .enumerate()
+            .map(|(index, payload)| {
+                let mut plain = Vec::new();
+                encode_rtp_header_into(
+                    &RtpHeader {
+                        marker: index + 1 == packetized.len(),
+                        payload_type: crate::voip::rtp::RTP_PAYLOAD_TYPE_H264,
+                        sequence_number: 100 + index as u16,
+                        timestamp: 90_000,
+                        ssrc,
+                        extension_word: None,
+                        video_extension: None,
+                    },
+                    &mut plain,
+                );
+                plain.extend_from_slice(payload);
+                plain[0] |= 0x20;
+                plain.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+                plain
+            })
+            .collect();
+
+        let lost = 1usize;
+        let repair = encode_fec_payload(&[
+            &plains[lost],
+            &plains[lost + 1],
+            &plains[lost + 2],
+        ])
+        .expect("repair over the padded plaintext packets");
+
+        let mut completed = Vec::new();
+        for (index, plain) in plains.iter().enumerate() {
+            if index == lost {
+                continue;
+            }
+            let released = rx.inbound_fec.arrive(0, 100 + index as u16, plain.clone());
+            completed.extend(rx.reassemble(released));
+        }
+        assert!(
+            completed.is_empty(),
+            "the lost packet keeps the picture incomplete until the repair arrives"
+        );
+
+        let (repaired, accepted) = rx.repair_video(&repair, 1);
+        assert!(accepted);
+        completed.extend(repaired);
+        assert_eq!(completed, vec![(90_000, au, None)]);
+    }
+
+    // The held path's guard, exercised directly on generic plaintext payloads
+    // in-process: a packet whose padding count is malformed is skipped before
+    // depacketization, so its marker does not complete the buffered access unit,
+    // and a later valid marker still completes it from the valid packets alone.
+    #[test]
+    fn reassemble_skips_invalid_padding_without_completing_the_access_unit() {
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let mut rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let nal1 = [0x65u8, 0x88, 0x11, 0x22];
+        let nal2 = [0x65u8, 0x88, 0x33, 0x44];
+        // The last byte doubles as the padding count: zero is malformed (RFC 3550 §5.1).
+        let invalid_nal = [0x65u8, 0x88, 0x99, 0x00];
+        let plain = |sequence_number: u16, marker: bool, payload: &[u8]| -> Vec<u8> {
+            let mut packet = Vec::new();
+            encode_rtp_header_into(
+                &RtpHeader {
+                    marker,
+                    payload_type: crate::voip::rtp::RTP_PAYLOAD_TYPE_H264,
+                    sequence_number,
+                    timestamp: 90_000,
+                    ssrc: 0x5566_7788,
+                    extension_word: None,
+                    video_extension: None,
+                },
+                &mut packet,
+            );
+            packet[0] |= 0x20;
+            packet.extend_from_slice(payload);
+            packet
+        };
+        let padded = |nal: &[u8]| -> Vec<u8> {
+            let mut payload = nal.to_vec();
+            payload.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+            payload
+        };
+        let released = |packet: Vec<u8>| Released {
+            packet,
+            rebuilt: false,
+        };
+
+        let mut expected_au = vec![0x00, 0x00, 0x00, 0x01];
+        expected_au.extend_from_slice(&nal1);
+        expected_au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        expected_au.extend_from_slice(&nal2);
+
+        assert!(rx
+            .reassemble(vec![released(plain(100, false, &padded(&nal1)))])
+            .is_empty());
+        assert!(
+            rx.reassemble(vec![released(plain(101, true, &invalid_nal))])
+                .is_empty(),
+            "the invalid packet's marker must not complete the access unit"
+        );
+        assert_eq!(
+            rx.reassemble(vec![released(plain(102, true, &padded(&nal2)))]),
+            vec![(90_000, expected_au, None)]
+        );
     }
 }

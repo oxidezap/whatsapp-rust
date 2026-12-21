@@ -3707,7 +3707,7 @@ impl CallEngine {
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
             }
-            Err(SrtpReceiveError::InvalidPacket) => {
+            Err(SrtpReceiveError::InvalidPacket | SrtpReceiveError::InvalidPadding) => {
                 self.media_stats.relay_packet_unclassified =
                     self.media_stats.relay_packet_unclassified.saturating_add(1);
             }
@@ -3864,6 +3864,11 @@ impl CallEngine {
         m.audio_reception
             .count_payload(header.ssrc, payload_len, now);
         if payload.is_empty() {
+            // An authenticated padding-only keepalive. Reception above already counted the
+            // arrival for RTCP; record the packet here as the benign no-media arrival it
+            // is, so the watchdog neither alarms on it nor credits it as produced audio.
+            // Decoder and sink still see nothing.
+            self.health.on_padding_only_keepalive();
             return;
         }
         // Set when the payload reaching the codec is ciphertext whose tag did not authenticate. Such
@@ -4290,6 +4295,14 @@ impl CallEngine {
         // window an authentication failure.
         let participant = match group.registry.unprotect_audio(pkt) {
             Ok(participant) => participant,
+            // The shared step succeeded and the media layer refused the padding:
+            // counted like the direct caller's invalid outcomes and never as
+            // `srtp_unprotect_failed`. The payload is still rejected.
+            Err(GroupAudioReject::InvalidPadding) => {
+                self.media_stats.relay_packet_unclassified =
+                    self.media_stats.relay_packet_unclassified.saturating_add(1);
+                return;
+            }
             Err(GroupAudioReject::Unprotect) => {
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
@@ -13725,6 +13738,84 @@ mod tests {
         );
         let stats = lossy.media_stats();
         assert_eq!(stats.last_video_report_bytes_received, lossy_bytes);
+    }
+
+    // Valid-input FEC recovery through the engine with the stable peer fixture: one
+    // lost packet, the peer's own repair packets delivered afterwards, and the
+    // recovered access unit must be the original bytes, appearing only once a repair
+    // packet lands. This proves nothing about padded packets; covering padded repair
+    // would need crafted protected input, which this test deliberately does not build.
+    #[test]
+    fn engine_fec_repair_rebuilds_the_lost_packet_byte_for_byte() {
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
+        use crate::voip_control::VideoFecConfig;
+
+        let mut peer = peer_video_pipe();
+        peer.configure_fec(
+            0x0bad_f00d,
+            VideoFecConfig::builder()
+                .clean_group(2)
+                .lossy_group(2)
+                .clean_interleave(1)
+                .lossy_interleave(1)
+                .build(),
+        );
+        let baseline = peer.protect_video(&video_au(100)).pop().unwrap();
+        let au = video_au(3000);
+        let second = peer.protect_video(&au);
+        assert!(
+            second
+                .iter()
+                .any(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC),
+            "the second AU has a repair packet"
+        );
+        let lost = second
+            .iter()
+            .position(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
+            .expect("a video packet to lose");
+
+        let mut eng = allocated_video_engine(CallDirection::Incoming);
+        eng.handle_input(10, Input::RelayPacket(&baseline));
+        let _ = drain(&mut eng);
+
+        let mut now = 11u64;
+        let mut frames_before_repair = Vec::new();
+        for (index, packet) in second.iter().enumerate() {
+            if index == lost || packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC {
+                continue;
+            }
+            eng.handle_input(now, Input::RelayPacket(packet));
+            now += 1;
+            let (outs, _) = drain(&mut eng);
+            frames_before_repair.extend(outs.iter().filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame.data.clone()),
+                _ => None,
+            }));
+        }
+        assert!(
+            !frames_before_repair.iter().any(|data| data == &au),
+            "the lost packet keeps the picture incomplete until a repair arrives"
+        );
+
+        let mut frames = Vec::new();
+        for packet in second
+            .iter()
+            .filter(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC)
+        {
+            eng.handle_input(now, Input::RelayPacket(packet));
+            now += 1;
+            let (outs, _) = drain(&mut eng);
+            frames.extend(outs.iter().filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame.data.clone()),
+                _ => None,
+            }));
+        }
+        assert!(
+            frames.iter().any(|data| data == &au),
+            "the repair rebuilds the lost packet and the picture is the original bytes"
+        );
+        assert_eq!(eng.media_stats().video_fec_recovered, 1);
     }
 
     fn repair_for_video_stream(ssrc: u32) -> Vec<u8> {
