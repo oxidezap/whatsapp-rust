@@ -50,6 +50,16 @@ pub enum Task {
         /// Cargo build job limit for locally executed checkout consumers.
         #[arg(long)]
         checkout_build_jobs: Option<NonZeroUsize>,
+        /// Skip the semver-checks phase. Native preparation runs only;
+        /// rejected together with release qualification.
+        #[arg(long)]
+        skip_semver: bool,
+        /// Zero-based index of this semver shard.
+        #[arg(long)]
+        semver_shard_index: Option<usize>,
+        /// Total number of semver shards partitioning the eligible profiles.
+        #[arg(long)]
+        semver_shard_count: Option<NonZeroUsize>,
     },
     /// Verify the exact-head API host result after delegated preparing qualification.
     CompatibilityOwnerResult {
@@ -282,6 +292,9 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             toolchain,
             preparing_consumers,
             checkout_build_jobs,
+            skip_semver,
+            semver_shard_index,
+            semver_shard_count,
         } => {
             return super::compatibility::run(
                 root,
@@ -290,6 +303,9 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 &toolchain,
                 preparing_consumers,
                 checkout_build_jobs,
+                skip_semver,
+                semver_shard_index,
+                semver_shard_count,
             );
         }
         Task::PackageConsumers { lane, toolchain } => {

@@ -100,6 +100,9 @@ jobs:
             toolchain: 1.95.0
           - lane: wasm
             toolchain: 1.95.0
+        exclude:
+          - lane: native
+            validation: contracts
     steps:
       - uses: actions/checkout@v7
         with:
@@ -169,3 +172,139 @@ jobs:
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  # Native contracts without the semver-checks phase. The shard jobs below
+  # run that phase in parallel, and compatibility-native-status carries the
+  # exact required status name. Release runs keep the integral phase here:
+  # --skip-semver is only passed when release-check is false, and the xtask
+  # rejects phase flags together with --release.
+  compatibility-native:
+    name: Compatibility profiles (native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install cargo-semver-checks for the release phase
+        if: inputs.release-check
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-native
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate native contracts before release
+        if: inputs.release-check
+        env:
+          LANE: native
+          TOOLCHAIN: 1.100.1
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "1"
+        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Validate native candidate profiles and frozen consumers
+        if: ${{ !inputs.release-check }}
+        env:
+          LANE: native
+          TOOLCHAIN: 1.100.1
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "1"
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS" --skip-semver
+      - name: Reclaim native consumer build artifacts
+        run: |
+          rm -rf -- target/consumers
+          df -h .
+      - name: Prove native SDK and host breaks fail downstream compilation
+        env:
+          LANE: native
+          TOOLCHAIN: 1.100.1
+        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Record native exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  compatibility-semver:
+    name: Compatibility semver (native) ${{ matrix.shard }}/3
+    if: ${{ !inputs.release-check }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            index: 0
+          - shard: 2
+            index: 1
+          - shard: 3
+            index: 2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install cargo-semver-checks
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-semver-checks
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-native-semver-${{ matrix.shard }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate native semver shard
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "1"
+        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.100.1 --semver-shard-index ${{ matrix.index }} --semver-shard-count 3
+  # Carries the exact required status name. always() so a failed, cancelled
+  # or skipped part fails here instead of reporting a skipped success.
+  compatibility-native-status:
+    name: Compatibility contracts (native)
+    needs: [compatibility-native, compatibility-semver]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every native compatibility part
+        env:
+          RELEASE_CHECK: ${{ inputs.release-check }}
+          PROFILES_RESULT: ${{ needs.compatibility-native.result }}
+          SEMVER_RESULT: ${{ needs.compatibility-semver.result }}
+        run: |
+          if [ "$PROFILES_RESULT" != "success" ]; then
+            echo "::error::Compatibility profiles (native) finished with result ${PROFILES_RESULT}"
+            exit 1
+          fi
+          if [ "$RELEASE_CHECK" != "true" ] && [ "$SEMVER_RESULT" != "success" ]; then
+            echo "::error::a native semver shard finished with result ${SEMVER_RESULT}"
+            exit 1
+          fi

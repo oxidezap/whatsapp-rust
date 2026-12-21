@@ -315,6 +315,59 @@ impl Policy {
     }
 }
 
+fn validate_semver_phase(
+    release: bool,
+    lane: Lane,
+    skip_semver: bool,
+    shard_index: Option<usize>,
+    shard_count: Option<NonZeroUsize>,
+) -> Result<()> {
+    ensure!(
+        !release || (!skip_semver && shard_index.is_none() && shard_count.is_none()),
+        "semver phase flags must not reduce release coverage"
+    );
+    ensure!(
+        shard_index.is_some() == shard_count.is_some(),
+        "--semver-shard-index and --semver-shard-count must be set together"
+    );
+    ensure!(
+        !(skip_semver && shard_index.is_some()),
+        "--skip-semver and semver sharding are mutually exclusive"
+    );
+    if let Some((index, count)) = shard_index.zip(shard_count) {
+        ensure!(
+            index < count.get(),
+            "semver shard index {index} out of range for count {}",
+            count.get()
+        );
+    }
+    ensure!(
+        (!skip_semver && shard_index.is_none()) || lane == Lane::Native,
+        "semver sharding applies to the native lane only"
+    );
+    Ok(())
+}
+
+fn semver_profiles<'a>(
+    profiles: &'a [Profile],
+    shard: Option<(usize, NonZeroUsize)>,
+) -> Result<Vec<&'a Profile>> {
+    if let Some((index, count)) = shard {
+        ensure!(
+            index < count.get(),
+            "semver shard index {index} out of range for count {}",
+            count.get()
+        );
+    }
+    Ok(profiles
+        .iter()
+        .filter(|profile| profile.package != "wacore-derive")
+        .enumerate()
+        .filter(|(position, _)| shard.is_none_or(|(index, count)| *position % count.get() == index))
+        .map(|(_, profile)| profile)
+        .collect())
+}
+
 fn semver_args(profile: &Profile, baseline: &str) -> Vec<String> {
     let mut args = vec![
         "semver-checks".into(),
@@ -466,6 +519,9 @@ pub fn run(
     toolchain: &str,
     preparing_consumers: PreparingConsumers,
     checkout_build_jobs: Option<NonZeroUsize>,
+    skip_semver: bool,
+    semver_shard_index: Option<usize>,
+    semver_shard_count: Option<NonZeroUsize>,
 ) -> Result<u8> {
     let policy: Policy = serde_json::from_slice(&std::fs::read(root.join(POLICY))?)?;
     let meta: Value = serde_json::from_slice(
@@ -477,6 +533,18 @@ pub fn run(
         .stdout,
     )?;
     policy.validate(&meta, release)?;
+    validate_semver_phase(
+        release,
+        lane,
+        skip_semver,
+        semver_shard_index,
+        semver_shard_count,
+    )?;
+    let semver_shard = match (semver_shard_index, semver_shard_count) {
+        (None, None) => None,
+        (Some(index), Some(count)) => Some((index, count)),
+        _ => unreachable!("validate_semver_phase rejects a partial shard"),
+    };
     let consumer_qualification = consumer_qualification(
         root,
         policy.baseline.as_deref(),
@@ -500,13 +568,21 @@ pub fn run(
                 .current_dir(root),
         )?;
         baseline_manifest_contracts(root, baseline, &policy, &meta)?;
-        if lane == Lane::Native {
-            for profile in &policy.profiles {
+        if lane == Lane::Native && !skip_semver {
+            let selected = semver_profiles(&policy.profiles, semver_shard)?;
+            if let Some((index, count)) = semver_shard {
+                ensure!(
+                    !selected.is_empty(),
+                    "semver shard {index}/{count} selected no profiles"
+                );
+                println!(
+                    "compatibility semver shard {index}/{count}: {} profiles against {baseline}",
+                    selected.len()
+                );
+            }
+            for profile in selected {
                 // Proc-macro signatures do not establish expansion compatibility.
                 // Frozen downstream hosts below exercise the emitted implementations.
-                if profile.package == "wacore-derive" {
-                    continue;
-                }
                 println!(
                     "compatibility {}/{} against {baseline}",
                     profile.package, profile.name
@@ -519,9 +595,16 @@ pub fn run(
             }
         }
     } else {
+        ensure!(
+            semver_shard.is_none(),
+            "semver sharding requires a frozen baseline"
+        );
         println!(
             "API preparation checks candidate profiles without RC compatibility or release authorization"
         );
+    }
+    if semver_shard.is_some() {
+        return Ok(0);
     }
     // Do not gate intentional pre-1.0 changes against the published 0.7.0 API.
     // Every declared profile must still build after freezing: an old consumer
@@ -628,6 +711,81 @@ mod tests {
                 matches!(consumer_qualification(absent, Some(&baseline), preparing, Lane::Wasm, "1.95.0").unwrap(), ConsumerQualification::Frozen(value) if value == baseline)
             );
         }
+    }
+    #[test]
+    fn semver_shards_partition_the_real_policy_without_loss_or_duplicates() {
+        let policy: Policy = serde_json::from_str(include_str!("../compatibility.json")).unwrap();
+        let eligible: BTreeSet<(&str, &str)> = policy
+            .profiles
+            .iter()
+            .filter(|profile| profile.package != "wacore-derive")
+            .map(|profile| (profile.package.as_str(), profile.name.as_str()))
+            .collect();
+        assert_eq!(eligible.len(), 27);
+        for count in 1..=5usize {
+            let total = NonZeroUsize::new(count).unwrap();
+            let mut seen = BTreeSet::new();
+            for index in 0..count {
+                for profile in semver_profiles(&policy.profiles, Some((index, total))).unwrap() {
+                    assert!(
+                        seen.insert((profile.package.as_str(), profile.name.as_str())),
+                        "duplicate profile across shards of {count}"
+                    );
+                }
+            }
+            assert_eq!(
+                seen, eligible,
+                "shard count {count} must cover every profile"
+            );
+        }
+        assert_eq!(
+            semver_profiles(&policy.profiles, None).unwrap().len(),
+            eligible.len()
+        );
+    }
+    #[test]
+    fn semver_shard_covers_profiles_added_to_the_policy() {
+        let mut profiles = vec![Profile {
+            package: "sdk".into(),
+            name: "minimal".into(),
+            defaults: false,
+            features: Vec::new(),
+            wasm: true,
+        }];
+        for name in ["added-a", "added-b", "added-c"] {
+            profiles.push(Profile {
+                package: "sdk".into(),
+                name: name.into(),
+                defaults: false,
+                features: Vec::new(),
+                wasm: true,
+            });
+        }
+        let total = NonZeroUsize::new(3).unwrap();
+        let mut seen = BTreeSet::new();
+        for index in 0..3 {
+            for profile in semver_profiles(&profiles, Some((index, total))).unwrap() {
+                assert!(seen.insert(profile.name.as_str()));
+            }
+        }
+        assert_eq!(seen.len(), profiles.len());
+    }
+    #[test]
+    fn semver_phase_flags_cannot_reduce_coverage() {
+        let three = NonZeroUsize::new(3).unwrap();
+        assert!(validate_semver_phase(true, Lane::Native, true, None, None).is_err());
+        assert!(validate_semver_phase(true, Lane::Native, false, Some(0), Some(three)).is_err());
+        assert!(validate_semver_phase(false, Lane::Msrv, false, Some(0), Some(three)).is_err());
+        assert!(validate_semver_phase(false, Lane::Wasm, true, None, None).is_err());
+        assert!(validate_semver_phase(false, Lane::Native, false, Some(0), None).is_err());
+        assert!(validate_semver_phase(false, Lane::Native, false, None, Some(three)).is_err());
+        assert!(validate_semver_phase(false, Lane::Native, false, Some(3), Some(three)).is_err());
+        assert!(validate_semver_phase(false, Lane::Native, true, Some(0), Some(three)).is_err());
+        validate_semver_phase(false, Lane::Native, true, None, None).unwrap();
+        validate_semver_phase(false, Lane::Native, false, Some(2), Some(three)).unwrap();
+        validate_semver_phase(true, Lane::Native, false, None, None).unwrap();
+        validate_semver_phase(true, Lane::Msrv, false, None, None).unwrap();
+        assert!(semver_profiles(&[], Some((3, three))).is_err());
     }
     #[test]
     fn failed_control_restores_source_and_preserves_spawn_error() {
