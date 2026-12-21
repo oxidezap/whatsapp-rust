@@ -2141,13 +2141,11 @@ mod tests {
 
     #[test]
     fn open_graph_scans_values_after_equals_prefixed_attribute_names() {
-        let html =
-            r#"<div =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let html = r#"<div =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real"));
 
-        let html =
-            r#"<meta =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let html = r#"<meta =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real"));
 
@@ -2156,8 +2154,7 @@ mod tests {
         assert_eq!(graph.document_title.as_deref(), Some("Doc"));
         assert_eq!(graph.title.as_deref(), Some("Real"));
 
-        let html =
-            r#"<script></script =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let html = r#"<script></script =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real"));
     }
