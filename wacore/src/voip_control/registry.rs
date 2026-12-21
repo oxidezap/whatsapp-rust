@@ -3740,10 +3740,35 @@ impl CallRegistry {
         self.admit_ringing(call_id, true)
     }
 
+    /// Admit one offer attempt only while no call with this ID is registered active.
+    /// The check and the marker insertion happen under the same registry locks, so a
+    /// registration landing first makes this refuse instead of ringing the call again.
+    /// Supersession of a still-unanswered attempt behaves as in
+    /// [`admit_incoming_offer`](Self::admit_incoming_offer).
+    pub fn admit_incoming_offer_if_inactive(&self, call_id: &str) -> Option<u64> {
+        self.admit_ringing_inner(call_id, true, true)
+    }
+
     fn admit_ringing(&self, call_id: &str, replace: bool) -> Option<u64> {
+        self.admit_ringing_inner(call_id, replace, false)
+    }
+
+    fn admit_ringing_inner(
+        &self,
+        call_id: &str,
+        replace: bool,
+        refuse_if_active: bool,
+    ) -> Option<u64> {
         let mut ringing = self.ringing_calls();
         if !replace && let Some(token) = ringing.get(call_id) {
             return Some(*token);
+        }
+        let active = refuse_if_active.then(|| self.active_calls());
+        if active
+            .as_ref()
+            .is_some_and(|active| active.contains_key(call_id))
+        {
+            return None;
         }
         if !Self::ringing_admits(&ringing, call_id) {
             return None;
@@ -8552,6 +8577,30 @@ mod tests {
         assert!(reg.is_current_ringing_offer("SAME-ID", second));
         assert!(reg.take_current_ringing_offer("SAME-ID", second));
         assert!(!reg.is_ringing("SAME-ID"));
+    }
+
+    #[test]
+    fn inactive_admission_refuses_only_while_a_call_is_active() {
+        let reg = CallRegistry::new();
+        let first = reg
+            .admit_incoming_offer_if_inactive("CID")
+            .expect("first attempt while inactive");
+        let second = reg
+            .admit_incoming_offer_if_inactive("CID")
+            .expect("superseding attempt while still inactive");
+        assert_ne!(first, second);
+        assert!(!reg.is_current_ringing_offer("CID", first));
+        assert!(reg.is_current_ringing_offer("CID", second));
+        assert!(reg.take_current_ringing_offer("CID", second));
+
+        reg.insert(session("CID"));
+        assert!(reg.admit_incoming_offer_if_inactive("CID").is_none());
+        assert!(!reg.is_ringing("CID"));
+        assert!(reg.remove("CID"));
+        let admitted = reg
+            .admit_incoming_offer_if_inactive("CID")
+            .expect("admitted after the active call ended");
+        assert!(reg.is_current_ringing_offer("CID", admitted));
     }
 
     #[test]

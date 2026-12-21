@@ -544,8 +544,8 @@ pub(crate) fn reject_is_device_busy(action: &CallAction) -> bool {
 /// normal terminate handling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TimeoutTerminateScope {
-    DirectOutgoingPending,
-    DirectOutgoingAnswered,
+    DirectOutgoingPending(u64),
+    DirectOutgoingAnswered(u64),
     Other,
 }
 
@@ -573,9 +573,9 @@ pub(crate) fn timeout_terminate_scope(
         .answering_device_if_current(call_id, generation)
         .is_some()
     {
-        TimeoutTerminateScope::DirectOutgoingAnswered
+        TimeoutTerminateScope::DirectOutgoingAnswered(generation)
     } else {
-        TimeoutTerminateScope::DirectOutgoingPending
+        TimeoutTerminateScope::DirectOutgoingPending(generation)
     }
 }
 
@@ -589,7 +589,10 @@ async fn dismiss_outgoing_siblings(
     if !operation_current(client, call.action.call_id(), epoch, generation) {
         return;
     }
-    if timeout_scope == TimeoutTerminateScope::DirectOutgoingAnswered {
+    if matches!(
+        timeout_scope,
+        TimeoutTerminateScope::DirectOutgoingAnswered(_)
+    ) {
         return;
     }
     let reason = match &call.action {
@@ -601,7 +604,11 @@ async fn dismiss_outgoing_siblings(
         CallAction::Reject { .. } => TERMINATE_REASON_REJECTED_ELSEWHERE,
         CallAction::Terminate { reason, .. }
             if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT)
-                && timeout_scope == TimeoutTerminateScope::DirectOutgoingPending =>
+                && matches!(
+                    timeout_scope,
+                    TimeoutTerminateScope::DirectOutgoingPending(scope_generation)
+                        if generation == Some(scope_generation)
+                ) =>
         {
             TERMINATE_REASON_TIMEOUT
         }
@@ -2218,13 +2225,13 @@ mod tests {
             .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
         assert_eq!(
             decide(&host, direct),
-            TimeoutTerminateScope::DirectOutgoingPending
+            TimeoutTerminateScope::DirectOutgoingPending(direct)
         );
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
         assert_eq!(
             decide(&host, direct),
-            TimeoutTerminateScope::DirectOutgoingAnswered
+            TimeoutTerminateScope::DirectOutgoingAnswered(direct)
         );
         let replacement = host
             .call_registry()
@@ -2232,7 +2239,7 @@ mod tests {
         assert_eq!(decide(&host, direct), TimeoutTerminateScope::Other);
         assert_eq!(
             decide(&host, replacement),
-            TimeoutTerminateScope::DirectOutgoingPending
+            TimeoutTerminateScope::DirectOutgoingPending(replacement)
         );
 
         let host = Host::new();

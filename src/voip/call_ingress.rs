@@ -439,23 +439,11 @@ pub(crate) async fn ingest_stanza_observed(
             };
         } else {
             // A redelivery for a call that is already registered active must not ring
-            // again. The answer lane serializes this check with the registration that
-            // answered the previous attempt, so no new marker is created for it. The
-            // epoch is rechecked after the wait, before anything is admitted.
-            let _admission = host.lock_answer_transition(call.action.call_id()).await;
-            if !live() {
-                return out;
-            }
-            if host
-                .call_registry()
-                .generation_of(call.action.call_id())
-                .is_some()
-            {
-                return out;
-            }
+            // again. Admission decides this synchronously under the registry locks,
+            // so the marker is visible to a racing terminate with no wait before it.
             let Some(token) = host
                 .call_registry()
-                .admit_incoming_offer(call.action.call_id())
+                .admit_incoming_offer_if_inactive(call.action.call_id())
             else {
                 return out;
             };
@@ -485,11 +473,15 @@ pub(crate) async fn ingest_stanza_observed(
     // The generation a decline is authorized against, read before `apply_answer` checks it: a
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
+    let authorized_generation = direct_accept.as_ref().map(|(generation, ..)| *generation);
     let timeout_scope =
-        group_transition_generation.map_or(TimeoutTerminateScope::Other, |generation| {
+        authorized_generation.map_or(TimeoutTerminateScope::Other, |generation| {
             timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
         });
-    if timeout_scope == TimeoutTerminateScope::DirectOutgoingAnswered {
+    if matches!(
+        timeout_scope,
+        TimeoutTerminateScope::DirectOutgoingAnswered(_)
+    ) {
         debug!(
             "call: ignoring timeout terminate for already answered call {}",
             call.action.call_id()
@@ -498,9 +490,7 @@ pub(crate) async fn ingest_stanza_observed(
     // Arm local completion before sibling dismissal awaits a write. Cancellation
     // drops this guard and retires the generation without depending on that I/O.
     let mut timeout_cleanup = None;
-    if timeout_scope == TimeoutTerminateScope::DirectOutgoingPending
-        && let Some(generation) = group_transition_generation
-    {
+    if let TimeoutTerminateScope::DirectOutgoingPending(generation) = timeout_scope {
         timeout_cleanup = Some(DirectTeardown::new(
             &*host,
             call.action.call_id(),
@@ -605,7 +595,10 @@ pub(crate) async fn ingest_stanza_observed(
     // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a
     // decline of a call we placed tears it down here.
     if let CallAction::Terminate { .. } = &call.action
-        && timeout_scope != TimeoutTerminateScope::DirectOutgoingAnswered
+        && !matches!(
+            timeout_scope,
+            TimeoutTerminateScope::DirectOutgoingAnswered(_)
+        )
         && let Some(generation) = group_transition_generation
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
@@ -621,7 +614,10 @@ pub(crate) async fn ingest_stanza_observed(
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
     }
     let mut dispatch_call = !duplicate_active_group_offer
-        && timeout_scope != TimeoutTerminateScope::DirectOutgoingAnswered;
+        && !matches!(
+            timeout_scope,
+            TimeoutTerminateScope::DirectOutgoingAnswered(_)
+        );
     match &call.action {
         CallAction::GroupUpdate { update }
             if host
