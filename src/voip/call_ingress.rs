@@ -297,6 +297,25 @@ pub(crate) async fn ingest_stanza_observed(
             host.call_registry()
                 .is_group_call_if_current(call.action.call_id(), generation)
         });
+    // Read the winner under the same transition lock as accept_direct_if_current:
+    // a sibling's ringing deadline can race the answer while ingress awaits the lock.
+    // Suppress dispatch as well as teardown. A service-only termination is authoritative.
+    if !is_group_terminate
+        && let CallAction::Terminate {
+            call_id, reason, ..
+        } = &call.action
+        && reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT)
+        && let Some((generation, _, sender)) = &direct_accept
+        && Some(*generation) == group_transition_generation
+        && host.call_registry().is_outgoing_call(call_id)
+        && let Some(winner) = host
+            .call_registry()
+            .answering_device_if_current(call_id, *generation)
+        && sender.to_non_ad() == winner.to_non_ad()
+        && sender.device != winner.device
+    {
+        return out;
+    }
     if is_group_terminate
         && !group_transition_generation.is_some_and(|generation| {
             host.call_registry().group_creator_authorized_if_current(
