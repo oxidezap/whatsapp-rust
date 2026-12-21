@@ -2182,12 +2182,30 @@ pub(crate) fn audience_charge<'a>(
         .saturating_add(6)
         .saturating_add(if scheduled { 10 } else { 0 });
     for device in devices {
-        charge = charge
-            .saturating_add(1)
-            .saturating_add(device.user.len())
-            .saturating_add(40);
+        charge = charge.saturating_add(device.user.len().saturating_add(41));
     }
     charge
+}
+
+/// Charge for one resolved addressed snapshot, over its wire
+/// devices plus frozen Signal addresses. Single compilation unit
+/// for every top-up site; never inlined so callers share it.
+#[inline(never)]
+pub(crate) fn audience_charge_for(
+    payload_len: usize,
+    addressed: &wacore::send::ResolvedGroupDevices,
+    scheduled: bool,
+) -> usize {
+    audience_charge(
+        payload_len,
+        addressed.devices().iter().chain(
+            addressed
+                .frozen_signal_addresses()
+                .iter()
+                .map(|(_, signal)| signal),
+        ),
+        scheduled,
+    )
 }
 
 impl Client {

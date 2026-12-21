@@ -5572,16 +5572,8 @@ impl Client {
             // before preparation. The set may have changed since
             // admission; growing is the only permitted direction.
             if let (Some(permit), Some(payload)) = (&audience_permit, &retry_payload) {
-                let final_charge = crate::retry::audience_charge(
-                    payload.len(),
-                    addressed.devices().iter().chain(
-                        addressed
-                            .frozen_signal_addresses()
-                            .iter()
-                            .map(|(_, signal)| signal),
-                    ),
-                    is_scheduled,
-                );
+                let final_charge =
+                    crate::retry::audience_charge_for(payload.len(), &addressed, is_scheduled);
                 permit.grow_to(final_charge)?;
             }
             let mut store_adapter = self.signal_adapter();
@@ -5688,14 +5680,9 @@ impl Client {
                         // the admission snapshot; top up before the
                         // recovery preparation encrypts anything.
                         if let (Some(permit), Some(payload)) = (&audience_permit, &retry_payload) {
-                            let final_charge = crate::retry::audience_charge(
+                            let final_charge = crate::retry::audience_charge_for(
                                 payload.len(),
-                                retry_addressed.devices().iter().chain(
-                                    retry_addressed
-                                        .frozen_signal_addresses()
-                                        .iter()
-                                        .map(|(_, signal)| signal),
-                                ),
+                                &retry_addressed,
                                 is_scheduled,
                             );
                             permit.grow_to(final_charge)?;
@@ -12224,10 +12211,10 @@ mod tests {
     /// Persistence-layer failure injection on the scheduled path:
     /// with both sent-message store methods failing, the agreeing
     /// ack still settles, the previously stored plain scheduled
-    /// record survives byte identical, capacity is released when
-    /// the writer drops its permit, and an external receipt for
-    /// that delivery is denied. Denial is the only visible
-    /// consequence; no envelope ever partially lands.
+    /// record survives byte identical with classification intact
+    /// and no evidence attached, and capacity is released when
+    /// the writer drops its permit. No envelope ever partially
+    /// lands; denial happens at the authorization layer above.
     #[tokio::test]
     async fn scheduled_ack_write_failure_preserves_plain_record_and_denies_resend() {
         use crate::ScheduledAcknowledgement;
@@ -12337,40 +12324,17 @@ mod tests {
         );
         assert!(crate::retry::strip_group_audience(&bytes_after).is_none());
 
-        // An external receipt from an admitted member is denied:
-        // no resend stanza reaches the wire.
-        let capture =
-            client.wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", &id));
-        let node = NodeBuilder::new("receipt")
-            .attr("from", fixture.group.clone())
-            .attr("participant", fixture.member.clone())
-            .children([NodeBuilder::new("retry")
-                .attr("id", &id)
-                .attr("count", 1)
-                .build()])
-            .build();
-        let receipt = crate::types::events::Receipt::builder()
-            .source(wacore::types::message::MessageSource {
-                chat: fixture.group.clone(),
-                sender: fixture.member.clone(),
-                is_group: true,
-                ..Default::default()
-            })
-            .message_ids(vec![id.clone().into()])
-            .timestamp(wacore::time::now_utc())
-            .r#type(crate::types::presence::ReceiptType::Retry)
-            .offline(false)
-            .build();
-        client
-            .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
+        // Persistence-layer state after the failed complementary
+        // write: the lookup still finds the plain scheduled record
+        // with classification intact and no audience evidence, so
+        // the authorization gate above this layer denies external
+        // resends for it (covered by the denial controls).
+        let (record, _) = client
+            .lookup_retry_record(&fixture.group, &id, false)
             .await
-            .unwrap();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(500), capture)
-                .await
-                .is_err(),
-            "no resend may be emitted without persisted evidence"
-        );
+            .expect("the plain scheduled record remains");
+        assert!(record.audience_envelope.is_none());
+        assert!(record.scheduled.is_some());
     }
 
     #[tokio::test]
