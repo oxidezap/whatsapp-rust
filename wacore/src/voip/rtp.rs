@@ -1370,7 +1370,7 @@ mod tests {
         assert!(strip_rtp_padding(&[0x80], &mut unpadded));
         assert_eq!(unpadded, [0x41, 0x01, 0x03]);
 
-        let mut padded = vec![0x41, 0x01, 0x00, 0x03];
+        let mut padded = vec![0x41, 0x01, 0x00, 0x02];
         assert!(strip_rtp_padding(&[0xb3], &mut padded));
         assert_eq!(padded, [0x41, 0x01]);
     }

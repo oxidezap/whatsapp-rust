@@ -312,11 +312,18 @@ impl AudioHealthWatch {
             return None;
         }
         self.last_alarm_at = Some(now);
+        // Reason selection reads a local copy of the window delta with keepalives
+        // discounted from its reception count, matching the arrival discount above:
+        // a failed-tag majority over media arrivals must not be outvoted by benign
+        // keepalives in a denominator. Public counters and the alarm's own
+        // `rtp_received` keep the unadjusted totals, as before.
+        let mut delta = window_delta(stats, &window_opened_at);
+        delta.rtp_received = delta.rtp_received.saturating_sub(keepalive);
         Some(AudioHealthAlarm::Silent {
             silent_for_ms,
             rtp_received: rtp,
             frames_produced: produced,
-            dominant_reason: dominant_reason(&window_delta(stats, &window_opened_at)),
+            dominant_reason: dominant_reason(&delta),
         })
     }
 }
@@ -733,6 +740,69 @@ mod tests {
         };
         assert_eq!(frames_produced, 0);
         assert_eq!(rtp_received, 30 + SILENT_WINDOW_MIN_PACKETS);
+    }
+
+    // Keepalives discount the denominator of the silence reason as well as the window
+    // minimum: a majority of failures over media-carrying arrivals keeps its name
+    // beside any number of benign keepalives, for both reasons that weigh failures
+    // against receptions. The public reception total is untouched, and a window of
+    // keepalives alone stays quiet (see the control above).
+    #[test]
+    fn keepalives_do_not_outvote_the_silence_reason() {
+        let mut watch = armed(0);
+        let mut stats = CallMediaStats::default();
+        for _ in 0..30 {
+            watch.on_rtp(2_100);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..SILENT_WINDOW_MIN_PACKETS {
+            watch.on_rtp(2_100);
+            stats.srtp_unprotect_failed += 1;
+        }
+        let alarm = watch.poll(2_100, &stats).expect("mixed window alarms");
+        let AudioHealthAlarm::Silent {
+            rtp_received,
+            frames_produced,
+            dominant_reason,
+            ..
+        } = alarm
+        else {
+            panic!("expected Silent, got {alarm:?}");
+        };
+        assert_eq!(
+            dominant_reason,
+            AudioSilenceReason::AuthenticationFailing,
+            "12 failed tags against a keepalive-only denominator of zero media receptions"
+        );
+        assert_eq!(
+            rtp_received,
+            30 + SILENT_WINDOW_MIN_PACKETS,
+            "the alarm total keeps every arrival, keepalives included"
+        );
+        assert_eq!(frames_produced, 0);
+        assert_eq!(stats.rtp_received, 30, "public counters are unchanged");
+
+        // The wrong-profile reason, same shape: its comparison gets the same discount.
+        let mut watch = armed(0);
+        let mut stats = CallMediaStats::default();
+        for _ in 0..30 {
+            watch.on_rtp(2_100);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..SILENT_WINDOW_MIN_PACKETS {
+            watch.on_rtp(2_100);
+            stats.rtp_payload_type_unexpected += 1;
+        }
+        let alarm = watch.poll(2_100, &stats).expect("mixed window alarms");
+        let AudioHealthAlarm::Silent {
+            dominant_reason, ..
+        } = alarm
+        else {
+            panic!("expected Silent, got {alarm:?}");
+        };
+        assert_eq!(dominant_reason, AudioSilenceReason::UnexpectedPayloadType);
     }
 
     #[test]
