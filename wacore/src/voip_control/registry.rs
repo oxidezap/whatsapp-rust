@@ -787,7 +787,7 @@ impl CallRegistry {
     }
 
     fn ringing_group_update_fits(
-        ringing: &HashMap<String, u64>,
+        ringing: &HashMap<String, RingingOfferState>,
         map: &HashMap<String, CallEntry>,
         call_id: &str,
         entry: &CallEntry,
