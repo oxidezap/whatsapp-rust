@@ -404,6 +404,28 @@ fn validate_phases(release: bool, lane: Lane, phases: CompatibilityPhases) -> Re
     Ok(())
 }
 
+// `policy.validate` has already established that a missing baseline is the
+// preparing phase, so the split phase flags only apply to a frozen policy.
+// `None` is reserved for shard jobs in that phase: there is no frozen work
+// for them, and the long job runs preparation with full phases instead.
+fn effective_phases(
+    baseline: Option<&str>,
+    phases: CompatibilityPhases,
+) -> Option<CompatibilityPhases> {
+    if baseline.is_none() {
+        if matches!(phases.semver, SemverPhase::Shard { .. })
+            || matches!(phases.consumers, ConsumersPhase::Shard { .. })
+        {
+            return None;
+        }
+        return Some(CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers: ConsumersPhase::Full,
+        });
+    }
+    Some(phases)
+}
+
 fn semver_profiles(profiles: &[Profile], phase: SemverPhase) -> Vec<&Profile> {
     profiles
         .iter()
@@ -581,6 +603,15 @@ pub fn run(
     )?;
     policy.validate(&meta, release)?;
     validate_phases(release, lane, phases)?;
+    let phases = match effective_phases(policy.baseline.as_deref(), phases) {
+        Some(phases) => phases,
+        None => {
+            println!(
+                "compatibility shard not applicable: preparing policy has no frozen baseline; the long job runs preparation"
+            );
+            return Ok(0);
+        }
+    };
     let consumer_qualification = consumer_qualification(
         root,
         policy.baseline.as_deref(),
@@ -631,14 +662,6 @@ pub fn run(
             }
         }
     } else {
-        ensure!(
-            !matches!(phases.semver, SemverPhase::Shard { .. }),
-            "semver sharding requires a frozen baseline"
-        );
-        ensure!(
-            phases.consumers == ConsumersPhase::Full,
-            "consumer phasing requires a frozen baseline"
-        );
         println!(
             "API preparation checks candidate profiles without RC compatibility or release authorization"
         );
@@ -904,6 +927,61 @@ mod tests {
         assert_eq!(
             ConsumersPhase::from_parts(false, Some(1), Some(three)).unwrap(),
             consumer_shard(1)
+        );
+    }
+    #[test]
+    fn effective_phases_keep_preparation_on_the_long_job() {
+        let three = NonZeroUsize::new(3).unwrap();
+        let full = CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_semver = |semver| CompatibilityPhases {
+            semver,
+            consumers: ConsumersPhase::Full,
+        };
+        let with_consumers = |consumers| CompatibilityPhases {
+            semver: SemverPhase::Full,
+            consumers,
+        };
+        let semver_shard = SemverPhase::Shard {
+            index: 0,
+            count: three,
+        };
+        let consumer_shard = ConsumersPhase::Shard {
+            index: 0,
+            count: three,
+        };
+        // Preparing: the long job executes with full phases; only shard
+        // jobs have no frozen work and come back as None.
+        assert_eq!(effective_phases(None, full), Some(full));
+        assert_eq!(
+            effective_phases(None, with_semver(SemverPhase::Skip)),
+            Some(full)
+        );
+        assert_eq!(
+            effective_phases(None, with_consumers(ConsumersPhase::Skip)),
+            Some(full)
+        );
+        assert_eq!(effective_phases(None, with_semver(semver_shard)), None);
+        assert_eq!(effective_phases(None, with_consumers(consumer_shard)), None);
+        // Frozen: the requested phases execute unchanged.
+        assert_eq!(effective_phases(Some("baseline"), full), Some(full));
+        assert_eq!(
+            effective_phases(Some("baseline"), with_semver(SemverPhase::Skip)),
+            Some(with_semver(SemverPhase::Skip))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_consumers(ConsumersPhase::Skip)),
+            Some(with_consumers(ConsumersPhase::Skip))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_semver(semver_shard)),
+            Some(with_semver(semver_shard))
+        );
+        assert_eq!(
+            effective_phases(Some("baseline"), with_consumers(consumer_shard)),
+            Some(with_consumers(consumer_shard))
         );
     }
     #[test]
