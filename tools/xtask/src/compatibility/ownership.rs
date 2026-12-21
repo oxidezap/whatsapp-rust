@@ -292,6 +292,12 @@ mod tests {
             )),
             "semver shard job env drifted"
         );
+        assert!(
+            normalized(source).contains(&normalized(
+                "    env:\n      LANE: wasm\n      TOOLCHAIN: 1.95.0\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: local\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\""
+            )),
+            "wasm contracts job env drifted"
+        );
         require_block(
             source,
             "    permissions:",
@@ -303,7 +309,7 @@ mod tests {
         require_block(source, "      - name: Verify delegated checkout consumer result", "      - name: Verify delegated checkout consumer result\n        if: matrix.validation == 'packages' && matrix.lane != 'wasm'\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane \"$LANE\" --toolchain \"$TOOLCHAIN\" --preparing-consumers \"$PREPARING_CONSUMERS\"").unwrap();
         assert!(
             source.contains(&format!(
-                "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: {}\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0\n        exclude:\n          - lane: native\n            validation: contracts",
+                "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: {}\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0\n        exclude:\n          - lane: native\n            validation: contracts\n          - lane: wasm\n            validation: contracts",
                 pinned_toolchain()
             )),
             "compatibility matrix strategy drifted"
@@ -329,6 +335,36 @@ mod tests {
             assert!(
                 source.contains(fragment),
                 "semver shard workflow drifted at {fragment:?}"
+            );
+        }
+        require_block(
+            source,
+            "  compatibility-wasm-status:",
+            "  compatibility-wasm-status:\n    name: Compatibility contracts (wasm)\n    needs: [compatibility-wasm, compatibility-wasm-consumers]\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n    steps:\n      - name: Require every wasm compatibility part\n        env:\n          RELEASE_CHECK: ${{ inputs.release-check }}\n          PROFILES_RESULT: ${{ needs.compatibility-wasm.result }}\n          CONSUMERS_RESULT: ${{ needs.compatibility-wasm-consumers.result }}\n        run: |\n          if [ \"$PROFILES_RESULT\" != \"success\" ]; then\n            echo \"::error::Compatibility profiles (wasm) finished with result ${PROFILES_RESULT}\"\n            exit 1\n          fi\n          if [ \"$RELEASE_CHECK\" != \"true\" ] && [ \"$CONSUMERS_RESULT\" != \"success\" ]; then\n            echo \"::error::a wasm consumer shard finished with result ${CONSUMERS_RESULT}\"\n            exit 1\n          fi",
+        )
+        .unwrap();
+        require_block(source, "      - name: Validate wasm candidate profiles", "      - name: Validate wasm candidate profiles\n        if: ${{ !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\" --skip-consumers").unwrap();
+        assert_eq!(
+            source.matches("Compatibility contracts (wasm)").count(),
+            1,
+            "exactly one job may carry the required wasm contracts status name"
+        );
+        assert_eq!(
+            source
+                .matches("          - shard: 1\n            index: 0\n          - shard: 2\n            index: 1")
+                .count(),
+            2,
+            "native semver and wasm consumer shard matrices must each list two shards"
+        );
+        for fragment in [
+            "    name: Compatibility consumers (wasm) ${{ matrix.shard }}/2",
+            "--consumer-shard-index ${{ matrix.index }} --consumer-shard-count 2",
+            "cache-generation: rust-ci-qualification-wasm-consumers-${{ matrix.shard }}",
+            "      - name: Record wasm consumer exact source commit",
+        ] {
+            assert!(
+                source.contains(fragment),
+                "wasm consumer shard workflow drifted at {fragment:?}"
             );
         }
         let controls = source

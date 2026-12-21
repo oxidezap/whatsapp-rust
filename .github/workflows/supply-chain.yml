@@ -103,6 +103,8 @@ jobs:
         exclude:
           - lane: native
             validation: contracts
+          - lane: wasm
+            validation: contracts
     steps:
       - uses: actions/checkout@v7
         with:
@@ -299,5 +301,141 @@ jobs:
           fi
           if [ "$RELEASE_CHECK" != "true" ] && [ "$SEMVER_RESULT" != "success" ]; then
             echo "::error::a native semver shard finished with result ${SEMVER_RESULT}"
+            exit 1
+          fi
+  # Wasm contracts without the frozen-consumers phase. The consumer shard
+  # jobs below run that phase in parallel, and compatibility-wasm-status
+  # carries the exact required status name. Release runs keep the integral
+  # phase here: --skip-consumers is only passed when release-check is
+  # false, and the xtask rejects phase flags together with --release.
+  compatibility-wasm:
+    name: Compatibility profiles (wasm)
+    runs-on: ubuntu-latest
+    env:
+      LANE: wasm
+      TOOLCHAIN: 1.95.0
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PREPARING_CONSUMERS: local
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install WASM consumer test runner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-wasm
+          incremental: 'false'
+          wrap-cargo: 'true'
+          backend: ${{ inputs.release-check && 'local' || 'github' }}
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate wasm contracts before release
+        if: inputs.release-check
+        run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Validate wasm candidate profiles
+        if: ${{ !inputs.release-check }}
+        run: >
+          target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
+          --preparing-consumers "$PREPARING_CONSUMERS" --skip-consumers
+      - name: Reclaim wasm consumer build artifacts
+        run: |
+          rm -rf -- target/consumers
+          df -h .
+      - name: Prove wasm SDK and host breaks fail downstream compilation
+        run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
+      - name: Record wasm exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  compatibility-wasm-consumers:
+    name: Compatibility consumers (wasm) ${{ matrix.shard }}/2
+    if: ${{ !inputs.release-check }}
+    runs-on: ubuntu-latest
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: 1
+            index: 0
+          - shard: 2
+            index: 1
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: 1.95.0
+          targets: wasm32-unknown-unknown
+      - name: Install protoc
+        uses: taiki-e/install-action@v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Install WASM consumer test runner
+        uses: taiki-e/install-action@v2
+        with:
+          tool: wasm-bindgen-cli@0.2.129
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: rust-ci-qualification-wasm-consumers-${{ matrix.shard }}
+          incremental: 'false'
+          wrap-cargo: 'true'
+      - name: Build the qualification driver
+        run: mbx build --locked -p whatsapp-xtask
+      - name: Validate wasm frozen consumer shard
+        run: target/debug/whatsapp-xtask ci compatibility --lane wasm --toolchain 1.95.0 --consumer-shard-index ${{ matrix.index }} --consumer-shard-count 2
+      - name: Record wasm consumer exact source commit
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
+  # Carries the exact required status name. always() so a failed, cancelled
+  # or skipped part fails here instead of reporting a skipped success.
+  compatibility-wasm-status:
+    name: Compatibility contracts (wasm)
+    needs: [compatibility-wasm, compatibility-wasm-consumers]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every wasm compatibility part
+        env:
+          RELEASE_CHECK: ${{ inputs.release-check }}
+          PROFILES_RESULT: ${{ needs.compatibility-wasm.result }}
+          CONSUMERS_RESULT: ${{ needs.compatibility-wasm-consumers.result }}
+        run: |
+          if [ "$PROFILES_RESULT" != "success" ]; then
+            echo "::error::Compatibility profiles (wasm) finished with result ${PROFILES_RESULT}"
+            exit 1
+          fi
+          if [ "$RELEASE_CHECK" != "true" ] && [ "$CONSUMERS_RESULT" != "success" ]; then
+            echo "::error::a wasm consumer shard finished with result ${CONSUMERS_RESULT}"
             exit 1
           fi
