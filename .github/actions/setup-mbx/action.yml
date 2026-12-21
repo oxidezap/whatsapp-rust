@@ -34,7 +34,7 @@ runs:
       run: printf '%s\n' 'MBX_STORE_HARDLINK=0' 'MBX_RESTORE_HARDLINK=0' >> "$GITHUB_ENV"
     - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       with:
-        version: '2.0.0'
+        version: '2.5.1'
         backend: ${{ inputs.backend }}
         cache-generation: ${{ inputs.cache-generation }}-writable
         toolchain: ${{ inputs.toolchain }}
