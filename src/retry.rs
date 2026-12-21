@@ -357,6 +357,71 @@ fn group_audience_envelope_roundtrips_and_keeps_legacy_records_absent() {
     );
 }
 
+/// A LID requester whose verified PN alias is the roster form must
+/// pass the single participation decision, while the exact-device
+/// hit and content match remain mandatory. Without the verified
+/// mapping the same request stays denied.
+#[cfg(test)]
+#[tokio::test]
+async fn envelope_authorizes_accepts_verified_alias_participant() {
+    let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
+    let own_lid: Jid = "100000000000001@lid".parse().unwrap();
+    let admitted: Jid = "200000000000010:2@lid".parse().unwrap();
+    let roster_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+    let participants = [roster_pn.clone()];
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("alias resend".into());
+        proto
+    };
+    let plain = waproto::codec::message_to_vec(&message);
+    let bytes = wrap_group_audience(&plain, std::slice::from_ref(&admitted)).unwrap();
+
+    let mapped_client = crate::test_utils::create_iq_test_client().await.0;
+    mapped_client
+        .add_lid_pn_mapping(
+            "200000000000010",
+            "5511000000010",
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .expect("seeding the verified alias must succeed");
+    assert!(
+        envelope_authorizes(
+            &mapped_client,
+            &bytes,
+            &admitted,
+            &admitted,
+            Some(&own_pn),
+            Some(&own_lid),
+            Some(&participants),
+            None,
+            &message,
+            None,
+        )
+        .await,
+        "verified PN alias in the roster must satisfy participation for the exact listed LID device"
+    );
+
+    let unmapped_client = crate::test_utils::create_iq_test_client().await.0;
+    assert!(
+        !envelope_authorizes(
+            &unmapped_client,
+            &bytes,
+            &admitted,
+            &admitted,
+            Some(&own_pn),
+            Some(&own_lid),
+            Some(&participants),
+            None,
+            &message,
+            None,
+        )
+        .await,
+        "without a verified alias the roster form must not admit the LID requester"
+    );
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn audience_binding_persists_in_record_bytes_and_fails_closed_when_absent() {
@@ -691,8 +756,13 @@ async fn envelope_authorizes(
         Some(encoded) => payload == encoded,
         None => payload == waproto::codec::message_to_vec(message).as_slice(),
     };
+    // One participation decision for the whole check: the final
+    // call reuses the verified alias forms already folded into
+    // `participant_ok` above, while the exact-device hit and the
+    // content match stay independent requirements.
+    let verified_forms: Vec<Jid> = forms.iter().map(|jid| (*jid).clone()).collect();
     group_retry_authorized(
-        &requesters,
+        &verified_forms,
         own_pn,
         own_lid,
         participants,
@@ -2383,7 +2453,7 @@ impl Client {
         }
 
         let encoded = waproto::codec::message_to_vec(&request.message);
-        let (scheduled, has_envelope) = {
+        let (scheduled, has_envelope, cached_matches_supplied) = {
             // Check pending before the read: a writer finishing
             // between the two could otherwise be overwritten by the
             // recache below after its envelope landed.
@@ -2396,6 +2466,9 @@ impl Client {
                 || cached
                     .as_deref()
                     .is_some_and(|bytes| strip_group_audience(bytes).is_some());
+            let cached_matches_supplied = cached
+                .as_deref()
+                .is_some_and(|bytes| bytes.as_slice() == encoded.as_slice());
             let stored = cached.as_deref().map(|bytes| {
                 let payload = strip_group_audience(bytes).unwrap_or(bytes);
                 crate::features::scheduled::ScheduledRetry::split(payload)
@@ -2414,7 +2487,7 @@ impl Client {
                 }
                 _ => None,
             };
-            (scheduled, has_envelope)
+            (scheduled, has_envelope, cached_matches_supplied)
         };
         if wacore::send::contains_group_history_payload(&request.message) {
             if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
@@ -2461,9 +2534,21 @@ impl Client {
         } = request;
         let message_id = message_id.into_string();
         let pre_encoded = Arc::new(encoded);
+        // Identical bytes are already stored, so recaching would be
+        // a redundant overwrite and is skipped. The recheck narrows
+        // the remaining absent-record window but does not close it:
+        // closing it would need a conditional store write.
+        let has_envelope_now = has_envelope
+            || self.has_audience_commit(&chat, &message_id)
+            || self
+                .recent_message_bytes(&chat, &message_id)
+                .await
+                .as_deref()
+                .is_some_and(|bytes| strip_group_audience(bytes).is_some());
         if scheduled.is_none()
             && !wacore::send::contains_group_history_payload(&message)
-            && !has_envelope
+            && !has_envelope_now
+            && !cached_matches_supplied
         {
             // An existing envelope unit stays untouched; recaching
             // supplied bytes over it would strip its evidence.
@@ -2941,10 +3026,15 @@ impl Client {
             None
         };
 
-        // Authorize ordinary group resends before install, sender-key
-        // marking, rotation, or session reconciliation can mutate
-        // state for a resend that will not happen. The common gate
-        // in retransmit_message_prepared_inner rechecks authoritatively.
+        // Authorize ordinary group resends before install or
+        // sender-key marking can mutate state for a resend that
+        // will not happen. The return is deferred until after the
+        // pre-existing unknown-device rotation below, preserving
+        // the established install-then-rotate order on the accepted
+        // path; on the denied path only that rotation runs. The
+        // common gate in retransmit_message_prepared_inner
+        // rechecks authoritatively.
+        let mut authorized = true;
         if matches!(route, RetransmissionRoute::Group)
             && !wacore::send::contains_group_history_payload(&original_msg)
         {
@@ -2956,7 +3046,7 @@ impl Client {
                     stored.as_ref().map_or(&[][..], |v| v.as_slice())
                 }
             };
-            let authorized = envelope_authorizes(
+            authorized = envelope_authorizes(
                 self,
                 bytes,
                 &info.requester,
@@ -2977,29 +3067,32 @@ impl Client {
                     ObservedId::new(&message_id),
                     info.requester.observe()
                 );
-                return Ok(());
             }
         }
 
-        // Install only after rate admission, on every route. The installed
-        // policy is honored on direct receipts; group-like routes resend
+        // Install only after rate admission, on every route, and
+        // only for an authorized resend. The installed policy is
+        // honored on direct receipts; group-like routes resend
         // classic, as they did when they installed before the lookup.
-        let Some(installed_policy) = self
-            .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
-            .await
-        else {
-            return Ok(());
-        };
-        let mut session_policy = if matches!(route, RetransmissionRoute::Direct) {
-            installed_policy
-        } else {
-            RetrySessionPolicy::Classic
-        };
-        // Publish cold only once the session can carry the SKDM: the mark
-        // waits on the distribution guard, the install above does not.
-        if session_repair.refresh_sender_key() {
-            self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
-                .await;
+        let mut session_policy = RetrySessionPolicy::Classic;
+        if authorized {
+            let Some(installed_policy) = self
+                .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
+                .await
+            else {
+                return Ok(());
+            };
+            session_policy = if matches!(route, RetransmissionRoute::Direct) {
+                installed_policy
+            } else {
+                RetrySessionPolicy::Classic
+            };
+            // Publish cold only once the session can carry the SKDM: the mark
+            // waits on the distribution guard, the install above does not.
+            if session_repair.refresh_sender_key() {
+                self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
+                    .await;
+            }
         }
 
         // WA Web rotateKey: unknown device (not in participant list, not LID) →
@@ -3062,6 +3155,9 @@ impl Client {
         if rotated_sender_key {
             self.flush_signal_cache_batch_safe_logged("unknown-participant rotation", None)
                 .await;
+        }
+        if !authorized {
+            return Ok(());
         }
 
         self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
@@ -8201,8 +8297,9 @@ mod tests {
                 } else {
                     None
                 };
-                let encoded = kind.map(|kind| {
-                    Arc::new(
+                let participant_jid: Jid = participant.parse().unwrap();
+                let encoded = match kind {
+                    Some(kind) => Some(Arc::new(
                         HistoryPayloadProvenance {
                             kind,
                             mode: crate::features::GroupHistoryShareKind::DirectAdd,
@@ -8212,8 +8309,27 @@ mod tests {
                         }
                         .encode(&message)
                         .unwrap(),
+                    )),
+                    // Plain sender-key cache hit: bound record admitting
+                    // the requesting device, as a confirmed send stores.
+                    None => Some(Arc::new(
+                        wrap_group_audience(
+                            &waproto::codec::message_to_vec(&message),
+                            std::slice::from_ref(&participant_jid),
+                        )
+                        .unwrap(),
+                    )),
+                };
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant_jid],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
                     )
-                });
+                    .await;
                 client
                     .add_recent_message(&group, msg_id, &message, encoded)
                     .await;
@@ -9306,8 +9422,23 @@ mod tests {
             "a warm device is excluded from SKDM, which is what makes a missed repair absorbing"
         );
 
+        // Bound record admitting this exact device, with the device
+        // in the current roster: the legitimate-repair fixture the
+        // authorization gate requires.
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&device)).unwrap();
         client
-            .add_recent_message(&group, "SKDMTARGET001", &hello(), None)
+            .add_recent_message(&group, "SKDMTARGET001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![device.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
         drive_group_retry(&client, &group, participant, "SKDMTARGET001", false).await;
 
@@ -9336,8 +9467,21 @@ mod tests {
         let group_key = group.to_string();
         let participant = "555000555@lid";
 
+        let locked_device: Jid = participant.parse().unwrap();
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&locked_device)).unwrap();
         client
-            .add_recent_message(&group, "LOCKED001", &hello(), None)
+            .add_recent_message(&group, "LOCKED001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![locked_device],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
 
         client
@@ -9796,8 +9940,23 @@ mod tests {
         let group_key = group.to_string();
         let participant: Jid = "555003333@lid".parse().unwrap();
 
+        // Bound record admitting this exact device, with the device
+        // in the current roster: the legitimate-repair fixture the
+        // authorization gate requires.
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
         client
-            .add_recent_message(&group, "MARKORDER001", &hello(), None)
+            .add_recent_message(&group, "MARKORDER001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![participant.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
 
         client
@@ -9935,8 +10094,23 @@ mod tests {
                 .await
                 .unwrap();
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
 
@@ -9978,8 +10152,23 @@ mod tests {
                 .await
                 .unwrap();
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
 
@@ -10058,8 +10247,24 @@ mod tests {
             let msg_id = "KEYBUNDLEMISS001";
 
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster: the authorized
+                // path installs the bundle exactly as before.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
             assert!(!has_session(&client, &participant).await);

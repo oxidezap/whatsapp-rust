@@ -12107,6 +12107,84 @@ mod tests {
         assert!(retry.get_optional_child("enc").is_some());
     }
 
+    /// Second publish to the same group is warm and distributes to
+    /// no new device, so no SKDM marking record exists. Audience
+    /// admission is independent of that marking: the agreeing ack
+    /// must still bind the confirmed record and serve the resend.
+    #[tokio::test]
+    async fn scheduled_warm_publish_binds_audience_and_resends() {
+        use crate::ScheduledAcknowledgement;
+        use std::time::Duration;
+        use wacore::iq::abprops::web;
+
+        let fixture = GroupSendFixture::new().await;
+        crate::test_utils::authenticate_iq_test_client(&fixture.client);
+        let client = &fixture.client;
+        client
+            .ab_props()
+            .apply_props(
+                false,
+                [
+                    (web::SCHEDULED_MESSAGES_SENDER_ENABLED.code, "true".into()),
+                    (
+                        web::SCHEDULED_MESSAGES_PHOTO_VIDEO_SENDER_ENABLED.code,
+                        "true".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MIN_SECONDS.code,
+                        "5".into(),
+                    ),
+                    (
+                        web::SCHEDULED_MESSAGES_WINDOW_DURATION_MAX_SECONDS.code,
+                        "20".into(),
+                    ),
+                ]
+                .into_iter(),
+            )
+            .await;
+
+        for (text, offset) in [("first future", 10u64), ("second future", 12)] {
+            let scheduled_at = client.runtime.wall_time_secs_u64() + offset;
+            let mut prepared = client
+                .scheduled()
+                .prepare(fixture.group.clone(), wa::Message::text(text), scheduled_at)
+                .unwrap();
+            let capture = client
+                .wait_for_sent_node(crate::client::NodeFilter::tag("message").with_child("meta"));
+            let (result, stanza) = tokio::join!(prepared.publish(), async {
+                let stanza = tokio::time::timeout(Duration::from_secs(3), capture)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let id = stanza.attrs().optional_string("id").unwrap().into_owned();
+                let phash = stanza
+                    .attrs()
+                    .optional_string("phash")
+                    .expect("group stanza carries a phash")
+                    .into_owned();
+                assert!(fixture.deliver_ack(&id, Some(phash.as_str())).await);
+                (id, stanza)
+            });
+            let result = result.unwrap();
+            assert_eq!(result.acknowledgement, ScheduledAcknowledgement::Accepted);
+            let (id, _stanza) = stanza;
+            assert!(
+                client.wait_for_audience_commit(&fixture.group, &id).await,
+                "publish {text} must bind audience evidence on its agreeing ack"
+            );
+            let bytes = client
+                .recent_message_bytes(&fixture.group, &id)
+                .await
+                .unwrap();
+            assert!(
+                crate::retry::strip_group_audience(&bytes).is_some(),
+                "publish {text} record must carry the audience envelope"
+            );
+            let retry = capture_message_retry(client, &fixture.group, &fixture.member, &id).await;
+            assert!(retry.get_optional_child("enc").is_some());
+        }
+    }
+
     #[tokio::test]
     async fn borrowed_id_edit_leaves_bound_original_record_untouched() {
         let fixture = GroupSendFixture::new().await;
@@ -20946,14 +21024,9 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 let id = stanza.attrs().optional_string("id").unwrap().into_owned();
-                // Simulate the failed DB-only store: the retry row is gone.
-                assert!(
-                    client
-                        .take_recent_message(&fixture.group, &id)
-                        .await
-                        .is_some(),
-                    "the cancel retry row exists before eviction"
-                );
+                // Simulate the failed DB-only store: no retry row is
+                // written before settlement, so the row is absent
+                // exactly as after a failed store.
                 assert!(
                     client
                         .recent_message_bytes(&fixture.group, &id)
