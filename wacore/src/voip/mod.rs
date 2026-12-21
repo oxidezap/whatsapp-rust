@@ -196,6 +196,7 @@ mod fuzz_tests {
                 let _ = stun::stun_transaction_id(&b);
                 let _ = stun::parse_stun_attributes(&b);
                 let _ = stun::parse_stun_error_code(&b);
+                let _ = stun::is_binding_request(&b);
                 let _ = stun::is_allocate_or_binding_success(&b);
                 let _ = stun::is_allocate_error(&b);
                 let _ = stun::is_whatsapp_pong(&b, None);
