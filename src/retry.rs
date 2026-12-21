@@ -422,6 +422,155 @@ async fn envelope_authorizes_accepts_verified_alias_participant() {
     );
 }
 
+/// Retention at the recache seam on the fixture store clock: a
+/// plain record retransmitted in a later second renews its row
+/// past the original deadline, while an envelope record is never
+/// rewritten and still expires on the original timestamp.
+#[cfg(test)]
+#[tokio::test]
+async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
+    use std::time::{Duration, Instant};
+
+    for envelope in [false, true] {
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::clone(&backend)).await;
+        let own_pn: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetAccount(Some({
+                let mut proto = wa::ADVSignedDeviceIdentity::default();
+                proto.details = Some(vec![0; 32]);
+                proto.account_signature_key = Some(vec![0; 32]);
+                proto.account_signature = Some(vec![0; 64]);
+                proto.device_signature = Some(vec![0; 64]);
+                proto
+            })))
+            .await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                own_pn.clone(),
+            )))
+            .await;
+        let requester = own_pn.with_device(7);
+        crate::test_utils::seed_peer_session(&client, &requester).await;
+        let chat: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        let msg_id = if envelope {
+            "RETENTION-ENVELOPE-1"
+        } else {
+            "RETENTION-PLAIN-1"
+        };
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        let plain = waproto::codec::message_to_vec(&message);
+        let stored = if envelope {
+            wrap_group_audience(&plain, std::slice::from_ref(&requester)).unwrap()
+        } else {
+            plain.clone()
+        };
+        client
+            .add_recent_message(&chat, msg_id, &message, Some(Arc::new(stored.clone())))
+            .await;
+        // The DB write behind the L1 insert is spawned; wait for the row.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if backend
+                .get_sent_message(&chat.to_string(), msg_id)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(stored.as_slice())
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture row must land before the clock advances"
+            );
+            tokio::task::yield_now().await;
+        }
+
+        let t_after = wacore::time::now_secs();
+        // Fall into a strictly later store second, so a renewal
+        // write is distinguishable from the original timestamp.
+        let second_deadline = Instant::now() + Duration::from_secs(5);
+        while wacore::time::now_secs() <= t_after {
+            assert!(
+                Instant::now() < second_deadline,
+                "the store clock must cross a second boundary"
+            );
+            tokio::task::yield_now().await;
+        }
+        client
+            .retransmit_message(
+                MessageRetransmission::new(
+                    chat.clone(),
+                    requester.clone(),
+                    message,
+                    crate::MessageId::new(msg_id).unwrap(),
+                    1,
+                )
+                .with_recipient(chat.clone()),
+            )
+            .await
+            .unwrap();
+
+        if envelope {
+            assert_eq!(
+                backend
+                    .get_sent_message(&chat.to_string(), msg_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(stored.as_slice()),
+                "the envelope bytes must survive the retransmission untouched"
+            );
+            assert_eq!(
+                backend
+                    .delete_expired_sent_messages(t_after + 1)
+                    .await
+                    .unwrap(),
+                1,
+                "an envelope record is never renewed by a plain recache"
+            );
+        } else {
+            // Poll until the renewal write lands: a cutoff at the
+            // original second boundary then deletes nothing, forever.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if backend
+                    .delete_expired_sent_messages(t_after + 1)
+                    .await
+                    .unwrap()
+                    == 0
+                    && backend
+                        .get_sent_message(&chat.to_string(), msg_id)
+                        .await
+                        .unwrap()
+                        .is_some()
+                {
+                    break;
+                }
+                assert!(Instant::now() < deadline, "the renewal write must land");
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                backend
+                    .get_sent_message(&chat.to_string(), msg_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(plain.as_slice()),
+                "the plain record remains available past its original deadline"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 #[tokio::test]
 async fn audience_binding_persists_in_record_bytes_and_fails_closed_when_absent() {
@@ -735,14 +884,17 @@ async fn envelope_authorizes(
     if !hit {
         return false;
     }
-    let mut forms: Vec<&Jid> = vec![wire_requester, encryption_jid];
     let alias_pair =
         verified_history_retry_addresses(client, &[wire_requester.clone(), encryption_jid.clone()])
             .await;
-    if let Some(pair) = &alias_pair {
-        forms.push(&pair[0]);
-        forms.push(&pair[1]);
-    }
+    // Only the verified alias pair may add identity forms beyond
+    // the wire requester. An unverified forward encryption form
+    // never satisfies the participant match on its own; the exact
+    // device hit above stays as it was.
+    let forms: Vec<&Jid> = match &alias_pair {
+        Some(pair) => vec![wire_requester, encryption_jid, &pair[0], &pair[1]],
+        None => vec![wire_requester],
+    };
     let participant_ok = participants.is_some_and(|participants| {
         participants
             .iter()
@@ -2453,7 +2605,7 @@ impl Client {
         }
 
         let encoded = waproto::codec::message_to_vec(&request.message);
-        let (scheduled, has_envelope, cached_matches_supplied) = {
+        let (scheduled, has_envelope) = {
             // Check pending before the read: a writer finishing
             // between the two could otherwise be overwritten by the
             // recache below after its envelope landed.
@@ -2466,9 +2618,6 @@ impl Client {
                 || cached
                     .as_deref()
                     .is_some_and(|bytes| strip_group_audience(bytes).is_some());
-            let cached_matches_supplied = cached
-                .as_deref()
-                .is_some_and(|bytes| bytes.as_slice() == encoded.as_slice());
             let stored = cached.as_deref().map(|bytes| {
                 let payload = strip_group_audience(bytes).unwrap_or(bytes);
                 crate::features::scheduled::ScheduledRetry::split(payload)
@@ -2487,7 +2636,7 @@ impl Client {
                 }
                 _ => None,
             };
-            (scheduled, has_envelope, cached_matches_supplied)
+            (scheduled, has_envelope)
         };
         if wacore::send::contains_group_history_payload(&request.message) {
             if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
@@ -2534,10 +2683,9 @@ impl Client {
         } = request;
         let message_id = message_id.into_string();
         let pre_encoded = Arc::new(encoded);
-        // Identical bytes are already stored, so recaching would be
-        // a redundant overwrite and is skipped. The recheck narrows
-        // the remaining absent-record window but does not close it:
-        // closing it would need a conditional store write.
+        // Recaching plain bytes renews retention. The recheck
+        // narrows the envelope-overwrite window but does not close
+        // it: closing it would need a conditional store write.
         let has_envelope_now = has_envelope
             || self.has_audience_commit(&chat, &message_id)
             || self
@@ -2548,7 +2696,6 @@ impl Client {
         if scheduled.is_none()
             && !wacore::send::contains_group_history_payload(&message)
             && !has_envelope_now
-            && !cached_matches_supplied
         {
             // An existing envelope unit stays untouched; recaching
             // supplied bytes over it would strip its evidence.

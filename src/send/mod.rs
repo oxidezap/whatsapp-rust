@@ -4561,6 +4561,61 @@ impl Client {
         Ok(None)
     }
 
+    /// Serialize the retry payload and reserve its base audience
+    /// charge atomically. Pure computation and one registry lock;
+    /// no routing or discovery I/O. Synchronous: its temporaries
+    /// stay on the call stack with no per-send allocation.
+    fn prepare_group_audience_reservation(
+        &self,
+        to: &Jid,
+        request_id: &str,
+        message: &wa::Message,
+        borrowed_message_id: bool,
+        is_scheduled: bool,
+    ) -> Result<
+        (
+            Option<std::sync::Arc<Vec<u8>>>,
+            Option<std::sync::Arc<Vec<u8>>>,
+            Option<crate::retry::AudiencePermit>,
+        ),
+        SendError,
+    > {
+        // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
+        let shared_content = message
+            .message_context_info
+            .is_unset()
+            .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
+        // The retry record is written once, by the agreeing ack,
+        // reusing these already serialized bytes. A borrowed id
+        // (edit) keeps the original send's record untouched and
+        // reserves nothing.
+        let retry_payload =
+            if borrowed_message_id && !is_scheduled {
+                None
+            } else {
+                Some(shared_content.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(waproto::codec::message_to_vec(message))
+                }))
+            };
+        // Reserve count plus the base charge atomically before
+        // routing, discovery, and every send effect (pending cold
+        // retry, rotation, preparation). The exact charge is topped
+        // up from the addressed snapshot the send already resolves,
+        // so no second resolver runs here and one permit covers
+        // admission through the write.
+        let audience_permit = match &retry_payload {
+            Some(payload) if !wacore::send::contains_group_history_payload(message) => {
+                Some(self.reserve_audience_permit(
+                    to,
+                    request_id,
+                    crate::retry::audience_charge(payload.len(), std::iter::empty(), is_scheduled),
+                )?)
+            }
+            _ => None,
+        };
+        Ok((shared_content, retry_payload, audience_permit))
+    }
+
     pub(crate) async fn send_message_impl(
         &self,
         to: Jid,
@@ -5253,44 +5308,19 @@ impl Client {
         let audience_permit: Option<crate::retry::AudiencePermit>;
         let mut distribution_guard: Option<async_lock::MutexGuardArc<()>> = None;
         let node = {
-            // One encode feeds retry cache and wire; mci-hoist re-encodes (folded context).
-            // Serializing the payload is pure computation, so it and
-            // the atomic base reservation run before any routing or
-            // discovery I/O of this send. The retry record is written
-            // once, by the agreeing ack, reusing these bytes. A
-            // borrowed id (edit) keeps the original send's record
-            // untouched and reserves nothing.
-            let shared_content = message
-                .message_context_info
-                .is_unset()
-                .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
-            retry_payload = if borrowed_message_id && !is_scheduled {
-                None
-            } else {
-                Some(shared_content.clone().unwrap_or_else(|| {
-                    std::sync::Arc::new(waproto::codec::message_to_vec(message))
-                }))
-            };
-            // Reserve count plus the base charge atomically before
-            // routing, discovery, and every send effect (pending
-            // cold retry, rotation, preparation). The exact charge
-            // is topped up below from the addressed snapshot this
-            // send already resolves, so no second resolver runs here
-            // and one permit covers admission through the write.
-            audience_permit = match &retry_payload {
-                Some(payload) if !wacore::send::contains_group_history_payload(message) => {
-                    Some(self.reserve_audience_permit(
-                        to,
-                        request_id,
-                        crate::retry::audience_charge(
-                            payload.len(),
-                            std::iter::empty(),
-                            is_scheduled,
-                        ),
-                    )?)
-                }
-                _ => None,
-            };
+            // Serializing the payload is pure computation, so it
+            // and the atomic base reservation run before any
+            // routing or discovery I/O of this send.
+            let (shared, payload, permit) = self.prepare_group_audience_reservation(
+                to,
+                request_id,
+                message,
+                borrowed_message_id,
+                is_scheduled,
+            )?;
+            let shared_content = shared;
+            retry_payload = payload;
+            audience_permit = permit;
 
             // No send-level lock: encrypt_group_message serializes the
             // sender-key chain advance per (group, sender) at the cipher.
