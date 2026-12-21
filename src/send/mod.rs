@@ -4574,6 +4574,9 @@ impl Client {
     /// charge atomically. Pure computation and one registry lock;
     /// no routing or discovery I/O. Synchronous: its temporaries
     /// stay on the call stack with no per-send allocation.
+    /// Never inlined, so its frame stays out of the send future
+    /// layout under every feature set.
+    #[inline(never)]
     fn prepare_group_audience_reservation(
         &self,
         to: &Jid,
