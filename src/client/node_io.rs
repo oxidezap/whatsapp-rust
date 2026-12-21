@@ -3213,40 +3213,9 @@ impl Client {
                 && node.get_attr("code").is_none()
                 && node.get_attr("error").is_none()
                 && let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string())
-                && let Some(payload) = group_devices
-                    .as_ref()
-                    .and_then(|sent| sent.retry_payload.clone())
-                && let Some(permit) = group_devices
-                    .as_ref()
-                    .and_then(|sent| sent.audience_permit.clone())
             {
                 let sent = group_devices.as_ref().expect("checked above");
-                let client = Arc::clone(self);
-                let group = waiter.jid.clone();
-                let devices = Arc::clone(&sent.devices);
-                // Claim ownership synchronously, before spawn: only
-                // the permit holder may write this unit. Dropping
-                // the permit at task end releases capacity and the
-                // registry entry, including on error or cancel.
-                if let Some(held) = permit.take_guard() {
-                    self.runtime.spawn_detached(Box::pin(async move {
-                        let _held = held;
-                        let _permit = permit;
-                        let mut addressed: Vec<Jid> = devices.devices().to_vec();
-                        addressed.extend(
-                            devices
-                                .frozen_signal_addresses()
-                                .iter()
-                                .map(|(_, signal)| signal.clone()),
-                        );
-                        if !client
-                            .store_group_audience_record(&group, &id, &payload, &addressed)
-                            .await
-                        {
-                            log::warn!("Failed to bind audience evidence");
-                        }
-                    }));
-                }
+                self.spawn_audience_bind(sent, &waiter.jid, &id);
             }
             return crate::send::GroupRollbackCompletion::NotRequired;
         }

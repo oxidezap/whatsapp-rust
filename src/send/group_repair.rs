@@ -459,7 +459,8 @@ impl Client {
         };
         // WA Web leaves schedule metadata off group phash repairs. The
         // recipient keeps the sealed envelope pending for the MEX reveal.
-        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(&bytes);
+        let stripped = crate::retry::strip_group_audience(&bytes).unwrap_or(&bytes);
+        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(stripped);
         let message = waproto::codec::message_decode(payload)?;
         let media = scheduled.map_or_else(
             || wacore::send::media_type_from_message(&message),
@@ -1026,8 +1027,15 @@ mod tests {
             } else {
                 None
             };
-            let repair =
-                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
+            let fallback = sent.retry_payload.clone();
+            let repair = client.repair_group_message(
+                &group,
+                "CONTINUITY",
+                *sent,
+                fallback,
+                generation,
+                None,
+            );
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());

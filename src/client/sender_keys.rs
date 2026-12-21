@@ -11,25 +11,35 @@ pub(crate) struct RetryRecord {
     pub(crate) message: wa::Message,
     pub(crate) scheduled: Option<crate::features::scheduled::ScheduledRetry>,
     pub(crate) history: Option<crate::retry::HistoryPayloadProvenance>,
+    /// Full stored bytes when this record carries an audience
+    /// envelope, so consuming lookups can restore the exact unit.
+    pub(crate) audience_envelope: Option<std::sync::Arc<Vec<u8>>>,
     pub(crate) consumed: bool,
 }
 
 impl RetryRecord {
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self, waproto::protobuf::DecodeError> {
-        let (scheduled, history, payload) =
+        let (scheduled, history, audience_envelope, payload) =
             match crate::retry::HistoryPayloadProvenance::split(bytes) {
-                Some((history, payload)) => (None, Some(history), payload),
+                Some((history, payload)) => (None, Some(history), None, payload),
                 None => {
-                    let payload = crate::retry::strip_group_audience(bytes).unwrap_or(bytes);
+                    let stripped = crate::retry::strip_group_audience(bytes);
+                    let payload = stripped.unwrap_or(bytes);
                     let (scheduled, payload) =
                         crate::features::scheduled::ScheduledRetry::split(payload);
-                    (scheduled, None, payload)
+                    (
+                        scheduled,
+                        None,
+                        stripped.map(|_| std::sync::Arc::new(bytes.to_vec())),
+                        payload,
+                    )
                 }
             };
         Ok(Self {
             message: waproto::codec::message_decode(payload)?,
             scheduled,
             history,
+            audience_envelope,
             consumed: false,
         })
     }
@@ -1009,13 +1019,36 @@ impl Client {
         self.store_wrapped_audience_record(chat, id, encoded).await
     }
 
-    async fn store_wrapped_audience_record(&self, chat: &Jid, id: &str, encoded: Vec<u8>) -> bool {
+    pub(crate) async fn store_wrapped_audience_record(
+        &self,
+        chat: &Jid,
+        id: &str,
+        encoded: Vec<u8>,
+    ) -> bool {
         let key = self.make_chat_message_id(chat, id).await;
         let backend = self.persistence_manager.backend();
-        if let Err(error) = backend
-            .store_sent_message(&key.chat.to_string(), key.id.as_str(), &encoded)
-            .await
-        {
+        let inner = crate::retry::strip_group_audience(&encoded).unwrap_or(&encoded);
+        let scheduled_at = crate::features::scheduled::ScheduledRetry::split(inner)
+            .0
+            .map(|retry| retry.scheduled_at);
+        let stored = match scheduled_at {
+            Some(at) => {
+                backend
+                    .store_scheduled_sent_message(
+                        &key.chat.to_string(),
+                        key.id.as_str(),
+                        &encoded,
+                        at,
+                    )
+                    .await
+            }
+            None => {
+                backend
+                    .store_sent_message(&key.chat.to_string(), key.id.as_str(), &encoded)
+                    .await
+            }
+        };
+        if let Err(error) = stored {
             log::warn!("Audience record store failed: {error}");
             return false;
         }

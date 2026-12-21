@@ -1463,6 +1463,7 @@ mod tests {
             recipient: None,
             group_info: None,
             pre_encoded: None,
+            audience_envelope: None,
         }
     }
 
