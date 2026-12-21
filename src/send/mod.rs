@@ -313,6 +313,12 @@ impl From<crate::retry::RetryPrepareError> for SendError {
     }
 }
 
+impl From<crate::retry::AudienceCapacityUnavailable> for SendError {
+    fn from(error: crate::retry::AudienceCapacityUnavailable) -> Self {
+        Self::Internal(Box::new(error))
+    }
+}
+
 impl From<GroupError> for SendError {
     fn from(err: GroupError) -> Self {
         match err {
@@ -622,6 +628,13 @@ struct SendBranchOutput {
     requires_connection_generation_check: bool,
     /// Of those, the ones that produced no `<enc>`. Empty on a complete fan-out.
     dm_unreached: Vec<Jid>,
+    /// Group branch only: canonical proto bytes already serialized for
+    /// the wire, retained for the phash repair fallback and written
+    /// once as the retry record when the ack agrees.
+    retry_payload: Option<std::sync::Arc<Vec<u8>>>,
+    /// Group branch only: capacity reserved before preparation for
+    /// the single audience write on agreeing ack.
+    audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
 struct GroupBranchRequest<'a> {
@@ -633,6 +646,7 @@ struct GroupBranchRequest<'a> {
     group_metadata_freshness: crate::cache::Freshness,
     device_freshness: crate::cache::Freshness,
     borrowed_message_id: bool,
+    is_scheduled: bool,
 }
 
 struct DmBranchRequest<'a> {
@@ -793,6 +807,8 @@ impl SendBranchOutput {
             group_devices: None,
             requires_connection_generation_check: false,
             dm_unreached: Vec::new(),
+            retry_payload: None,
+            audience_permit: None,
         }
     }
 }
@@ -4726,6 +4742,8 @@ impl Client {
             group_devices,
             requires_connection_generation_check,
             dm_unreached,
+            retry_payload,
+            audience_permit,
         } = if peer && !to.is_group() {
             box_send_branch(self.send_peer_branch(&to, message, request_id, expected_peer_identity))
                 .await?
@@ -4757,6 +4775,7 @@ impl Client {
                 group_metadata_freshness,
                 device_freshness,
                 borrowed_message_id: skip_retry_cache,
+                is_scheduled,
             }))
             .await?
         } else {
@@ -4850,6 +4869,26 @@ impl Client {
             _ => None,
         };
         let caller_handles_ack = caller_ack.is_some();
+        // Capture a scheduled publish's exact stored bytes before
+        // publication; the agreeing ack registers the write handoff
+        // and transfers ownership to its detached writer.
+        let snapshot_payload = if to.is_group()
+            && ack_phash.is_some()
+            && retry_payload.is_some()
+            && !wacore::send::contains_group_history_payload(message)
+        {
+            let has_scheduled_wire = caller_ack
+                .as_deref()
+                .is_some_and(|context| context.has_scheduled_wire());
+            let captured = if has_scheduled_wire {
+                self.recent_message_bytes(&to, request_id).await
+            } else {
+                None
+            };
+            captured.or_else(|| retry_payload.clone())
+        } else {
+            retry_payload.clone()
+        };
         let mut ack_marking_record: Option<MarkedDevicesRecord> = None;
         if let Some(context) = caller_ack.as_deref_mut() {
             context.expected_phash = ack_phash.clone();
@@ -4895,6 +4934,8 @@ impl Client {
                         },
                         chain: distributed_chain,
                         pending_seq: self.sender_key_pending_seq(),
+                        retry_payload: snapshot_payload.clone(),
+                        audience_permit: audience_permit.clone(),
                     });
                 context.repair = Some(ScheduledAckRepair {
                     generation: send_generation,
@@ -4971,6 +5012,8 @@ impl Client {
                             },
                             chain: distributed_chain,
                             pending_seq: self.sender_key_pending_seq(),
+                            retry_payload: snapshot_payload.clone(),
+                            audience_permit: audience_permit.clone(),
                         }),
                     ),
                 );
@@ -5184,6 +5227,7 @@ impl Client {
             group_metadata_freshness,
             device_freshness,
             borrowed_message_id,
+            is_scheduled,
         } = request;
         let topology_generation = self.device_topology.current();
         // Every arm of the prepare match below assigns these four.
@@ -5197,6 +5241,8 @@ impl Client {
         // stale without a member sending something first.
         let group_ack_phash: Option<wacore_binary::CompactString>;
         let group_devices;
+        let retry_payload: Option<std::sync::Arc<Vec<u8>>>;
+        let audience_permit: Option<crate::retry::AudiencePermit>;
         let mut distribution_guard: Option<async_lock::MutexGuardArc<()>> = None;
         let node = {
             // No send-level lock: encrypt_group_message serializes the
@@ -5223,18 +5269,44 @@ impl Client {
                 .message_context_info
                 .is_unset()
                 .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
-            // Store serialized message bytes for retry (lightweight). Skip when
-            // the id is borrowed: it would replace the original message's
-            // retry-cache entry, so a retry receipt for it returns this edit.
-            if !borrowed_message_id {
-                self.add_recent_message(to, request_id, message, shared_content.clone())
-                    .await;
-            }
+            // The retry record is written once, by the agreeing ack,
+            // reusing these already serialized bytes. A borrowed id
+            // (edit) keeps the original send's record untouched.
+            retry_payload = if borrowed_message_id && !is_scheduled {
+                None
+            } else {
+                Some(shared_content.clone().unwrap_or_else(|| {
+                    std::sync::Arc::new(waproto::codec::message_to_vec(message))
+                }))
+            };
 
             let to_str = to.to_string();
             let (own_sending_jid, _) = match group_info.addressing_mode {
                 AddressingMode::Lid => (own_lid.clone(), "lid"),
                 AddressingMode::Pn => (own_jid.clone(), "pn"),
+            };
+            // Reserve before any state effect of this send (pending
+            // cold retry, rotation, preparation). Device resolution
+            // here is the same memoized read the send performs later;
+            // its error propagates exactly as the later resolve's would.
+            audience_permit = match &retry_payload {
+                Some(payload) if !wacore::send::contains_group_history_payload(message) => {
+                    let addressed = self
+                        .resolve_group_devices_memoized(to, &group_info, &own_sending_jid)
+                        .await?;
+                    let charge = crate::retry::audience_charge(
+                        payload.len(),
+                        addressed.devices().iter().chain(
+                            addressed
+                                .frozen_signal_addresses()
+                                .iter()
+                                .map(|(_, signal)| signal),
+                        ),
+                        is_scheduled,
+                    );
+                    Some(self.reserve_audience_permit(to, request_id, charge)?)
+                }
+                _ => None,
             };
             self.retry_pending_sender_key_cold(to, &to_str, Some(&own_sending_jid))
                 .await?;
@@ -5452,6 +5524,22 @@ impl Client {
                     targets
                 }
             };
+            // Top up the reservation to the final addressed set
+            // before preparation. The set may have changed since
+            // admission; growing is the only permitted direction.
+            if let (Some(permit), Some(payload)) = (&audience_permit, &retry_payload) {
+                let final_charge = crate::retry::audience_charge(
+                    payload.len(),
+                    addressed.devices().iter().chain(
+                        addressed
+                            .frozen_signal_addresses()
+                            .iter()
+                            .map(|(_, signal)| signal),
+                    ),
+                    is_scheduled,
+                );
+                permit.grow_to(final_charge)?;
+            }
             let mut store_adapter = self.signal_adapter();
             let mut stores = store_adapter.as_signal_stores();
             match wacore::send::prepare_group_stanza_with_expected_chain(
@@ -5625,6 +5713,8 @@ impl Client {
             recipient_fanout: None,
             dm_devices: None,
             dm_unreached: Vec::new(),
+            retry_payload,
+            audience_permit,
         })
     }
 
@@ -6366,6 +6456,8 @@ impl Client {
             } else {
                 prepared.unreached_devices
             },
+            retry_payload: None,
+            audience_permit: None,
         })
     }
 
@@ -6560,6 +6652,8 @@ impl Client {
             group_devices: None,
             requires_connection_generation_check: true,
             dm_unreached: prepared.unreached_devices,
+            retry_payload: None,
+            audience_permit: None,
         })
     }
 
@@ -8497,6 +8591,15 @@ mod tests {
         );
 
         let initial = fixture.stanza(0).await;
+        // Drive the agreeing ack so the real hook binds the admitted
+        // author devices; the receipt below waits on its gate.
+        let phash = attr_value(&initial, "phash").expect("group stanza carries a phash");
+        let ack = NodeBuilder::new("ack")
+            .attr("class", "message")
+            .attr("id", sent.message_id.as_str())
+            .attr("phash", phash.as_str())
+            .build();
+        assert!(client.handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack)));
         let retry =
             capture_message_retry(client, group, author_lid, sent.message_id.as_str()).await;
         let initial_meta = initial.get().get_optional_child("meta").unwrap();
@@ -10662,6 +10765,22 @@ mod tests {
                 "skmsg"
             );
 
+            // Drive the agreeing ack so the real hook binds the
+            // admitted member device; the resends below wait on its
+            // gate instead of racing the detached write.
+            let stanza0 = fixture.stanza(0).await;
+            let phash = attr_value(&stanza0, "phash").expect("group stanza carries a phash");
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "message")
+                .attr("id", id)
+                .attr("phash", phash.as_str())
+                .build();
+            assert!(
+                fixture
+                    .client
+                    .handle_ack_response_arc(&crate::test_utils::node_to_owned_ref(&ack))
+            );
+
             // Exercise the public API, then the automatic receipt path against
             // the same cached semantic content and group addressing mode.
             fixture
@@ -11811,6 +11930,38 @@ mod tests {
             needs.contains(&member),
             "the member that spoke must be back on the distribution list"
         );
+    }
+
+    #[tokio::test]
+    async fn group_send_rejected_before_any_effect_when_audience_capacity_is_full() {
+        let fixture = GroupSendFixture::new().await;
+        let mut permits = Vec::new();
+        for i in 0..crate::retry::AUDIENCE_PERMIT_MAX_COUNT {
+            permits.push(
+                fixture
+                    .client
+                    .reserve_audience_permit(&fixture.group, &format!("FILL{i}"), 1)
+                    .unwrap(),
+            );
+        }
+        let error = fixture
+            .client
+            .send_message(fixture.group.clone(), wa::Message::text("blocked"))
+            .await
+            .expect_err("saturated audience capacity must reject before sending");
+        assert!(
+            matches!(&error, SendError::Internal(source)
+                if source.downcast_ref::<crate::retry::AudienceCapacityUnavailable>().is_some()),
+            "{error}"
+        );
+        assert_eq!(
+            fixture.transport.sent_count(),
+            0,
+            "nothing reached the wire"
+        );
+        drop(permits);
+        fixture.send_text("fits now").await;
+        assert!(fixture.transport.sent_count() > 0);
     }
 
     /// The server answers a group send with its own view of the participant

@@ -3205,6 +3205,49 @@ impl Client {
             );
         }
         if server.as_str() == waiter.expected {
+            // An agreeing ack with no error is the only settlement that
+            // admits the addressed devices for this exact message, so
+            // it alone binds their evidence to the retry record. A
+            // rejection, a mismatch, or no ack never reaches this write.
+            if group_devices.is_some()
+                && node.get_attr("code").is_none()
+                && node.get_attr("error").is_none()
+                && let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string())
+                && let Some(payload) = group_devices
+                    .as_ref()
+                    .and_then(|sent| sent.retry_payload.clone())
+                && let Some(permit) = group_devices
+                    .as_ref()
+                    .and_then(|sent| sent.audience_permit.clone())
+            {
+                let sent = group_devices.as_ref().expect("checked above");
+                let client = Arc::clone(self);
+                let group = waiter.jid.clone();
+                let devices = Arc::clone(&sent.devices);
+                // Claim ownership synchronously, before spawn: only
+                // the permit holder may write this unit. Dropping
+                // the permit at task end releases capacity and the
+                // registry entry, including on error or cancel.
+                if let Some(held) = permit.take_guard() {
+                    self.runtime.spawn_detached(Box::pin(async move {
+                        let _held = held;
+                        let _permit = permit;
+                        let mut addressed: Vec<Jid> = devices.devices().to_vec();
+                        addressed.extend(
+                            devices
+                                .frozen_signal_addresses()
+                                .iter()
+                                .map(|(_, signal)| signal.clone()),
+                        );
+                        if !client
+                            .store_group_audience_record(&group, &id, &payload, &addressed)
+                            .await
+                        {
+                            log::warn!("Failed to bind audience evidence");
+                        }
+                    }));
+                }
+            }
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let generation = group_devices.as_ref().map_or_else(
@@ -3215,6 +3258,13 @@ impl Client {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let ack_at = self.runtime.monotonic_time();
+        // The record is written only on agreement, so a mismatch
+        // repair falls back to the payload retained in the snapshot.
+        let resend_payload = resend_payload.or_else(|| {
+            group_devices
+                .as_ref()
+                .and_then(|sent| sent.retry_payload.clone())
+        });
         let client = Arc::clone(self);
         let server = server.as_str().to_string();
         // Read off the ack rather than stored on the waiter: the id is only
@@ -5297,6 +5347,8 @@ mod tests {
             addressing_mode: wacore::types::message::AddressingMode::Pn,
             chain: None,
             pending_seq: 0,
+            retry_payload: None,
+            audience_permit: None,
         };
         client.set_generation_for_test(2, Ordering::Release);
         let ack = NodeBuilder::new("ack")

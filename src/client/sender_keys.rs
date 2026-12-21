@@ -15,13 +15,14 @@ pub(crate) struct RetryRecord {
 }
 
 impl RetryRecord {
-    fn decode(bytes: &[u8]) -> Result<Self, waproto::protobuf::DecodeError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, waproto::protobuf::DecodeError> {
         let (scheduled, history, payload) =
             match crate::retry::HistoryPayloadProvenance::split(bytes) {
                 Some((history, payload)) => (None, Some(history), payload),
                 None => {
+                    let payload = crate::retry::strip_group_audience(bytes).unwrap_or(bytes);
                     let (scheduled, payload) =
-                        crate::features::scheduled::ScheduledRetry::split(bytes);
+                        crate::features::scheduled::ScheduledRetry::split(payload);
                     (scheduled, None, payload)
                 }
             };
@@ -978,6 +979,52 @@ impl Client {
                 None
             }
         }
+    }
+
+    /// Write the one retry record for an ordinary group send whose
+    /// ack agreed with our phash: the already serialized payload
+    /// bytes plus the exact admitted device list, in a single unit.
+    /// Called only from that ack path. For a scheduled publish the
+    /// caller passes the exact stored scheduled bytes captured
+    /// before publication, wrapped whole so classification and
+    /// bytes are reused as stored. A store failure propagates as
+    /// `false` and leaves no new record, so the gate fails closed
+    /// instead of presuming admission.
+    pub(crate) async fn store_group_audience_record(
+        &self,
+        chat: &Jid,
+        id: &str,
+        payload: &[u8],
+        devices: &[Jid],
+    ) -> bool {
+        if let Some(existing) = self.recent_message_bytes(chat, id).await
+            && crate::retry::strip_group_audience(&existing).is_some()
+        {
+            return true;
+        }
+        let Some(encoded) = crate::retry::wrap_group_audience(payload, devices) else {
+            log::warn!("Audience evidence exceeds encoding limits");
+            return false;
+        };
+        self.store_wrapped_audience_record(chat, id, encoded).await
+    }
+
+    async fn store_wrapped_audience_record(&self, chat: &Jid, id: &str, encoded: Vec<u8>) -> bool {
+        let key = self.make_chat_message_id(chat, id).await;
+        let backend = self.persistence_manager.backend();
+        if let Err(error) = backend
+            .store_sent_message(&key.chat.to_string(), key.id.as_str(), &encoded)
+            .await
+        {
+            log::warn!("Audience record store failed: {error}");
+            return false;
+        }
+        if self.cache_config.recent_messages_enabled {
+            self.recent_messages
+                .insert(key, std::sync::Arc::new(encoded))
+                .await;
+        }
+        true
     }
 
     pub(crate) async fn store_scheduled_retry(

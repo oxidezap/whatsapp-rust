@@ -80,6 +80,13 @@ pub(crate) struct GroupSendSnapshot {
     /// settles debt pended before it was sent, never a forget
     /// requested after.
     pub(crate) pending_seq: u64,
+    /// Canonical proto bytes already serialized for this send,
+    /// retained for phash repair and for the single retry-record
+    /// write on agreeing ack.
+    pub(crate) retry_payload: Option<Arc<Vec<u8>>>,
+    /// Capacity permit reserved before publication; the agreeing
+    /// ack transfers it to the single owning writer.
+    pub(crate) audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -639,6 +646,8 @@ mod tests {
             addressing_mode: AddressingMode::Pn,
             chain: None,
             pending_seq: 0,
+            retry_payload: None,
+            audience_permit: None,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
