@@ -366,7 +366,10 @@ pub async fn reject(
 }
 
 /// End a still-ringing, retained 1:1 offer with `<terminate reason="timeout">`.
-/// The host decides when to time out; this does not schedule a timer.
+/// The host owns the deadline and decides when to time out; this does not schedule
+/// a timer, and no expiry time is guaranteed. This is not a decline, and it only
+/// applies while the offer is still pending: if the offer was already answered
+/// or superseded, it fails without sending.
 pub async fn timeout(
     host: &dyn DirectCallHost,
     incoming: &wacore::types::call::IncomingCall,

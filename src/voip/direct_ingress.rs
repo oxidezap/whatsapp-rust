@@ -7,7 +7,8 @@ use log::{debug, warn};
 use std::sync::Arc;
 use wacore::stanza::call::{
     CAPABILITY_INDEX_MLOW_V1, CapabilityBit, REJECT_REASON_BUSY, REJECT_REASON_ENC,
-    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE, TerminateParams,
+    TERMINATE_REASON_ACCEPTED_ELSEWHERE, TERMINATE_REASON_REJECTED_ELSEWHERE,
+    TERMINATE_REASON_TIMEOUT, TerminateParams,
     VideoStateParams, build_offer_ack_receipt, build_terminate, build_video_state, capability_bit,
     parse_call_stanza,
 };
@@ -169,6 +170,7 @@ pub(crate) async fn apply_answer(
     nr: &NodeRef<'_>,
     direct_accept: Option<&AuthorizedAnswer>,
     direct_accept_alias: Option<&Jid>,
+    timeout_after_answer: bool,
 ) -> bool {
     let epoch = client.call_state().epoch();
     let initial_generation = client.call_registry().generation_of(call.action.call_id());
@@ -191,7 +193,14 @@ pub(crate) async fn apply_answer(
             "call: peer selected audio rates {received_rates:?}, expected {}",
             expected.signaling_rate
         );
-        dismiss_outgoing_siblings(&**client, call, epoch, initial_generation).await;
+        dismiss_outgoing_siblings(
+            &**client,
+            call,
+            epoch,
+            initial_generation,
+            timeout_after_answer,
+        )
+        .await;
         if !current() {
             return false;
         }
@@ -435,7 +444,14 @@ pub(crate) async fn apply_answer(
     }
     // Caller-side multi-device dismiss: when one of the callee's devices accepts or
     // rejects an outbound call of ours, tell the rest to stop ringing.
-    dismiss_outgoing_siblings(&**client, call, epoch, initial_generation).await;
+    dismiss_outgoing_siblings(
+        &**client,
+        call,
+        epoch,
+        initial_generation,
+        timeout_after_answer,
+    )
+    .await;
     if !current() {
         return false;
     }
@@ -502,8 +518,10 @@ pub(crate) async fn canonical_call_identity(
 /// dismiss is caller-driven (the callee never dismisses its own siblings; verified vs WA Web + APK).
 /// The rung device set lives on the registry session (`take_dismiss_targets`), consumed one-shot so a
 /// duplicate accept/reject can't re-dismiss. No-op for any other action, or a call we aren't the
-/// caller of (inbound call, single-device callee, or one already dismissed). A `Terminate` needs no
-/// handling here: the call ends, its registry entry (and the device set with it) goes away.
+/// caller of (inbound call, single-device callee, or one already dismissed). A timeout
+/// `<terminate>` on a still-unanswered outgoing call is terminal like a decline, so it
+/// dismisses the other rung devices with reason `timeout`. Once an answer is recorded,
+/// that reason is out of scope and neither dismiss nor teardown runs for it.
 /// Whether a `<reject>` says the DEVICE is unavailable rather than that the callee declined.
 ///
 /// `busy` is a per-device statement (already in a call, or a companion with no voice support); the
@@ -520,13 +538,34 @@ pub(crate) fn reject_is_device_busy(action: &CallAction) -> bool {
     )
 }
 
+/// Whether a timeout `<terminate>` arrived for a generation whose outgoing answer was
+/// already recorded. A timeout ends only a still-unanswered offer, so it must not tear
+/// down, or dismiss devices for, a call another device has already answered.
+pub(crate) fn timeout_terminate_after_answer(
+    host: &dyn DirectCallHost,
+    call_id: &str,
+    generation: u64,
+    action: &CallAction,
+) -> bool {
+    matches!(action, CallAction::Terminate { reason, .. }
+        if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT))
+        && host
+            .call_registry()
+            .answering_device_if_current(call_id, generation)
+            .is_some()
+}
+
 async fn dismiss_outgoing_siblings(
     client: &dyn DirectCallHost,
     call: &IncomingCall,
     epoch: u64,
     generation: Option<u64>,
+    timeout_after_answer: bool,
 ) {
     if !operation_current(client, call.action.call_id(), epoch, generation) {
+        return;
+    }
+    if timeout_after_answer {
         return;
     }
     let reason = match &call.action {
@@ -536,6 +575,11 @@ async fn dismiss_outgoing_siblings(
         // consuming the rung set here would leave a later genuine accept with nothing to dismiss.
         CallAction::Reject { .. } if reject_is_device_busy(&call.action) => return,
         CallAction::Reject { .. } => TERMINATE_REASON_REJECTED_ELSEWHERE,
+        CallAction::Terminate { reason, .. }
+            if reason.as_deref() == Some(TERMINATE_REASON_TIMEOUT) =>
+        {
+            TERMINATE_REASON_TIMEOUT
+        }
         _ => return,
     };
     let call_id = call.action.call_id();
@@ -1897,6 +1941,124 @@ mod tests {
             host.call_registry()
                 .generation_of("DIRECT-INGRESS")
                 .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn timeout_terminate_after_answer_keeps_the_session_and_plain_terminate_ends_it() {
+        use wacore::voip_control::CallPhase;
+
+        let host = Host::new();
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        let generation = host.call_registry().insert(outgoing);
+        host.call_registry()
+            .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        assert!(
+            host.call_registry()
+                .transition("DIRECT-INGRESS", CallPhase::Connecting)
+        );
+
+        for sender in [peer().with_device(3), peer().with_device(2)] {
+            let timeout = stanza("terminate", sender, own(), &[("reason", "timeout")]);
+            assert!(
+                ingest_direct_call(host.clone(), &timeout.as_node_ref())
+                    .await
+                    .expect("timeout terminate")
+                    .is_none(),
+                "an out of scope timeout must not surface as a terminal call event"
+            );
+            assert_eq!(
+                host.call_registry()
+                    .answering_device_if_current("DIRECT-INGRESS", generation),
+                Some(peer().with_device(2))
+            );
+            assert!(
+                host.call_registry()
+                    .is_current("DIRECT-INGRESS", generation)
+            );
+        }
+        assert_eq!(
+            host.call_registry()
+                .snapshot("DIRECT-INGRESS")
+                .expect("answered session")
+                .ring_devices,
+            vec![peer().with_device(2), peer().with_device(3)]
+        );
+        assert!(host.sent.lock().expect("sent").is_empty());
+
+        let hangup = stanza("terminate", peer().with_device(2), own(), &[]);
+        assert!(
+            ingest_direct_call(host.clone(), &hangup.as_node_ref())
+                .await
+                .expect("plain terminate")
+                .is_some()
+        );
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
+        assert!(host.sent.lock().expect("sent").is_empty());
+    }
+
+    #[tokio::test]
+    async fn timeout_terminate_before_answer_dismisses_the_other_rung_device_and_ends_the_call() {
+        use wacore::voip_control::CallPhase;
+
+        let host = Host::new();
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        host.call_registry().insert(outgoing);
+
+        let timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        assert!(
+            ingest_direct_call(host.clone(), &timeout.as_node_ref())
+                .await
+                .expect("timeout terminate")
+                .is_some()
+        );
+        assert!(
+            host.call_registry()
+                .generation_of("DIRECT-INGRESS")
+                .is_none()
+        );
+
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        let node = sent[0].as_node_ref();
+        assert_eq!(
+            node.get_attr("to")
+                .map(|value| value.as_str().into_owned()),
+            Some(peer().with_device(2).to_string())
+        );
+        let terminate = node
+            .get_optional_child("terminate")
+            .expect("dismiss terminate");
+        assert_eq!(
+            terminate
+                .get_attr("reason")
+                .map(|value| value.as_str().into_owned()),
+            Some("timeout".to_owned())
+        );
+        assert_eq!(
+            terminate
+                .get_attr("call-id")
+                .map(|value| value.as_str().into_owned()),
+            Some("DIRECT-INGRESS".to_owned())
+        );
+        assert_eq!(
+            terminate
+                .get_attr("call-creator")
+                .map(|value| value.as_str().into_owned()),
+            Some(own().to_string())
         );
     }
 

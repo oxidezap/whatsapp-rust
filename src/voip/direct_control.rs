@@ -196,6 +196,16 @@ async fn finish_direct_offer(
     let epoch = host.call_state().epoch();
     let _transition = host.lock_answer_transition(call_id).await;
     host.call_state().ensure_epoch(epoch)?;
+    // A same-ID redelivery of a call this device already answered gets a fresh ringing
+    // token, so the token check below would pass. The registered call is the authority:
+    // never signal a pending-offer ending for it. Drop only this token so a later peer
+    // terminate cannot report the answered call as missed.
+    if host.call_registry().generation_of(call_id).is_some() {
+        let _ = host
+            .call_registry()
+            .take_current_ringing_offer(call_id, generation);
+        return Err(CallError::CallEndedDuringSetup);
+    }
     let stanza = build(&host.generate_request_id());
     // Consume before the send so a peer terminate during the write cannot report a missed call.
     if !host

@@ -883,6 +883,95 @@ async fn timeout_terminates_only_the_retained_direct_offer_once() {
 }
 
 #[tokio::test]
+async fn timeout_of_a_same_id_redelivery_of_an_answered_call_sends_nothing() {
+    let host = Host::new();
+    let first_node = incoming_node();
+    let first = direct::ingest(host.clone(), &first_node.as_node_ref())
+        .await
+        .expect("first ingress")
+        .expect("first offer");
+    let (source, sink) = ports();
+    let handle = direct::accept_pcm(host.clone(), &first, source, sink)
+        .await
+        .expect("accept first offer");
+    assert!(handle.media_connected());
+    let active_generation = host
+        .call_registry()
+        .generation_of("DIRECT-INCOMING")
+        .expect("answered call registered");
+
+    let mut redelivery_node = incoming_node();
+    redelivery_node.attrs.insert("id", "INCOMING-REDELIVERY");
+    let redelivered = direct::ingest(host.clone(), &redelivery_node.as_node_ref())
+        .await
+        .expect("redelivery ingress")
+        .expect("redelivered offer retained");
+    assert_ne!(redelivered.ringing_generation(), Some(active_generation));
+    let sent_before = host.sent.lock().unwrap().len();
+    assert!(matches!(
+        direct::timeout(&*host, &redelivered).await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+    assert!(matches!(
+        direct::timeout(&*host, &first).await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+    assert_eq!(host.sent.lock().unwrap().len(), sent_before);
+    assert_eq!(
+        host.call_registry().generation_of("DIRECT-INCOMING"),
+        Some(active_generation)
+    );
+    assert!(handle.media_connected());
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
+
+    let mut second_redelivery_node = incoming_node();
+    second_redelivery_node.attrs.insert("id", "INCOMING-REDELIVERY-2");
+    let second_redelivered = direct::ingest(host.clone(), &second_redelivery_node.as_node_ref())
+        .await
+        .expect("second redelivery ingress")
+        .expect("second redelivered offer retained");
+    let sent_before_reject = host.sent.lock().unwrap().len();
+    assert!(matches!(
+        direct::reject(&*host, &second_redelivered).await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+    assert_eq!(host.sent.lock().unwrap().len(), sent_before_reject);
+    assert_eq!(
+        host.call_registry().generation_of("DIRECT-INCOMING"),
+        Some(active_generation)
+    );
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
+    assert!(matches!(
+        handle.terminate().await,
+        super::CallTermination::PeerNotified
+    ));
+    host.assert_empty();
+}
+
+#[tokio::test]
+async fn timeout_still_ends_a_pending_offer_when_another_call_is_active() {
+    let host = Host::new();
+    let node = incoming_node();
+    let offer = direct::ingest(host.clone(), &node.as_node_ref())
+        .await
+        .expect("ingress")
+        .expect("offer");
+    let other_generation = host.state.registry().insert(
+        wacore::voip_control::CallSession::new_outgoing("OTHER-CALL", peer(), peer()),
+    );
+    direct::timeout(&*host, &offer)
+        .await
+        .expect("timeout pending offer");
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
+    assert_eq!(
+        host.call_registry().generation_of("OTHER-CALL"),
+        Some(other_generation)
+    );
+    assert!(host.call_registry().remove("OTHER-CALL"));
+    host.assert_empty();
+}
+
+#[tokio::test]
 async fn an_old_retained_offer_cannot_time_out_or_accept_a_same_id_redelivery() {
     let host = Host::new();
     let first = incoming_node();
