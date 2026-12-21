@@ -2,7 +2,6 @@
 
 use super::call_ingress::Ingested;
 use super::direct::DirectCallHost;
-use super::direct_control::DirectTeardown;
 use crate::client::CallError;
 use log::{debug, warn};
 use std::sync::Arc;
@@ -617,7 +616,13 @@ async fn dismiss_outgoing_siblings(
     };
     let call_id = call.action.call_id();
 
-    let Some((call_creator, devices)) = client.call_registry().take_dismiss_targets(call_id) else {
+    let taken = match generation {
+        Some(generation) => client
+            .call_registry()
+            .take_dismiss_targets_if_current(call_id, generation),
+        None => client.call_registry().take_dismiss_targets(call_id),
+    };
+    let Some((call_creator, devices)) = taken else {
         // Either not our outgoing call, the call already deregistered, the rung set was already
         // consumed (a duplicate accept), or it rang a single device. If a multi-device callee's
         // sibling is still ringing and we land here, the rung set wasn't there to dismiss from.
@@ -641,16 +646,6 @@ async fn dismiss_outgoing_siblings(
         answerer.observe(),
         others.len()
     );
-    // Arm local completion for the authorized generation only now that the
-    // operation is generation-checked, immediately before the fanout awaits.
-    // A cancelled write drops this guard and retires that generation alone.
-    let mut timeout_cleanup = None;
-    if let TimeoutTerminateScope::DirectOutgoingPending(scope_generation) = timeout_scope
-        && generation == Some(scope_generation)
-    {
-        timeout_cleanup =
-            Some(DirectTeardown::new(client, call_id, scope_generation));
-    }
     for dev in &others {
         if !operation_current(client, call_id, epoch, generation) {
             return;
@@ -673,9 +668,6 @@ async fn dismiss_outgoing_siblings(
                 dev.observe()
             ),
         }
-    }
-    if let Some(cleanup) = timeout_cleanup.as_mut() {
-        cleanup.disarm();
     }
 }
 

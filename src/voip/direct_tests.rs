@@ -883,6 +883,43 @@ async fn timeout_terminates_only_the_retained_direct_offer_once() {
 }
 
 #[tokio::test]
+async fn cancelling_a_timeout_write_settles_without_resurrecting_the_offer() {
+    let host = Host::new();
+    let node = incoming_node();
+    let offer = direct::ingest(host.clone(), &node.as_node_ref())
+        .await
+        .expect("ingress")
+        .expect("offer");
+    let token = offer.ringing_generation().expect("retained offer token");
+    host.gate_sends.store(true, Ordering::Relaxed);
+    let mut timeout = Box::pin(direct::timeout(&*host, &offer));
+    assert!(futures::poll!(timeout.as_mut()).is_pending());
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
+    assert_eq!(host.call_registry().ringing_token("DIRECT-INCOMING"), None);
+    let mut redelivery = incoming_node();
+    redelivery.attrs.insert("id", "INCOMING-DURING-TIMEOUT");
+    assert!(
+        direct::ingest(host.clone(), &redelivery.as_node_ref())
+            .await
+            .expect("redelivery ingress")
+            .is_none()
+    );
+    assert!(
+        !host
+            .call_registry()
+            .is_current_ringing_offer("DIRECT-INCOMING", token)
+    );
+    assert_eq!(host.sent.lock().unwrap().len(), 2);
+    drop(timeout);
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
+    assert!(matches!(
+        direct::timeout(&*host, &offer).await,
+        Err(CallError::CallEndedDuringSetup)
+    ));
+    assert_eq!(host.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn timeout_of_a_same_id_redelivery_of_an_answered_call_sends_nothing() {
     let host = Host::new();
     let first_node = incoming_node();

@@ -612,6 +612,14 @@ fn pending_initial_group_control_matches(
         && call.action.call_creator().to_non_ad() == call_creator.to_non_ad()
 }
 
+/// Lifecycle state of one retained ringing slot. A terminal send in flight keeps
+/// the same slot and quota as the ringing offer it consumed the token from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingingOfferState {
+    Ringing(u64),
+    TerminalPending(u64),
+}
+
 /// Thread-safe map of active calls keyed by call-id.
 pub struct CallRegistry {
     inner: Mutex<HashMap<String, CallEntry>>,
@@ -636,7 +644,7 @@ pub struct CallRegistry {
     /// `_ringingCalls`: it is the ONLY signal that distinguishes a genuine missed call (a `<terminate>`
     /// for an offer still ringing) from a `<terminate>` for an answered or outgoing call. Active-call
     /// absence cannot tell them apart, since an answered call leaves the map on teardown too.
-    ringing: Mutex<HashMap<String, u64>>,
+    ringing: Mutex<HashMap<String, RingingOfferState>>,
 }
 
 impl Default for CallRegistry {
@@ -708,7 +716,9 @@ impl CallRegistry {
     }
 
     /// The ringing-offer set. Poison policy as in [`active_calls`](Self::active_calls).
-    fn ringing_calls(&self) -> std::sync::MutexGuard<'_, HashMap<String, u64>> {
+    fn ringing_calls(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, RingingOfferState>> {
         self.ringing
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -853,7 +863,7 @@ impl CallRegistry {
             let ringing = self.ringing_calls();
             let bytes = ringing
                 .keys()
-                .map(|call_id| size_of::<(String, u64)>() + call_id.heap_bytes())
+                .map(|call_id| size_of::<(String, RingingOfferState)>() + call_id.heap_bytes())
                 .sum::<usize>();
             (ringing.len(), bytes)
         };
@@ -1967,7 +1977,12 @@ impl CallRegistry {
                 // The generation already ended (a buffered rekey whose fan-out failed tears it
                 // down, say) without consuming its marker: release that marker too, so a later
                 // terminate does not report a missed call nobody was shown.
-                if !map.contains_key(call_id) && ringing.get(call_id) == Some(&generation) {
+                if !map.contains_key(call_id)
+                    && matches!(
+                        ringing.get(call_id),
+                        Some(RingingOfferState::Ringing(existing)) if *existing == generation
+                    )
+                {
                     ringing.remove(call_id);
                 }
                 return false;
@@ -1977,7 +1992,10 @@ impl CallRegistry {
             if entry.offer_attempts != 0
                 || !entry.offer_unpresented
                 || entry.session.phase() != CallPhase::Ringing
-                || ringing.get(call_id) != Some(&generation)
+                || !matches!(
+                    ringing.get(call_id),
+                    Some(RingingOfferState::Ringing(existing)) if *existing == generation
+                )
             {
                 return false;
             }
@@ -2061,7 +2079,7 @@ impl CallRegistry {
                 if count_attempt {
                     entry.offer_attempts = entry.offer_attempts.saturating_add(1);
                 }
-                ringing.insert(call_id, entry.generation);
+                ringing.insert(call_id, RingingOfferState::Ringing(entry.generation));
                 GroupOfferAdmission {
                     generation: entry.generation,
                     joined_in_flight,
@@ -2095,7 +2113,7 @@ impl CallRegistry {
                 {
                     return Err(GroupStateApply::InvalidSnapshot);
                 }
-                ringing.insert(call_id.clone(), generation);
+                ringing.insert(call_id.clone(), RingingOfferState::Ringing(generation));
                 map.insert(call_id, entry);
                 GroupOfferAdmission {
                     generation,
@@ -2146,7 +2164,10 @@ impl CallRegistry {
     pub fn insert_direct_for_offer(&self, session: CallSession, token: u64) -> Option<u64> {
         let generation = {
             let mut ringing = self.ringing_calls();
-            if ringing.get(&session.call_id).copied() != Some(token) {
+            if !matches!(
+                ringing.get(&session.call_id),
+                Some(RingingOfferState::Ringing(existing)) if *existing == token
+            ) {
                 return None;
             }
             let mut map = self.active_calls();
@@ -3714,6 +3735,23 @@ impl CallRegistry {
         Some((entry.session.call_creator.clone(), devices))
     }
 
+    /// Like [`take_dismiss_targets`](Self::take_dismiss_targets), but the list is
+    /// taken only while `generation` still owns this call ID, so a replacement
+    /// generation's targets cannot be consumed by a stale operation.
+    pub fn take_dismiss_targets_if_current(
+        &self,
+        call_id: &str,
+        generation: u64,
+    ) -> Option<(Jid, Vec<Jid>)> {
+        let mut map = self.active_calls();
+        let entry = map.get_mut(call_id).filter(|entry| entry.generation == generation)?;
+        if entry.session.ring_devices.is_empty() {
+            return None;
+        }
+        let devices = std::mem::take(&mut entry.session.ring_devices);
+        Some((entry.session.call_creator.clone(), devices))
+    }
+
     pub fn active_count(&self) -> usize {
         self.active_calls().len()
     }
@@ -3740,7 +3778,8 @@ impl CallRegistry {
         self.admit_ringing(call_id, true)
     }
 
-    /// Admit one offer attempt only while no call with this ID is registered active.
+    /// Admit one offer attempt only while no call with this ID is registered active
+    /// and no terminal send for it is in flight.
     /// The check and the marker insertion happen under the same registry locks, so a
     /// registration landing first makes this refuse instead of ringing the call again.
     /// Supersession of a still-unanswered attempt behaves as in
@@ -3760,7 +3799,13 @@ impl CallRegistry {
         refuse_if_active: bool,
     ) -> Option<u64> {
         let mut ringing = self.ringing_calls();
-        if !replace && let Some(token) = ringing.get(call_id) {
+        if matches!(
+            ringing.get(call_id),
+            Some(RingingOfferState::TerminalPending(_))
+        ) {
+            return None;
+        }
+        if !replace && let Some(RingingOfferState::Ringing(token)) = ringing.get(call_id) {
             return Some(*token);
         }
         let active = refuse_if_active.then(|| self.active_calls());
@@ -3774,11 +3819,11 @@ impl CallRegistry {
             return None;
         }
         let token = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        ringing.insert(call_id.to_owned(), token);
+        ringing.insert(call_id.to_owned(), RingingOfferState::Ringing(token));
         Some(token)
     }
 
-    fn ringing_admits(ringing: &HashMap<String, u64>, call_id: &str) -> bool {
+    fn ringing_admits(ringing: &HashMap<String, RingingOfferState>, call_id: &str) -> bool {
         ringing.contains_key(call_id)
             || (ringing.len() < MAX_RINGING_CALLS
                 && call_id.len() <= MAX_RINGING_CALL_ID_BYTES
@@ -3788,14 +3833,20 @@ impl CallRegistry {
 
     /// Whether this exact offer attempt still owns the ringing marker after an asynchronous wait.
     pub fn is_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
-        self.ringing_calls().get(call_id).copied() == Some(token)
+        matches!(
+            self.ringing_calls().get(call_id),
+            Some(RingingOfferState::Ringing(existing)) if *existing == token
+        )
     }
 
     /// The token of the offer ringing under `call_id` right now, so a later consumer can take
     /// that offer without taking a same-ID one that started ringing meanwhile.
     #[must_use]
     pub fn ringing_token(&self, call_id: &str) -> Option<u64> {
-        self.ringing_calls().get(call_id).copied()
+        match self.ringing_calls().get(call_id) {
+            Some(RingingOfferState::Ringing(token)) => Some(*token),
+            _ => None,
+        }
     }
 
     /// Whether `generation` is current and was registered by a call-link join.
@@ -3809,16 +3860,56 @@ impl CallRegistry {
     /// Cancel an asynchronous offer attempt without removing a newer same-ID redelivery.
     pub fn take_current_ringing_offer(&self, call_id: &str, token: u64) -> bool {
         let mut ringing = self.ringing_calls();
-        if ringing.get(call_id).copied() != Some(token) {
+        if !matches!(
+            ringing.get(call_id),
+            Some(RingingOfferState::Ringing(existing)) if *existing == token
+        ) {
             return false;
         }
         ringing.remove(call_id);
         true
     }
 
-    /// Whether a pending incoming-offer marker still exists for `call_id`.
+    /// Move the current ringing marker for a terminal send into the terminal-pending
+    /// state in the same slot. Admission through
+    /// [`admit_incoming_offer_if_inactive`](Self::admit_incoming_offer_if_inactive)
+    /// refuses while that state exists, so a redelivery cannot ring again mid-send.
+    pub fn take_current_ringing_offer_for_terminal(&self, call_id: &str, token: u64) -> bool {
+        let mut ringing = self.ringing_calls();
+        let Some(state) = ringing.get_mut(call_id) else {
+            return false;
+        };
+        if *state != RingingOfferState::Ringing(token) {
+            return false;
+        }
+        *state = RingingOfferState::TerminalPending(token);
+        true
+    }
+
+    /// Settle an in-flight terminal send recorded by
+    /// [`take_current_ringing_offer_for_terminal`](Self::take_current_ringing_offer_for_terminal)
+    /// by removing its slot. A failed or cancelled send is ambiguous delivery, so
+    /// settling never restores the offer. Returns whether the pending state matched.
+    pub fn settle_terminal_ringing_offer(&self, call_id: &str, token: u64) -> bool {
+        let mut ringing = self.ringing_calls();
+        if !matches!(
+            ringing.get(call_id),
+            Some(RingingOfferState::TerminalPending(existing)) if *existing == token
+        ) {
+            return false;
+        }
+        ringing.remove(call_id);
+        true
+    }
+
+    /// Whether an incoming offer for `call_id` is still ringing. A slot whose
+    /// terminal send is in flight is no longer ringing, even though it still
+    /// occupies its ringing slot until the send settles.
     pub fn is_ringing(&self, call_id: &str) -> bool {
-        self.ringing_calls().contains_key(call_id)
+        matches!(
+            self.ringing_calls().get(call_id),
+            Some(RingingOfferState::Ringing(_))
+        )
     }
 
     /// Consume the ringing flag for `call_id`, returning whether it was still ringing. True means a
@@ -8601,6 +8692,62 @@ mod tests {
             .admit_incoming_offer_if_inactive("CID")
             .expect("admitted after the active call ended");
         assert!(reg.is_current_ringing_offer("CID", admitted));
+    }
+
+    #[test]
+    fn terminal_pending_blocks_admission_until_settled() {
+        let reg = CallRegistry::new();
+        let token = reg
+            .admit_incoming_offer_if_inactive("CID")
+            .expect("admitted while inactive");
+        assert!(reg.take_current_ringing_offer_for_terminal("CID", token));
+        assert!(!reg.is_ringing("CID"));
+        assert_eq!(reg.memory_stats().entries, 1);
+        assert!(!reg.is_current_ringing_offer("CID", token));
+        assert_eq!(reg.ringing_token("CID"), None);
+        assert!(reg.admit_incoming_offer_if_inactive("CID").is_none());
+        assert!(reg.admit_incoming_offer("CID").is_none());
+        assert!(!reg.try_mark_incoming_ringing("CID"));
+
+        assert!(reg.settle_terminal_ringing_offer("CID", token));
+        assert!(!reg.is_ringing("CID"));
+        assert!(!reg.is_current_ringing_offer("CID", token));
+        assert!(!reg.settle_terminal_ringing_offer("CID", token));
+
+        let next = reg
+            .admit_incoming_offer_if_inactive("CID")
+            .expect("admitted after the terminal send settled");
+        assert_ne!(next, token);
+        assert!(reg.is_current_ringing_offer("CID", next));
+        assert!(!reg.settle_terminal_ringing_offer("CID", token));
+        assert!(reg.is_current_ringing_offer("CID", next));
+
+        assert!(reg.take_current_ringing_offer_for_terminal("CID", next));
+        reg.abort_all();
+        assert!(!reg.is_ringing("CID"));
+        assert!(!reg.settle_terminal_ringing_offer("CID", next));
+        assert!(reg.admit_incoming_offer_if_inactive("CID").is_some());
+    }
+
+    #[test]
+    fn dismiss_targets_are_taken_only_for_the_current_generation() {
+        let reg = CallRegistry::new();
+        let creator = Jid::new("111111111111111", Server::Lid);
+        let first_device = Jid::new("222222222222222", Server::Lid).with_device(2);
+        let mut first = session("CID");
+        first.ring_devices = vec![first_device.clone()];
+        let stale = reg.insert(first);
+        let second_device = Jid::new("222222222222222", Server::Lid).with_device(3);
+        let mut second = session("CID");
+        second.ring_devices = vec![second_device.clone()];
+        let current = reg.insert(second);
+
+        assert!(reg.take_dismiss_targets_if_current("CID", stale).is_none());
+        assert_eq!(
+            reg.take_dismiss_targets_if_current("CID", current),
+            Some((creator, vec![second_device]))
+        );
+        assert!(reg.take_dismiss_targets_if_current("CID", current).is_none());
     }
 
     #[test]

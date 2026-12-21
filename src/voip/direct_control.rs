@@ -7,6 +7,7 @@ use wacore::stanza::call::{TerminateParams, build_mute_v2, build_reject, build_t
 use wacore::stanza::group_call::{build_active_group_accept, build_active_group_preaccept};
 use wacore::types::call::{CallAction, IncomingCall};
 use wacore::voip_control::CallDirection;
+use wacore::voip_control::registry::CallRegistry;
 use wacore_binary::Jid;
 
 use super::direct::DirectCallHost;
@@ -197,6 +198,32 @@ impl Drop for DirectTeardown<'_> {
     }
 }
 
+/// Settles an in-flight terminal send for one ringing token when dropped at the
+/// end of the send. A failed or cancelled write may already have been handed to
+/// the transport, so settling never resurrects the offer.
+struct TerminalSendGuard<'a> {
+    registry: Arc<CallRegistry>,
+    call_id: &'a str,
+    token: u64,
+}
+
+impl<'a> TerminalSendGuard<'a> {
+    fn new(host: &'a dyn DirectCallHost, call_id: &'a str, token: u64) -> Self {
+        Self {
+            registry: host.call_registry(),
+            call_id,
+            token,
+        }
+    }
+}
+
+impl Drop for TerminalSendGuard<'_> {
+    fn drop(&mut self) {
+        self.registry
+            .settle_terminal_ringing_offer(self.call_id, self.token);
+    }
+}
+
 async fn finish_direct_offer(
     host: &dyn DirectCallHost,
     call_id: &str,
@@ -218,12 +245,14 @@ async fn finish_direct_offer(
     }
     let stanza = build(&host.generate_request_id());
     // Consume before the send so a peer terminate during the write cannot report a missed call.
+    // The terminal marker blocks same-ID admission until the send settles.
     if !host
         .call_registry()
-        .take_current_ringing_offer(call_id, generation)
+        .take_current_ringing_offer_for_terminal(call_id, generation)
     {
         return Err(CallError::CallEndedDuringSetup);
     }
+    let _terminal = TerminalSendGuard::new(host, call_id, generation);
     host.send_node(stanza).await
 }
 
