@@ -26,8 +26,8 @@ use super::codec_probe::InboundCodecProbe;
 use super::demux::{RelayPacketKind, classify_relay_packet, unwrap_group_forwarding_packet};
 use super::group_audio::ParticipantAudioMixer;
 use super::group_media::{
-    GroupAudioReject, GroupEpochApply, GroupMediaError, GroupMediaRegistry, GroupMediaStream,
-    GroupRosterApply, group_device_is_local,
+    GroupAudioRejectInternal, GroupEpochApply, GroupMediaError, GroupMediaRegistry,
+    GroupMediaStream, GroupRosterApply, group_device_is_local,
 };
 use super::h264::{VideoFrame, au_has_idr, au_is_keyframe};
 use super::media_stats::{AudioHealthAlarm, AudioHealthWatch, CODEC_FLAP_LIMIT, CallMediaStats};
@@ -4294,17 +4294,17 @@ impl CallEngine {
         // problem for a packet no key was ever tried on, and now that the silence reason weighs
         // that counter against `rtp_received`, a departing participant's tail could name the whole
         // window an authentication failure.
-        let participant = match group.registry.unprotect_audio(pkt) {
+        let participant = match group.registry.unprotect_audio_internal(pkt) {
             Ok(participant) => participant,
             // The shared step succeeded and the media layer refused the padding:
             // counted like the direct caller's invalid outcomes and never as
             // `srtp_unprotect_failed`. The payload is still rejected.
-            Err(GroupAudioReject::InvalidPadding) => {
+            Err(GroupAudioRejectInternal::InvalidPadding) => {
                 self.media_stats.relay_packet_unclassified =
                     self.media_stats.relay_packet_unclassified.saturating_add(1);
                 return;
             }
-            Err(GroupAudioReject::Unprotect) => {
+            Err(GroupAudioRejectInternal::Unprotect) => {
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
                 return;
@@ -4313,7 +4313,7 @@ impl CallEngine {
             // is the ordinary tail of a participant an authoritative update just removed -- an
             // expected event, not a fault -- and the finding here is that it must not be reported as
             // a failing tag, which it no longer is. A counter for expected drops is its own change.
-            Err(GroupAudioReject::Unroutable) => {
+            Err(GroupAudioRejectInternal::Unroutable) => {
                 log::trace!("voip: group audio for an SSRC no longer on the roster");
                 return;
             }
