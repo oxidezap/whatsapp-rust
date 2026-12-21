@@ -180,6 +180,13 @@ jobs:
   compatibility-native:
     name: Compatibility profiles (native)
     runs-on: ubuntu-latest
+    env:
+      LANE: native
+      TOOLCHAIN: 1.100.1
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
     steps:
       - uses: actions/checkout@v7
         with:
@@ -209,22 +216,9 @@ jobs:
         run: mbx build --locked -p whatsapp-xtask
       - name: Validate native contracts before release
         if: inputs.release-check
-        env:
-          LANE: native
-          TOOLCHAIN: 1.100.1
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          CARGO_INCREMENTAL: "0"
-          CARGO_PROFILE_DEV_DEBUG: "1"
         run: target/debug/whatsapp-xtask ci compatibility --release --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Validate native candidate profiles and frozen consumers
         if: ${{ !inputs.release-check }}
-        env:
-          LANE: native
-          TOOLCHAIN: 1.100.1
-          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}
-          CARGO_INCREMENTAL: "0"
-          CARGO_PROFILE_DEV_DEBUG: "1"
         run: >
           target/debug/whatsapp-xtask ci compatibility --lane "$LANE" --toolchain "$TOOLCHAIN"
           --preparing-consumers "$PREPARING_CONSUMERS" --skip-semver
@@ -233,18 +227,19 @@ jobs:
           rm -rf -- target/consumers
           df -h .
       - name: Prove native SDK and host breaks fail downstream compilation
-        env:
-          LANE: native
-          TOOLCHAIN: 1.100.1
         run: target/debug/whatsapp-xtask ci compatibility-controls --lane "$LANE" --toolchain "$TOOLCHAIN"
       - name: Record native exact source commit
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         run: target/debug/whatsapp-xtask ci workflow qualification-sha
   compatibility-semver:
-    name: Compatibility semver (native) ${{ matrix.shard }}/3
+    name: Compatibility semver (native) ${{ matrix.shard }}/2
     if: ${{ !inputs.release-check }}
     runs-on: ubuntu-latest
+    env:
+      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -253,8 +248,6 @@ jobs:
             index: 0
           - shard: 2
             index: 1
-          - shard: 3
-            index: 2
     steps:
       - uses: actions/checkout@v7
         with:
@@ -281,11 +274,11 @@ jobs:
       - name: Build the qualification driver
         run: mbx build --locked -p whatsapp-xtask
       - name: Validate native semver shard
+        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.100.1 --semver-shard-index ${{ matrix.index }} --semver-shard-count 2
+      - name: Record native semver exact source commit
         env:
           EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          CARGO_INCREMENTAL: "0"
-          CARGO_PROFILE_DEV_DEBUG: "1"
-        run: target/debug/whatsapp-xtask ci compatibility --lane native --toolchain 1.100.1 --semver-shard-index ${{ matrix.index }} --semver-shard-count 3
+        run: target/debug/whatsapp-xtask ci workflow qualification-sha
   # Carries the exact required status name. always() so a failed, cancelled
   # or skipped part fails here instead of reporting a skipped success.
   compatibility-native-status:

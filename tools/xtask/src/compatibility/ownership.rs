@@ -273,7 +273,25 @@ mod tests {
         let source = include_str!("../../../../.github/workflows/supply-chain.yml");
         require_block(source, "      - name: Validate contracts before release", "      - name: Validate contracts before release\n        if: matrix.validation == 'contracts' && inputs.release-check\n        run: target/debug/whatsapp-xtask ci compatibility --release --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"").unwrap();
         require_block(source, "      - name: Validate candidate or frozen contracts", "      - name: Validate candidate or frozen contracts\n        if: ${{ matrix.validation == 'contracts' && !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\"\n          ${{ matrix.lane == 'wasm' && '--checkout-build-jobs 2' || '' }}").unwrap();
-        require_block(source, "    env:", "    env:\n      LANE: ${{ matrix.lane }}\n      TOOLCHAIN: ${{ matrix.toolchain }}\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && (matrix.lane == 'native' || matrix.lane == 'msrv') && 'api-hosts' || 'local' }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"").unwrap();
+        let matrix_env = "    env:\n      LANE: ${{ matrix.lane }}\n      TOOLCHAIN: ${{ matrix.toolchain }}\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && (matrix.lane == 'native' || matrix.lane == 'msrv') && 'api-hosts' || 'local' }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"";
+        assert!(
+            normalized(source).contains(&normalized(matrix_env)),
+            "compatibility matrix env drifted"
+        );
+        let native_env = format!(
+            "    env:\n      LANE: native\n      TOOLCHAIN: {}\n      EXPECTED_SHA: ${{{{ github.event.pull_request.head.sha || github.sha }}}}\n      PREPARING_CONSUMERS: ${{{{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}}}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"",
+            pinned_toolchain()
+        );
+        assert!(
+            normalized(source).contains(&normalized(&native_env)),
+            "native contracts job env drifted"
+        );
+        assert!(
+            normalized(source).contains(&normalized(
+                "    env:\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"\n    strategy:"
+            )),
+            "semver shard job env drifted"
+        );
         require_block(
             source,
             "    permissions:",
@@ -296,16 +314,17 @@ mod tests {
             "  compatibility-native-status:\n    name: Compatibility contracts (native)\n    needs: [compatibility-native, compatibility-semver]\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n    steps:\n      - name: Require every native compatibility part\n        env:\n          RELEASE_CHECK: ${{ inputs.release-check }}\n          PROFILES_RESULT: ${{ needs.compatibility-native.result }}\n          SEMVER_RESULT: ${{ needs.compatibility-semver.result }}\n        run: |\n          if [ \"$PROFILES_RESULT\" != \"success\" ]; then\n            echo \"::error::Compatibility profiles (native) finished with result ${PROFILES_RESULT}\"\n            exit 1\n          fi\n          if [ \"$RELEASE_CHECK\" != \"true\" ] && [ \"$SEMVER_RESULT\" != \"success\" ]; then\n            echo \"::error::a native semver shard finished with result ${SEMVER_RESULT}\"\n            exit 1\n          fi",
         )
         .unwrap();
-        require_block(source, "      - name: Validate native candidate profiles and frozen consumers", "      - name: Validate native candidate profiles and frozen consumers\n        if: ${{ !inputs.release-check }}\n        env:\n          LANE: native\n          TOOLCHAIN: 1.100.1\n          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n          PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}\n          CARGO_INCREMENTAL: \"0\"\n          CARGO_PROFILE_DEV_DEBUG: \"1\"\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\" --skip-semver").unwrap();
+        require_block(source, "      - name: Validate native candidate profiles and frozen consumers", "      - name: Validate native candidate profiles and frozen consumers\n        if: ${{ !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\" --skip-semver").unwrap();
         assert_eq!(
             source.matches("Compatibility contracts (native)").count(),
             1,
             "exactly one job may carry the required native contracts status name"
         );
         for fragment in [
-            "        include:\n          - shard: 1\n            index: 0\n          - shard: 2\n            index: 1\n          - shard: 3\n            index: 2",
-            "--semver-shard-index ${{ matrix.index }} --semver-shard-count 3",
+            "        include:\n          - shard: 1\n            index: 0\n          - shard: 2\n            index: 1",
+            "--semver-shard-index ${{ matrix.index }} --semver-shard-count 2",
             "cache-generation: rust-ci-qualification-native-semver-${{ matrix.shard }}",
+            "      - name: Record native semver exact source commit",
         ] {
             assert!(
                 source.contains(fragment),
