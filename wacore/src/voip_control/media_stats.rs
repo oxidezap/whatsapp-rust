@@ -273,11 +273,8 @@ impl AudioHealthWatch {
         if now.saturating_sub(self.window_start) < SILENT_WINDOW_MS {
             return None;
         }
-        let (rtp, produced, keepalive) = (
-            self.window_rtp,
-            self.window_produced,
-            self.window_keepalive,
-        );
+        let (rtp, produced, keepalive) =
+            (self.window_rtp, self.window_produced, self.window_keepalive);
         // Captured BEFORE the window rolls: the silence being reported started when this window
         // did, not now. Taking it after would make every first alarm claim zero milliseconds of
         // silence despite the two full seconds that authorised it.
@@ -729,7 +726,9 @@ mod tests {
             watch.on_rtp(6_300);
             stats.rtp_received += 1;
         }
-        let alarm = watch.poll(6_300, &stats).expect("real media silence alarms");
+        let alarm = watch
+            .poll(6_300, &stats)
+            .expect("real media silence alarms");
         let AudioHealthAlarm::Silent {
             rtp_received,
             frames_produced,

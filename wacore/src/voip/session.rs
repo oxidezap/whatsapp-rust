@@ -4574,12 +4574,8 @@ mod tests {
             .collect();
 
         let lost = 1usize;
-        let repair = encode_fec_payload(&[
-            &plains[lost],
-            &plains[lost + 1],
-            &plains[lost + 2],
-        ])
-        .expect("repair over the padded plaintext packets");
+        let repair = encode_fec_payload(&[&plains[lost], &plains[lost + 1], &plains[lost + 2]])
+            .expect("repair over the padded plaintext packets");
 
         let mut completed = Vec::new();
         for (index, plain) in plains.iter().enumerate() {
@@ -4648,9 +4644,10 @@ mod tests {
         expected_au.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
         expected_au.extend_from_slice(&nal2);
 
-        assert!(rx
-            .reassemble(vec![released(plain(100, false, &padded(&nal1)))])
-            .is_empty());
+        assert!(
+            rx.reassemble(vec![released(plain(100, false, &padded(&nal1)))])
+                .is_empty()
+        );
         assert!(
             rx.reassemble(vec![released(plain(101, true, &invalid_nal))])
                 .is_empty(),
