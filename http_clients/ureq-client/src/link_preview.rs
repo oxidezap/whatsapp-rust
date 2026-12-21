@@ -956,41 +956,91 @@ fn tag_boundary(bytes: &[u8], at: usize) -> bool {
 /// Find the `>` ending the tag at `lt`. A quote opens only at the
 /// start of an attribute value, where the WHATWG tokenizer enters
 /// its quoted-value states. Inside an unquoted value a quote is
-/// ordinary text, so it cannot hide the closing `>`. A quote that
-/// opens at a value start and never closes scans to EOF here, and
-/// callers stop instead of rewinding to a plain `>`.
+/// ordinary text, so it cannot hide the closing `>`. An equals sign
+/// where a new attribute name is expected starts that name, as in
+/// `=x=...`, instead of arming a value. A quote that opens at a
+/// value start and never closes scans to EOF here, and callers stop
+/// instead of rewinding to a plain `>`.
 fn find_tag_close(lower: &str, lt: usize) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        TagName,
+        BeforeAttrName,
+        AttrName,
+        AfterAttrName,
+        BeforeValue,
+        Unquoted,
+    }
+
     let bytes = lower.as_bytes();
     let mut quote: Option<u8> = None;
-    let mut before_value = false;
-    let mut in_unquoted_value = false;
+    let mut state = State::TagName;
     let mut i = lt;
     while i < bytes.len() {
         let byte = bytes[i];
         match quote {
-            Some(q) if byte == q => quote = None,
+            Some(q) if byte == q => {
+                quote = None;
+                state = State::BeforeAttrName;
+            }
             Some(_) => {}
             None if byte == b'>' => return Some(i),
-            None if (byte == b'"' || byte == b'\'') && before_value => {
-                quote = Some(byte);
-                before_value = false;
-            }
-            None if byte == b'=' && in_unquoted_value => {}
-            None if byte == b'=' && before_value => {
-                before_value = false;
-                in_unquoted_value = true;
-            }
-            None if byte == b'=' => before_value = true,
-            None if byte.is_ascii_whitespace() => {
-                if !before_value {
-                    in_unquoted_value = false;
-                }
-            }
-            None if byte == b'"' || byte == b'\'' => {}
             None => {
-                if before_value {
-                    before_value = false;
-                    in_unquoted_value = true;
+                if state == State::BeforeValue && (byte == b'"' || byte == b'\'') {
+                    quote = Some(byte);
+                } else {
+                    state = match state {
+                        State::TagName => {
+                            if byte.is_ascii_whitespace() || (byte == b'/' && i > lt + 1) {
+                                State::BeforeAttrName
+                            } else {
+                                State::TagName
+                            }
+                        }
+                        State::BeforeAttrName => {
+                            if byte.is_ascii_whitespace() || byte == b'/' {
+                                State::BeforeAttrName
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::AttrName => {
+                            if byte.is_ascii_whitespace() {
+                                State::AfterAttrName
+                            } else if byte == b'/' {
+                                State::BeforeAttrName
+                            } else if byte == b'=' {
+                                State::BeforeValue
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::AfterAttrName => {
+                            if byte.is_ascii_whitespace() {
+                                State::AfterAttrName
+                            } else if byte == b'/' {
+                                State::BeforeAttrName
+                            } else if byte == b'=' {
+                                State::BeforeValue
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::BeforeValue => {
+                            if byte.is_ascii_whitespace() {
+                                State::BeforeValue
+                            } else {
+                                State::Unquoted
+                            }
+                        }
+                        State::Unquoted => {
+                            if byte.is_ascii_whitespace() {
+                                State::BeforeAttrName
+                            } else {
+                                State::Unquoted
+                            }
+                        }
+                    };
                 }
             }
         }
@@ -2087,6 +2137,29 @@ mod tests {
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("a\"b"));
         assert_eq!(graph.description.as_deref(), Some("Desc"));
+    }
+
+    #[test]
+    fn open_graph_scans_values_after_equals_prefixed_attribute_names() {
+        let html =
+            r#"<div =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html =
+            r#"<meta =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title =x="a>b">Doc</title><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html =
+            r#"<script></script =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
     }
 
     #[test]
