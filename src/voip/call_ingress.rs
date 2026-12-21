@@ -34,6 +34,7 @@ use super::direct_ingress::{
     learn_offer_identity, reject_is_device_busy, routed_call_sender, send_offer_receipt,
     timeout_terminate_scope,
 };
+use super::direct_control::DirectTeardown;
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
     stale_claim_key, stale_notice_outcome, stale_offer_enc_bytes,
@@ -437,6 +438,21 @@ pub(crate) async fn ingest_stanza_observed(
                 }
             };
         } else {
+            // A redelivery for a call that is already registered active must not ring
+            // again. The answer lane serializes this check with the registration that
+            // answered the previous attempt, so no new marker is created for it. The
+            // epoch is rechecked after the wait, before anything is admitted.
+            let _admission = host.lock_answer_transition(call.action.call_id()).await;
+            if !live() {
+                return out;
+            }
+            if host
+                .call_registry()
+                .generation_of(call.action.call_id())
+                .is_some()
+            {
+                return out;
+            }
             let Some(token) = host
                 .call_registry()
                 .admit_incoming_offer(call.action.call_id())
@@ -469,14 +485,27 @@ pub(crate) async fn ingest_stanza_observed(
     // The generation a decline is authorized against, read before `apply_answer` checks it: a
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
-    let timeout_scope = answered_generation.map_or(TimeoutTerminateScope::Other, |generation| {
-        timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
-    });
+    let timeout_scope =
+        group_transition_generation.map_or(TimeoutTerminateScope::Other, |generation| {
+            timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
+        });
     if timeout_scope == TimeoutTerminateScope::DirectOutgoingAnswered {
         debug!(
             "call: ignoring timeout terminate for already answered call {}",
             call.action.call_id()
         );
+    }
+    // Arm local completion before sibling dismissal awaits a write. Cancellation
+    // drops this guard and retires the generation without depending on that I/O.
+    let mut timeout_cleanup = None;
+    if timeout_scope == TimeoutTerminateScope::DirectOutgoingPending
+        && let Some(generation) = group_transition_generation
+    {
+        timeout_cleanup = Some(DirectTeardown::new(
+            &*host,
+            call.action.call_id(),
+            generation,
+        ));
     }
     if !apply_answer(
         &host,
@@ -526,6 +555,23 @@ pub(crate) async fn ingest_stanza_observed(
             return out;
         }
     }
+    // A marker left by a same-ID redelivery of an already answered call is not the
+    // offer this terminate ends. Consume it without reporting the answered call as
+    // missed. This is scoped to a direct terminate for the current generation: a
+    // group ringing marker carries its entry generation, so it is exempt.
+    if matches!(call.action, CallAction::Terminate { .. })
+        && let Some(token) = ringing_token
+        && let Some(generation) = group_transition_generation
+        && generation != token
+        && host.call_registry().generation_of(call.action.call_id()) == Some(generation)
+        && !host
+            .call_registry()
+            .is_group_call_if_current(call.action.call_id(), generation)
+    {
+        let _ = host
+            .call_registry()
+            .take_current_ringing_offer(call.action.call_id(), token);
+    }
     if let CallAction::Terminate { reason, .. } = &call.action
         && ringing_token.is_some_and(|token| {
             host.call_registry()
@@ -563,6 +609,9 @@ pub(crate) async fn ingest_stanza_observed(
         && let Some(generation) = group_transition_generation
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
+        if let Some(cleanup) = timeout_cleanup.as_mut() {
+            cleanup.disarm();
+        }
     } else if matches!(&call.action, CallAction::Reject { .. }
             if !reject_is_device_busy(&call.action)
                 && !host.call_registry().is_group_call(call.action.call_id())

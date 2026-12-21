@@ -97,11 +97,7 @@ pub(crate) async fn terminate(
 ) -> Result<(), CallError> {
     let epoch = host.call_state().epoch();
     let pinned = host.call_state().registry().generation_of(call_id);
-    let _teardown = pinned.map(|generation| DirectTeardown {
-        host,
-        call_id,
-        generation,
-    });
+    let _teardown = pinned.map(|generation| DirectTeardown::new(host, call_id, generation));
     let _transition = host.lock_answer_transition(call_id).await;
     host.call_state().ensure_epoch(epoch)?;
     if host.call_state().registry().generation_of(call_id) != pinned {
@@ -141,11 +137,7 @@ pub(crate) async fn terminate_inner(
     generation: Option<u64>,
 ) -> (usize, Result<(), CallError>) {
     let epoch = host.call_state().epoch();
-    let _teardown = generation.map(|generation| DirectTeardown {
-        host,
-        call_id,
-        generation,
-    });
+    let _teardown = generation.map(|generation| DirectTeardown::new(host, call_id, generation));
     if call_id.is_empty() {
         return (0, Err(CallError::EmptyCallId));
     }
@@ -175,15 +167,33 @@ pub(crate) async fn terminate_inner(
     (notified, failure.map_or(Ok(()), Err))
 }
 
-struct DirectTeardown<'a> {
+pub(crate) struct DirectTeardown<'a> {
     host: &'a dyn DirectCallHost,
     call_id: &'a str,
     generation: u64,
+    armed: bool,
+}
+
+impl<'a> DirectTeardown<'a> {
+    pub(crate) fn new(host: &'a dyn DirectCallHost, call_id: &'a str, generation: u64) -> Self {
+        Self {
+            host,
+            call_id,
+            generation,
+            armed: true,
+        }
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for DirectTeardown<'_> {
     fn drop(&mut self) {
-        super::direct::terminate_local_if_current(self.host, self.call_id, self.generation);
+        if self.armed {
+            super::direct::terminate_local_if_current(self.host, self.call_id, self.generation);
+        }
     }
 }
 

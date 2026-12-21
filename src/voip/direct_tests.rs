@@ -900,20 +900,23 @@ async fn timeout_of_a_same_id_redelivery_of_an_answered_call_sends_nothing() {
         .generation_of("DIRECT-INCOMING")
         .expect("answered call registered");
 
+    let sent_before = host.sent.lock().unwrap().len();
     let mut redelivery_node = incoming_node();
     redelivery_node.attrs.insert("id", "INCOMING-REDELIVERY");
-    let redelivered = direct::ingest(host.clone(), &redelivery_node.as_node_ref())
-        .await
-        .expect("redelivery ingress")
-        .expect("redelivered offer retained");
-    assert_ne!(redelivered.ringing_generation(), Some(active_generation));
-    let sent_before = host.sent.lock().unwrap().len();
+    assert!(
+        direct::ingest(host.clone(), &redelivery_node.as_node_ref())
+            .await
+            .expect("redelivery ingress")
+            .is_none()
+    );
+    assert_eq!(host.sent.lock().unwrap().len(), sent_before);
+    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
     assert!(matches!(
-        direct::timeout(&*host, &redelivered).await,
+        direct::timeout(&*host, &first).await,
         Err(CallError::CallEndedDuringSetup)
     ));
     assert!(matches!(
-        direct::timeout(&*host, &first).await,
+        direct::reject(&*host, &first).await,
         Err(CallError::CallEndedDuringSetup)
     ));
     assert_eq!(host.sent.lock().unwrap().len(), sent_before);
@@ -922,24 +925,6 @@ async fn timeout_of_a_same_id_redelivery_of_an_answered_call_sends_nothing() {
         Some(active_generation)
     );
     assert!(handle.media_connected());
-    assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
-
-    let mut second_redelivery_node = incoming_node();
-    second_redelivery_node.attrs.insert("id", "INCOMING-REDELIVERY-2");
-    let second_redelivered = direct::ingest(host.clone(), &second_redelivery_node.as_node_ref())
-        .await
-        .expect("second redelivery ingress")
-        .expect("second redelivered offer retained");
-    let sent_before_reject = host.sent.lock().unwrap().len();
-    assert!(matches!(
-        direct::reject(&*host, &second_redelivered).await,
-        Err(CallError::CallEndedDuringSetup)
-    ));
-    assert_eq!(host.sent.lock().unwrap().len(), sent_before_reject);
-    assert_eq!(
-        host.call_registry().generation_of("DIRECT-INCOMING"),
-        Some(active_generation)
-    );
     assert!(!host.call_registry().is_ringing("DIRECT-INCOMING"));
     assert!(matches!(
         handle.terminate().await,

@@ -2087,6 +2087,118 @@ mod tests {
         );
     }
 
+    async fn gated_timeout_dismissal(
+        host: &Arc<Host>,
+    ) -> (
+        u64,
+        Arc<AtomicBool>,
+        tokio::task::JoinHandle<Result<Option<IncomingCall>, CallError>>,
+    ) {
+        use wacore::voip_control::CallPhase;
+
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![peer().with_device(2), peer().with_device(3)];
+        let _ = outgoing.transition_to(CallPhase::Calling);
+        let generation = host.call_registry().insert(outgoing);
+        let ended = Arc::new(AtomicBool::new(false));
+        {
+            let ended = ended.clone();
+            host.call_registry()
+                .set_ended_notify("DIRECT-INGRESS", generation, move || {
+                    ended.store(true, Ordering::SeqCst);
+                });
+        }
+        let (entered_tx, entered) = async_channel::bounded(1);
+        let (_release, release_rx) = async_channel::bounded(1);
+        *host.receipt_gate.lock().expect("gate") = Some(Gate {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        let ingesting_host = Arc::clone(host);
+        let ingesting = tokio::spawn(async move {
+            ingest_direct_call(ingesting_host, &timeout.as_node_ref()).await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered.recv())
+            .await
+            .expect("dismiss checkpoint timed out")
+            .expect("dismiss write entered");
+        let sent = host.sent.lock().expect("sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0]
+                .as_node_ref()
+                .get_attr("to")
+                .map(|value| value.as_str().into_owned()),
+            Some(peer().with_device(2).to_string()),
+            "the gate must hold the sibling fanout write, not another callback"
+        );
+        drop(sent);
+        (generation, ended, ingesting)
+    }
+
+    #[tokio::test]
+    async fn cancelling_timeout_dismissal_retires_the_authorized_generation() {
+        let host = Host::new();
+        let (generation, ended, ingesting) = gated_timeout_dismissal(&host).await;
+        ingesting.abort();
+        assert!(ingesting.await.expect_err("cancelled").is_cancelled());
+        assert!(
+            host.call_registry().generation_of("DIRECT-INGRESS").is_none(),
+            "without a replacement the cancelled dismissal must retire its generation"
+        );
+        assert!(!host.call_registry().is_current("DIRECT-INGRESS", generation));
+        assert!(
+            ended.load(Ordering::SeqCst),
+            "cleanup must signal terminal completion for the authorized generation"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_timeout_dismissal_preserves_a_replacement_generation() {
+        let host = Host::new();
+        let (generation, _ended, ingesting) = gated_timeout_dismissal(&host).await;
+        let replacement = host
+            .call_registry()
+            .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
+        ingesting.abort();
+        assert!(ingesting.await.expect_err("cancelled").is_cancelled());
+        assert_eq!(
+            host.call_registry().generation_of("DIRECT-INGRESS"),
+            Some(replacement),
+            "cleanup for the authorized generation must not retire its replacement"
+        );
+        assert!(!host.call_registry().is_current("DIRECT-INGRESS", generation));
+    }
+
+    #[tokio::test]
+    async fn terminate_after_answer_does_not_report_a_stale_marker_as_missed() {
+        let host = Host::new();
+        host.call_registry()
+            .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), peer()));
+        let stale = host
+            .call_registry()
+            .admit_incoming_offer("DIRECT-INGRESS")
+            .expect("stale marker admitted");
+        assert_ne!(
+            Some(stale),
+            host.call_registry().generation_of("DIRECT-INGRESS")
+        );
+
+        let terminate = stanza("terminate", peer().with_device(2), peer(), &[]);
+        let ingested = ingest_call(host.clone(), &terminate.as_node_ref())
+            .await
+            .expect("terminate");
+        assert!(ingested.notices.is_empty());
+        assert!(!host.call_registry().is_ringing("DIRECT-INGRESS"));
+        assert!(host.call_registry().generation_of("DIRECT-INGRESS").is_none());
+    }
+
     #[tokio::test]
     async fn timeout_terminate_scope_only_matches_direct_outgoing_generations() {
         let action = CallAction::Terminate {
