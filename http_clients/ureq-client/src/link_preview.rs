@@ -953,18 +953,46 @@ fn tag_boundary(bytes: &[u8], at: usize) -> bool {
     )
 }
 
+/// Find the `>` ending the tag at `lt`. A quote opens only at the
+/// start of an attribute value, where the WHATWG tokenizer enters
+/// its quoted-value states. Inside an unquoted value a quote is
+/// ordinary text, so it cannot hide the closing `>`. A quote that
+/// opens at a value start and never closes scans to EOF here, and
+/// callers stop instead of rewinding to a plain `>`.
 fn find_tag_close(lower: &str, lt: usize) -> Option<usize> {
     let bytes = lower.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut before_value = false;
+    let mut in_unquoted_value = false;
     let mut i = lt;
     while i < bytes.len() {
         let byte = bytes[i];
         match quote {
             Some(q) if byte == q => quote = None,
             Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
             None if byte == b'>' => return Some(i),
-            None => {}
+            None if (byte == b'"' || byte == b'\'') && before_value => {
+                quote = Some(byte);
+                before_value = false;
+            }
+            None if byte == b'=' && in_unquoted_value => {}
+            None if byte == b'=' && before_value => {
+                before_value = false;
+                in_unquoted_value = true;
+            }
+            None if byte == b'=' => before_value = true,
+            None if byte.is_ascii_whitespace() => {
+                if !before_value {
+                    in_unquoted_value = false;
+                }
+            }
+            None if byte == b'"' || byte == b'\'' => {}
+            None => {
+                if before_value {
+                    before_value = false;
+                    in_unquoted_value = true;
+                }
+            }
         }
         i += 1;
     }
@@ -2036,6 +2064,27 @@ mod tests {
         let html = r#"<script>var a = 1;</script data-x="><meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn open_graph_does_not_open_quoted_values_inside_unquoted_values() {
+        let html = r#"<script></script data-x=don't><meta property="og:title" content="Real"><!-- ' -->"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<div data-x=don't><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title data-x=a"b>Doc</title><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<meta property="og:title" content=a"b><meta name="description" content="Desc">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("a\"b"));
+        assert_eq!(graph.description.as_deref(), Some("Desc"));
     }
 
     #[test]
