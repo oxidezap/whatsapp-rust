@@ -429,7 +429,7 @@ async fn envelope_authorizes_accepts_verified_alias_participant() {
 #[cfg(test)]
 #[tokio::test]
 async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     for envelope in [false, true] {
         let backend = crate::test_utils::create_test_backend().await;
@@ -476,8 +476,8 @@ async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
             .add_recent_message(&chat, msg_id, &message, Some(Arc::new(stored.clone())))
             .await;
         // The DB write behind the L1 insert is spawned; wait for the row.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
+        let mut landed = false;
+        for _ in 0..1000 {
             if backend
                 .get_sent_message(&chat.to_string(), msg_id)
                 .await
@@ -485,26 +485,25 @@ async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
                 .as_deref()
                 == Some(stored.as_slice())
             {
+                landed = true;
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "fixture row must land before the clock advances"
-            );
             tokio::task::yield_now().await;
         }
+        assert!(landed, "fixture row must land before the clock advances");
 
         let t_after = wacore::time::now_secs();
         // Fall into a strictly later store second, so a renewal
         // write is distinguishable from the original timestamp.
-        let second_deadline = Instant::now() + Duration::from_secs(5);
-        while wacore::time::now_secs() <= t_after {
-            assert!(
-                Instant::now() < second_deadline,
-                "the store clock must cross a second boundary"
-            );
-            tokio::task::yield_now().await;
+        let mut crossed = false;
+        for _ in 0..1000 {
+            if wacore::time::now_secs() > t_after {
+                crossed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
         }
+        assert!(crossed, "the store clock must cross a second boundary");
         client
             .retransmit_message(
                 MessageRetransmission::new(
@@ -540,8 +539,8 @@ async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
         } else {
             // Poll until the renewal write lands: a cutoff at the
             // original second boundary then deletes nothing, forever.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
+            let mut renewed = false;
+            for _ in 0..1000 {
                 if backend
                     .delete_expired_sent_messages(t_after + 1)
                     .await
@@ -553,11 +552,12 @@ async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
                         .unwrap()
                         .is_some()
                 {
+                    renewed = true;
                     break;
                 }
-                assert!(Instant::now() < deadline, "the renewal write must land");
                 tokio::task::yield_now().await;
             }
+            assert!(renewed, "the renewal write must land");
             assert_eq!(
                 backend
                     .get_sent_message(&chat.to_string(), msg_id)
