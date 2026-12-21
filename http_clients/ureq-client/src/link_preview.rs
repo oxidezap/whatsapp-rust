@@ -867,7 +867,7 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             }
             continue;
         }
-        if rest.starts_with("</head") {
+        if rest.starts_with("</head") && tag_boundary(lower.as_bytes(), lt + 6) {
             break;
         }
         let skip_until = if rest.starts_with("<script") && tag_boundary(lower.as_bytes(), lt + 7) {
@@ -878,13 +878,11 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             None
         };
         if let Some(close) = skip_until {
-            match lower[lt..].find(close) {
-                Some(rel_close) => {
-                    let after = lt + rel_close + close.len();
-                    pos = lower[after..]
-                        .find('>')
-                        .map_or(lower.len(), |gt| after + gt + 1);
-                }
+            let Some(open_end) = find_tag_close(&lower, lt) else {
+                break;
+            };
+            match find_closing_tag(&lower, open_end + 1, close) {
+                Some((_, after_close)) => pos = after_close,
                 None => break,
             }
             continue;
@@ -902,16 +900,16 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             continue;
         }
         if rest.starts_with("<title") && tag_boundary(lower.as_bytes(), lt + 6) {
-            if let Some(gt) = lower[lt..].find('>')
-                && let Some(rel_close) = lower[lt + gt..].find("</title")
+            if let Some(open_end) = find_tag_close(&lower, lt)
+                && let Some((close_start, after_close)) =
+                    find_closing_tag(&lower, open_end + 1, "</title")
             {
-                let start = lt + gt + 1;
-                let end = lt + gt + rel_close;
-                let value = decode_entities(text[start..end].trim());
+                let start = open_end + 1;
+                let value = decode_entities(text[start..close_start].trim());
                 if !value.is_empty() && graph.document_title.is_none() {
                     graph.document_title = Some(value);
                 }
-                pos = end;
+                pos = after_close;
                 continue;
             }
             break;
@@ -969,6 +967,22 @@ fn find_tag_close(lower: &str, lt: usize) -> Option<usize> {
             None => {}
         }
         i += 1;
+    }
+    None
+}
+
+fn find_closing_tag(lower: &str, mut from: usize, close: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    while let Some(rel) = lower[from..].find(close) {
+        let start = from + rel;
+        let after_name = start + close.len();
+        if tag_boundary(bytes, after_name) {
+            let after_gt = lower[after_name..]
+                .find('>')
+                .map_or(lower.len(), |gt| after_name + gt + 1);
+            return Some((start, after_gt));
+        }
+        from = after_name;
     }
     None
 }
@@ -1961,6 +1975,52 @@ mod tests {
         assert_eq!(graph.title, None);
         assert_eq!(graph.document_title.as_deref(), Some("Doc <Title>"));
         assert_eq!(graph.description.as_deref(), Some("TD"));
+    }
+
+    #[test]
+    fn open_graph_title_handles_quoted_gt_and_closing_tag_boundaries() {
+        let html = r#"<head>
+            <title data-label="a>b">Real Title</title>
+            <meta property="og:description" content="After title">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Real Title"));
+        assert_eq!(graph.description.as_deref(), Some("After title"));
+
+        let html = "<head><title>About </titlebar></title></head>";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("About </titlebar>"));
+    }
+
+    #[test]
+    fn open_graph_requires_tag_boundaries_on_head_script_and_style_closes() {
+        let html = r#"<head>
+            <header>banner</header>
+            <meta property="og:title" content="After header">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("After header"));
+
+        let html = r#"<head>
+            <script>var a = "</scripture>"; var b = "<meta property='og:title' content='fake'>";</script>
+            <meta property="og:title" content="Real script">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real script"));
+
+        let html = r#"<head>
+            <script data-x="</script>">var b = "<meta property='og:title' content='fake'>";</script>
+            <meta property="og:title" content="Real quoted script">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real quoted script"));
+
+        let html = r#"<head>
+            <style>.a{content:"</stylesheet>"}/*<meta property="og:title" content="fake">*/</style>
+            <meta property="og:title" content="Real style">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real style"));
     }
 
     #[test]
