@@ -977,10 +977,8 @@ fn find_closing_tag(lower: &str, mut from: usize, close: &str) -> Option<(usize,
         let start = from + rel;
         let after_name = start + close.len();
         if tag_boundary(bytes, after_name) {
-            let after_gt = lower[after_name..]
-                .find('>')
-                .map_or(lower.len(), |gt| after_name + gt + 1);
-            return Some((start, after_gt));
+            let after_close = find_tag_close(lower, start).map_or(lower.len(), |end| end + 1);
+            return Some((start, after_close));
         }
         from = after_name;
     }
@@ -2021,6 +2019,23 @@ mod tests {
         </head>"#;
         let graph = parse_open_graph(html.as_bytes());
         assert_eq!(graph.title.as_deref(), Some("Real style"));
+    }
+
+    #[test]
+    fn open_graph_keeps_quoted_closing_tag_attributes_out_of_scanning() {
+        let html = r#"<title>Doc</title data-x="><meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title>T</title data-x="></head>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("T"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<script>var a = 1;</script data-x="><meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
     }
 
     #[test]
