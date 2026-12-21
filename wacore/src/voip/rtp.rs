@@ -388,14 +388,28 @@ pub fn split_whatsapp_audio_piggyback(packet: &[u8], payload: &mut Vec<u8>) -> O
         return None;
     }
     let audio = payload.split_off(offset);
-    let padded = packet.first().is_some_and(|byte| byte & 0x20 != 0);
-    if padded && let Some(&padding) = payload.last() {
-        let padding = usize::from(padding);
-        if padding <= payload.len() {
-            payload.truncate(payload.len() - padding);
-        }
-    }
+    let _ = strip_rtp_padding(packet, payload);
     Some(audio)
+}
+
+/// Remove trailing RFC 3550 §5.1 RTP padding from `payload` when `packet` has
+/// the P bit (`0x20`) set.
+///
+/// Returns `false` if the P bit is set but the padding length byte is missing,
+/// zero, or exceeds `payload.len()`.
+pub(crate) fn strip_rtp_padding(packet: &[u8], payload: &mut Vec<u8>) -> bool {
+    if !packet.first().is_some_and(|byte| byte & 0x20 != 0) {
+        return true;
+    }
+    let Some(&padding) = payload.last() else {
+        return false;
+    };
+    let padding = usize::from(padding);
+    if padding == 0 || padding > payload.len() {
+        return false;
+    }
+    payload.truncate(payload.len() - padding);
+    true
 }
 
 /// Bytes attributed to this stream by RTCP. Embedded audio belongs to its own
@@ -1318,6 +1332,32 @@ mod tests {
             Some(audio)
         );
         assert_eq!(payload, [0x41, 1, 2, 3]);
+    }
+
+    #[test]
+    fn strip_rtp_padding_removes_valid_padding_and_rejects_malformed_counts() {
+        let mut unpadded = vec![0x41, 1, 2, 3];
+        assert!(strip_rtp_padding(&[0x80], &mut unpadded));
+        assert_eq!(unpadded, [0x41, 1, 2, 3]);
+
+        let mut padded = vec![0x41, 1, 2, 0, 0, 3];
+        assert!(strip_rtp_padding(&[0xa0], &mut padded));
+        assert_eq!(padded, [0x41, 1, 2]);
+
+        let mut padding_only = vec![0, 0, 3];
+        assert!(strip_rtp_padding(&[0xa0], &mut padding_only));
+        assert!(padding_only.is_empty());
+
+        let mut zero_count = vec![0x41, 1, 0];
+        assert!(!strip_rtp_padding(&[0xa0], &mut zero_count));
+        assert_eq!(zero_count, [0x41, 1, 0]);
+
+        let mut oversized = vec![0x41, 5];
+        assert!(!strip_rtp_padding(&[0xa0], &mut oversized));
+        assert_eq!(oversized, [0x41, 5]);
+
+        let mut empty = Vec::new();
+        assert!(!strip_rtp_padding(&[0xa0], &mut empty));
     }
 
     #[test]

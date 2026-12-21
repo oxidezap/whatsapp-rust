@@ -719,12 +719,16 @@ impl MediaPipeline {
         &mut self,
         packet: &[u8],
     ) -> Result<(RtpHeader, Vec<u8>), SrtpReceiveError> {
-        unprotect_srtp_packet_checked(
+        let (header, mut payload) = unprotect_srtp_packet_checked(
             &self.recv_keys,
             &mut self.recv_streams,
             self.warp_mi_tag_len,
             packet,
-        )
+        )?;
+        if !super::rtp::strip_rtp_padding(packet, &mut payload) {
+            return Err(SrtpReceiveError::InvalidPacket);
+        }
+        Ok((header, payload))
     }
 
     /// Accept an audio packet the peer carried inside another of its packets, which authenticated
@@ -1678,6 +1682,9 @@ impl VideoPipeline {
             Vec::new()
         };
         let piggybacked_audio = super::rtp::split_whatsapp_audio_piggyback(packet, &mut payload);
+        if piggybacked_audio.is_none() && !super::rtp::strip_rtp_padding(packet, &mut payload) {
+            payload.clear();
+        }
         // Counted BEFORE the grace check, and for every authenticated packet including the ones that
         // check ignores. Counting only the stream that replaced the retired one would never expire
         // the grace in the case that matters: a peer that sends one packet on a new SSRC and then
@@ -1790,6 +1797,9 @@ impl VideoPipeline {
             };
             let mut payload = plain[header_len..].to_vec();
             let audio = super::rtp::split_whatsapp_audio_piggyback(&plain, &mut payload);
+            if audio.is_none() && !super::rtp::strip_rtp_padding(&plain, &mut payload) {
+                continue;
+            }
             if rebuilt && let Some(audio) = audio {
                 self.recovered_audio.push(audio);
             }
@@ -4390,5 +4400,117 @@ mod tests {
             pipeline.is_some(),
             "key derivation must succeed on the control plane"
         );
+    }
+
+    fn protect_padded_srtp(
+        send_keys: &E2eSrtpKeys,
+        header: &RtpHeader,
+        roc: u32,
+        payload_with_padding: &[u8],
+    ) -> Vec<u8> {
+        let mut packet = Vec::new();
+        encode_rtp_header_into(header, &mut packet);
+        packet[0] |= 0x20;
+        let payload_start = packet.len();
+        packet.extend_from_slice(payload_with_padding);
+        crypt_payload_in_place(
+            send_keys,
+            header.ssrc,
+            header.sequence_number,
+            roc,
+            &mut packet[payload_start..],
+        );
+        append_warp_mi_tag_in_place(&send_keys.auth_key, &mut packet, roc, WARP_MI_TAG_LEN);
+        packet
+    }
+
+    #[test]
+    fn padded_audio_srtp_strips_rtp_padding_and_rejects_malformed_padding() {
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let lid = "222222222222222:0@lid";
+        let params = MediaPipelineParams {
+            call_key: &call_key,
+            self_lid: lid,
+            peer_lid: lid,
+            ssrc: 0x1234_5678,
+            samples_per_packet: 960,
+            warp_mi_tag_len: WARP_MI_TAG_LEN,
+        };
+        let tx = MediaPipeline::new(&params).unwrap();
+        let mut rx = MediaPipeline::new(&params).unwrap();
+
+        let media = [0x48u8, 0x11, 0x22, 0x33, 0x44];
+        let mut padded = media.to_vec();
+        padded.extend_from_slice(&[0x00, 0x00, 0x03]);
+        let header = |seq: u16| RtpHeader {
+            marker: false,
+            payload_type: crate::voip_control::audio_format::RTP_PAYLOAD_TYPE_MLOW_SEPARATE,
+            sequence_number: seq,
+            timestamp: u32::from(seq) * 960,
+            ssrc: 0x1234_5678,
+            extension_word: None,
+            video_extension: None,
+        };
+
+        let pkt = protect_padded_srtp(&tx.send_keys, &header(1), 0, &padded);
+        let (_, payload) = rx.unprotect_audio(&pkt).unwrap();
+        assert_eq!(payload, media);
+
+        // Padding-only packet (count == payload length) yields an empty media payload.
+        let keepalive = protect_padded_srtp(&tx.send_keys, &header(2), 0, &[0x00, 0x00, 0x03]);
+        let (_, empty) = rx.unprotect_audio(&keepalive).unwrap();
+        assert!(empty.is_empty());
+
+        // RFC 3550 §5.1: padding count of 0 or larger than the decrypted payload is invalid.
+        let zero_pad = protect_padded_srtp(&tx.send_keys, &header(3), 0, &[0x48, 0x11, 0x00]);
+        assert_eq!(
+            rx.unprotect_audio_checked(&zero_pad),
+            Err(SrtpReceiveError::InvalidPacket)
+        );
+
+        let oversized_pad = protect_padded_srtp(&tx.send_keys, &header(4), 0, &[0x48, 0x11, 0x05]);
+        assert_eq!(
+            rx.unprotect_audio_checked(&oversized_pad),
+            Err(SrtpReceiveError::InvalidPacket)
+        );
+    }
+
+    #[test]
+    fn padded_non_piggybacked_video_strips_rtp_padding_in_both_direct_and_held_paths() {
+        let call_key: Vec<u8> = (0u8..32).collect();
+        let me = "111111111111111:0@lid";
+        let peer = "222222222222222:0@lid";
+        let tx = VideoPipeline::new(&video_params(&call_key, me, peer)).unwrap();
+        let mut direct_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+        let mut held_rx = VideoPipeline::new(&video_params(&call_key, peer, me)).unwrap();
+
+        let nal = [0x65u8, 0x88, 0x84, 0x21, 0xaa, 0xbb];
+        let mut padded = nal.to_vec();
+        padded.extend_from_slice(&[0x00, 0x00, 0x00, 0x04]);
+        let header = RtpHeader {
+            marker: true,
+            payload_type: crate::voip::rtp::RTP_PAYLOAD_TYPE_H264,
+            sequence_number: 1,
+            timestamp: 90_000,
+            ssrc: 0x5566_7788,
+            extension_word: None,
+            video_extension: None,
+        };
+        let pkt = protect_padded_srtp(&tx.send_keys, &header, 0, &padded);
+
+        let mut expected_au = vec![0x00, 0x00, 0x00, 0x01];
+        expected_au.extend_from_slice(&nal);
+
+        let (_, direct_aus, audio, payload_len) =
+            direct_rx.unprotect_video_packet_split(&pkt).unwrap();
+        assert_eq!(audio, None);
+        assert_eq!(payload_len, nal.len());
+        assert_eq!(direct_aus, vec![(90_000, expected_au.clone(), None)]);
+
+        let (_, held_aus, audio, payload_len) =
+            held_rx.unprotect_video_packet_held(&pkt, 0).unwrap();
+        assert_eq!(audio, None);
+        assert_eq!(payload_len, nal.len());
+        assert_eq!(held_aus, vec![(90_000, expected_au, None)]);
     }
 }
