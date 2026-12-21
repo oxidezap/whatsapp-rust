@@ -296,6 +296,11 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             semver_shard_index,
             semver_shard_count,
         } => {
+            let semver_phase = super::compatibility::SemverPhase::from_parts(
+                skip_semver,
+                semver_shard_index,
+                semver_shard_count,
+            )?;
             return super::compatibility::run(
                 root,
                 release,
@@ -303,9 +308,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 &toolchain,
                 preparing_consumers,
                 checkout_build_jobs,
-                skip_semver,
-                semver_shard_index,
-                semver_shard_count,
+                semver_phase,
             );
         }
         Task::PackageConsumers { lane, toolchain } => {
