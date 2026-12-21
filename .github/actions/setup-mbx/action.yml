@@ -22,6 +22,9 @@ inputs:
   wrap-cargo:
     description: Put the Cargo shim on PATH for Linux tools that spawn Cargo
     default: 'false'
+  github-cache-mode:
+    description: GitHub cache payload, "target" (default) or "objects"
+    default: target
 runs:
   using: composite
   steps:
@@ -29,16 +32,15 @@ runs:
     - if: inputs.backend == 'github'
       shell: bash
       run: printf '%s\n' 'MBX_STORE_HARDLINK=0' 'MBX_RESTORE_HARDLINK=0' >> "$GITHUB_ENV"
-    - if: inputs.incremental == 'false'
-      shell: bash
-      run: |
-        printf '%s\n' 'MBX_EAGER_INCREMENTAL=0' 'MBX_SHARED_INCREMENTAL=0' >> "$GITHUB_ENV"
-    - uses: jdx/mr-boxington-action@135272c4f3b4a44642b52dab5df66a49403b8dd9 # v1.8.0
+    - uses: jdx/mr-boxington-action@fa2438baea736deb5fc7c78eb80d1d1625f34bed # v1.10.2
       with:
-        version: '2.0.0'
+        version: '2.5.1'
         backend: ${{ inputs.backend }}
         cache-generation: ${{ inputs.cache-generation }}-writable
         toolchain: ${{ inputs.toolchain }}
+        incremental: ${{ inputs.incremental }}
+        github-cache-mode: ${{ inputs.github-cache-mode }}
+        empty-volume-fallback: 'false'
         save-on-pull-request: ${{ inputs.save-on-pull-request }}
         save-on-workflow-dispatch: ${{ inputs.save-on-workflow-dispatch }}
     - if: inputs.backend == 'local'

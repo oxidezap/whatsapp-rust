@@ -243,7 +243,10 @@ jobs:
       - name: Set up Mr. Boxington
         uses: ./.github/actions/setup-mbx
         with:
-          cache-generation: rust-ci-all-features
+          # Measured warm: about 1.2 GB downloaded instead of the 10.4 GB
+          # target archive, at similar total job time.
+          cache-generation: rust-ci-all-features-objects
+          github-cache-mode: 'objects'
           incremental: 'false'
       - name: Build (all features)
         run: mbx build --workspace --exclude e2e-tests --all-features --all-targets --verbose
