@@ -76,6 +76,7 @@ jobs:
           fi
           awk '
             function istarget(line,   p, rest, e, name, n, parts) {
+              if (index(line, "type: `{async block@src/send/mod.rs:") > 0 && index(line, ":37: ") > 0 && index(line, ":146}`") > 0) return 1
               p = index(line, "type: `{async fn body of ")
               if (p == 0) return 0
               rest = substr(line, p + length("type: `{async fn body of "))
@@ -85,12 +86,65 @@ jobs:
               n = split(name, parts, "::")
               return (parts[n] == "send_message_impl_inner" || parts[n] == "routing_info_with_freshness_bounded" || parts[n] == "resolve_skdm_targets_memoized" || parts[n] == "resolve_group_devices_memoized")
             }
-            /^print-type-size type: / { inblock = istarget($0); if (inblock) print; next }
-            inblock && $0 ~ /^print-type-size[ \t]/ { print }
+            function allowed(name) {
+              return (name == ".shared_content" || name == ".shared_payload" || name == ".message" || name == ".options" || name == ".to_str")
+            }
+            function flushagg(   ) {
+              if (aggcount > 0) printf("print-type-size         aggregate: subtotal=%d count=%d\n", aggsub, aggcount)
+              aggsub = 0; aggcount = 0
+            }
+            function parsefield(line,   b1, rest, b2, name, tail) {
+              b1 = index(line, "`")
+              if (b1 == 0) return ""
+              rest = substr(line, b1 + 1)
+              b2 = index(rest, "`")
+              if (b2 == 0) return ""
+              name = substr(rest, 1, b2 - 1)
+              tail = substr(rest, b2 + 1)
+              if (match(tail, /[0-9]+/)) return name SUBSEP substr(tail, RSTART, RLENGTH)
+              return ""
+            }
+            /^print-type-size type: / {
+              flushagg()
+              inblock = istarget($0)
+              if (inblock) print
+              next
+            }
+            inblock && $0 ~ /^print-type-size[ \t]/ {
+              if ($0 ~ /variant `/) {
+                flushagg()
+                v1 = index($0, "`")
+                vrest = substr($0, v1 + 1)
+                v2 = index(vrest, "`")
+                vtail = substr(vrest, v2 + 1)
+                match(vtail, /[0-9]+/)
+                printf("print-type-size     variant `%s`: %s bytes\n", substr(vrest, 1, v2 - 1), substr(vtail, RSTART, RLENGTH))
+                next
+              }
+              if ($0 ~ /discriminant:/) {
+                match($0, /[0-9]+/)
+                printf("print-type-size     discriminant: %s bytes\n", substr($0, RSTART, RLENGTH))
+                next
+              }
+              if ($0 ~ /(field|local|upvar) `/) {
+                kv = parsefield($0)
+                if (kv != "") {
+                  split(kv, kvparts, SUBSEP)
+                  if (allowed(kvparts[1])) {
+                    printf("print-type-size         field `%s`: %s bytes\n", kvparts[1], kvparts[2])
+                  } else {
+                    aggsub += kvparts[2] + 0; aggcount++
+                  }
+                }
+                next
+              }
+            }
+            END { flushagg() }
           ' "type-sizes-${{ matrix.label }}-raw.txt" > "type-sizes-${{ matrix.label }}.txt"
           grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?send_message_impl_inner[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
           grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?resolve_skdm_targets_memoized[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
           grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?routing_info_with_freshness_bounded[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
+          grep -Eq '^print-type-size type: [`][{]async block@src/send/mod\.rs:[0-9]+:37: [0-9]+:146[}][`]:' "type-sizes-${{ matrix.label }}.txt"
           awk '
             /^print-type-size type: / {
               main = ($0 ~ /type: `\{async fn body of ([^}]*::)?send_message_impl_inner\(\)\}/)
