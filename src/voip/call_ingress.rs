@@ -492,10 +492,18 @@ pub(crate) async fn ingest_stanza_observed(
     // The generation a decline is authorized against, read before `apply_answer` checks it: a
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
-    let authorized_generation = direct_accept.as_ref().map(|(generation, ..)| *generation);
-    let timeout_scope = authorized_generation.map_or(TimeoutTerminateScope::Other, |generation| {
-        timeout_terminate_scope(&*host, call.action.call_id(), generation, &call.action)
-    });
+    let timeout_scope = direct_accept.as_ref().map_or(
+        TimeoutTerminateScope::Other,
+        |(generation, _, sender)| {
+            timeout_terminate_scope(
+                &*host,
+                call.action.call_id(),
+                *generation,
+                sender,
+                &call.action,
+            )
+        },
+    );
     if matches!(
         timeout_scope,
         TimeoutTerminateScope::DirectOutgoingAnswered(_)

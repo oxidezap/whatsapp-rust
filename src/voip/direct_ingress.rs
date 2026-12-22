@@ -535,11 +535,14 @@ pub(crate) enum TimeoutTerminateScope {
 }
 
 /// Classify a timeout `<terminate>` against one generation, decided once by the
-/// ingress lane and reused for dismiss, teardown and dispatch.
+/// ingress lane and reused for dismiss, teardown and dispatch. An answered scope
+/// requires the late sibling sender: the winner account on a different device.
+/// The winner and service senders stay on normal terminate handling.
 pub(crate) fn timeout_terminate_scope(
     host: &dyn DirectCallHost,
     call_id: &str,
     generation: u64,
+    sender: &Jid,
     action: &CallAction,
 ) -> TimeoutTerminateScope {
     if !matches!(action, CallAction::Terminate { reason, .. }
@@ -554,13 +557,17 @@ pub(crate) fn timeout_terminate_scope(
     {
         return TimeoutTerminateScope::Other;
     }
-    if registry
-        .answering_device_if_current(call_id, generation)
-        .is_some()
-    {
-        TimeoutTerminateScope::DirectOutgoingAnswered(generation)
-    } else {
-        TimeoutTerminateScope::DirectOutgoingPending(generation)
+    match registry.answering_device_if_current(call_id, generation) {
+        Some(winner)
+            if sender.user == winner.user
+                && sender.server == winner.server
+                && sender.integrator == winner.integrator
+                && sender.device != winner.device =>
+        {
+            TimeoutTerminateScope::DirectOutgoingAnswered(generation)
+        }
+        Some(_) => TimeoutTerminateScope::Other,
+        None => TimeoutTerminateScope::DirectOutgoingPending(generation),
     }
 }
 
@@ -2325,30 +2332,36 @@ mod tests {
             duration: None,
             audio_duration: None,
         };
-        let decide = |host: &Host, generation: u64| {
-            timeout_terminate_scope(host, "DIRECT-INGRESS", generation, &action)
+        let decide = |host: &Host, generation: u64, sender: &Jid| {
+            timeout_terminate_scope(host, "DIRECT-INGRESS", generation, sender, &action)
         };
+        let sibling = peer().with_device(3);
 
         let host = Host::new();
         let direct =
             host.call_registry()
                 .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
         assert_eq!(
-            decide(&host, direct),
+            decide(&host, direct, &sibling),
             TimeoutTerminateScope::DirectOutgoingPending(direct)
         );
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
         assert_eq!(
-            decide(&host, direct),
+            decide(&host, direct, &sibling),
             TimeoutTerminateScope::DirectOutgoingAnswered(direct)
+        );
+        assert_eq!(decide(&host, direct, &peer().with_device(2)), TimeoutTerminateScope::Other);
+        assert_eq!(
+            decide(&host, direct, &Jid::new("DIRECT-INGRESS", Server::Call)),
+            TimeoutTerminateScope::Other
         );
         let replacement =
             host.call_registry()
                 .insert(CallSession::new_outgoing("DIRECT-INGRESS", peer(), own()));
-        assert_eq!(decide(&host, direct), TimeoutTerminateScope::Other);
+        assert_eq!(decide(&host, direct, &sibling), TimeoutTerminateScope::Other);
         assert_eq!(
-            decide(&host, replacement),
+            decide(&host, replacement, &sibling),
             TimeoutTerminateScope::DirectOutgoingPending(replacement)
         );
 
@@ -2360,7 +2373,7 @@ mod tests {
         ));
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
-        assert_eq!(decide(&host, group_outgoing), TimeoutTerminateScope::Other);
+        assert_eq!(decide(&host, group_outgoing, &sibling), TimeoutTerminateScope::Other);
 
         let host = Host::new();
         let group_incoming = host.call_registry().insert_group(CallSession::new_incoming(
@@ -2370,7 +2383,7 @@ mod tests {
         ));
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
-        assert_eq!(decide(&host, group_incoming), TimeoutTerminateScope::Other);
+        assert_eq!(decide(&host, group_incoming, &sibling), TimeoutTerminateScope::Other);
 
         let host = Host::new();
         let direct_incoming =
@@ -2378,7 +2391,7 @@ mod tests {
                 .insert(CallSession::new_incoming("DIRECT-INGRESS", peer(), own()));
         host.call_registry()
             .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
-        assert_eq!(decide(&host, direct_incoming), TimeoutTerminateScope::Other);
+        assert_eq!(decide(&host, direct_incoming, &sibling), TimeoutTerminateScope::Other);
     }
 
     #[tokio::test]
