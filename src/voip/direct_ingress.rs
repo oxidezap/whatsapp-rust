@@ -1254,6 +1254,7 @@ mod tests {
         alias_gate: Mutex<Option<Gate>>,
         learn_gate: Mutex<Option<Gate>>,
         fail_next_learn: AtomicBool,
+        ack_transport: AtomicBool,
     }
 
     impl Host {
@@ -1268,6 +1269,7 @@ mod tests {
                 alias_gate: Mutex::new(None),
                 learn_gate: Mutex::new(None),
                 fail_next_learn: AtomicBool::new(false),
+                ack_transport: AtomicBool::new(false),
             })
         }
     }
@@ -1347,8 +1349,14 @@ mod tests {
             }
             Ok(())
         }
-        fn watch_ack(&self, _: &str) -> Result<CallAckFuture, CallError> {
-            panic!("these ingress cases do not send caller transport")
+        fn watch_ack(&self, id: &str) -> Result<CallAckFuture, CallError> {
+            assert!(self.ack_transport.swap(false, Ordering::SeqCst));
+            let ack = NodeBuilder::new("ack")
+                .attr("class", "call")
+                .attr("type", "transport")
+                .attr("id", id.to_string())
+                .build();
+            Ok(Box::pin(async move { Ok(ack) }))
         }
     }
 
@@ -1805,6 +1813,104 @@ mod tests {
             Err(CallError::Connect(_))
         ));
         assert_eq!(host.sent.lock().expect("sent").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn late_sibling_timeout_preserves_the_answered_call() {
+        let host = Host::new();
+        let winner = peer().with_device(2);
+        let sibling = peer().with_device(3);
+        let mut outgoing = CallSession::new_outgoing("DIRECT-INGRESS", peer(), own());
+        outgoing.ring_devices = vec![winner.clone(), sibling.clone()];
+        let generation = host.call_registry().insert(outgoing);
+        host.ack_transport.store(true, Ordering::SeqCst);
+        let accept = stanza("accept", winner.clone(), own(), &[]);
+        ingest_direct_call(host.clone(), &accept.as_node_ref())
+            .await
+            .unwrap()
+            .expect("accepted");
+        let answerer = || {
+            host.call_registry()
+                .answering_device_if_current("DIRECT-INGRESS", generation)
+        };
+        assert_eq!(answerer().as_ref(), Some(&winner));
+        let timeout = |from| stanza("terminate", from, own(), &[("reason", "timeout")]);
+        let mut routed = timeout(Jid::new("DIRECT-INGRESS", Server::Call));
+        routed.attrs.insert("participant", sibling.clone());
+        let phone = Jid::pn("15550000002").with_device(3);
+        host.aliases
+            .lock()
+            .unwrap()
+            .insert(phone.clone(), sibling.clone());
+        for late in [timeout(sibling), routed, timeout(peer()), timeout(phone)] {
+            let result = ingest_call(host.clone(), &late.as_node_ref())
+                .await
+                .unwrap();
+            assert_eq!(answerer().as_ref(), Some(&winner));
+            assert!(result.call.is_none());
+            assert!(result.notices.is_empty());
+            assert!(matches!(result.ack, AckOwnership::Host));
+        }
+        let end = timeout(winner);
+        ingest_direct_call(host.clone(), &end.as_node_ref())
+            .await
+            .unwrap()
+            .expect("winner can terminate");
+        assert!(
+            !host
+                .call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_timeout_rechecks_the_winner_after_waiting_for_the_transition() {
+        let host = Host::new();
+        let generation = register(&host);
+        let registry = host.call_registry();
+        let lock = registry
+            .group_transition_lock("DIRECT-INGRESS", generation)
+            .unwrap();
+        let held = lock.lock().await;
+        let late = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        let node = late.as_node_ref();
+        let mut pending = std::pin::pin!(ingest_direct_call(host.clone(), &node));
+        assert!(futures::poll!(pending.as_mut()).is_pending());
+        registry.set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+        drop(held);
+        assert!(pending.await.unwrap().is_none());
+        assert!(registry.is_current("DIRECT-INGRESS", generation));
+    }
+
+    #[tokio::test]
+    async fn sibling_timeout_guard_preserves_authoritative_terminations() {
+        for (answered, from, reason) in [
+            (false, peer().with_device(3), "timeout"),
+            (true, Jid::new("DIRECT-INGRESS", Server::Call), "timeout"),
+            (true, peer().with_device(3), "hangup"),
+        ] {
+            let host = Host::new();
+            let generation = register(&host);
+            if answered {
+                host.call_registry()
+                    .set_answering_device("DIRECT-INGRESS", peer().with_device(2));
+            }
+            let end = stanza("terminate", from, own(), &[("reason", reason)]);
+            ingest_direct_call(host.clone(), &end.as_node_ref())
+                .await
+                .unwrap()
+                .expect("terminal event");
+            assert!(
+                !host
+                    .call_registry()
+                    .is_current("DIRECT-INGRESS", generation)
+            );
+        }
     }
 
     #[tokio::test]

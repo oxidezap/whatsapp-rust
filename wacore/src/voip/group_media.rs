@@ -18,7 +18,7 @@ use crate::voip::e2e_srtp::{derive_e2e_keys_from_raw, derive_srtcp_keys_from_raw
 use crate::voip::rtp::RTP_PAYLOAD_TYPE_APP_DATA;
 use crate::voip::rtp::{RtpHeader, parse_rtp_header};
 use crate::voip::session::{
-    MediaPipeline, MediaPipelineParams, VideoPipeline, VideoPipelineParams,
+    MediaPipeline, MediaPipelineParams, SrtpReceiveError, VideoPipeline, VideoPipelineParams,
 };
 use crate::voip::ssrc::{
     APP_DATA_SSRC_SLOT_WORD, derive_video_participant_ssrc, derive_wasm_participant_ssrc,
@@ -137,8 +137,42 @@ pub(crate) enum GroupMediaStream {
 pub enum GroupAudioReject {
     /// No route for this SSRC: not addressed to anyone this call still knows.
     Unroutable,
-    /// Routed, and the tag did not authenticate.
+    /// Routed, and the packet was rejected without producing media.
     Unprotect,
+}
+
+/// Crate-private counterpart of [`GroupAudioReject`]. The padding distinction is an
+/// internal diagnostic used for the engine's counters; keeping it crate-private
+/// leaves the public enum's shape unchanged, and the public projection below maps
+/// it onto `Unprotect` like every other routed rejection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GroupAudioRejectInternal {
+    Unroutable,
+    Unprotect,
+    /// Received, but the decrypted RTP padding is malformed (RFC 3550 §5.1).
+    InvalidPadding,
+}
+
+/// Internal group outcome for a failure reported by the shared receive step. Only
+/// the media layer's own padding refusal is distinct internally; every earlier
+/// stage failure keeps the internal `Unprotect` outcome, with no claim about
+/// which earlier stage failed.
+fn group_audio_reject_for(error: SrtpReceiveError) -> GroupAudioRejectInternal {
+    match error {
+        SrtpReceiveError::InvalidPadding => GroupAudioRejectInternal::InvalidPadding,
+        _ => GroupAudioRejectInternal::Unprotect,
+    }
+}
+
+/// Project an internal outcome onto the public one. Rejection is preserved for
+/// every outcome; only the padding distinction stays internal.
+fn public_group_audio_reject(rejection: GroupAudioRejectInternal) -> GroupAudioReject {
+    match rejection {
+        GroupAudioRejectInternal::Unroutable => GroupAudioReject::Unroutable,
+        GroupAudioRejectInternal::Unprotect | GroupAudioRejectInternal::InvalidPadding => {
+            GroupAudioReject::Unprotect
+        }
+    }
 }
 
 /// Per-call participant receiver registry with transaction-ordered shared epochs.
@@ -517,24 +551,32 @@ impl GroupMediaRegistry {
     }
 
     pub fn unprotect_audio(&mut self, packet: &[u8]) -> Result<ParticipantMedia, GroupAudioReject> {
+        self.unprotect_audio_internal(packet)
+            .map_err(public_group_audio_reject)
+    }
+
+    pub(crate) fn unprotect_audio_internal(
+        &mut self,
+        packet: &[u8],
+    ) -> Result<ParticipantMedia, GroupAudioRejectInternal> {
         let ssrc = parse_rtp_header(packet)
-            .ok_or(GroupAudioReject::Unroutable)?
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
             .ssrc;
         let participant_id = self
             .audio_routes
             .get(&ssrc)
-            .ok_or(GroupAudioReject::Unroutable)?
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
             .clone();
         let receiver = self
             .receivers
             .get_mut(&participant_id)
-            .ok_or(GroupAudioReject::Unroutable)?;
+            .ok_or(GroupAudioRejectInternal::Unroutable)?;
         let (header, payload) = receiver
             .audio
             .as_mut()
-            .ok_or(GroupAudioReject::Unroutable)?
-            .unprotect_audio(packet)
-            .ok_or(GroupAudioReject::Unprotect)?;
+            .ok_or(GroupAudioRejectInternal::Unroutable)?
+            .unprotect_audio_checked(packet)
+            .map_err(group_audio_reject_for)?;
         Ok(ParticipantMedia {
             participant_id,
             user_jid: receiver.user_jid.clone(),
@@ -1127,6 +1169,43 @@ mod tests {
             registry
                 .unprotect_audio(&unknown.protect_audio(&payload))
                 .is_err()
+        );
+    }
+
+    // The group outcome mapping is a pure dispatch on the receive error value: only
+    // the media layer's padding refusal keeps its own internal outcome, every
+    // failure from the earlier shared step keeps the internal outcome it had
+    // before, and the public projection rejects all of them alike.
+    #[test]
+    fn group_audio_reject_dispatches_only_padding_internally() {
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::InvalidPadding),
+            GroupAudioRejectInternal::InvalidPadding
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::InvalidPacket),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::AuthenticationFailed),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            group_audio_reject_for(SrtpReceiveError::Rejected),
+            GroupAudioRejectInternal::Unprotect
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::InvalidPadding),
+            GroupAudioReject::Unprotect,
+            "the public outcome rejects padding failures without a new variant"
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::Unprotect),
+            GroupAudioReject::Unprotect
+        );
+        assert_eq!(
+            public_group_audio_reject(GroupAudioRejectInternal::Unroutable),
+            GroupAudioReject::Unroutable
         );
     }
 

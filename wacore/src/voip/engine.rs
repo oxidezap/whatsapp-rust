@@ -26,8 +26,8 @@ use super::codec_probe::InboundCodecProbe;
 use super::demux::{RelayPacketKind, classify_relay_packet, unwrap_group_forwarding_packet};
 use super::group_audio::ParticipantAudioMixer;
 use super::group_media::{
-    GroupAudioReject, GroupEpochApply, GroupMediaError, GroupMediaRegistry, GroupMediaStream,
-    GroupRosterApply, group_device_is_local,
+    GroupAudioRejectInternal, GroupEpochApply, GroupMediaError, GroupMediaRegistry,
+    GroupMediaStream, GroupRosterApply, group_device_is_local,
 };
 use super::h264::{VideoFrame, au_has_idr, au_is_keyframe};
 use super::media_stats::{AudioHealthAlarm, AudioHealthWatch, CODEC_FLAP_LIMIT, CallMediaStats};
@@ -3649,10 +3649,13 @@ impl CallEngine {
                     let repair_bytes = (wire_header.payload_type == RTP_PAYLOAD_TYPE_VIDEO_FEC)
                         .then(|| super::rtp::received_payload_len(pkt, &payload));
                     piggybacked = split_whatsapp_audio_piggyback(pkt, &mut payload);
+                    let valid_padding =
+                        piggybacked.is_some() || super::rtp::strip_rtp_padding(pkt, &mut payload);
                     // The peer's video FEC: rebuild what its video lost. An accepted repair's own
                     // payload counts as received bytes on the media stream; whatever it rebuilds
                     // does not, so the loss it covers stays settled as lost in the report.
-                    if let Some(payload_bytes) = repair_bytes
+                    if valid_padding
+                        && let Some(payload_bytes) = repair_bytes
                         && let Some(v) = m.video.as_mut()
                     {
                         if v.active
@@ -3698,14 +3701,14 @@ impl CallEngine {
         }
         match m.pipe.unprotect_audio_checked(pkt) {
             Ok((header, payload)) => {
-                let payload_len = super::rtp::received_payload_len(pkt, &payload);
+                let payload_len = payload.len();
                 self.on_audio_rtp(now, header, payload, payload_len);
             }
             Err(SrtpReceiveError::AuthenticationFailed) => {
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
             }
-            Err(SrtpReceiveError::InvalidPacket) => {
+            Err(SrtpReceiveError::InvalidPacket | SrtpReceiveError::InvalidPadding) => {
                 self.media_stats.relay_packet_unclassified =
                     self.media_stats.relay_packet_unclassified.saturating_add(1);
             }
@@ -3861,6 +3864,14 @@ impl CallEngine {
         );
         m.audio_reception
             .count_payload(header.ssrc, payload_len, now);
+        if payload.is_empty() {
+            // An authenticated padding-only keepalive. Reception above already counted the
+            // arrival for RTCP; record the packet here as the benign no-media arrival it
+            // is, so the watchdog neither alarms on it nor credits it as produced audio.
+            // Decoder and sink still see nothing.
+            self.health.on_padding_only_keepalive();
+            return;
+        }
         // Set when the payload reaching the codec is ciphertext whose tag did not authenticate. Such
         // bytes are passed through by contract but they are NOT evidence about anything: they are
         // whatever the wrong key produced, and three of them structurally resembling 60ms Opus would
@@ -4283,9 +4294,17 @@ impl CallEngine {
         // problem for a packet no key was ever tried on, and now that the silence reason weighs
         // that counter against `rtp_received`, a departing participant's tail could name the whole
         // window an authentication failure.
-        let participant = match group.registry.unprotect_audio(pkt) {
+        let participant = match group.registry.unprotect_audio_internal(pkt) {
             Ok(participant) => participant,
-            Err(GroupAudioReject::Unprotect) => {
+            // The shared step succeeded and the media layer refused the padding:
+            // counted like the direct caller's invalid outcomes and never as
+            // `srtp_unprotect_failed`. The payload is still rejected.
+            Err(GroupAudioRejectInternal::InvalidPadding) => {
+                self.media_stats.relay_packet_unclassified =
+                    self.media_stats.relay_packet_unclassified.saturating_add(1);
+                return;
+            }
+            Err(GroupAudioRejectInternal::Unprotect) => {
                 self.media_stats.srtp_unprotect_failed =
                     self.media_stats.srtp_unprotect_failed.saturating_add(1);
                 return;
@@ -4294,7 +4313,7 @@ impl CallEngine {
             // is the ordinary tail of a participant an authoritative update just removed -- an
             // expected event, not a fault -- and the finding here is that it must not be reported as
             // a failing tag, which it no longer is. A counter for expected drops is its own change.
-            Err(GroupAudioReject::Unroutable) => {
+            Err(GroupAudioRejectInternal::Unroutable) => {
                 log::trace!("voip: group audio for an SSRC no longer on the roster");
                 return;
             }
@@ -4323,11 +4342,10 @@ impl CallEngine {
             now,
             audio.format.rtp_clock_rate,
         );
-        reception.count_payload(
-            participant.header.ssrc,
-            super::rtp::received_payload_len(pkt, &participant.payload),
-            now,
-        );
+        reception.count_payload(participant.header.ssrc, participant.payload.len(), now);
+        if participant.payload.is_empty() {
+            return;
+        }
         // The latched promotion is consulted FIRST, because the escape marker cannot tell the two
         // apart: `is_mlow_embedded_opus` tests the top two bits, and every native Opus CELT config
         // (24..=31) sets them -- a native 60ms CELT packet starts 0xC3. Read marker-first, a
@@ -13757,6 +13775,84 @@ mod tests {
         );
         let stats = lossy.media_stats();
         assert_eq!(stats.last_video_report_bytes_received, lossy_bytes);
+    }
+
+    // Valid-input FEC recovery through the engine with the stable peer fixture: one
+    // lost packet, the peer's own repair packets delivered afterwards, and the
+    // recovered access unit must be the original bytes, appearing only once a repair
+    // packet lands. This proves nothing about padded packets; covering padded repair
+    // would need crafted protected input, which this test deliberately does not build.
+    #[test]
+    fn engine_fec_repair_rebuilds_the_lost_packet_byte_for_byte() {
+        use crate::voip::fec::RTP_PAYLOAD_TYPE_VIDEO_FEC;
+        use crate::voip::rtp::RTP_PAYLOAD_TYPE_H264;
+        use crate::voip_control::VideoFecConfig;
+
+        let mut peer = peer_video_pipe();
+        peer.configure_fec(
+            0x0bad_f00d,
+            VideoFecConfig::builder()
+                .clean_group(2)
+                .lossy_group(2)
+                .clean_interleave(1)
+                .lossy_interleave(1)
+                .build(),
+        );
+        let baseline = peer.protect_video(&video_au(100)).pop().unwrap();
+        let au = video_au(3000);
+        let second = peer.protect_video(&au);
+        assert!(
+            second
+                .iter()
+                .any(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC),
+            "the second AU has a repair packet"
+        );
+        let lost = second
+            .iter()
+            .position(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_H264)
+            .expect("a video packet to lose");
+
+        let mut eng = allocated_video_engine(CallDirection::Incoming);
+        eng.handle_input(10, Input::RelayPacket(&baseline));
+        let _ = drain(&mut eng);
+
+        let mut now = 11u64;
+        let mut frames_before_repair = Vec::new();
+        for (index, packet) in second.iter().enumerate() {
+            if index == lost || packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC {
+                continue;
+            }
+            eng.handle_input(now, Input::RelayPacket(packet));
+            now += 1;
+            let (outs, _) = drain(&mut eng);
+            frames_before_repair.extend(outs.iter().filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame.data.clone()),
+                _ => None,
+            }));
+        }
+        assert!(
+            !frames_before_repair.iter().any(|data| data == &au),
+            "the lost packet keeps the picture incomplete until a repair arrives"
+        );
+
+        let mut frames = Vec::new();
+        for packet in second
+            .iter()
+            .filter(|packet| packet[1] & 0x7f == RTP_PAYLOAD_TYPE_VIDEO_FEC)
+        {
+            eng.handle_input(now, Input::RelayPacket(packet));
+            now += 1;
+            let (outs, _) = drain(&mut eng);
+            frames.extend(outs.iter().filter_map(|output| match output {
+                Output::VideoPlayout(frame) => Some(frame.data.clone()),
+                _ => None,
+            }));
+        }
+        assert!(
+            frames.iter().any(|data| data == &au),
+            "the repair rebuilds the lost packet and the picture is the original bytes"
+        );
+        assert_eq!(eng.media_stats().video_fec_recovered, 1);
     }
 
     fn repair_for_video_stream(ssrc: u32) -> Vec<u8> {

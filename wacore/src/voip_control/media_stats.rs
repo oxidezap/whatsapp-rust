@@ -150,6 +150,11 @@ pub(crate) struct AudioHealthWatch {
     window_start: Millis,
     window_rtp: u32,
     window_produced: u32,
+    /// Authenticated padding-only keepalives inside the current window. Counted in
+    /// `window_rtp` on arrival like every audio packet, but recorded here too: they
+    /// intentionally carry no media, so they are neither production nor evidence of a
+    /// silent peer. Only arrivals beyond these can diagnose silence.
+    window_keepalive: u32,
     /// Arrivals since media came up, used only to tell "nothing arrived" from "nothing worked".
     total_arrivals: u32,
     /// When the last audio RTP packet arrived; `NEVER` until one does.
@@ -181,6 +186,7 @@ impl Default for AudioHealthWatch {
             window_start: 0,
             window_rtp: 0,
             window_produced: 0,
+            window_keepalive: 0,
             total_arrivals: 0,
             last_arrival: NEVER,
             window_stats: CallMediaStats::default(),
@@ -222,6 +228,13 @@ impl AudioHealthWatch {
         self.window_produced = self.window_produced.saturating_add(1);
     }
 
+    /// One authenticated padding-only keepalive arrived. The caller already counted
+    /// the arrival through [`Self::on_rtp`]; this records only that the packet hauled
+    /// no media, so production stays at zero while the silence rule discounts it.
+    pub(crate) fn on_padding_only_keepalive(&mut self) {
+        self.window_keepalive = self.window_keepalive.saturating_add(1);
+    }
+
     /// Evaluate the two rules. Returns at most one alarm per call of this function.
     ///
     /// `stats` is read, never written: the watchdog decides *that* a call is silent, and the
@@ -260,7 +273,8 @@ impl AudioHealthWatch {
         if now.saturating_sub(self.window_start) < SILENT_WINDOW_MS {
             return None;
         }
-        let (rtp, produced) = (self.window_rtp, self.window_produced);
+        let (rtp, produced, keepalive) =
+            (self.window_rtp, self.window_produced, self.window_keepalive);
         // Captured BEFORE the window rolls: the silence being reported started when this window
         // did, not now. Taking it after would make every first alarm claim zero milliseconds of
         // silence despite the two full seconds that authorised it.
@@ -269,11 +283,18 @@ impl AudioHealthWatch {
         self.window_start = now;
         self.window_rtp = 0;
         self.window_produced = 0;
+        self.window_keepalive = 0;
         self.window_stats = *stats;
 
-        if produced > 0 || rtp < SILENT_WINDOW_MIN_PACKETS {
-            // Audio is flowing, or too little arrived to judge. Either way the silence, if any,
-            // is not established, so the run resets and `silent_for_ms` restarts on the next one.
+        // Padding-only keepalives arrived and authenticated, so the peer is speaking on
+        // purpose with nothing to say. They are discounted from the arrival count rather
+        // than credited as production: a window of real media packets that produced
+        // nothing still alarms, a window of keepalives alone does not.
+        let media_rtp = rtp.saturating_sub(keepalive);
+        if produced > 0 || media_rtp < SILENT_WINDOW_MIN_PACKETS {
+            // Audio is flowing, or too little media-carrying audio arrived to judge. Either way
+            // the silence, if any, is not established, so the run resets and `silent_for_ms`
+            // restarts on the next one.
             self.silent_since = None;
             self.last_alarm_at = None;
             return None;
@@ -288,11 +309,18 @@ impl AudioHealthWatch {
             return None;
         }
         self.last_alarm_at = Some(now);
+        // Reason selection reads a local copy of the window delta with keepalives
+        // discounted from its reception count, matching the arrival discount above:
+        // a failed-tag majority over media arrivals must not be outvoted by benign
+        // keepalives in a denominator. Public counters and the alarm's own
+        // `rtp_received` keep the unadjusted totals, as before.
+        let mut delta = window_delta(stats, &window_opened_at);
+        delta.rtp_received = delta.rtp_received.saturating_sub(keepalive);
         Some(AudioHealthAlarm::Silent {
             silent_for_ms,
             rtp_received: rtp,
             frames_produced: produced,
-            dominant_reason: dominant_reason(&window_delta(stats, &window_opened_at)),
+            dominant_reason: dominant_reason(&delta),
         })
     }
 }
@@ -649,6 +677,131 @@ mod tests {
         watch.on_audio_produced();
         stats.audio_frames_decoded = 1;
         assert_eq!(watch.poll(2_100, &stats), None, "audio came out");
+    }
+
+    // A validated padding-only keepalive is benign activity with no media in it. It must
+    // neither alarm as silence nor be credited as produced audio, and a later window of
+    // real packets that produce nothing is still a silent peer.
+    #[test]
+    fn padding_only_keepalives_are_neither_silence_nor_production() {
+        let mut watch = armed(0);
+        let mut stats = CallMediaStats::default();
+        for _ in 0..40 {
+            watch.on_rtp(2_100);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        assert_eq!(watch.window_produced, 0, "a keepalive produces no audio");
+        assert_eq!(
+            watch.poll(2_100, &stats),
+            None,
+            "keepalives alone are a peer speaking with nothing to say"
+        );
+
+        // A mixed window below the media-carrying minimum stays quiet: the keepalives
+        // are discounted, and what remains cannot diagnose silence yet.
+        for _ in 0..30 {
+            watch.on_rtp(4_200);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..(SILENT_WINDOW_MIN_PACKETS - 1) {
+            watch.on_rtp(4_200);
+            stats.rtp_received += 1;
+        }
+        assert_eq!(
+            watch.poll(4_200, &stats),
+            None,
+            "below the minimum of media-carrying arrivals is not a diagnosis"
+        );
+
+        // A mixed window at the minimum alarms on the media-carrying arrivals alone:
+        // keepalives neither mask a silent peer nor count as produced audio.
+        for _ in 0..30 {
+            watch.on_rtp(6_300);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..SILENT_WINDOW_MIN_PACKETS {
+            watch.on_rtp(6_300);
+            stats.rtp_received += 1;
+        }
+        let alarm = watch
+            .poll(6_300, &stats)
+            .expect("real media silence alarms");
+        let AudioHealthAlarm::Silent {
+            rtp_received,
+            frames_produced,
+            ..
+        } = alarm
+        else {
+            panic!("expected Silent, got {alarm:?}");
+        };
+        assert_eq!(frames_produced, 0);
+        assert_eq!(rtp_received, 30 + SILENT_WINDOW_MIN_PACKETS);
+    }
+
+    // Keepalives discount the denominator of the silence reason as well as the window
+    // minimum: a majority of failures over media-carrying arrivals keeps its name
+    // beside any number of benign keepalives, for both reasons that weigh failures
+    // against receptions. The public reception total is untouched, and a window of
+    // keepalives alone stays quiet (see the control above).
+    #[test]
+    fn keepalives_do_not_outvote_the_silence_reason() {
+        let mut watch = armed(0);
+        let mut stats = CallMediaStats::default();
+        for _ in 0..30 {
+            watch.on_rtp(2_100);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..SILENT_WINDOW_MIN_PACKETS {
+            watch.on_rtp(2_100);
+            stats.srtp_unprotect_failed += 1;
+        }
+        let alarm = watch.poll(2_100, &stats).expect("mixed window alarms");
+        let AudioHealthAlarm::Silent {
+            rtp_received,
+            frames_produced,
+            dominant_reason,
+            ..
+        } = alarm
+        else {
+            panic!("expected Silent, got {alarm:?}");
+        };
+        assert_eq!(
+            dominant_reason,
+            AudioSilenceReason::AuthenticationFailing,
+            "12 failed tags against a keepalive-only denominator of zero media receptions"
+        );
+        assert_eq!(
+            rtp_received,
+            30 + SILENT_WINDOW_MIN_PACKETS,
+            "the alarm total keeps every arrival, keepalives included"
+        );
+        assert_eq!(frames_produced, 0);
+        assert_eq!(stats.rtp_received, 30, "public counters are unchanged");
+
+        // The wrong-profile reason, same shape: its comparison gets the same discount.
+        let mut watch = armed(0);
+        let mut stats = CallMediaStats::default();
+        for _ in 0..30 {
+            watch.on_rtp(2_100);
+            watch.on_padding_only_keepalive();
+            stats.rtp_received += 1;
+        }
+        for _ in 0..SILENT_WINDOW_MIN_PACKETS {
+            watch.on_rtp(2_100);
+            stats.rtp_payload_type_unexpected += 1;
+        }
+        let alarm = watch.poll(2_100, &stats).expect("mixed window alarms");
+        let AudioHealthAlarm::Silent {
+            dominant_reason, ..
+        } = alarm
+        else {
+            panic!("expected Silent, got {alarm:?}");
+        };
+        assert_eq!(dominant_reason, AudioSilenceReason::UnexpectedPayloadType);
     }
 
     #[test]

@@ -50,6 +50,26 @@ pub enum Task {
         /// Cargo build job limit for locally executed checkout consumers.
         #[arg(long)]
         checkout_build_jobs: Option<NonZeroUsize>,
+        /// Skip the semver-checks phase. Native preparation runs only;
+        /// rejected together with release qualification.
+        #[arg(long)]
+        skip_semver: bool,
+        /// Zero-based index of this semver shard.
+        #[arg(long)]
+        semver_shard_index: Option<usize>,
+        /// Total number of semver shards partitioning the eligible profiles.
+        #[arg(long)]
+        semver_shard_count: Option<NonZeroUsize>,
+        /// Skip the frozen-consumers phase. Wasm preparation runs only;
+        /// rejected together with release qualification.
+        #[arg(long)]
+        skip_consumers: bool,
+        /// Zero-based index of this consumer shard.
+        #[arg(long)]
+        consumer_shard_index: Option<usize>,
+        /// Total number of consumer shards partitioning the lane commands.
+        #[arg(long)]
+        consumer_shard_count: Option<NonZeroUsize>,
     },
     /// Verify the exact-head API host result after delegated preparing qualification.
     CompatibilityOwnerResult {
@@ -271,7 +291,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 },
             )?;
         }
-        Task::Consumers { task } => return super::consumers::run(root, task, None),
+        Task::Consumers { task } => return super::consumers::run(root, task, None, None),
         Task::CompatibilityControls { lane, toolchain } => {
             super::compatibility::controls(root, lane, &toolchain)?;
             return Ok(0);
@@ -282,7 +302,25 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
             toolchain,
             preparing_consumers,
             checkout_build_jobs,
+            skip_semver,
+            semver_shard_index,
+            semver_shard_count,
+            skip_consumers,
+            consumer_shard_index,
+            consumer_shard_count,
         } => {
+            let phases = super::compatibility::CompatibilityPhases {
+                semver: super::compatibility::SemverPhase::from_parts(
+                    skip_semver,
+                    semver_shard_index,
+                    semver_shard_count,
+                )?,
+                consumers: super::compatibility::ConsumersPhase::from_parts(
+                    skip_consumers,
+                    consumer_shard_index,
+                    consumer_shard_count,
+                )?,
+            };
             return super::compatibility::run(
                 root,
                 release,
@@ -290,6 +328,7 @@ pub fn run(root: &Path, task: Task) -> Result<u8> {
                 &toolchain,
                 preparing_consumers,
                 checkout_build_jobs,
+                phases,
             );
         }
         Task::PackageConsumers { lane, toolchain } => {

@@ -273,7 +273,31 @@ mod tests {
         let source = include_str!("../../../../.github/workflows/supply-chain.yml");
         require_block(source, "      - name: Validate contracts before release", "      - name: Validate contracts before release\n        if: matrix.validation == 'contracts' && inputs.release-check\n        run: target/debug/whatsapp-xtask ci compatibility --release --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"").unwrap();
         require_block(source, "      - name: Validate candidate or frozen contracts", "      - name: Validate candidate or frozen contracts\n        if: ${{ matrix.validation == 'contracts' && !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\"\n          ${{ matrix.lane == 'wasm' && '--checkout-build-jobs 2' || '' }}").unwrap();
-        require_block(source, "    env:", "    env:\n      LANE: ${{ matrix.lane }}\n      TOOLCHAIN: ${{ matrix.toolchain }}\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && (matrix.lane == 'native' || matrix.lane == 'msrv') && 'api-hosts' || 'local' }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"").unwrap();
+        let matrix_env = "    env:\n      LANE: ${{ matrix.lane }}\n      TOOLCHAIN: ${{ matrix.toolchain }}\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: ${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && (matrix.lane == 'native' || matrix.lane == 'msrv') && 'api-hosts' || 'local' }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"";
+        assert!(
+            normalized(source).contains(&normalized(matrix_env)),
+            "compatibility matrix env drifted"
+        );
+        let native_env = format!(
+            "    env:\n      LANE: native\n      TOOLCHAIN: {}\n      EXPECTED_SHA: ${{{{ github.event.pull_request.head.sha || github.sha }}}}\n      PREPARING_CONSUMERS: ${{{{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.base_ref == 'main')) && 'api-hosts' || 'local' }}}}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"",
+            pinned_toolchain()
+        );
+        assert!(
+            normalized(source).contains(&normalized(&native_env)),
+            "native contracts job env drifted"
+        );
+        assert!(
+            normalized(source).contains(&normalized(
+                "    env:\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\"\n    strategy:"
+            )),
+            "semver shard job env drifted"
+        );
+        assert!(
+            normalized(source).contains(&normalized(
+                "    env:\n      LANE: wasm\n      TOOLCHAIN: 1.95.0\n      EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}\n      PREPARING_CONSUMERS: local\n      CARGO_INCREMENTAL: \"0\"\n      CARGO_PROFILE_DEV_DEBUG: \"1\""
+            )),
+            "wasm contracts job env drifted"
+        );
         require_block(
             source,
             "    permissions:",
@@ -283,15 +307,66 @@ mod tests {
         require_block(source, "      - name: Qualify distributed artifacts outside the checkout", "      - name: Qualify distributed artifacts outside the checkout\n        if: matrix.validation == 'packages'\n        env:\n          CARGO_BUILD_JOBS: \"2\"\n        run: target/debug/whatsapp-xtask ci package-consumers --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"").unwrap();
         require_block(source, "      - name: Prove SDK and host breaks fail downstream compilation", "      - name: Prove SDK and host breaks fail downstream compilation\n        if: matrix.validation == 'contracts' && matrix.lane != 'msrv'\n        run: target/debug/whatsapp-xtask ci compatibility-controls --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"").unwrap();
         require_block(source, "      - name: Verify delegated checkout consumer result", "      - name: Verify delegated checkout consumer result\n        if: matrix.validation == 'packages' && matrix.lane != 'wasm'\n        env:\n          GH_TOKEN: ${{ github.token }}\n        run: target/debug/whatsapp-xtask ci compatibility-owner-result --lane \"$LANE\" --toolchain \"$TOOLCHAIN\" --preparing-consumers \"$PREPARING_CONSUMERS\"").unwrap();
+        assert!(
+            source.contains(&format!(
+                "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: {}\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0\n        exclude:\n          - lane: native\n            validation: contracts\n          - lane: wasm\n            validation: contracts",
+                pinned_toolchain()
+            )),
+            "compatibility matrix strategy drifted"
+        );
         require_block(
             source,
-            "    strategy:",
-            &format!(
-                "    strategy:\n      fail-fast: false\n      matrix:\n        lane: [native, msrv, wasm]\n        validation: [contracts, packages]\n        include:\n          - lane: native\n            toolchain: {}\n          - lane: msrv\n            toolchain: 1.95.0\n          - lane: wasm\n            toolchain: 1.95.0",
-                pinned_toolchain()
-            ),
+            "  compatibility-native-status:",
+            "  compatibility-native-status:\n    name: Compatibility contracts (native)\n    needs: [compatibility-native, compatibility-semver]\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n    steps:\n      - name: Require every native compatibility part\n        env:\n          RELEASE_CHECK: ${{ inputs.release-check }}\n          PROFILES_RESULT: ${{ needs.compatibility-native.result }}\n          SEMVER_RESULT: ${{ needs.compatibility-semver.result }}\n        run: |\n          if [ \"$PROFILES_RESULT\" != \"success\" ]; then\n            echo \"::error::Compatibility profiles (native) finished with result ${PROFILES_RESULT}\"\n            exit 1\n          fi\n          if [ \"$RELEASE_CHECK\" != \"true\" ] && [ \"$SEMVER_RESULT\" != \"success\" ]; then\n            echo \"::error::a native semver shard finished with result ${SEMVER_RESULT}\"\n            exit 1\n          fi",
         )
         .unwrap();
+        require_block(source, "      - name: Validate native candidate profiles and frozen consumers", "      - name: Validate native candidate profiles and frozen consumers\n        if: ${{ !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\" --skip-semver").unwrap();
+        assert_eq!(
+            source.matches("Compatibility contracts (native)").count(),
+            1,
+            "exactly one job may carry the required native contracts status name"
+        );
+        for fragment in [
+            "        include:\n          - shard: 1\n            index: 0\n          - shard: 2\n            index: 1",
+            "--semver-shard-index ${{ matrix.index }} --semver-shard-count 2",
+            "cache-generation: rust-ci-qualification-native-semver-${{ matrix.shard }}",
+            "      - name: Record native semver exact source commit",
+        ] {
+            assert!(
+                source.contains(fragment),
+                "semver shard workflow drifted at {fragment:?}"
+            );
+        }
+        require_block(
+            source,
+            "  compatibility-wasm-status:",
+            "  compatibility-wasm-status:\n    name: Compatibility contracts (wasm)\n    needs: [compatibility-wasm, compatibility-wasm-consumers]\n    if: ${{ always() }}\n    runs-on: ubuntu-latest\n    steps:\n      - name: Require every wasm compatibility part\n        env:\n          RELEASE_CHECK: ${{ inputs.release-check }}\n          PROFILES_RESULT: ${{ needs.compatibility-wasm.result }}\n          CONSUMERS_RESULT: ${{ needs.compatibility-wasm-consumers.result }}\n        run: |\n          if [ \"$PROFILES_RESULT\" != \"success\" ]; then\n            echo \"::error::Compatibility profiles (wasm) finished with result ${PROFILES_RESULT}\"\n            exit 1\n          fi\n          if [ \"$RELEASE_CHECK\" != \"true\" ] && [ \"$CONSUMERS_RESULT\" != \"success\" ]; then\n            echo \"::error::a wasm consumer shard finished with result ${CONSUMERS_RESULT}\"\n            exit 1\n          fi",
+        )
+        .unwrap();
+        require_block(source, "      - name: Validate wasm candidate profiles", "      - name: Validate wasm candidate profiles\n        if: ${{ !inputs.release-check }}\n        run: >\n          target/debug/whatsapp-xtask ci compatibility --lane \"$LANE\" --toolchain \"$TOOLCHAIN\"\n          --preparing-consumers \"$PREPARING_CONSUMERS\" --skip-consumers").unwrap();
+        assert_eq!(
+            source.matches("Compatibility contracts (wasm)").count(),
+            1,
+            "exactly one job may carry the required wasm contracts status name"
+        );
+        assert_eq!(
+            source
+                .matches("          - shard: 1\n            index: 0\n          - shard: 2\n            index: 1")
+                .count(),
+            2,
+            "native semver and wasm consumer shard matrices must each list two shards"
+        );
+        for fragment in [
+            "    name: Compatibility consumers (wasm) ${{ matrix.shard }}/2",
+            "--consumer-shard-index ${{ matrix.index }} --consumer-shard-count 2",
+            "cache-generation: rust-ci-qualification-wasm-consumers-${{ matrix.shard }}",
+            "      - name: Record wasm consumer exact source commit",
+        ] {
+            assert!(
+                source.contains(fragment),
+                "wasm consumer shard workflow drifted at {fragment:?}"
+            );
+        }
         let controls = source
             .find("      - name: Prove SDK and host breaks fail downstream compilation")
             .unwrap();
