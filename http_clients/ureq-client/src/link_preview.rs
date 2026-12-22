@@ -1196,15 +1196,23 @@ fn decode_entity(entity: &str) -> Option<String> {
         .strip_prefix("#x")
         .or_else(|| entity.strip_prefix("#X"))
     {
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
         return u32::from_str_radix(hex, 16)
             .ok()
+            .filter(|&cp| cp != 0)
             .and_then(char::from_u32)
             .map(|c| c.to_string());
     }
     if let Some(dec) = entity.strip_prefix('#') {
+        if dec.is_empty() || !dec.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
         return dec
             .parse::<u32>()
             .ok()
+            .filter(|&cp| cp != 0)
             .and_then(char::from_u32)
             .map(|c| c.to_string());
     }
@@ -2225,6 +2233,14 @@ mod tests {
         // to the same value.
         assert_eq!(decode_entities("&#0000000000233;"), "é");
         assert_eq!(decode_entities("&#x0000000000E9;"), "é");
+        // Signed numeric references and NUL code points are not valid HTML
+        // character references and stay literal rather than decoding.
+        assert_eq!(decode_entities("&#+65;"), "&#+65;");
+        assert_eq!(decode_entities("&#x+41;"), "&#x+41;");
+        assert_eq!(decode_entities("&#X+41;"), "&#X+41;");
+        assert_eq!(decode_entities("&#0;"), "&#0;");
+        assert_eq!(decode_entities("&#x0;"), "&#x0;");
+        assert_eq!(decode_entities("&#x0000;"), "&#x0000;");
         assert_eq!(decode_entities("&unknown; kept"), "&unknown; kept");
         assert_eq!(decode_entities("no semi &amp"), "no semi &amp");
         assert_eq!(decode_entities("plain"), "plain");
