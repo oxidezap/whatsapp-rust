@@ -7043,7 +7043,7 @@ mod tests {
             &routing_jid,
             crate::cache::Freshness::CachePreferred,
         );
-        let group_info = std::sync::Arc::new(wacore::client::context::GroupRoutingInfo::new(
+        let group_info = Arc::new(wacore::client::context::GroupRoutingInfo::new(
             vec![],
             wacore::types::message::AddressingMode::Pn,
         ));
