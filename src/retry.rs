@@ -1979,6 +1979,20 @@ struct PendingRetry {
     queued: Option<Box<QueuedRetry>>,
 }
 
+/// Hard ceiling on simultaneously detached retry-receipt tasks, acquired
+/// non-blocking before spawn. The value matches the live stanza
+/// concurrency ceiling that generates receipts
+/// (`crate::client::node_io::MESSAGE_LIVE_PERMITS`) without joining that
+/// permit pool: retry owners are detached continuations, so their permits
+/// never participate in drain/live quiescence. Each admitted task retains
+/// one receipt node plus its processing state for the task's lifetime, and
+/// the semaphore lives for the client's lifetime without reset on
+/// reconnect, like the history-sync permits. Saturation drops the receipt
+/// behind a local atomic counter: one warn on the first rejection of an
+/// episode and one summary warn on recovery, with no per-receipt log line
+/// and no IDs retained.
+pub(crate) const RETRY_TASK_CAPACITY: usize = 64;
+
 /// In-flight retry receipts, keyed by [`build_retry_processing_key`].
 ///
 /// WA Web serializes retry requests per chat (`WAWebMessageQueue`) and
@@ -2744,6 +2758,48 @@ impl Client {
             audience_envelope: None,
         })
         .await
+    }
+
+    /// Non-blocking admission for one detached retry-receipt task. The
+    /// caller moves the guard into the spawned future, so capacity is
+    /// released when the task ends or is dropped before its first poll.
+    pub(crate) fn try_acquire_retry_task_permit(&self) -> Option<async_lock::SemaphoreGuardArc> {
+        let permit = self.retry_task_permits.try_acquire_arc()?;
+        // Diagnostic counter only, never synchronization for other data:
+        // the fast path is one relaxed load, and the swap runs solely when
+        // a saturation episode was recorded. Concurrent rejections may be
+        // attributed to the next summary; no count is lost, but episode
+        // boundaries are best-effort.
+        if self
+            .retry_task_saturation_drops
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let dropped = self
+                .retry_task_saturation_drops
+                .swap(0, std::sync::atomic::Ordering::Relaxed);
+            if dropped > 0 {
+                log::warn!("Retry task capacity recovered after {dropped} dropped receipts");
+            }
+        }
+        Some(permit)
+    }
+
+    /// Record one saturation rejection. Warns once per saturation episode;
+    /// the counter is summarized and reset by the next successful admission.
+    pub(crate) fn record_retry_task_saturation(&self) {
+        let first = self
+            .retry_task_saturation_drops
+            .fetch_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |value| Some(value.saturating_add(1)),
+            )
+            .unwrap_or(usize::MAX)
+            == 0;
+        if first {
+            log::warn!("Dropping retry receipts: retry task capacity full");
+        }
     }
 
     /// Handle an inbound `<receipt type="retry">`.
@@ -8025,6 +8081,97 @@ mod tests {
         for _ in 0..50 {
             assert!(client.resend_rate_limiter.try_acquire(&other).await);
         }
+    }
+
+    /// Admission: below capacity a permit is granted, the next one fails
+    /// explicitly without a task, saturation rejections aggregate behind
+    /// one counter, and releasing a guard, including a fictional task
+    /// dropped before or after its first poll, readmits work.
+    #[tokio::test]
+    async fn retry_task_admission_fails_at_capacity_and_recovers_on_release() {
+        let client = crate::test_utils::create_test_client_with_name("retry_task_admission").await;
+
+        let first = client
+            .try_acquire_retry_task_permit()
+            .expect("below capacity admits");
+        let mut held: Vec<_> = (1..RETRY_TASK_CAPACITY)
+            .map(|_| {
+                client
+                    .try_acquire_retry_task_permit()
+                    .expect("below capacity admits")
+            })
+            .collect();
+        held.push(first);
+        assert_eq!(held.len(), RETRY_TASK_CAPACITY);
+        assert!(
+            client.try_acquire_retry_task_permit().is_none(),
+            "the next admission fails explicitly at capacity"
+        );
+        client.record_retry_task_saturation();
+        client.record_retry_task_saturation();
+        assert_eq!(
+            client
+                .retry_task_saturation_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            2,
+            "saturation rejections aggregate in one counter"
+        );
+
+        drop(held.pop());
+        let released = client
+            .try_acquire_retry_task_permit()
+            .expect("a released permit readmits");
+        assert_eq!(
+            client
+                .retry_task_saturation_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "recovery admission summarizes and resets the counter"
+        );
+
+        // Dropped before its first poll: no task ran, and the guard drop
+        // alone must release the permit.
+        let never_started = Box::pin(async move {
+            let _permit = released;
+            std::future::pending::<()>().await;
+        });
+        drop(never_started);
+        let released = client
+            .try_acquire_retry_task_permit()
+            .expect("pre-start drop releases the permit");
+
+        // Cancelled after its first poll, synchronized by the task itself:
+        // the send proves the guard was captured before the abort.
+        let (started_tx, started_rx) = futures::channel::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _permit = released;
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx
+            .await
+            .expect("fictional task reached its first poll");
+        task.abort();
+        let _ = task.await;
+        assert!(
+            client.try_acquire_retry_task_permit().is_some(),
+            "normal cancellation also releases the permit"
+        );
+
+        // Diagnostic counter saturation: recording at the maximum must
+        // saturate instead of wrapping, without a large loop.
+        client
+            .retry_task_saturation_drops
+            .store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        client.record_retry_task_saturation();
+        client.record_retry_task_saturation();
+        assert_eq!(
+            client
+                .retry_task_saturation_drops
+                .load(std::sync::atomic::Ordering::Relaxed),
+            usize::MAX,
+            "the diagnostic counter saturates instead of wrapping"
+        );
     }
 
     /// End-to-end: a throttled group retry drops the resend (returns Ok, sends
