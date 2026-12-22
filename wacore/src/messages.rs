@@ -1744,6 +1744,20 @@ pub fn parse_message_info(
         }
     };
 
+    // `sender_alt` claims the sender's identity in the other namespace.
+    // Drop the claim when the alt attr is spelled in the sender's own
+    // namespace, in a non-user namespace, or with an empty user. The
+    // primary sender stays: it is the identity decryption opened for.
+    let sender_alt_is_opposite = source.sender_alt.as_ref().is_some_and(|alt| {
+        !source.sender.user.is_empty()
+            && !alt.user.is_empty()
+            && ((source.sender.server.is_pn_family() && alt.server.is_lid_family())
+                || (source.sender.server.is_lid_family() && alt.server.is_pn_family()))
+    });
+    if source.sender_alt.is_some() && !sender_alt_is_opposite {
+        source.sender_alt = None;
+    }
+
     source.addressing_mode = addressing_mode;
 
     // The attribute naming the sender's username depends on the message type,
@@ -2419,6 +2433,167 @@ mod parse_message_info_tests {
             assert!(!info.source.is_from_me);
             assert_eq!(info.source.chat, from.to_non_ad());
             assert_eq!(info.source.sender, from);
+        }
+    }
+
+    /// A `sender_alt` spelled in the sender's own namespace, in a non-user
+    /// namespace, or with an empty user names no alternate identity. The
+    /// claim is dropped while the proven primary sender stays untouched.
+    #[test]
+    fn sender_alt_outside_the_sender_namespace_is_dropped() {
+        let own_pn = Jid::pn("15550000001");
+        let own_lid = Jid::lid("100000000000001");
+        let pn = "15550000002@s.whatsapp.net";
+        let other_pn = "15550000003@s.whatsapp.net";
+        let lid = "100000000000002@lid";
+        let other_lid = "100000000000003@lid";
+        let group = "120363000000000001@g.us";
+        // (from, participant, addressing_mode, alt attr, alt value, expected)
+        let cases = [
+            // DM: the alt attr spelled in the sender's own namespace.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                other_lid,
+                None,
+            ),
+            // DM: the alt attr with an empty user.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                "@lid",
+                None,
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                "@s.whatsapp.net",
+                None,
+            ),
+            // DM: a non-user sender has no PN/LID alternate identity.
+            (
+                "100000000000003@newsletter",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                None,
+            ),
+            // Group: the alt attr spelled in the participant's own namespace.
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("lid"),
+                "participant_pn",
+                other_pn,
+                None,
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("pn"),
+                "participant_lid",
+                other_lid,
+                None,
+            ),
+            // Broadcast: the alt attr spelled in the participant's own namespace.
+            (
+                "status@broadcast",
+                Some(pn),
+                None,
+                "participant_lid",
+                other_pn,
+                None,
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                other_lid,
+                None,
+            ),
+            // Controls: a valid opposite-namespace alt survives on each shape.
+            (
+                "15550000002:3@s.whatsapp.net",
+                None,
+                None,
+                "sender_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                "100000000000002:3@lid",
+                None,
+                None,
+                "sender_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                group,
+                Some("15550000002:3@s.whatsapp.net"),
+                Some("pn"),
+                "participant_lid",
+                lid,
+                Some(lid),
+            ),
+            (
+                group,
+                Some("100000000000002:3@lid"),
+                Some("lid"),
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+            (
+                "status@broadcast",
+                Some(lid),
+                None,
+                "participant_pn",
+                pn,
+                Some(pn),
+            ),
+        ];
+        for (from, participant, addressing_mode, alt_attr, alt_value, expected) in cases {
+            let mut node = NodeBuilder::new("message")
+                .attr("id", "SENDER-ALT-NAMESPACE")
+                .attr("from", from)
+                .attr("type", "text")
+                .attr("t", "1700000000")
+                .attr(alt_attr, alt_value);
+            if let Some(participant) = participant {
+                node = node.attr("participant", participant);
+            }
+            if let Some(addressing_mode) = addressing_mode {
+                node = node.attr("addressing_mode", addressing_mode);
+            }
+            let node = node.build();
+            let info = parse_message_info(&node.as_node_ref(), &own_pn, Some(&own_lid)).unwrap();
+            let expected_sender: Jid = participant.unwrap_or(from).parse().unwrap();
+            assert_eq!(
+                info.source.sender_alt,
+                expected.map(|alt| alt.parse().unwrap()),
+                "{from} {participant:?} {alt_attr}={alt_value}"
+            );
+            assert_eq!(
+                info.source.sender, expected_sender,
+                "{from} {participant:?}"
+            );
         }
     }
 
