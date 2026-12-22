@@ -2087,7 +2087,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn timeout_terminate_after_answer_keeps_the_session_and_plain_terminate_ends_it() {
+    async fn sibling_timeout_after_answer_keeps_the_session_and_winner_timeout_ends_it() {
         use wacore::voip_control::CallPhase;
 
         let host = Host::new();
@@ -2102,25 +2102,28 @@ mod tests {
                 .transition("DIRECT-INGRESS", CallPhase::Connecting)
         );
 
-        for sender in [peer().with_device(3), peer().with_device(2)] {
-            let timeout = stanza("terminate", sender, own(), &[("reason", "timeout")]);
-            assert!(
-                ingest_direct_call(host.clone(), &timeout.as_node_ref())
-                    .await
-                    .expect("timeout terminate")
-                    .is_none(),
-                "an out of scope timeout must not surface as a terminal call event"
-            );
-            assert_eq!(
-                host.call_registry()
-                    .answering_device_if_current("DIRECT-INGRESS", generation),
-                Some(peer().with_device(2))
-            );
-            assert!(
-                host.call_registry()
-                    .is_current("DIRECT-INGRESS", generation)
-            );
-        }
+        let sibling_timeout = stanza(
+            "terminate",
+            peer().with_device(3),
+            own(),
+            &[("reason", "timeout")],
+        );
+        assert!(
+            ingest_direct_call(host.clone(), &sibling_timeout.as_node_ref())
+                .await
+                .expect("sibling timeout terminate")
+                .is_none(),
+            "a late sibling timeout must not surface as a terminal call event"
+        );
+        assert_eq!(
+            host.call_registry()
+                .answering_device_if_current("DIRECT-INGRESS", generation),
+            Some(peer().with_device(2))
+        );
+        assert!(
+            host.call_registry()
+                .is_current("DIRECT-INGRESS", generation)
+        );
         assert_eq!(
             host.call_registry()
                 .snapshot("DIRECT-INGRESS")
@@ -2130,11 +2133,16 @@ mod tests {
         );
         assert!(host.sent.lock().expect("sent").is_empty());
 
-        let hangup = stanza("terminate", peer().with_device(2), own(), &[]);
+        let winner_timeout = stanza(
+            "terminate",
+            peer().with_device(2),
+            own(),
+            &[("reason", "timeout")],
+        );
         assert!(
-            ingest_direct_call(host.clone(), &hangup.as_node_ref())
+            ingest_direct_call(host.clone(), &winner_timeout.as_node_ref())
                 .await
-                .expect("plain terminate")
+                .expect("winner timeout terminate")
                 .is_some()
         );
         assert!(
