@@ -6772,7 +6772,7 @@ mod tests {
                     &group_jid,
                     group_retry_id,
                     &waproto::codec::message_to_vec(&group_msg),
-                    &[f.peer_pn.clone()],
+                    std::slice::from_ref(&f.peer_pn),
                 )
                 .await
         );
@@ -6886,7 +6886,7 @@ mod tests {
                     &group_jid,
                     message_id,
                     &waproto::codec::message_to_vec(&group_msg),
-                    &[f.peer_pn.clone()],
+                    std::slice::from_ref(&f.peer_pn),
                 )
                 .await
         );
@@ -7063,7 +7063,7 @@ mod tests {
                     &group_jid,
                     message_id,
                     &waproto::codec::message_to_vec(&group_msg),
-                    &[f.peer_pn.clone()],
+                    std::slice::from_ref(&f.peer_pn),
                 )
                 .await
         );
@@ -7107,7 +7107,7 @@ mod tests {
                     &group_jid,
                     message_id,
                     &waproto::codec::message_to_vec(&group_msg),
-                    &[f.peer_pn.clone()],
+                    std::slice::from_ref(&f.peer_pn),
                 )
                 .await
         );
@@ -7150,7 +7150,7 @@ mod tests {
                     &group_jid,
                     message_id,
                     &waproto::codec::message_to_vec(&group_msg),
-                    &[f.peer_pn.clone()],
+                    std::slice::from_ref(&f.peer_pn),
                 )
                 .await
         );
@@ -7238,7 +7238,7 @@ mod tests {
         crate::test_utils::answer_iq(
             &f.client,
             &query_id,
-            &synthetic_group_roster_response(&query_id, &group_jid, &[other.clone()]),
+            &synthetic_group_roster_response(&query_id, &group_jid, std::slice::from_ref(&other)),
         )
         .await;
         let roster = task.await.unwrap().unwrap();
