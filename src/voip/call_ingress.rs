@@ -614,6 +614,7 @@ pub(crate) async fn ingest_stanza_observed(
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
     }
+    drop(timeout_cleanup);
     let mut dispatch_call = !duplicate_active_group_offer
         && !matches!(
             timeout_scope,
