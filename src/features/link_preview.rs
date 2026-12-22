@@ -2198,10 +2198,7 @@ mod tests {
                 "100%*https://example.com/a*",
                 Some("https://example.com/a*"),
             ),
-            (
-                "_*https://example.com/a*_",
-                Some("https://example.com/a*_"),
-            ),
+            ("_*https://example.com/a*_", Some("https://example.com/a*_")),
         ];
         for (input, expected) in cases {
             assert_eq!(
