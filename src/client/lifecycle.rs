@@ -753,7 +753,7 @@ impl Client {
                 crate::retry::RETRY_TASK_CAPACITY,
             )),
 
-            retry_task_saturation_drops: std::sync::atomic::AtomicUsize::new(0),
+            retry_task_saturation_drops: AtomicUsize::new(0),
 
             history_payload_ids: Default::default(),
 

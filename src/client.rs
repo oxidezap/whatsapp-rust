@@ -2477,7 +2477,7 @@ pub struct Client {
 
     /// Receipts dropped since the last successful retry-task admission,
     /// for the aggregated saturation diagnostic. Reset on recovery.
-    pub(crate) retry_task_saturation_drops: std::sync::atomic::AtomicUsize,
+    pub(crate) retry_task_saturation_drops: AtomicUsize,
 
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
