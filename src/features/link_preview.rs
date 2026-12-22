@@ -123,6 +123,25 @@ fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Whether the ASCII marker at byte `opener` unambiguously opens a span.
+/// Allowlist only. Start of text, Unicode whitespace, and the opening
+/// delimiters this tokenizer already knows (`(`, `[`, `{`, `<`, `"`, `'`)
+/// qualify. Everything else stays literal, including letters, combining
+/// marks, digits, `/`, `\`, `%`, adjacent markers, and other separators.
+/// Nested marker runs are left intact too. This is deliberately narrower
+/// than the full formatting grammar.
+fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
+    if opener == 0 {
+        return true;
+    }
+    // `opener` is ASCII, so slicing before it ends on a char boundary and
+    // `next_back` reads only the one char there, whatever its width.
+    let Some(before) = text[..opener].chars().next_back() else {
+        return false;
+    };
+    before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'')
+}
+
 /// The first URL worth previewing in `text`: the first `http://` or
 /// `https://` occurrence outside code and spoiler spans, cut at whitespace
 /// and peeled of trailing sentence punctuation.
@@ -224,7 +243,9 @@ fn first_link_url(text: &str) -> Option<String> {
                 break;
             }
             let opener = bytes[start - 1];
-            if matches!(opener, b'*' | b'_' | b'~') && candidate.as_bytes().last() == Some(&opener)
+            if matches!(opener, b'*' | b'_' | b'~')
+                && candidate.as_bytes().last() == Some(&opener)
+                && formatting_marker_opens_span(text, start - 1)
             {
                 candidate = &candidate[..candidate.len() - 1];
                 peeled_marker = true;
@@ -2142,6 +2163,53 @@ mod tests {
             first_link_url("*https://example.com/a_").as_deref(),
             Some("https://example.com/a_")
         );
+    }
+
+    #[test]
+    fn first_link_url_formatting_marker_boundary_is_conservative() {
+        // Only start, whitespace, and listed opening delimiters peel. A
+        // marker after a letter, a combining mark, or a path/query sign
+        // stays literal, as does a nested marker run.
+        let cases = [
+            ("*https://example.com/a*", Some("https://example.com/a")),
+            ("see *https://example.com/a*", Some("https://example.com/a")),
+            (
+                "veja\u{00a0}*https://example.com/a*",
+                Some("https://example.com/a"),
+            ),
+            ("(*https://example.com/a*)", Some("https://example.com/a")),
+            (
+                "prefix_https://example.com/file_",
+                Some("https://example.com/file_"),
+            ),
+            (
+                "ola\u{0301}*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "path/*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "path\\*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "100%*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "_*https://example.com/a*_",
+                Some("https://example.com/a*_"),
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                first_link_url(input).as_deref(),
+                expected,
+                "input={input:?}"
+            );
+        }
     }
 
     #[test]
