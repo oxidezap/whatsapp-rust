@@ -123,6 +123,25 @@ fn preview_excluded_spans(text: &str) -> Vec<(usize, usize)> {
     spans
 }
 
+/// Whether the ASCII marker at byte `opener` unambiguously opens a span.
+/// Allowlist only. Start of text, Unicode whitespace, and the opening
+/// delimiters this tokenizer already knows (`(`, `[`, `{`, `<`, `"`, `'`)
+/// qualify. Everything else stays literal, including letters, combining
+/// marks, digits, `/`, `\`, `%`, adjacent markers, and other separators.
+/// Nested marker runs are left intact too. This is deliberately narrower
+/// than the full formatting grammar.
+fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
+    if opener == 0 {
+        return true;
+    }
+    // `opener` is ASCII, so slicing before it ends on a char boundary and
+    // `next_back` reads only the one char there, whatever its width.
+    let Some(before) = text[..opener].chars().next_back() else {
+        return false;
+    };
+    before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'')
+}
+
 /// The first URL worth previewing in `text`: the first `http://` or
 /// `https://` occurrence outside code and spoiler spans, cut at whitespace
 /// and peeled of trailing sentence punctuation.
@@ -190,24 +209,49 @@ fn first_link_url(text: &str) -> Option<String> {
         let mut close_brackets = candidate.matches(']').count();
         let open_braces = candidate.matches('{').count();
         let mut close_braces = candidate.matches('}').count();
-        while let Some(last) = candidate.chars().last() {
-            let trim = match last {
-                '.' | ',' | ';' | ':' | '!' | '?' => true,
-                ')' => open_parens < close_parens,
-                ']' => open_brackets < close_brackets,
-                '}' => open_braces < close_braces,
-                _ => false,
-            };
-            if !trim {
+        // A closing formatting marker can sit outside sentence punctuation
+        // (`*url*.`) or inside it (`*url.*`). Peel punctuation, then at most
+        // one matching marker, then punctuation again.
+        let mut peeled_marker = false;
+        loop {
+            while let Some(last) = candidate.chars().last() {
+                let trim = match last {
+                    '.' | ',' | ';' | ':' | '!' | '?' => true,
+                    ')' => open_parens < close_parens,
+                    ']' => open_brackets < close_brackets,
+                    '}' => open_braces < close_braces,
+                    _ => false,
+                };
+                if !trim {
+                    break;
+                }
+                match last {
+                    ')' => close_parens -= 1,
+                    ']' => close_brackets -= 1,
+                    '}' => close_braces -= 1,
+                    _ => {}
+                }
+                candidate = &candidate[..candidate.len() - last.len_utf8()];
+            }
+            // WhatsApp formatting wraps a span in `*bold*`, `_italic_` or
+            // `~strikethrough~`. The closing marker sits against the URL and
+            // is not sentence punctuation, so it would otherwise stay in the
+            // preview URL. Only a marker that also opens immediately before
+            // the scheme is peeled, and only one, so a wrapped path that
+            // itself ends in that character keeps it (`*https://x/**`).
+            if peeled_marker || start == 0 || candidate.len() <= scheme_len {
                 break;
             }
-            match last {
-                ')' => close_parens -= 1,
-                ']' => close_brackets -= 1,
-                '}' => close_braces -= 1,
-                _ => {}
+            let opener = bytes[start - 1];
+            if matches!(opener, b'*' | b'_' | b'~')
+                && candidate.as_bytes().last() == Some(&opener)
+                && formatting_marker_opens_span(text, start - 1)
+            {
+                candidate = &candidate[..candidate.len() - 1];
+                peeled_marker = true;
+                continue;
             }
-            candidate = &candidate[..candidate.len() - last.len_utf8()];
+            break;
         }
         if candidate.len() > scheme_len {
             return Some(candidate.to_string());
@@ -2074,6 +2118,95 @@ mod tests {
             None,
             "repeated scheme-only candidates bounded by code spans find no URL"
         );
+    }
+
+    #[test]
+    fn first_link_url_peels_matching_formatting_markers() {
+        assert_eq!(
+            first_link_url("*https://example.com/a*").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("see _https://example.com/b_ now").as_deref(),
+            Some("https://example.com/b")
+        );
+        assert_eq!(
+            first_link_url("~https://example.com/c~").as_deref(),
+            Some("https://example.com/c")
+        );
+        // Punctuation inside the closing marker is still sentence punctuation.
+        assert_eq!(
+            first_link_url("*https://example.com/a.*").as_deref(),
+            Some("https://example.com/a")
+        );
+        assert_eq!(
+            first_link_url("(*https://example.com/a*)").as_deref(),
+            Some("https://example.com/a")
+        );
+        // A trailing marker that is part of the path stays when the URL is
+        // not opened by the same marker.
+        assert_eq!(
+            first_link_url("https://example.com/a*").as_deref(),
+            Some("https://example.com/a*")
+        );
+        // One closing marker is peeled; a path ending in the marker keeps it.
+        assert_eq!(
+            first_link_url("*https://example.com/*").as_deref(),
+            Some("https://example.com/")
+        );
+        assert_eq!(
+            first_link_url("*https://example.com/**").as_deref(),
+            Some("https://example.com/*")
+        );
+        // A different trailing marker is not the closer of this span.
+        assert_eq!(
+            first_link_url("*https://example.com/a_").as_deref(),
+            Some("https://example.com/a_")
+        );
+    }
+
+    #[test]
+    fn first_link_url_formatting_marker_boundary_is_conservative() {
+        // Only start, whitespace, and listed opening delimiters peel. A
+        // marker after a letter, a combining mark, or a path/query sign
+        // stays literal, as does a nested marker run.
+        let cases = [
+            ("*https://example.com/a*", Some("https://example.com/a")),
+            ("see *https://example.com/a*", Some("https://example.com/a")),
+            (
+                "veja\u{00a0}*https://example.com/a*",
+                Some("https://example.com/a"),
+            ),
+            ("(*https://example.com/a*)", Some("https://example.com/a")),
+            (
+                "prefix_https://example.com/file_",
+                Some("https://example.com/file_"),
+            ),
+            (
+                "ola\u{0301}*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "path/*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "path\\*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            (
+                "100%*https://example.com/a*",
+                Some("https://example.com/a*"),
+            ),
+            ("_*https://example.com/a*_", Some("https://example.com/a*_")),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                first_link_url(input).as_deref(),
+                expected,
+                "input={input:?}"
+            );
+        }
     }
 
     #[test]
