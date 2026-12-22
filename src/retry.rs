@@ -1,7 +1,7 @@
 use crate::client::Client;
 use crate::features::{GroupHistorySendContext, MessageRetransmission, RetryRequestError};
 use crate::message::RetryReason;
-use crate::send::SendError;
+use crate::send::{AudienceCapacityUnavailable, SendError};
 use crate::types::events::Receipt;
 use log::{debug, info, warn};
 use wacore::types::message::MessageCategory;
@@ -80,6 +80,8 @@ pub(crate) enum RetryPrepareError {
     StatusMissingDeviceLid,
     #[error("cannot retransmit a status to the sending device itself")]
     StatusTargetIsSelf,
+    #[error("group retransmission requester is not a verified recipient")]
+    GroupRecipientUnauthorized,
 }
 
 impl std::fmt::Debug for RetryPrepareError {
@@ -202,8 +204,825 @@ fn group_history_retry_audience_requires_opt_in() {
     ));
 }
 
+#[cfg(test)]
+#[test]
+fn group_retry_policy_requires_exact_listed_device_and_current_participant() {
+    let own: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
+    let own_companion: Jid = "10003:2@s.whatsapp.net".parse().unwrap();
+    let listed: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+    let listed_user_participant: Jid = "10001@s.whatsapp.net".parse().unwrap();
+    let unlisted_new_device: Jid = "10001:9@s.whatsapp.net".parse().unwrap();
+    let participants = [listed_user_participant.clone()];
+
+    // The verified own-account classification needs no stored evidence.
+    assert!(group_retry_authorized(
+        std::slice::from_ref(&own_companion),
+        Some(&own),
+        None,
+        None,
+        false,
+        false,
+    ));
+    assert!(group_retry_authorized(
+        std::slice::from_ref(&listed),
+        Some(&own),
+        None,
+        Some(&participants),
+        true,
+        true,
+    ));
+    // Evidence bound to different content under the same key never transfers.
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&listed),
+        Some(&own),
+        None,
+        Some(&participants),
+        true,
+        false,
+    ));
+    // Absence of evidence, and absence of current routing, never authorize.
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&listed),
+        Some(&own),
+        None,
+        Some(&participants),
+        false,
+        true,
+    ));
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&listed),
+        Some(&own),
+        None,
+        None,
+        true,
+        true,
+    ));
+    // A new device of a listed user is not the listed device: the scan
+    // does not bind it, so no hit reaches the policy.
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&unlisted_new_device),
+        Some(&own),
+        None,
+        Some(&participants),
+        false,
+        true,
+    ));
+    // Listing alone does not survive leaving the group.
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&listed),
+        Some(&own),
+        None,
+        Some(&[Jid::pn("10009")]),
+        true,
+        true,
+    ));
+    // The sending device never passes through the evidence branch.
+    let sending_listed: Jid = "10003:1@s.whatsapp.net".parse().unwrap();
+    assert!(!group_retry_authorized(
+        std::slice::from_ref(&sending_listed),
+        Some(&own),
+        None,
+        Some(&[own.to_non_ad()]),
+        true,
+        true,
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn group_audience_envelope_roundtrips_and_keeps_legacy_records_absent() {
+    use crate::features::scheduled::{ScheduledKind, ScheduledRetry};
+    let device_a: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+    let device_b: Jid = "100000000000001:3@lid".parse().unwrap();
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("synthetic".into());
+        proto
+    };
+    let plain = waproto::codec::message_to_vec(&message);
+
+    // The envelope wraps the already serialized payload bytes
+    // unchanged: stripping it returns the exact baseline store bytes.
+    let wrapped = wrap_group_audience(
+        &plain,
+        &[device_a.clone(), device_b.clone(), device_a.clone()],
+    )
+    .unwrap();
+    assert_eq!(wrapped[..2], [0, 6]);
+    assert_eq!(u32::from_be_bytes(wrapped[2..6].try_into().unwrap()), 2);
+    assert_eq!(strip_group_audience(&wrapped), Some(plain.as_slice()));
+    let record = crate::client::RetryRecord::decode(&wrapped).unwrap();
+    assert_eq!(record.message, message);
+    assert!(record.scheduled.is_none());
+
+    let scheduled = ScheduledRetry {
+        kind: ScheduledKind::Text,
+        scheduled_at: 1_700_000_000,
+    };
+    let scheduled_bytes = scheduled.encode(&message);
+    let wrapped = wrap_group_audience(&scheduled_bytes, std::slice::from_ref(&device_a)).unwrap();
+    assert_eq!(
+        strip_group_audience(&wrapped),
+        Some(scheduled_bytes.as_slice())
+    );
+    let record = crate::client::RetryRecord::decode(&wrapped).unwrap();
+    assert!(
+        record
+            .scheduled
+            .is_some_and(|retry| retry.scheduled_at == scheduled.scheduled_at)
+    );
+    assert_eq!(record.message, message);
+
+    // Legacy plain payloads carry no envelope.
+    assert!(strip_group_audience(&plain).is_none());
+    let record = crate::client::RetryRecord::decode(&plain).unwrap();
+    assert!(record.scheduled.is_none());
+    assert!(record.history.is_none());
+
+    // Truncated evidence is absent evidence, not a partial list.
+    let mut truncated = wrap_group_audience(&plain, &[Jid::pn_device("10001", 2)]).unwrap();
+    truncated.truncate(4);
+    assert!(strip_group_audience(&truncated).is_none());
+    assert!(group_audience_hit(&truncated, &[&device_a]).is_none());
+
+    // Point scan over the raw envelope hits only exact listed devices.
+    let bound = wrap_group_audience(&plain, &[device_a.clone(), device_b.clone()]).unwrap();
+    assert_eq!(
+        group_audience_hit(&bound, &[&device_b]).map(|(hit, _)| hit),
+        Some(true)
+    );
+    assert_eq!(
+        group_audience_hit(&bound, &[&Jid::pn_device("10001", 9)]).map(|(hit, _)| hit),
+        Some(false)
+    );
+}
+
+/// A LID requester whose verified PN alias is the roster form must
+/// pass the single participation decision, while the exact-device
+/// hit and content match remain mandatory. Without the verified
+/// mapping the same request stays denied.
+#[cfg(test)]
+#[tokio::test]
+async fn envelope_authorizes_accepts_verified_alias_participant() {
+    let own_pn: Jid = "5511000000001@s.whatsapp.net".parse().unwrap();
+    let own_lid: Jid = "100000000000001@lid".parse().unwrap();
+    let admitted: Jid = "200000000000010:2@lid".parse().unwrap();
+    let roster_pn: Jid = "5511000000010@s.whatsapp.net".parse().unwrap();
+    let participants = [roster_pn.clone()];
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("alias resend".into());
+        proto
+    };
+    let plain = waproto::codec::message_to_vec(&message);
+    let bytes = wrap_group_audience(&plain, std::slice::from_ref(&admitted)).unwrap();
+
+    let mapped_client = crate::test_utils::create_iq_test_client().await.0;
+    mapped_client
+        .add_lid_pn_mapping(
+            "200000000000010",
+            "5511000000010",
+            crate::lid_pn_cache::LearningSource::Usync,
+        )
+        .await
+        .expect("seeding the verified alias must succeed");
+    assert!(
+        envelope_authorizes(
+            &mapped_client,
+            &bytes,
+            &admitted,
+            &admitted,
+            Some(&own_pn),
+            Some(&own_lid),
+            Some(&participants),
+            None,
+            &message,
+            None,
+        )
+        .await,
+        "verified PN alias in the roster must satisfy participation for the exact listed LID device"
+    );
+
+    let unmapped_client = crate::test_utils::create_iq_test_client().await.0;
+    assert!(
+        !envelope_authorizes(
+            &unmapped_client,
+            &bytes,
+            &admitted,
+            &admitted,
+            Some(&own_pn),
+            Some(&own_lid),
+            Some(&participants),
+            None,
+            &message,
+            None,
+        )
+        .await,
+        "without a verified alias the roster form must not admit the LID requester"
+    );
+}
+
+/// Retention at the recache seam on the fixture store clock: a
+/// plain record retransmitted in a later second renews its row
+/// past the original deadline, while an envelope record is never
+/// rewritten and still expires on the original timestamp.
+#[cfg(test)]
+#[tokio::test]
+async fn plain_retransmission_renews_retention_without_rewriting_envelope() {
+    use std::time::Duration;
+
+    for envelope in [false, true] {
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::clone(&backend)).await;
+        let own_pn: Jid = "12025550100@s.whatsapp.net".parse().unwrap();
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetAccount(Some({
+                let mut proto = wa::ADVSignedDeviceIdentity::default();
+                proto.details = Some(vec![0; 32]);
+                proto.account_signature_key = Some(vec![0; 32]);
+                proto.account_signature = Some(vec![0; 64]);
+                proto.device_signature = Some(vec![0; 64]);
+                proto
+            })))
+            .await;
+        client
+            .persistence_manager
+            .process_command(crate::store::commands::DeviceCommand::SetId(Some(
+                own_pn.clone(),
+            )))
+            .await;
+        let requester = own_pn.with_device(7);
+        crate::test_utils::seed_peer_session(&client, &requester).await;
+        let chat: Jid = "12025550101@s.whatsapp.net".parse().unwrap();
+        let msg_id = if envelope {
+            "RETENTION-ENVELOPE-1"
+        } else {
+            "RETENTION-PLAIN-1"
+        };
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("hi".into());
+            proto
+        };
+        let plain = waproto::codec::message_to_vec(&message);
+        let stored = if envelope {
+            wrap_group_audience(&plain, std::slice::from_ref(&requester)).unwrap()
+        } else {
+            plain.clone()
+        };
+        client
+            .add_recent_message(&chat, msg_id, &message, Some(Arc::new(stored.clone())))
+            .await;
+        // The DB write behind the L1 insert is spawned; wait for the row.
+        let mut landed = false;
+        for _ in 0..1000 {
+            if backend
+                .get_sent_message(&chat.to_string(), msg_id)
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(stored.as_slice())
+            {
+                landed = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(landed, "fixture row must land before the clock advances");
+
+        let t_after = wacore::time::now_secs();
+        // Fall into a strictly later store second, so a renewal
+        // write is distinguishable from the original timestamp.
+        let mut crossed = false;
+        for _ in 0..1000 {
+            if wacore::time::now_secs() > t_after {
+                crossed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(crossed, "the store clock must cross a second boundary");
+        client
+            .retransmit_message(
+                MessageRetransmission::new(
+                    chat.clone(),
+                    requester.clone(),
+                    message,
+                    crate::MessageId::new(msg_id).unwrap(),
+                    1,
+                )
+                .with_recipient(chat.clone()),
+            )
+            .await
+            .unwrap();
+
+        if envelope {
+            assert_eq!(
+                backend
+                    .get_sent_message(&chat.to_string(), msg_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(stored.as_slice()),
+                "the envelope bytes must survive the retransmission untouched"
+            );
+            assert_eq!(
+                backend
+                    .delete_expired_sent_messages(t_after + 1)
+                    .await
+                    .unwrap(),
+                1,
+                "an envelope record is never renewed by a plain recache"
+            );
+        } else {
+            // Poll until the renewal write lands: a cutoff at the
+            // original second boundary then deletes nothing, forever.
+            let mut renewed = false;
+            for _ in 0..1000 {
+                if backend
+                    .delete_expired_sent_messages(t_after + 1)
+                    .await
+                    .unwrap()
+                    == 0
+                    && backend
+                        .get_sent_message(&chat.to_string(), msg_id)
+                        .await
+                        .unwrap()
+                        .is_some()
+                {
+                    renewed = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(renewed, "the renewal write must land");
+            assert_eq!(
+                backend
+                    .get_sent_message(&chat.to_string(), msg_id)
+                    .await
+                    .unwrap()
+                    .as_deref(),
+                Some(plain.as_slice()),
+                "the plain record remains available past its original deadline"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn audience_binding_persists_in_record_bytes_and_fails_closed_when_absent() {
+    let client = crate::test_utils::create_test_client().await;
+    let group: Jid = "120363021033254949@g.us".parse().unwrap();
+    let device: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("binding".into());
+        proto
+    };
+
+    // Early receipt before the completing write: no record, no resend.
+    assert!(
+        client
+            .recent_message_bytes(&group, "BINDING001")
+            .await
+            .is_none()
+    );
+
+    let plain = waproto::codec::message_to_vec(&message);
+    assert!(
+        client
+            .store_group_audience_record(
+                &group,
+                "BINDING001",
+                &plain,
+                std::slice::from_ref(&device)
+            )
+            .await
+    );
+
+    // The stored unit strips back to the exact baseline payload bytes.
+    let bytes = client
+        .recent_message_bytes(&group, "BINDING001")
+        .await
+        .unwrap();
+    assert_eq!(strip_group_audience(&bytes), Some(plain.as_slice()));
+    let record = crate::client::RetryRecord::decode(&bytes).unwrap();
+    assert_eq!(record.message, message);
+
+    // A substitute write under the same key is a new unit with no
+    // envelope; the previous evidence does not transfer to it.
+    let substitute = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("substitute".into());
+        proto
+    };
+    // The bound envelope still names the original content, so an
+    // edited message under the same id does not match it.
+    let bound_bytes = client
+        .recent_message_bytes(&group, "BINDING001")
+        .await
+        .unwrap();
+    assert_eq!(
+        group_audience_hit(&bound_bytes, &[&device]).map(|(hit, _)| hit),
+        Some(true)
+    );
+    assert_ne!(
+        strip_group_audience(&bound_bytes),
+        Some(waproto::codec::message_to_vec(&substitute).as_slice())
+    );
+
+    client
+        .add_recent_message(&group, "BINDING001", &substitute, None)
+        .await;
+    let bytes = client
+        .recent_message_bytes(&group, "BINDING001")
+        .await
+        .unwrap();
+    assert!(group_audience_hit(&bytes, &[&device]).is_none());
+    let (record, _) = client
+        .lookup_retry_record(&group, "BINDING001", false)
+        .await
+        .unwrap();
+    assert_eq!(record.message, substitute);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn scheduled_record_gains_audience_without_losing_classification() {
+    use crate::features::scheduled::{ScheduledKind, ScheduledRetry};
+    let client = crate::test_utils::create_test_client().await;
+    let group: Jid = "120363021033254949@g.us".parse().unwrap();
+    let device: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("scheduled binding".into());
+        proto
+    };
+    let scheduled = ScheduledRetry {
+        kind: ScheduledKind::Text,
+        scheduled_at: 1_700_000_000,
+    };
+    client
+        .store_scheduled_retry(&group, "SCHED001", &message, scheduled)
+        .await
+        .unwrap();
+
+    // The ack-side write wraps the exact bytes captured from the
+    // stored scheduled record before publication, whole: no
+    // re-encode of the payload into the record.
+    let plain = waproto::codec::message_to_vec(&message);
+    let captured = client
+        .recent_message_bytes(&group, "SCHED001")
+        .await
+        .unwrap();
+    assert!(
+        client
+            .store_group_audience_record(
+                &group,
+                "SCHED001",
+                &captured,
+                std::slice::from_ref(&device)
+            )
+            .await
+    );
+
+    let bytes = client
+        .recent_message_bytes(&group, "SCHED001")
+        .await
+        .unwrap();
+    let record = crate::client::RetryRecord::decode(&bytes).unwrap();
+    assert!(
+        record
+            .scheduled
+            .is_some_and(|retry| retry.scheduled_at == scheduled.scheduled_at)
+    );
+    assert_eq!(record.message, message);
+    let stripped = strip_group_audience(&bytes).unwrap();
+    let (retry, payload) = ScheduledRetry::split(stripped);
+    assert!(retry.is_some());
+    assert_eq!(payload, plain.as_slice());
+    assert_eq!(
+        group_audience_hit(&bytes, &[&device]).map(|(hit, _)| hit),
+        Some(true)
+    );
+
+    // Same inner content under a different scheduled time is a
+    // different unit: the gate's tuple comparison must not match
+    // the bound envelope against the replacement record.
+    let rescheduled = ScheduledRetry {
+        kind: ScheduledKind::Text,
+        scheduled_at: 1_700_000_100,
+    };
+    client
+        .store_scheduled_retry(&group, "SCHED001", &message, rescheduled)
+        .await
+        .unwrap();
+    let replaced = client
+        .recent_message_bytes(&group, "SCHED001")
+        .await
+        .unwrap();
+    let (envelope_retry, _) = ScheduledRetry::split(strip_group_audience(&bytes).unwrap());
+    let (record_retry, _) = ScheduledRetry::split(&replaced);
+    assert_ne!(
+        envelope_retry.map(|retry| (retry.kind as u8, retry.scheduled_at)),
+        record_retry.map(|retry| (retry.kind as u8, retry.scheduled_at))
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn audience_binding_stays_absent_when_the_store_write_fails() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    let (mut backend, _) = crate::store::release::tests::ProbeBackend::new();
+    backend.fail_before_method = Some(("store_sent_message", Arc::new(AtomicBool::new(true))));
+    let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(backend);
+    let (client, _) = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+    let group: Jid = "120363021033254949@g.us".parse().unwrap();
+    let message = {
+        let mut proto = wa::Message::default();
+        proto.conversation = Some("unwritten".into());
+        proto
+    };
+
+    client
+        .add_recent_message(&group, "WRITEFAIL001", &message, None)
+        .await;
+    let plain = waproto::codec::message_to_vec(&message);
+    assert!(
+        !client
+            .store_group_audience_record(
+                &group,
+                "WRITEFAIL001",
+                &plain,
+                &[Jid::pn_device("10001", 2)],
+            )
+            .await
+    );
+    assert!(
+        client
+            .lookup_retry_record(&group, "WRITEFAIL001", false)
+            .await
+            .is_none()
+    );
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn audience_permit_saturation_bounds_count_bytes_and_duplicate_keys() {
+    let client = crate::test_utils::create_test_client().await;
+    let group: Jid = "120363021033254949@g.us".parse().unwrap();
+
+    let mut permits = Vec::new();
+    for i in 0..AUDIENCE_PERMIT_MAX_COUNT {
+        permits.push(
+            client
+                .reserve_audience_permit(&group, &format!("SAT{i}"), 1)
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        client.reserve_audience_permit(&group, "SATX", 1),
+        Err(AudienceCapacityUnavailable)
+    ));
+    drop(permits.pop());
+    assert!(client.reserve_audience_permit(&group, "SATX", 1).is_ok());
+    drop(permits);
+
+    let duplicate = client.reserve_audience_permit(&group, "DUP001", 1).unwrap();
+    assert!(matches!(
+        client.reserve_audience_permit(&group, "DUP001", 1),
+        Err(AudienceCapacityUnavailable)
+    ));
+    drop(duplicate);
+    assert!(client.reserve_audience_permit(&group, "DUP001", 1).is_ok());
+
+    let client = crate::test_utils::create_test_client().await;
+    let mut held = Vec::new();
+    let big_charge = audience_charge(1024 * 1024, std::iter::empty(), false);
+    for i in 0..(AUDIENCE_PERMIT_MAX_BYTES / big_charge) {
+        held.push(
+            client
+                .reserve_audience_permit(&group, &format!("BIG{i}"), big_charge)
+                .unwrap(),
+        );
+    }
+    assert!(matches!(
+        client.reserve_audience_permit(&group, "BIGX", big_charge),
+        Err(AudienceCapacityUnavailable)
+    ));
+    drop(held.pop());
+    assert!(
+        client
+            .reserve_audience_permit(&group, "BIGX", big_charge)
+            .is_ok()
+    );
+}
+
 fn same_history_address(left: &Jid, right: &Jid) -> bool {
     left.server == right.server && left.user == right.user
+}
+
+fn history_requester_is_sending_device(
+    requesters: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+) -> bool {
+    requesters.iter().any(|requester| {
+        own_pn
+            .into_iter()
+            .chain(own_lid)
+            .any(|own| same_history_address(requester, own) && requester.device == own.device)
+    })
+}
+
+// Exact device evidence persisted with the retry record at send time.
+// Absence is never authorization: only a listed device that is still a
+// group participant passes, beside the already verified own-account
+// classification. Current participation or sender-key warmth alone
+// never substitutes for the per-message list.
+/// Already verified positive classification: another device of this
+/// paired account, never the sending device itself.
+fn own_device_verified(requesters: &[Jid], own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
+    !requesters.is_empty()
+        && !requesters.iter().any(|jid| jid.is_hosted())
+        && requesters
+            .iter()
+            .any(|jid| history_requester_is_owner(jid, own_pn, own_lid))
+        && !history_requester_is_sending_device(requesters, own_pn, own_lid)
+}
+
+/// Shared authorization for one stored envelope unit. The exact
+/// device hit is scanned from the unit bytes; the participant
+/// check additionally accepts the verified alias of the requester
+/// pair, resolved the same way the history path resolves it.
+/// Content encoding is deferred until hit, participation, and a
+/// non-own requester all hold.
+#[allow(clippy::too_many_arguments)]
+async fn envelope_authorizes(
+    client: &Client,
+    bytes: &[u8],
+    wire_requester: &Jid,
+    encryption_jid: &Jid,
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    participants: Option<&[Jid]>,
+    scheduled_tuple: Option<(u8, i64)>,
+    message: &wa::Message,
+    pre_encoded: Option<&[u8]>,
+) -> bool {
+    let requesters = [wire_requester.clone(), encryption_jid.clone()];
+    if own_device_verified(&requesters, own_pn, own_lid) {
+        return true;
+    }
+    let Some((hit, payload)) = group_audience_hit(bytes, &[wire_requester, encryption_jid]) else {
+        return false;
+    };
+    if !hit {
+        return false;
+    }
+    let alias_pair =
+        verified_history_retry_addresses(client, &[wire_requester.clone(), encryption_jid.clone()])
+            .await;
+    // Only the verified alias pair may add identity forms beyond
+    // the wire requester. An unverified forward encryption form
+    // never satisfies the participant match on its own; the exact
+    // device hit above stays as it was.
+    let forms: Vec<&Jid> = match &alias_pair {
+        Some(pair) => vec![wire_requester, encryption_jid, &pair[0], &pair[1]],
+        None => vec![wire_requester],
+    };
+    let participant_ok = participants.is_some_and(|participants| {
+        participants
+            .iter()
+            .any(|participant| forms.iter().any(|r| same_history_address(participant, r)))
+    });
+    if !participant_ok {
+        return false;
+    }
+    let (envelope_scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(payload);
+    let content_matches = match pre_encoded {
+        Some(encoded) => payload == encoded,
+        None => payload == waproto::codec::message_to_vec(message).as_slice(),
+    };
+    // One participation decision for the whole check: the final
+    // call reuses the verified alias forms already folded into
+    // `participant_ok` above, while the exact-device hit and the
+    // content match stay independent requirements.
+    let verified_forms: Vec<Jid> = forms.iter().map(|jid| (*jid).clone()).collect();
+    group_retry_authorized(
+        &verified_forms,
+        own_pn,
+        own_lid,
+        participants,
+        true,
+        content_matches
+            && envelope_scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at))
+                == scheduled_tuple,
+    )
+}
+
+fn group_retry_authorized(
+    requesters: &[Jid],
+    own_pn: Option<&Jid>,
+    own_lid: Option<&Jid>,
+    current_participants: Option<&[Jid]>,
+    audience_hit: bool,
+    evidence_matches_content: bool,
+) -> bool {
+    if requesters.is_empty() || requesters.iter().any(|jid| jid.is_hosted()) {
+        return false;
+    }
+    if history_requester_is_sending_device(requesters, own_pn, own_lid) {
+        return false;
+    }
+    if own_device_verified(requesters, own_pn, own_lid) {
+        return true;
+    }
+    let Some(participants) = current_participants else {
+        return false;
+    };
+    audience_hit
+        && evidence_matches_content
+        && participants.iter().any(|participant| {
+            requesters
+                .iter()
+                .any(|requester| same_history_address(participant, requester))
+        })
+}
+
+// Audience envelope around the already serialized payload:
+// [0, 6][u32 count] then per device [u8 len][jid bytes], followed by
+// the payload bytes unchanged. Header is six bytes. Exact Jid
+// values, deduplicated.
+pub(crate) fn wrap_group_audience(payload: &[u8], devices: &[Jid]) -> Option<Vec<u8>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut unique: Vec<&Jid> = Vec::new();
+    for device in devices {
+        if seen.insert(device.clone()) {
+            unique.push(device);
+        }
+    }
+    let count = u32::try_from(unique.len()).ok()?;
+    let mut bytes = Vec::with_capacity(payload.len() + 6 + unique.len() * 24);
+    bytes.extend_from_slice(&[0, 6]);
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for device in unique {
+        let text = device.to_string();
+        let len = u8::try_from(text.len()).ok()?;
+        bytes.push(len);
+        bytes.extend_from_slice(text.as_bytes());
+    }
+    bytes.extend_from_slice(payload);
+    Some(bytes)
+}
+
+fn group_audience_entries(bytes: &[u8]) -> Option<(usize, &[u8])> {
+    let [0, 6, rest @ ..] = bytes else {
+        return None;
+    };
+    let (count, entries) = rest.split_first_chunk::<4>()?;
+    let count = usize::try_from(u32::from_be_bytes(*count)).ok()?;
+    if count > entries.len() {
+        return None;
+    }
+    Some((count, entries))
+}
+
+/// Strip the envelope header, validating entry bounds without
+/// materializing the device list. Returns the payload slice.
+pub(crate) fn strip_group_audience(bytes: &[u8]) -> Option<&[u8]> {
+    let (count, mut rest) = group_audience_entries(bytes)?;
+    for _ in 0..count {
+        let (&len, after_len) = rest.split_first()?;
+        let (_, remaining) = after_len.split_at_checked(usize::from(len))?;
+        rest = remaining;
+    }
+    Some(rest)
+}
+
+/// Point verification over the raw envelope: validates entry bounds
+/// and compares entry bytes without materializing the list. Returns
+/// whether any needle is listed, plus the payload slice.
+pub(crate) fn group_audience_hit<'a>(
+    bytes: &'a [u8],
+    needles: &[&Jid],
+) -> Option<(bool, &'a [u8])> {
+    let (count, mut rest) = group_audience_entries(bytes)?;
+    let needles: Vec<String> = needles.iter().map(|jid| jid.to_string()).collect();
+    let mut hit = false;
+    for _ in 0..count {
+        let (&len, after_len) = rest.split_first()?;
+        let (text, remaining) = after_len.split_at_checked(usize::from(len))?;
+        if !hit && needles.iter().any(|needle| needle.as_bytes() == text) {
+            hit = true;
+        }
+        rest = remaining;
+    }
+    Some((hit, rest))
 }
 
 fn history_requester_is_owner(jid: &Jid, own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
@@ -227,12 +1046,7 @@ fn history_retry_recipient_allowed(
         .iter()
         .any(|jid| history_requester_is_owner(jid, own_pn, own_lid))
     {
-        return !requesters.iter().any(|requester| {
-            own_pn
-                .into_iter()
-                .chain(own_lid)
-                .any(|own| same_history_address(requester, own) && requester.device == own.device)
-        });
+        return !history_requester_is_sending_device(requesters, own_pn, own_lid);
     }
     metadata.history_receivers.iter().any(|receiver| {
         receiver.parse::<Jid>().is_ok_and(|receiver| {
@@ -545,6 +1359,103 @@ pub(crate) struct HistoryPayloadRegistry {
     entries: std::collections::HashMap<HistoryPayloadKey, HistoryPayloadProvenance>,
     order: std::collections::VecDeque<HistoryPayloadKey>,
     committing: std::collections::HashMap<HistoryPayloadKey, HistoryRetryCommit>,
+    /// Ordinary group audience writes in flight after an agreeing
+    /// ack. Separate namespace from history commits: receipt lookups
+    /// wait on the matching gate only, then read the stored record.
+    audience_committing: std::collections::HashMap<HistoryPayloadKey, Arc<async_lock::Mutex<()>>>,
+    audience_bytes: usize,
+}
+
+/// Maximum simultaneous audience-write permits. Mirrors the sent
+/// messages retention hard cap (4096) in the in-memory store: more
+/// permits than retained records could never be honored anyway.
+pub(crate) const AUDIENCE_PERMIT_MAX_COUNT: usize = 4096;
+/// Aggregate charged bytes across live permits (payloads plus
+/// envelope metadata). Bounds retained writer memory while local
+/// writes drain, independent of backend type.
+pub(crate) const AUDIENCE_PERMIT_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// One reserved audience write. Capacity is released only when
+/// the last clone drops, which in normal operation is after the
+/// owning writer's backend future completes. Cancellation
+/// contract: dropping the writer future releases the permit even
+/// if a backend detached blocking work that later lands its write
+/// (the SQLite store's internal write permit still serializes
+/// that work); no backend is assumed to abort detached work on
+/// future drop, and the gate's content check keeps any late
+/// landing fail-closed for other contents.
+#[derive(Clone)]
+pub(crate) struct AudiencePermit {
+    inner: Arc<AudiencePermitInner>,
+}
+
+struct AudiencePermitInner {
+    registry: HistoryPayloadRegistryHandle,
+    key: HistoryPayloadKey,
+    gate: Arc<async_lock::Mutex<()>>,
+    bytes: std::sync::atomic::AtomicUsize,
+    guard: std::sync::Mutex<Option<async_lock::MutexGuardArc<()>>>,
+}
+
+impl AudiencePermit {
+    /// Take the exclusive writer claim. Only the first caller
+    /// receives the guard; every later caller receives `None` and
+    /// must not write.
+    pub(crate) fn take_guard(&self) -> Option<async_lock::MutexGuardArc<()>> {
+        self.inner
+            .guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+
+    /// Top up the reservation when the send's final addressed set
+    /// charges more than the admission-time snapshot did. Never
+    /// shrinks: an over-reservation is released only at drop.
+    pub(crate) fn grow_to(&self, total: usize) -> Result<(), AudienceCapacityUnavailable> {
+        let mut live = self
+            .inner
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let current = self.inner.bytes.load(std::sync::atomic::Ordering::SeqCst);
+        if total <= current {
+            return Ok(());
+        }
+        let delta = total - current;
+        let still_ours = live
+            .audience_committing
+            .get(&self.inner.key)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.inner.gate));
+        if !still_ours || live.audience_bytes.saturating_add(delta) > AUDIENCE_PERMIT_MAX_BYTES {
+            return Err(AudienceCapacityUnavailable);
+        }
+        live.audience_bytes += delta;
+        self.inner
+            .bytes
+            .store(total, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl Drop for AudiencePermitInner {
+    fn drop(&mut self) {
+        // Guard drops with the inner value after this runs, so the
+        // entry is removed first and waiting readers then proceed
+        // to the stored record.
+        let mut live = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let key = &self.key;
+        if live
+            .audience_committing
+            .get(key)
+            .is_some_and(|gate| Arc::ptr_eq(gate, &self.gate))
+        {
+            live.audience_committing.remove(key);
+        }
+        live.audience_bytes = live
+            .audience_bytes
+            .saturating_sub(self.bytes.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }
 
 struct HistoryRetryCommit {
@@ -721,7 +1632,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryRetryObserver {
 
 #[derive(Clone)]
 pub(crate) struct PreparedRetransmission {
-    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledKind>,
+    pub(crate) scheduled: Option<crate::features::scheduled::ScheduledRetry>,
     pub(crate) route: RetransmissionRoute,
     pub(crate) session_policy: RetrySessionPolicy,
     pub(crate) chat: Jid,
@@ -738,6 +1649,10 @@ pub(crate) struct PreparedRetransmission {
     /// Public retransmissions provide them; the automatic path may fall back
     /// to its already-decoded message when the cache bytes are unavailable.
     pub(crate) pre_encoded: Option<Arc<Vec<u8>>>,
+    /// Stored envelope bytes carried from the receipt lookup, so
+    /// the gate scans the exact unit the receipt decoded without a
+    /// second store read (required on take-only backends).
+    pub(crate) audience_envelope: Option<Arc<Vec<u8>>>,
 }
 
 struct HistoryRetryAuthorization {
@@ -1249,6 +2164,50 @@ impl Drop for PendingRetryGuard {
     }
 }
 
+/// Upper-bound charge for one permit: the payload is counted
+/// twice because the retained snapshot Arc and the outgoing
+/// envelope copy are live simultaneously during the write, plus
+/// the scheduled wrapper when present and per-device envelope
+/// entries. Computed over borrowed iterators with saturating
+/// arithmetic and no allocation or cloning of the device list.
+/// Backend-internal copies past the store call are serialized by
+/// the backend's own write permit and are not charged here.
+pub(crate) fn audience_charge<'a>(
+    payload_len: usize,
+    devices: impl Iterator<Item = &'a Jid>,
+    scheduled: bool,
+) -> usize {
+    let mut charge = payload_len
+        .saturating_mul(2)
+        .saturating_add(6)
+        .saturating_add(if scheduled { 10 } else { 0 });
+    for device in devices {
+        charge = charge.saturating_add(device.user.len().saturating_add(41));
+    }
+    charge
+}
+
+/// Charge for one resolved addressed snapshot, over its wire
+/// devices plus frozen Signal addresses. Single compilation unit
+/// for every top-up site; never inlined so callers share it.
+#[inline(never)]
+pub(crate) fn audience_charge_for(
+    payload_len: usize,
+    addressed: &wacore::send::ResolvedGroupDevices,
+    scheduled: bool,
+) -> usize {
+    audience_charge(
+        payload_len,
+        addressed.devices().iter().chain(
+            addressed
+                .frozen_signal_addresses()
+                .iter()
+                .map(|(_, signal)| signal),
+        ),
+        scheduled,
+    )
+}
+
 impl Client {
     fn history_payload_registry(&self) -> &HistoryPayloadRegistryHandle {
         self.history_payload_ids
@@ -1352,6 +2311,146 @@ impl Client {
         };
         drop(gate.lock().await);
         None
+    }
+
+    /// Reserve capacity for one ordinary group send's audience
+    /// write, before any send effect. The gate is locked (on a
+    /// fresh mutex) before entering the registry, so pending state
+    /// is sticky from reservation until the permit is dropped by
+    /// its owner after the backend write finishes. Capacity is
+    /// released only by that drop — never by a reader timeout.
+    pub(crate) fn reserve_audience_permit(
+        &self,
+        group: &Jid,
+        message_id: &str,
+        charge: usize,
+    ) -> Result<AudiencePermit, AudienceCapacityUnavailable> {
+        let mut live = self
+            .history_payload_registry()
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if live.audience_committing.len() >= AUDIENCE_PERMIT_MAX_COUNT
+            || live.audience_bytes.saturating_add(charge) > AUDIENCE_PERMIT_MAX_BYTES
+        {
+            return Err(AudienceCapacityUnavailable);
+        }
+        let gate = Arc::new(async_lock::Mutex::new(()));
+        let guard = gate.try_lock_arc().expect("fresh mutex is uncontended");
+        let key = HistoryPayloadKey {
+            group: group.clone(),
+            message_id: message_id.to_owned(),
+        };
+        if live.audience_committing.contains_key(&key) {
+            return Err(AudienceCapacityUnavailable);
+        }
+        live.audience_committing
+            .insert(key.clone(), Arc::clone(&gate));
+        live.audience_bytes += charge;
+        Ok(AudiencePermit {
+            inner: Arc::new(AudiencePermitInner {
+                registry: Arc::clone(self.history_payload_registry()),
+                key,
+                gate,
+                bytes: std::sync::atomic::AtomicUsize::new(charge),
+                guard: std::sync::Mutex::new(Some(guard)),
+            }),
+        })
+    }
+
+    /// Spawn the owning audience writer for one agreeing ack. The
+    /// exclusive claim is taken synchronously here; without it no
+    /// writer runs. The permit is held until the store future
+    /// completes, so capacity is released only at the real end of
+    /// the backend write in normal operation.
+    pub(crate) fn spawn_audience_bind(
+        &self,
+        snapshot: &crate::send::group_repair::GroupSendSnapshot,
+        group: &Jid,
+        id: &str,
+    ) {
+        let (Some(payload), Some(permit)) = (&snapshot.retry_payload, &snapshot.audience_permit)
+        else {
+            return;
+        };
+        let Some(held) = permit.take_guard() else {
+            return;
+        };
+        let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let payload = Arc::clone(payload);
+        let permit = permit.clone();
+        let devices = Arc::clone(&snapshot.devices);
+        let group = group.clone();
+        let id = id.to_owned();
+        self.runtime.spawn_detached(Box::pin(async move {
+            let _held = held;
+            let _permit = permit;
+            let mut addressed: Vec<Jid> = devices.devices().to_vec();
+            addressed.extend(
+                devices
+                    .frozen_signal_addresses()
+                    .iter()
+                    .map(|(_, signal)| signal.clone()),
+            );
+            if !client
+                .store_group_audience_record(&group, &id, &payload, &addressed)
+                .await
+            {
+                log::warn!("Failed to bind audience evidence");
+            }
+        }));
+    }
+
+    /// Observe the matching in-flight audience write, if any, with
+    /// the existing owned-marking budget. Readers never conclude or
+    /// remove the entry; only the writer/owner does. Returns false
+    /// only on budget expiry, which callers must treat as a denial
+    /// for this resend rather than falling through to a stale read.
+    pub(crate) async fn wait_for_audience_commit(&self, group: &Jid, message_id: &str) -> bool {
+        self.wait_for_audience_commit_with(group, message_id, crate::send::OWNED_MARKING_WAIT)
+            .await
+    }
+
+    pub(crate) async fn wait_for_audience_commit_with(
+        &self,
+        group: &Jid,
+        message_id: &str,
+        budget: std::time::Duration,
+    ) -> bool {
+        let gate = {
+            let Some(registry) = self.history_payload_ids.get() else {
+                return true;
+            };
+            let live = registry.lock().unwrap_or_else(|p| p.into_inner());
+            live.audience_committing
+                .get(&HistoryPayloadKey {
+                    group: group.clone(),
+                    message_id: message_id.to_owned(),
+                })
+                .cloned()
+        };
+        let Some(gate) = gate else {
+            return true;
+        };
+        wacore::runtime::timeout(&*self.runtime, budget, gate.lock())
+            .await
+            .is_ok()
+    }
+
+    /// Whether an audience write for this key is currently in
+    /// flight. Checked before reading the stored record so a
+    /// concurrent recache cannot slip between the writer's store
+    /// and its registry cleanup.
+    pub(crate) fn has_audience_commit(&self, group: &Jid, message_id: &str) -> bool {
+        let Some(registry) = self.history_payload_ids.get() else {
+            return false;
+        };
+        let live = registry.lock().unwrap_or_else(|p| p.into_inner());
+        live.audience_committing.contains_key(&HistoryPayloadKey {
+            group: group.clone(),
+            message_id: message_id.to_owned(),
+        })
     }
 
     pub(crate) fn history_payload_kind(
@@ -1524,15 +2623,32 @@ impl Client {
         }
 
         let encoded = waproto::codec::message_to_vec(&request.message);
-        let scheduled = {
+        let (scheduled, has_envelope, record_read_safely) = {
+            // Check pending before the read: a writer finishing
+            // between the two could otherwise be overwritten by the
+            // recache below after its envelope landed.
+            let pending_at_entry = matches!(route, RetransmissionRoute::Group)
+                && self.has_audience_commit(&request.chat, request.message_id.as_str());
             let cached = self
                 .recent_message_bytes(&request.chat, request.message_id.as_str())
                 .await;
-            let stored = cached
-                .as_deref()
-                .map(|bytes| crate::features::scheduled::ScheduledRetry::split(bytes));
-            match stored {
-                Some((Some(retry), payload)) if payload == encoded.as_slice() => Some(retry.kind),
+            let has_envelope = pending_at_entry
+                || cached
+                    .as_deref()
+                    .is_some_and(|bytes| strip_group_audience(bytes).is_some());
+            // A group recache may only write when the existing
+            // record was positively read. When it was absent or
+            // unreadable (take-only backend, evicted L1), skipping
+            // the write preserves whatever evidence the backend
+            // holds instead of overwriting it sight unseen; the
+            // authorization gate below still fails closed.
+            let record_read_safely = cached.is_some();
+            let stored = cached.as_deref().map(|bytes| {
+                let payload = strip_group_audience(bytes).unwrap_or(bytes);
+                crate::features::scheduled::ScheduledRetry::split(payload)
+            });
+            let scheduled = match stored {
+                Some((Some(retry), payload)) if payload == encoded.as_slice() => Some(retry),
                 Some((Some(_), _)) => {
                     return Err(SendError::InvalidRequest(
                         "scheduled retransmission must use the original sealed envelope".into(),
@@ -1544,7 +2660,8 @@ impl Client {
                     ));
                 }
                 _ => None,
-            }
+            };
+            (scheduled, has_envelope, record_read_safely)
         };
         if wacore::send::contains_group_history_payload(&request.message) {
             if !matches!(route, RetransmissionRoute::Group) || !request.chat.is_group() {
@@ -1591,7 +2708,23 @@ impl Client {
         } = request;
         let message_id = message_id.into_string();
         let pre_encoded = Arc::new(encoded);
-        if scheduled.is_none() && !wacore::send::contains_group_history_payload(&message) {
+        // Recaching plain bytes renews retention. The recheck
+        // narrows the envelope-overwrite window but does not close
+        // it: closing it would need a conditional store write.
+        let has_envelope_now = has_envelope
+            || self.has_audience_commit(&chat, &message_id)
+            || self
+                .recent_message_bytes(&chat, &message_id)
+                .await
+                .as_deref()
+                .is_some_and(|bytes| strip_group_audience(bytes).is_some());
+        if scheduled.is_none()
+            && !wacore::send::contains_group_history_payload(&message)
+            && !has_envelope_now
+            && (!matches!(route, RetransmissionRoute::Group) || record_read_safely)
+        {
+            // An existing envelope unit stays untouched; recaching
+            // supplied bytes over it would strip its evidence.
             self.add_recent_message(&chat, &message_id, &message, Some(Arc::clone(&pre_encoded)))
                 .await;
         }
@@ -1608,6 +2741,7 @@ impl Client {
             recipient,
             group_info,
             pre_encoded: Some(pre_encoded),
+            audience_envelope: None,
         })
         .await
     }
@@ -1899,6 +3033,16 @@ impl Client {
         // gate every destructive repair step after it.
         let lookup = admission.admitted();
 
+        if matches!(route, RetransmissionRoute::Group)
+            && !self.wait_for_audience_commit(&info.chat, &message_id).await
+        {
+            debug!(
+                "Dropping retry for message {} in {}: audience write still pending past budget",
+                ObservedId::new(&message_id),
+                info.chat.observe()
+            );
+            return Ok(());
+        }
         let Some((record, alt_chat)) = self
             .lookup_retry_record(&info.chat, &message_id, false)
             .await
@@ -1949,7 +3093,12 @@ impl Client {
                 .map_err(SendError::from)?;
         }
         if record.consumed {
-            if let Some(retry) = record.scheduled {
+            if let Some(envelope) = record.audience_envelope.clone() {
+                // Restore the exact enveloped unit (scheduled wrapper
+                // included) instead of re-encoding plain bytes over it.
+                self.store_wrapped_audience_record(&info.chat, &message_id, (*envelope).clone())
+                    .await;
+            } else if let Some(retry) = record.scheduled {
                 if let Err(error) = self
                     .store_scheduled_retry(&info.chat, &message_id, &record.message, retry)
                     .await
@@ -2008,7 +3157,7 @@ impl Client {
                 .await?
         };
 
-        let scheduled = record.scheduled.map(|retry| retry.kind);
+        let scheduled = record.scheduled;
         let original_msg = record.message;
         let is_history_bundle = !original_msg.message_history_bundle.is_unset();
         // Aggregate per-chat cap on every route, spent only now that the
@@ -2031,29 +3180,9 @@ impl Client {
         }
         let session_repair = rate_admission.admitted();
 
-        // Install only after rate admission, on every route. The installed
-        // policy is honored on direct receipts; group-like routes resend
-        // classic, as they did when they installed before the lookup.
-        let Some(installed_policy) = self
-            .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
-            .await
-        else {
-            return Ok(());
-        };
-        let mut session_policy = if matches!(route, RetransmissionRoute::Direct) {
-            installed_policy
-        } else {
-            RetrySessionPolicy::Classic
-        };
-        // Publish cold only once the session can carry the SKDM: the mark
-        // waits on the distribution guard, the install above does not.
-        if session_repair.refresh_sender_key() {
-            self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
-                .await;
-        }
-
-        // Fetch group info (cache-first, server on miss) — used for SKDM rotation + addressing_mode.
-        // Without this, a cold cache would silently default to PN semantics for LID groups.
+        // Fetch group info (cache-first, server on miss) before any
+        // destructive repair: ordinary group authorization below
+        // needs the current participant list, and rotation needs it too.
         let cached_group_info = if info.chat.is_group() {
             match self.groups().routing_info(&info.chat).await {
                 Ok(gi) => Some(gi),
@@ -2069,6 +3198,75 @@ impl Client {
         } else {
             None
         };
+
+        // Authorize ordinary group resends before install or
+        // sender-key marking can mutate state for a resend that
+        // will not happen. The return is deferred until after the
+        // pre-existing unknown-device rotation below, preserving
+        // the established install-then-rotate order on the accepted
+        // path; on the denied path only that rotation runs. The
+        // common gate in retransmit_message_prepared_inner
+        // rechecks authoritatively.
+        let mut authorized = true;
+        if matches!(route, RetransmissionRoute::Group)
+            && !wacore::send::contains_group_history_payload(&original_msg)
+        {
+            let stored;
+            let bytes: &[u8] = match &record.audience_envelope {
+                Some(envelope) => envelope,
+                None => {
+                    stored = self.recent_message_bytes(&info.chat, &message_id).await;
+                    stored.as_ref().map_or(&[][..], |v| v.as_slice())
+                }
+            };
+            authorized = envelope_authorizes(
+                self,
+                bytes,
+                &info.requester,
+                &resolved_jid,
+                device_snapshot.pn.as_ref(),
+                device_snapshot.lid.as_ref(),
+                cached_group_info
+                    .as_deref()
+                    .map(|info| info.participants.as_slice()),
+                scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
+                &original_msg,
+                None,
+            )
+            .await;
+            if !authorized {
+                debug!(
+                    "Dropping group resend of {} to {}: requester is not a verified recipient",
+                    ObservedId::new(&message_id),
+                    info.requester.observe()
+                );
+            }
+        }
+
+        // Install only after rate admission, on every route, and
+        // only for an authorized resend. The installed policy is
+        // honored on direct receipts; group-like routes resend
+        // classic, as they did when they installed before the lookup.
+        let mut session_policy = RetrySessionPolicy::Classic;
+        if authorized {
+            let Some(installed_policy) = self
+                .install_retry_key_bundle(&info, &resolved_jid, nr, is_peer)
+                .await
+            else {
+                return Ok(());
+            };
+            session_policy = if matches!(route, RetransmissionRoute::Direct) {
+                installed_policy
+            } else {
+                RetrySessionPolicy::Classic
+            };
+            // Publish cold only once the session can carry the SKDM: the mark
+            // waits on the distribution guard, the install above does not.
+            if session_repair.refresh_sender_key() {
+                self.mark_requester_for_fresh_skdm(&info, &resolved_jid)
+                    .await;
+            }
+        }
 
         // WA Web rotateKey: unknown device (not in participant list, not LID) →
         // force full sender key rotation by clearing all sender key device tracking.
@@ -2130,6 +3328,9 @@ impl Client {
         if rotated_sender_key {
             self.flush_signal_cache_batch_safe_logged("unknown-participant rotation", None)
                 .await;
+        }
+        if !authorized {
+            return Ok(());
         }
 
         self.reconcile_retry_session(&resolved_jid, &message_id, retry_count, nr, session_policy)
@@ -2207,6 +3408,7 @@ impl Client {
             recipient: info.recipient,
             group_info: cached_group_info,
             pre_encoded: None,
+            audience_envelope: record.audience_envelope.clone(),
         })
         .await?;
 
@@ -2428,6 +3630,7 @@ impl Client {
             recipient,
             mut group_info,
             pre_encoded,
+            audience_envelope,
         } = request;
         let has_any_history_payload = wacore::send::contains_group_history_payload(&message);
         let history = !message.message_history_bundle.is_unset()
@@ -2458,6 +3661,45 @@ impl Client {
         } else {
             (None, None)
         };
+
+        if matches!(route, RetransmissionRoute::Group) && !history {
+            // The single record unit carries both payload and
+            // evidence: it counts only when its payload is this exact
+            // content, scanned without materializing the device list.
+            // Content encoding is deferred until the scan hit, current
+            // participation, and a non-own requester all hold; callers
+            // that already carry canonical bytes reuse them as-is.
+            if !self.wait_for_audience_commit(&chat, &message_id).await {
+                return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
+            }
+            let own = self.persistence_manager.get_device_snapshot();
+            let stored;
+            let bytes: &[u8] = match &audience_envelope {
+                Some(envelope) => envelope,
+                None => {
+                    stored = self.recent_message_bytes(&chat, &message_id).await;
+                    stored.as_ref().map_or(&[][..], |v| v.as_slice())
+                }
+            };
+            let authorized = envelope_authorizes(
+                self,
+                bytes,
+                &wire_requester,
+                &encryption_jid,
+                own.pn.as_ref(),
+                own.lid.as_ref(),
+                group_info
+                    .as_deref()
+                    .map(|info| info.participants.as_slice()),
+                scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
+                &message,
+                pre_encoded.as_deref().map(|v| &**v),
+            )
+            .await;
+            if !authorized {
+                return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
+            }
+        }
 
         if matches!(route, RetransmissionRoute::Status) {
             return self
@@ -2648,8 +3890,8 @@ impl Client {
         if let Some(phone) = peer_recipient_pn {
             node.attrs.insert("peer_recipient_pn", phone);
         }
-        if let Some(kind) = scheduled {
-            kind.apply_retry(&mut node);
+        if let Some(retry) = scheduled {
+            retry.kind.apply_retry(&mut node);
         }
         if let (Some(meta), Some(NodeContent::Nodes(children))) = (comment_meta, &mut node.content)
         {
@@ -5149,6 +6391,7 @@ mod tests {
                 recipient: Some(f.peer_pn.clone()),
                 group_info: None,
                 pre_encoded: Some(raw_bytes),
+                audience_envelope: None,
             })
             .await
             .unwrap();
@@ -5219,6 +6462,7 @@ mod tests {
                 recipient: None,
                 group_info: None,
                 pre_encoded: Some(pre_encoded),
+                audience_envelope: None,
             })
             .await
             .unwrap();
@@ -5306,6 +6550,7 @@ mod tests {
                 recipient: None,
                 group_info: None,
                 pre_encoded: None,
+                audience_envelope: None,
             })
             .await
             .unwrap();
@@ -5346,6 +6591,16 @@ mod tests {
             proto
         };
         let group_retry_id = "EXT_DSM_RETRY_GROUP";
+        assert!(
+            f.client
+                .store_group_audience_record(
+                    &group_jid,
+                    group_retry_id,
+                    &waproto::codec::message_to_vec(&group_msg),
+                    &[f.peer_pn.clone()],
+                )
+                .await
+        );
         let waiter = f.client.wait_for_sent_node(
             crate::client::NodeFilter::tag("message").attr("id", group_retry_id),
         );
@@ -5361,8 +6616,12 @@ mod tests {
                 message_id: group_retry_id.to_owned(),
                 retry_count: 1,
                 recipient: None,
-                group_info: None,
+                group_info: Some(Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![f.peer_pn.to_non_ad()],
+                    wacore::types::message::AddressingMode::Pn,
+                ))),
                 pre_encoded: None,
+                audience_envelope: None,
             })
             .await
             .unwrap();
@@ -5396,6 +6655,371 @@ mod tests {
             decoded.conversation.as_deref(),
             Some("group retry external")
         );
+    }
+
+    #[tokio::test]
+    async fn external_group_retry_without_bound_evidence_is_denied() {
+        let f = OwnDeviceRetryFixture::new("ext_unbound_group").await;
+        let group_jid: Jid = "120363021033254949@g.us".parse().unwrap();
+        let group_msg = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("group retry unbound".into());
+            proto
+        };
+        let result = f
+            .client
+            .retransmit_message_prepared(PreparedRetransmission {
+                scheduled: None,
+                route: RetransmissionRoute::Group,
+                session_policy: RetrySessionPolicy::Classic,
+                chat: group_jid.clone(),
+                wire_requester: f.peer_pn.clone(),
+                encryption_jid: f.peer_pn.clone(),
+                message: Arc::new(group_msg),
+                message_id: "EXT_UNBOUND_GROUP".to_owned(),
+                retry_count: 1,
+                recipient: None,
+                group_info: Some(Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![f.peer_pn.to_non_ad()],
+                    wacore::types::message::AddressingMode::Pn,
+                ))),
+                pre_encoded: None,
+                audience_envelope: None,
+            })
+            .await;
+        let error = result.expect_err("no bound evidence must fail closed");
+        assert!(
+            error.to_string().contains("not a verified recipient"),
+            "{error}"
+        );
+    }
+
+    async fn assert_early_receipt_waits_for_pending_audience_write(
+        client: &Arc<Client>,
+        write_before_release: bool,
+    ) {
+        use std::future::Future;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let device: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("early".into());
+            proto
+        };
+        let plain = waproto::codec::message_to_vec(&message);
+
+        client.wait_for_audience_commit(&group, "EARLY001").await;
+        // Reservation itself locks the gate: pending is sticky from
+        // this moment, before any writer task is scheduled.
+        let permit = client
+            .reserve_audience_permit(
+                &group,
+                "EARLY001",
+                audience_charge(plain.len(), std::slice::from_ref(&device).iter(), false),
+            )
+            .unwrap();
+        let waiter_client = Arc::clone(client);
+        let waiter_group = group.clone();
+        let mut waiter = tokio::spawn(async move {
+            waiter_client
+                .wait_for_audience_commit(&waiter_group, "EARLY001")
+                .await;
+            waiter_client
+                .recent_message_bytes(&waiter_group, "EARLY001")
+                .await
+        });
+        // Deterministic pending check: one poll cannot complete
+        // while the writer holds the gate.
+        futures::future::poll_fn(
+            |cx: &mut Context<'_>| match Pin::new(&mut waiter).poll(cx) {
+                Poll::Pending => Poll::Ready(()),
+                Poll::Ready(_) => Poll::Pending,
+            },
+        )
+        .await;
+
+        // The writer/owner takes the guard, writes, and only then
+        // releases readers by dropping the permit. Readers never
+        // conclude or remove the entry.
+        let held = permit
+            .take_guard()
+            .expect("guard held by the reserved permit");
+        assert!(
+            permit.take_guard().is_none(),
+            "only the claim holder may write"
+        );
+        if write_before_release {
+            assert!(
+                client
+                    .store_group_audience_record(&group, "EARLY001", &plain, &[device])
+                    .await
+            );
+        }
+        drop(held);
+        drop(permit);
+        let seen = waiter.await.unwrap();
+        if write_before_release {
+            let seen = seen.expect("record visible after the gated write");
+            assert_eq!(strip_group_audience(&seen), Some(plain.as_slice()));
+        } else {
+            assert!(seen.is_none(), "failed write leaves no record");
+        }
+        let registry = client.history_payload_registry();
+        assert!(registry.lock().unwrap().audience_committing.is_empty());
+    }
+
+    #[tokio::test]
+    async fn early_receipt_waits_for_pending_audience_write_with_l1() {
+        let client = retry_repair_client("audience_commit_l1").await;
+        assert_early_receipt_waits_for_pending_audience_write(&client, true).await;
+    }
+
+    #[tokio::test]
+    async fn early_receipt_waits_for_pending_audience_write_without_l1() {
+        let client = crate::test_utils::create_test_client().await;
+        assert_early_receipt_waits_for_pending_audience_write(&client, true).await;
+    }
+
+    #[tokio::test]
+    async fn audience_commit_release_without_write_leaves_record_absent() {
+        let client = crate::test_utils::create_test_client().await;
+        assert_early_receipt_waits_for_pending_audience_write(&client, false).await;
+    }
+
+    #[tokio::test]
+    async fn audience_commit_wait_timeout_fails_closed_and_cleans_up() {
+        let client = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let permit = client
+            .reserve_audience_permit(&group, "TIMEOUT001", 1)
+            .unwrap();
+        assert!(
+            !client
+                .wait_for_audience_commit_with(
+                    &group,
+                    "TIMEOUT001",
+                    std::time::Duration::from_millis(50),
+                )
+                .await,
+            "budget expiry must report unsettled so callers deny"
+        );
+        assert!(
+            client
+                .recent_message_bytes(&group, "TIMEOUT001")
+                .await
+                .is_none()
+        );
+        assert!(
+            permit.take_guard().is_some(),
+            "guard still held by the permit after reader timeout"
+        );
+        drop(permit);
+        assert!(
+            client
+                .history_payload_registry()
+                .lock()
+                .unwrap()
+                .audience_committing
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn audience_writer_holds_capacity_until_backend_write_completes() {
+        use std::sync::Arc;
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "store_sent_message";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let (client, _) = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let device: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("gated write".into());
+            proto
+        };
+        let plain = waproto::codec::message_to_vec(&message);
+
+        let mut filler = Vec::new();
+        for i in 0..(AUDIENCE_PERMIT_MAX_COUNT - 1) {
+            filler.push(
+                client
+                    .reserve_audience_permit(&group, &format!("FILL{i}"), 1)
+                    .unwrap(),
+            );
+        }
+        let permit = client
+            .reserve_audience_permit(
+                &group,
+                "GATED001",
+                audience_charge(plain.len(), std::slice::from_ref(&device).iter(), false),
+            )
+            .unwrap();
+        assert!(matches!(
+            client.reserve_audience_permit(&group, "SATX", 1),
+            Err(AudienceCapacityUnavailable)
+        ));
+
+        let held = permit.take_guard().expect("writer claim");
+        let writer_client = Arc::clone(&client);
+        let writer_group = group.clone();
+        let writer_plain = plain.clone();
+        let writer = tokio::spawn(async move {
+            let _held = held;
+            let _permit = permit;
+            writer_client
+                .store_group_audience_record(&writer_group, "GATED001", &writer_plain, &[device])
+                .await
+        });
+        entered_rx.recv().await.unwrap();
+        assert!(
+            matches!(
+                client.reserve_audience_permit(&group, "SATX", 1),
+                Err(AudienceCapacityUnavailable)
+            ),
+            "capacity stays reserved while the backend write is parked"
+        );
+        release_tx.send(()).await.unwrap();
+        assert!(writer.await.unwrap(), "gated write completes after release");
+        assert!(
+            client.reserve_audience_permit(&group, "SATX", 1).is_ok(),
+            "capacity returns only after the write finished"
+        );
+        drop(filler);
+    }
+
+    #[tokio::test]
+    async fn audience_writer_failure_after_backend_block_releases_capacity() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        let failing = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "store_sent_message";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        probe.fail_before_method = Some(("store_sent_message", Arc::clone(&failing)));
+        let backend: Arc<dyn wacore::store::traits::Backend> = Arc::new(probe);
+        let (client, _) = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let device: Jid = "10001:2@s.whatsapp.net".parse().unwrap();
+        let message = {
+            let mut proto = wa::Message::default();
+            proto.conversation = Some("gated failure".into());
+            proto
+        };
+        let plain = waproto::codec::message_to_vec(&message);
+
+        let mut filler = Vec::new();
+        for i in 0..(AUDIENCE_PERMIT_MAX_COUNT - 1) {
+            filler.push(
+                client
+                    .reserve_audience_permit(&group, &format!("FILL{i}"), 1)
+                    .unwrap(),
+            );
+        }
+        let permit = client
+            .reserve_audience_permit(
+                &group,
+                "GATEDFAIL001",
+                audience_charge(plain.len(), std::slice::from_ref(&device).iter(), false),
+            )
+            .unwrap();
+        let held = permit.take_guard().expect("writer claim");
+        let writer_client = Arc::clone(&client);
+        let writer_group = group.clone();
+        let writer_plain = plain.clone();
+        let writer = tokio::spawn(async move {
+            let _held = held;
+            let _permit = permit;
+            writer_client
+                .store_group_audience_record(
+                    &writer_group,
+                    "GATEDFAIL001",
+                    &writer_plain,
+                    &[device],
+                )
+                .await
+        });
+        entered_rx.recv().await.unwrap();
+        assert!(matches!(
+            client.reserve_audience_permit(&group, "SATX", 1),
+            Err(AudienceCapacityUnavailable)
+        ));
+        failing.store(true, Ordering::SeqCst);
+        release_tx.send(()).await.unwrap();
+        assert!(!writer.await.unwrap(), "blocked backend write fails");
+        assert!(
+            client.reserve_audience_permit(&group, "SATX", 1).is_ok(),
+            "capacity returns only after the failed write finished"
+        );
+        assert!(
+            client
+                .lookup_retry_record(&group, "GATEDFAIL001", false)
+                .await
+                .is_none(),
+            "failure leaves no record to authorize from"
+        );
+        drop(filler);
+    }
+
+    #[tokio::test]
+    async fn audience_guard_reads_recover_poisoned_registry_lock() {
+        let client = crate::test_utils::create_test_client().await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let permit = client
+            .reserve_audience_permit(&group, "POISON001", 1)
+            .unwrap();
+
+        let registry = Arc::clone(client.history_payload_registry());
+        let poisoned = std::thread::spawn(move || {
+            let _live = registry.lock().unwrap();
+            panic!("synthetic poison");
+        });
+        assert!(poisoned.join().is_err());
+
+        assert!(
+            client.has_audience_commit(&group, "POISON001"),
+            "poisoned lock must read as pending, never as absent"
+        );
+        assert!(
+            !client
+                .wait_for_audience_commit_with(
+                    &group,
+                    "POISON001",
+                    std::time::Duration::from_millis(50),
+                )
+                .await,
+            "poisoned lock must not report settled while the permit is held"
+        );
+        drop(permit);
+        assert!(
+            client
+                .wait_for_audience_commit_with(
+                    &group,
+                    "POISON001",
+                    std::time::Duration::from_millis(50),
+                )
+                .await,
+            "settled once the owner drops the guard"
+        );
+        assert!(
+            !client.has_audience_commit(&group, "POISON001"),
+            "recovered cleanup removes the marker itself, not just the lock"
+        );
+        let reserve_same_key = client
+            .reserve_audience_permit(&group, "POISON001", AUDIENCE_PERMIT_MAX_BYTES)
+            .unwrap();
+        drop(reserve_same_key);
     }
 
     #[tokio::test]
@@ -6846,8 +8470,9 @@ mod tests {
                 } else {
                     None
                 };
-                let encoded = kind.map(|kind| {
-                    Arc::new(
+                let participant_jid: Jid = participant.parse().unwrap();
+                let encoded = match kind {
+                    Some(kind) => Some(Arc::new(
                         HistoryPayloadProvenance {
                             kind,
                             mode: crate::features::GroupHistoryShareKind::DirectAdd,
@@ -6857,8 +8482,27 @@ mod tests {
                         }
                         .encode(&message)
                         .unwrap(),
+                    )),
+                    // Plain sender-key cache hit: bound record admitting
+                    // the requesting device, as a confirmed send stores.
+                    None => Some(Arc::new(
+                        wrap_group_audience(
+                            &waproto::codec::message_to_vec(&message),
+                            std::slice::from_ref(&participant_jid),
+                        )
+                        .unwrap(),
+                    )),
+                };
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant_jid],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
                     )
-                });
+                    .await;
                 client
                     .add_recent_message(&group, msg_id, &message, encoded)
                     .await;
@@ -7331,6 +8975,7 @@ mod tests {
             recipient: None,
             group_info: None,
             pre_encoded: None,
+            audience_envelope: None,
             session_policy: RetrySessionPolicy::Classic,
         }
     }
@@ -7921,6 +9566,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_retransmission_preserves_envelope_on_take_only_backend() {
+        let inner: Arc<dyn wacore::store::traits::Backend> =
+            Arc::new(wacore::store::InMemoryBackend::new());
+        let (mut probe, _dropped) = crate::store::release::tests::ProbeBackend::new();
+        probe.backend = Arc::clone(&inner);
+        probe.unsupported_get_sent_message = true;
+        let (client, _transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363021033254971@g.us".parse().unwrap();
+        let participant: Jid = "555000444@lid".parse().unwrap();
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![participant.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
+            .await;
+        let message = hello();
+        let plain = waproto::codec::message_to_vec(&message);
+        let envelope = wrap_group_audience(&plain, std::slice::from_ref(&participant)).unwrap();
+        inner
+            .store_sent_message(&group.to_string(), "TAKEONLY001", &envelope)
+            .await
+            .unwrap();
+
+        // The resend itself may fail later for lack of sender-key
+        // state in this fixture; the evidence must survive regardless.
+        let _ = client
+            .retransmit_message(MessageRetransmission::new(
+                group.clone(),
+                participant.clone(),
+                message,
+                crate::MessageId::new("TAKEONLY001").unwrap(),
+                1,
+            ))
+            .await;
+
+        let mut preserved = false;
+        for _ in 0..1000 {
+            if inner
+                .get_sent_message(&group.to_string(), "TAKEONLY001")
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(envelope.as_slice())
+            {
+                preserved = true;
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            preserved,
+            "a public retransmission must not erase stored audience evidence on a take-only backend"
+        );
+    }
+
+    #[tokio::test]
     async fn repaired_device_returns_to_the_skdm_target_set_after_a_cached_retry() {
         use crate::sender_key_device_cache::SenderKeyDeviceMap;
 
@@ -7950,8 +9656,23 @@ mod tests {
             "a warm device is excluded from SKDM, which is what makes a missed repair absorbing"
         );
 
+        // Bound record admitting this exact device, with the device
+        // in the current roster: the legitimate-repair fixture the
+        // authorization gate requires.
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&device)).unwrap();
         client
-            .add_recent_message(&group, "SKDMTARGET001", &hello(), None)
+            .add_recent_message(&group, "SKDMTARGET001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![device.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
         drive_group_retry(&client, &group, participant, "SKDMTARGET001", false).await;
 
@@ -7980,8 +9701,21 @@ mod tests {
         let group_key = group.to_string();
         let participant = "555000555@lid";
 
+        let locked_device: Jid = participant.parse().unwrap();
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&locked_device)).unwrap();
         client
-            .add_recent_message(&group, "LOCKED001", &hello(), None)
+            .add_recent_message(&group, "LOCKED001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![locked_device],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
 
         client
@@ -8440,8 +10174,23 @@ mod tests {
         let group_key = group.to_string();
         let participant: Jid = "555003333@lid".parse().unwrap();
 
+        // Bound record admitting this exact device, with the device
+        // in the current roster: the legitimate-repair fixture the
+        // authorization gate requires.
+        let encoded = waproto::codec::message_to_vec(&hello());
+        let bound = wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
         client
-            .add_recent_message(&group, "MARKORDER001", &hello(), None)
+            .add_recent_message(&group, "MARKORDER001", &hello(), Some(Arc::new(bound)))
+            .await;
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                    vec![participant.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )),
+            )
             .await;
 
         client
@@ -8579,8 +10328,23 @@ mod tests {
                 .await
                 .unwrap();
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
 
@@ -8622,8 +10386,23 @@ mod tests {
                 .await
                 .unwrap();
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
 
@@ -8702,8 +10481,24 @@ mod tests {
             let msg_id = "KEYBUNDLEMISS001";
 
             if cached {
+                // Bound record admitting the requesting device, with
+                // the device in the current roster: the authorized
+                // path installs the bundle exactly as before.
+                let encoded = waproto::codec::message_to_vec(&hello());
+                let bound =
+                    wrap_group_audience(&encoded, std::slice::from_ref(&participant)).unwrap();
                 client
-                    .add_recent_message(&group, msg_id, &hello(), None)
+                    .add_recent_message(&group, msg_id, &hello(), Some(Arc::new(bound)))
+                    .await;
+                client
+                    .get_group_cache()
+                    .insert(
+                        group.clone(),
+                        Arc::new(wacore::client::context::GroupRoutingInfo::new(
+                            vec![participant.clone()],
+                            wacore::types::message::AddressingMode::Pn,
+                        )),
+                    )
                     .await;
             }
             assert!(!has_session(&client, &participant).await);

@@ -46,6 +46,8 @@ mod notification_scope;
 pub(crate) use notification_scope::NotificationScope;
 pub(crate) mod offline_resume;
 mod sender_keys;
+#[cfg(test)]
+pub(crate) use sender_keys::RetryRecord;
 pub(crate) use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;

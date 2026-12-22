@@ -685,6 +685,27 @@ fn settle_scheduled_ack(
     {
         rollback_done = client.check_scheduled_phash(ack, repair, None);
     }
+    // An agreeing scheduled ack binds audience evidence through
+    // the same owning writer as ordinary group acks. Admission is
+    // independent of SKDM marking: a warm publish that distributed
+    // to no new device still binds. Mismatch and rejection keep
+    // their existing handling below.
+    if to.is_group()
+        && matches!(result, ScheduledAcknowledgement::Accepted)
+        && let Some(client) = client
+        && let Some(snapshot) = context
+            .repair
+            .as_ref()
+            .and_then(|repair| repair.group.as_ref())
+        && ack.attrs().optional_string("phash").is_some_and(|phash| {
+            context
+                .expected_phash
+                .as_deref()
+                .is_some_and(|expected| expected == phash.as_ref())
+        })
+    {
+        client.spawn_audience_bind(snapshot, to, message_id);
+    }
     // An accepted group ack confirms the SKDM delivery this attempt
     // marked, which is the settlement an older owed cleanup waits
     // for; the optimistic mark alone never settles it.

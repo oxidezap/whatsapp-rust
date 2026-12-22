@@ -80,6 +80,13 @@ pub(crate) struct GroupSendSnapshot {
     /// settles debt pended before it was sent, never a forget
     /// requested after.
     pub(crate) pending_seq: u64,
+    /// Canonical proto bytes already serialized for this send,
+    /// retained for phash repair and for the single retry-record
+    /// write on agreeing ack.
+    pub(crate) retry_payload: Option<Arc<Vec<u8>>>,
+    /// Capacity permit reserved before publication; the agreeing
+    /// ack transfers it to the single owning writer.
+    pub(crate) audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
 pub(super) struct RepairPublication(pub Arc<futures::future::AbortHandle>);
@@ -452,7 +459,8 @@ impl Client {
         };
         // WA Web leaves schedule metadata off group phash repairs. The
         // recipient keeps the sealed envelope pending for the MEX reveal.
-        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(&bytes);
+        let stripped = crate::retry::strip_group_audience(&bytes).unwrap_or(&bytes);
+        let (scheduled, payload) = crate::features::scheduled::ScheduledRetry::split(stripped);
         let message = waproto::codec::message_decode(payload)?;
         let media = scheduled.map_or_else(
             || wacore::send::media_type_from_message(&message),
@@ -639,6 +647,8 @@ mod tests {
             addressing_mode: AddressingMode::Pn,
             chain: None,
             pending_seq: 0,
+            retry_payload: None,
+            audience_permit: None,
         };
         let repair = client.repair_group_message(&group, "NOHISTORY", sent, None, generation, None);
         futures::pin_mut!(repair);
@@ -1017,8 +1027,15 @@ mod tests {
             } else {
                 None
             };
-            let repair =
-                client.repair_group_message(&group, "CONTINUITY", *sent, None, generation, None);
+            let fallback = sent.retry_payload.clone();
+            let repair = client.repair_group_message(
+                &group,
+                "CONTINUITY",
+                *sent,
+                fallback,
+                generation,
+                None,
+            );
             futures::pin_mut!(repair);
             if during_repair {
                 assert!(futures::poll!(repair.as_mut()).is_pending());
