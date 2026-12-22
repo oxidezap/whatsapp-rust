@@ -7034,6 +7034,32 @@ mod tests {
             SendPipelineOptions::default(),
         );
         let size = size_of_val(&future);
+        // TEMPORARY DIAGNOSTIC (local review only, never merged):
+        // sub-future sizes under the same feature set. Constructing
+        // an async fn future does not poll it, so this is inert.
+        let routing_jid: Jid = "559900000001@s.whatsapp.net".parse().unwrap();
+        let groups = client.groups();
+        let routing_future = groups.routing_info_with_freshness_bounded(
+            &routing_jid,
+            crate::cache::Freshness::CachePreferred,
+        );
+        let group_info = std::sync::Arc::new(wacore::client::context::GroupRoutingInfo::new(
+            vec![],
+            wacore::types::message::AddressingMode::Pn,
+        ));
+        let group_jid_str = routing_jid.to_string();
+        let own_jid: Jid = "559900000002@s.whatsapp.net".parse().unwrap();
+        let resolve_future = client.resolve_skdm_targets_memoized(
+            &routing_jid,
+            &group_jid_str,
+            &group_info,
+            &own_jid,
+        );
+        eprintln!(
+            "LAYOUT_DIAG inner={size} routing={} resolve_targets={}",
+            size_of_val(&routing_future),
+            size_of_val(&resolve_future)
+        );
         assert!(size <= 2048, "boxed send phase grew to {size} B");
     }
 
