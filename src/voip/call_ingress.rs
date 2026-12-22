@@ -28,10 +28,12 @@ use wacore_binary::{Jid, NodeRef, Server};
 use zeroize::Zeroizing;
 
 use super::direct::DirectCallHost;
+use super::direct_control::DirectTeardown;
 use super::direct_ingress::{
-    AckOwnership, AnswerAuthorization, PendingOffer, apply_answer, apply_video_state,
-    authorize_answer, canonical_call_identity, is_call_service_sender, learn_offer_identity,
-    reject_is_device_busy, routed_call_sender, send_offer_receipt,
+    AckOwnership, AnswerAuthorization, PendingOffer, TimeoutTerminateScope, apply_answer,
+    apply_video_state, authorize_answer, canonical_call_identity, is_call_service_sender,
+    is_late_sibling_timeout_sender, learn_offer_identity, reject_is_device_busy,
+    routed_call_sender, send_offer_receipt, timeout_terminate_scope,
 };
 use crate::client::CallError;
 use crate::handlers::call::pending_offers::{
@@ -311,8 +313,7 @@ pub(crate) async fn ingest_stanza_observed(
         && let Some(winner) = host
             .call_registry()
             .answering_device_if_current(call_id, *generation)
-        && sender.to_non_ad() == winner.to_non_ad()
-        && sender.device != winner.device
+        && is_late_sibling_timeout_sender(sender, &winner)
     {
         return out;
     }
@@ -455,9 +456,12 @@ pub(crate) async fn ingest_stanza_observed(
                 }
             };
         } else {
+            // A redelivery for a call that is already registered active must not ring
+            // again. Admission decides this synchronously under the registry locks,
+            // so the marker is visible to a racing terminate with no wait before it.
             let Some(token) = host
                 .call_registry()
-                .admit_incoming_offer(call.action.call_id())
+                .admit_incoming_offer_if_inactive(call.action.call_id())
             else {
                 return out;
             };
@@ -487,12 +491,46 @@ pub(crate) async fn ingest_stanza_observed(
     // The generation a decline is authorized against, read before `apply_answer` checks it: a
     // same-id call installed after that check must not be retired by this decline.
     let answered_generation = host.call_registry().generation_of(call.action.call_id());
+    let timeout_scope =
+        direct_accept
+            .as_ref()
+            .map_or(TimeoutTerminateScope::Other, |(generation, _, sender)| {
+                timeout_terminate_scope(
+                    &*host,
+                    call.action.call_id(),
+                    *generation,
+                    sender,
+                    &call.action,
+                )
+            });
+    if matches!(
+        timeout_scope,
+        TimeoutTerminateScope::DirectOutgoingAnswered(_)
+    ) {
+        debug!(
+            "call: ignoring timeout terminate for already answered call {}",
+            call.action.call_id()
+        );
+    }
+    // Arm local completion for the authorized generation before the dismissal
+    // writes. It stays armed through the liveness check after `apply_answer`
+    // and is disarmed only by the teardown below, so cancellation, a failed
+    // liveness check or an early return still retires that generation.
+    let mut timeout_cleanup = None;
+    if let TimeoutTerminateScope::DirectOutgoingPending(generation) = timeout_scope {
+        timeout_cleanup = Some(DirectTeardown::new(
+            &*host,
+            call.action.call_id(),
+            generation,
+        ));
+    }
     if !apply_answer(
         &host,
         &call,
         nr,
         direct_accept.as_ref(),
         direct_accept_alias.as_ref(),
+        timeout_scope,
     )
     .await
         || !live()
@@ -534,6 +572,23 @@ pub(crate) async fn ingest_stanza_observed(
             return out;
         }
     }
+    // A marker left by a same-ID redelivery of an already answered call is not the
+    // offer this terminate ends. Consume it without reporting the answered call as
+    // missed. This is scoped to a direct terminate for the current generation: a
+    // group ringing marker carries its entry generation, so it is exempt.
+    if matches!(call.action, CallAction::Terminate { .. })
+        && let Some(token) = ringing_token
+        && let Some(generation) = group_transition_generation
+        && generation != token
+        && host.call_registry().generation_of(call.action.call_id()) == Some(generation)
+        && !host
+            .call_registry()
+            .is_group_call_if_current(call.action.call_id(), generation)
+    {
+        let _ = host
+            .call_registry()
+            .take_current_ringing_offer(call.action.call_id(), token);
+    }
     if let CallAction::Terminate { reason, .. } = &call.action
         && ringing_token.is_some_and(|token| {
             host.call_registry()
@@ -567,9 +622,16 @@ pub(crate) async fn ingest_stanza_observed(
     // caller's <terminate reason="rejected_elsewhere"> ends the call, so only a
     // decline of a call we placed tears it down here.
     if let CallAction::Terminate { .. } = &call.action
+        && !matches!(
+            timeout_scope,
+            TimeoutTerminateScope::DirectOutgoingAnswered(_)
+        )
         && let Some(generation) = group_transition_generation
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
+        if let Some(cleanup) = timeout_cleanup.as_mut() {
+            cleanup.disarm();
+        }
     } else if matches!(&call.action, CallAction::Reject { .. }
             if !reject_is_device_busy(&call.action)
                 && !host.call_registry().is_group_call(call.action.call_id())
@@ -578,7 +640,12 @@ pub(crate) async fn ingest_stanza_observed(
     {
         super::facade::terminate_direct_local(&*host, call.action.call_id(), generation);
     }
-    let mut dispatch_call = !duplicate_active_group_offer;
+    drop(timeout_cleanup);
+    let mut dispatch_call = !duplicate_active_group_offer
+        && !matches!(
+            timeout_scope,
+            TimeoutTerminateScope::DirectOutgoingAnswered(_)
+        );
     match &call.action {
         CallAction::GroupUpdate { update }
             if host

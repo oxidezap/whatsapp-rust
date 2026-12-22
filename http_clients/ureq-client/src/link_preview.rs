@@ -491,6 +491,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
         || (o[0] == 192 && o[1] == 168)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
@@ -533,8 +534,12 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         ]));
     }
     // Teredo 2001::/32, the IETF special /23 below 2001:0200, documentation
-    // 2001:db8::/32 and the discard prefix 100::/64 are not web servers.
+    // 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637), and the discard
+    // prefix 100::/64 are not web servers.
     if s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8) {
+        return false;
+    }
+    if s[0] == 0x3fff && s[1] < 0x1000 {
         return false;
     }
     if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
@@ -547,7 +552,10 @@ fn parse_http_url(url: &str) -> Result<Uri, LinkPreviewError> {
     let without_fragment = url.split('#').next().unwrap_or(url);
     let uri = Uri::try_from(without_fragment)
         .map_err(|_| LinkPreviewError::InvalidUrl(url.to_string()))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
         return Err(LinkPreviewError::InvalidUrl(url.to_string()));
     }
     let authority = uri
@@ -867,7 +875,7 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             }
             continue;
         }
-        if rest.starts_with("</head") {
+        if rest.starts_with("</head") && tag_boundary(lower.as_bytes(), lt + 6) {
             break;
         }
         let skip_until = if rest.starts_with("<script") && tag_boundary(lower.as_bytes(), lt + 7) {
@@ -878,13 +886,11 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             None
         };
         if let Some(close) = skip_until {
-            match lower[lt..].find(close) {
-                Some(rel_close) => {
-                    let after = lt + rel_close + close.len();
-                    pos = lower[after..]
-                        .find('>')
-                        .map_or(lower.len(), |gt| after + gt + 1);
-                }
+            let Some(open_end) = find_tag_close(&lower, lt) else {
+                break;
+            };
+            match find_closing_tag(&lower, open_end + 1, close) {
+                Some((_, after_close)) => pos = after_close,
                 None => break,
             }
             continue;
@@ -902,16 +908,16 @@ fn parse_open_graph(bytes: &[u8]) -> OpenGraph {
             continue;
         }
         if rest.starts_with("<title") && tag_boundary(lower.as_bytes(), lt + 6) {
-            if let Some(gt) = lower[lt..].find('>')
-                && let Some(rel_close) = lower[lt + gt..].find("</title")
+            if let Some(open_end) = find_tag_close(&lower, lt)
+                && let Some((close_start, after_close)) =
+                    find_closing_tag(&lower, open_end + 1, "</title")
             {
-                let start = lt + gt + 1;
-                let end = lt + gt + rel_close;
-                let value = decode_entities(text[start..end].trim());
+                let start = open_end + 1;
+                let value = decode_entities(text[start..close_start].trim());
                 if !value.is_empty() && graph.document_title.is_none() {
                     graph.document_title = Some(value);
                 }
-                pos = end;
+                pos = after_close;
                 continue;
             }
             break;
@@ -955,20 +961,112 @@ fn tag_boundary(bytes: &[u8], at: usize) -> bool {
     )
 }
 
+/// Find the `>` ending the tag at `lt`. A quote opens only at the
+/// start of an attribute value, where the WHATWG tokenizer enters
+/// its quoted-value states. Inside an unquoted value a quote is
+/// ordinary text, so it cannot hide the closing `>`. An equals sign
+/// where a new attribute name is expected starts that name, as in
+/// `=x=...`, instead of arming a value. A quote that opens at a
+/// value start and never closes scans to EOF here, and callers stop
+/// instead of rewinding to a plain `>`.
 fn find_tag_close(lower: &str, lt: usize) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        TagName,
+        BeforeAttrName,
+        AttrName,
+        AfterAttrName,
+        BeforeValue,
+        Unquoted,
+    }
+
     let bytes = lower.as_bytes();
     let mut quote: Option<u8> = None;
+    let mut state = State::TagName;
     let mut i = lt;
     while i < bytes.len() {
         let byte = bytes[i];
         match quote {
-            Some(q) if byte == q => quote = None,
+            Some(q) if byte == q => {
+                quote = None;
+                state = State::BeforeAttrName;
+            }
             Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
             None if byte == b'>' => return Some(i),
-            None => {}
+            None => {
+                if state == State::BeforeValue && (byte == b'"' || byte == b'\'') {
+                    quote = Some(byte);
+                } else {
+                    state = match state {
+                        State::TagName => {
+                            if byte.is_ascii_whitespace() || (byte == b'/' && i > lt + 1) {
+                                State::BeforeAttrName
+                            } else {
+                                State::TagName
+                            }
+                        }
+                        State::BeforeAttrName => {
+                            if byte.is_ascii_whitespace() || byte == b'/' {
+                                State::BeforeAttrName
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::AttrName => {
+                            if byte.is_ascii_whitespace() {
+                                State::AfterAttrName
+                            } else if byte == b'/' {
+                                State::BeforeAttrName
+                            } else if byte == b'=' {
+                                State::BeforeValue
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::AfterAttrName => {
+                            if byte.is_ascii_whitespace() {
+                                State::AfterAttrName
+                            } else if byte == b'/' {
+                                State::BeforeAttrName
+                            } else if byte == b'=' {
+                                State::BeforeValue
+                            } else {
+                                State::AttrName
+                            }
+                        }
+                        State::BeforeValue => {
+                            if byte.is_ascii_whitespace() {
+                                State::BeforeValue
+                            } else {
+                                State::Unquoted
+                            }
+                        }
+                        State::Unquoted => {
+                            if byte.is_ascii_whitespace() {
+                                State::BeforeAttrName
+                            } else {
+                                State::Unquoted
+                            }
+                        }
+                    };
+                }
+            }
         }
         i += 1;
+    }
+    None
+}
+
+fn find_closing_tag(lower: &str, mut from: usize, close: &str) -> Option<(usize, usize)> {
+    let bytes = lower.as_bytes();
+    while let Some(rel) = lower[from..].find(close) {
+        let start = from + rel;
+        let after_name = start + close.len();
+        if tag_boundary(bytes, after_name) {
+            let after_close = find_tag_close(lower, start).map_or(lower.len(), |end| end + 1);
+            return Some((start, after_close));
+        }
+        from = after_name;
     }
     None
 }
@@ -1462,6 +1560,7 @@ mod tests {
             v4(100, 127, 255, 254),
             v4(0, 1, 2, 3),
             v4(192, 0, 2, 1),
+            v4(192, 88, 99, 1),
             v4(198, 51, 100, 1),
             v4(203, 0, 113, 1),
             v4(198, 18, 0, 1),
@@ -1475,6 +1574,9 @@ mod tests {
             "fd12::1".parse().unwrap(),
             "ff02::1".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
+            "3fff::1".parse().unwrap(),
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+            "::ffff:192.88.99.1".parse().unwrap(),
             "100::1".parse().unwrap(),
             "2001::1".parse().unwrap(),
             "::ffff:10.0.0.1".parse().unwrap(),
@@ -1493,6 +1595,9 @@ mod tests {
             "::ffff:808:808".parse().unwrap(),
             "64:ff9b::808:808".parse().unwrap(),
             "2002:0808:0808::1".parse().unwrap(),
+            "3fff:1000::1".parse().unwrap(),
+            v4(192, 88, 98, 1),
+            v4(192, 88, 100, 1),
         ] {
             assert!(is_public_ip(ip), "{ip} must be public");
         }
@@ -1841,6 +1946,8 @@ mod tests {
     fn url_validation_requires_http_and_rejects_credentials() {
         assert!(parse_http_url("https://example.com/a?b=1").is_ok());
         assert!(parse_http_url("http://example.com").is_ok());
+        assert!(parse_http_url("HTTPS://example.com/a?b=1").is_ok());
+        assert!(parse_http_url("Http://example.com").is_ok());
         for bad in [
             "ftp://example.com/",
             "https://user:pw@example.com/",
@@ -1915,6 +2022,29 @@ mod tests {
     }
 
     #[test]
+    fn fetch_preview_accepts_uppercase_schemes_and_redirects() {
+        let html = b"<html><head><meta property=\"og:title\" content=\"Upper\"></head></html>";
+        let (final_port, final_server) = serve_script(vec![(
+            "/final".into(),
+            http_response("200 OK", &[("Content-Type", "text/html")], html),
+        )]);
+        let redirect_target = format!("HTTP://preview.test:{final_port}/final");
+        let (start_port, start_server) = serve_script(vec![(
+            "/start".into(),
+            http_response("302 Found", &[("Location", &redirect_target)], b""),
+        )]);
+        let agent = test_agent(SocketAddr::from(([127, 0, 0, 1], start_port)));
+        let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(5);
+        let start_url = format!("HTTP://preview.test:{start_port}/start");
+        let preview = fetch_preview(&agent, &start_url, &FetchOptions::default(), deadline)
+            .expect("uppercase HTTP scheme and redirect must succeed");
+        start_server.join().expect("start server thread");
+        final_server.join().expect("final server thread");
+        assert_eq!(preview.title.as_deref(), Some("Upper"));
+        assert_eq!(preview.url, start_url);
+    }
+
+    #[test]
     fn open_graph_parsing_handles_order_quotes_and_skips() {
         let html = r#"<html><head>
             <script>var s = "<meta property='og:title' content='scripted'>";</script>
@@ -1961,6 +2091,112 @@ mod tests {
         assert_eq!(graph.title, None);
         assert_eq!(graph.document_title.as_deref(), Some("Doc <Title>"));
         assert_eq!(graph.description.as_deref(), Some("TD"));
+    }
+
+    #[test]
+    fn open_graph_title_handles_quoted_gt_and_closing_tag_boundaries() {
+        let html = r#"<head>
+            <title data-label="a>b">Real Title</title>
+            <meta property="og:description" content="After title">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Real Title"));
+        assert_eq!(graph.description.as_deref(), Some("After title"));
+
+        let html = "<head><title>About </titlebar></title></head>";
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("About </titlebar>"));
+    }
+
+    #[test]
+    fn open_graph_requires_tag_boundaries_on_head_script_and_style_closes() {
+        let html = r#"<head>
+            <header>banner</header>
+            <meta property="og:title" content="After header">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("After header"));
+
+        let html = r#"<head>
+            <script>var a = "</scripture>"; var b = "<meta property='og:title' content='fake'>";</script>
+            <meta property="og:title" content="Real script">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real script"));
+
+        let html = r#"<head>
+            <script data-x="</script>">var b = "<meta property='og:title' content='fake'>";</script>
+            <meta property="og:title" content="Real quoted script">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real quoted script"));
+
+        let html = r#"<head>
+            <style>.a{content:"</stylesheet>"}/*<meta property="og:title" content="fake">*/</style>
+            <meta property="og:title" content="Real style">
+        </head>"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real style"));
+    }
+
+    #[test]
+    fn open_graph_keeps_quoted_closing_tag_attributes_out_of_scanning() {
+        let html = r#"<title>Doc</title data-x="><meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title>T</title data-x="></head>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("T"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<script>var a = 1;</script data-x="><meta property='og:title' content='Fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+    }
+
+    #[test]
+    fn open_graph_does_not_open_quoted_values_inside_unquoted_values() {
+        let html =
+            r#"<script></script data-x=don't><meta property="og:title" content="Real"><!-- ' -->"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<div data-x=don't><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title data-x=a"b>Doc</title><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html =
+            r#"<meta property="og:title" content=a"b><meta name="description" content="Desc">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("a\"b"));
+        assert_eq!(graph.description.as_deref(), Some("Desc"));
+    }
+
+    #[test]
+    fn open_graph_scans_values_after_equals_prefixed_attribute_names() {
+        let html = r#"<div =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<meta =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<title =x="a>b">Doc</title><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.document_title.as_deref(), Some("Doc"));
+        assert_eq!(graph.title.as_deref(), Some("Real"));
+
+        let html = r#"<script></script =x="><meta property='og:title' content='fake'>"><meta property="og:title" content="Real">"#;
+        let graph = parse_open_graph(html.as_bytes());
+        assert_eq!(graph.title.as_deref(), Some("Real"));
     }
 
     #[test]

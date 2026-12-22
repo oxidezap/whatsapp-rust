@@ -200,14 +200,15 @@ impl EncodeNode for NodeRef<'_> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ParsedJidMeta {
     user_end: u8,
-    server_start: u8,
     device: Option<u8>,
-    /// The resolved server, when the suffix is one we know. `JID_PAIR` writes
-    /// this rather than the caller's substring, so a string-valued attribute
-    /// (`.attr("to", "…@c.us")`) is spelled on the wire exactly as the
-    /// equivalent `Jid` would be. `None` keeps an unknown suffix verbatim,
-    /// which is the only way it can survive the round trip.
-    server: Option<jid::Server>,
+    /// The resolved WhatsApp server. Only known servers qualify for JID
+    /// encoding: `JID_PAIR` writes `server.as_str()` so a string-valued
+    /// attribute (`.attr("to", "…@c.us")`) is spelled on the wire exactly as
+    /// the equivalent `Jid` would be, while any other `@`-bearing string
+    /// (such as an email address or handle) falls back to plain bytes so it
+    /// round-trips through `read_jid_pair` without failing on an unknown
+    /// server or losing `:N`/`_N` suffixes.
+    server: jid::Server,
 }
 
 impl ParsedJidMeta {
@@ -217,7 +218,7 @@ impl ParsedJidMeta {
     /// [`server_to_domain_type`] maps.
     #[inline]
     fn domain_type(self) -> u8 {
-        self.server.map_or(0, server_to_domain_type)
+        server_to_domain_type(self.server)
     }
 }
 
@@ -285,14 +286,12 @@ pub(crate) struct MarshaledSizePlan {
 
 fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
     let sep_idx = input.find('@')?;
-    let server_start = sep_idx + 1;
-    let server = &input[server_start..];
-    // A second `@` makes this a plain string, not a JID: as a server it would
-    // be classified again and nested inside the outer JID token, which the
-    // decoder rejects. Falling back to raw bytes keeps the round-trip.
-    if server.contains('@') {
-        return None;
-    }
+    let server = &input[sep_idx + 1..];
+    // Only known WhatsApp JID servers encode as JID tokens. Any other
+    // `@`-bearing string (email addresses, handles, unknown domains, or
+    // strings with a second `@`) falls back to raw bytes so the decoder
+    // accepts it and `:N`/`_N` substrings are not stripped.
+    let server_kind = jid::Server::parse_known(server)?;
     let user_combined = &input[..sep_idx];
 
     let (user_agent, device) = if let Some(colon_idx) = user_combined.find(':')
@@ -311,7 +310,6 @@ fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
         user_agent.len()
     };
 
-    let server_kind = jid::Server::parse_known(server);
     // A dotted agent is inert on the phone and hosted namespaces, so a parsed
     // `Jid` drops it from the rendered form (`renders_agent`). Drop it here too,
     // or the two public attribute paths address different users: `read_jid_pair`
@@ -320,7 +318,7 @@ fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
     // do render an agent keep it for the same reason -- it is theirs.
     if matches!(
         server_kind,
-        Some(jid::Server::Pn | jid::Server::Hosted | jid::Server::HostedLid)
+        jid::Server::Pn | jid::Server::Hosted | jid::Server::HostedLid
     ) && let Some(dot_idx) = user_agent[..user_end].rfind('.')
         && user_agent[dot_idx + 1..user_end].parse::<u8>().is_ok()
     {
@@ -330,24 +328,20 @@ fn parse_jid_meta(input: &str) -> Option<ParsedJidMeta> {
     // Single source of truth: only servers whose domain byte the decoder
     // round-trips back can use AD_JID. For everyone else drop the device
     // and fall through to JID_PAIR (which preserves the server name).
-    let device = server_kind
-        .filter(|s| server_supports_ad_jid(*s))
-        .and(device);
+    let device = server_supports_ad_jid(server_kind)
+        .then_some(device)
+        .flatten();
 
     Some(ParsedJidMeta {
         server: server_kind,
         user_end: u8::try_from(user_end).ok()?,
-        server_start: u8::try_from(server_start).ok()?,
         device,
     })
 }
 
 #[inline]
-fn split_jid_from_meta(input: &str, meta: ParsedJidMeta) -> (&str, &str) {
-    (
-        &input[..meta.user_end as usize],
-        &input[meta.server_start as usize..],
-    )
+fn split_jid_from_meta(input: &str, meta: ParsedJidMeta) -> (&str, &'static str) {
+    (&input[..meta.user_end as usize], meta.server.as_str())
 }
 
 /// Map a JID server string to the AD_JID domain_type byte.
@@ -582,11 +576,7 @@ fn parsed_jid_encoded_size_with_cache(
     meta: ParsedJidMeta,
     hints: &mut StringHintCache,
 ) -> usize {
-    let (user, raw_server) = split_jid_from_meta(jid, meta);
-    // The same canonicalisation `write_jid_from_meta` applies. Sizing the
-    // caller's substring while the writer emits the resolved spelling is not a
-    // bad estimate, it is an `UnexpectedEof` on the send.
-    let server = meta.server.map_or(raw_server, |s| s.as_str());
+    let (user, server) = split_jid_from_meta(jid, meta);
     if meta.device.is_some() {
         3 + jid_user_encoded_size_with_cache(user, hints)
     } else {
@@ -824,8 +814,7 @@ impl<'a, W: ByteWriter> Encoder<'a, W> {
 
     #[inline(always)]
     fn write_jid_from_meta(&mut self, jid: &str, meta: ParsedJidMeta) -> Result<()> {
-        let (user, raw_server) = split_jid_from_meta(jid, meta);
-        let server = meta.server.map_or(raw_server, |s| s.as_str());
+        let (user, server) = split_jid_from_meta(jid, meta);
         if let Some(device) = meta.device {
             self.write_u8(token::AD_JID)?;
             self.write_u8(meta.domain_type())?;
@@ -2145,6 +2134,72 @@ mod tests {
                     "round-trip device for {jid}"
                 );
             }
+        }
+        Ok(())
+    }
+
+    /// Non-JID strings containing `@` whose suffix is not a known WhatsApp JID
+    /// server (emails, handles, theme ids, etc.) must be written as plain bytes
+    /// rather than `JID_PAIR`. Emitting `JID_PAIR` causes `read_jid_pair` to
+    /// reject the stanza with an unknown-server error and strips `:N`/`_N`
+    /// suffixes before `@`.
+    #[test]
+    fn unknown_server_at_strings_are_written_as_plain_bytes_and_round_trip() -> TestResult {
+        use crate::marshal::{
+            marshal, marshal_exact, marshal_ref_exact, marshal_shallow, unmarshal_packed_ref,
+        };
+
+        let cases = [
+            "alice@example.com",
+            "@alice",
+            "foo@",
+            "Royal-Blue@Tonal",
+            "user:2@example.com",
+            "item_1@shop.co",
+            "host.3@example.com",
+        ];
+
+        for value in cases {
+            let node = NodeBuilder::new("msg")
+                .attr("email", value)
+                .attr("after", "12345")
+                .build();
+            let bytes = marshal(&node)?;
+            assert_eq!(marshal_exact(&node)?, bytes, "exact marshal for {value:?}");
+            let node_ref = node.as_node_ref();
+            assert_eq!(
+                marshal_ref_exact(&node_ref)?,
+                bytes,
+                "exact ref marshal for {value:?}"
+            );
+            assert_eq!(
+                marshal_shallow(&node)?,
+                bytes,
+                "shallow marshal for {value:?}"
+            );
+
+            assert!(
+                !bytes.contains(&token::JID_PAIR) && !bytes.contains(&token::AD_JID),
+                "non-JID string {value:?} must not emit JID tokens: {bytes:?}"
+            );
+            let mut plain = vec![token::BINARY_8, value.len() as u8];
+            plain.extend_from_slice(value.as_bytes());
+            assert!(
+                bytes.windows(plain.len()).any(|w| w == plain.as_slice()),
+                "non-JID string {value:?} must be written as plain BINARY_8 bytes: {bytes:?}"
+            );
+
+            let decoded = unmarshal_packed_ref(&bytes)?.to_owned();
+            assert_eq!(
+                decoded.attrs.get("email"),
+                Some(&NodeValue::String(value.into())),
+                "non-JID string {value:?} must round-trip unchanged as a string"
+            );
+            assert_eq!(
+                decoded.attrs.get("after"),
+                Some(&NodeValue::String("12345".into())),
+                "following attribute must remain aligned for {value:?}"
+            );
         }
         Ok(())
     }
