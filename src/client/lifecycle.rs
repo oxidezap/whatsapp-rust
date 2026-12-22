@@ -749,6 +749,12 @@ impl Client {
                 crate::retry::PendingRetries::default(),
             )),
 
+            retry_task_permits: Arc::new(async_lock::Semaphore::new(
+                crate::retry::RETRY_TASK_CAPACITY,
+            )),
+
+            retry_task_saturation_drops: AtomicUsize::new(0),
+
             history_payload_ids: Default::default(),
 
             pending_lid_refreshes: Arc::new(std::sync::Mutex::new(HashSet::new())),
