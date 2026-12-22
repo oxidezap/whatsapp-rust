@@ -1,0 +1,98 @@
+name: layout-diag (temporary)
+# TEMPORARY diagnostic only: captures print-type-sizes for the
+# send future under nightly on this exact branch. Not a gate;
+# remove after use. The stable 1.100.1 CI jobs remain the only
+# proof for the 2048 B bound.
+
+on:
+  push:
+    branches: [diag/layout-2461]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  PROTOC_VERSION: '3.25.3'
+  CARGO_PROFILE_DEV_DEBUG: "1"
+  CARGO_PROFILE_TEST_DEBUG: "1"
+
+jobs:
+  layout-diag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: baseline
+            sha: 21a1b6e1f81644df0d3a24f91129883e0caacda6
+          - label: head
+            sha: b3ca1d7d1bcdccf26bc637c87a6eb3182a95d924
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check out ${{ matrix.label }} tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ matrix.sha }}
+          persist-credentials: false
+          path: ${{ matrix.label }}
+      - uses: ./.github/actions/rust-toolchain
+        with:
+          toolchain: nightly-2026-11-13
+          export-toolchain: 'true'
+      - name: Install ALSA dev headers
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+      - name: Install protoc
+        uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+        with:
+          tool: protoc@${{ env.PROTOC_VERSION }}
+      - name: Set up Mr. Boxington
+        uses: ./.github/actions/setup-mbx
+        with:
+          cache-generation: layout-diag-nightly-objects
+          github-cache-mode: 'objects'
+          incremental: 'false'
+      - name: Capture and filter type sizes (diagnostic only)
+        working-directory: ${{ matrix.label }}
+        env:
+          CARGO_TERM_COLOR: never
+        run: |
+          if ! mbx cargo rustc -j1 -p whatsapp-rust --lib --profile test --all-features -- -Zprint-type-sizes > "type-sizes-${{ matrix.label }}-raw.txt" 2>&1; then
+            echo "layout diagnostic compile failed (raw dump withheld)"
+            exit 1
+          fi
+          awk '
+            function istarget(line,   p, rest, e, name, n, parts) {
+              p = index(line, "type: `{async fn body of ")
+              if (p == 0) return 0
+              rest = substr(line, p + length("type: `{async fn body of "))
+              e = index(rest, "()}")
+              if (e == 0) return 0
+              name = substr(rest, 1, e - 1)
+              n = split(name, parts, "::")
+              return (parts[n] == "send_message_impl_inner" || parts[n] == "routing_info_with_freshness_bounded" || parts[n] == "resolve_skdm_targets_memoized" || parts[n] == "resolve_group_devices_memoized")
+            }
+            /^print-type-size type: / { inblock = istarget($0); if (inblock) print; next }
+            inblock && $0 ~ /^print-type-size[ \t]/ { print }
+          ' "type-sizes-${{ matrix.label }}-raw.txt" > "type-sizes-${{ matrix.label }}.txt"
+          grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?send_message_impl_inner[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
+          grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?resolve_skdm_targets_memoized[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
+          grep -Eq '^print-type-size type: [`][{]async fn body of ([^}]*::)?routing_info_with_freshness_bounded[(][)][}][`]:' "type-sizes-${{ matrix.label }}.txt"
+          awk '
+            /^print-type-size type: / {
+              main = ($0 ~ /type: `\{async fn body of ([^}]*::)?send_message_impl_inner\(\)\}/)
+              next
+            }
+            main && $0 ~ /variant `Suspend/ { found = 1 }
+            END { exit(found ? 0 : 1) }
+          ' "type-sizes-${{ matrix.label }}.txt"
+          test -s "type-sizes-${{ matrix.label }}.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: type-sizes-${{ matrix.label }}
+          path: ${{ matrix.label }}/type-sizes-${{ matrix.label }}.txt
+          if-no-files-found: error
+          retention-days: 30
