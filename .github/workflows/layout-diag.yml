@@ -55,14 +55,24 @@ jobs:
           cache-generation: layout-diag-nightly-objects
           github-cache-mode: 'objects'
           incremental: 'false'
+      - name: Preflight toolchain (diagnostic only)
+        run: |
+          command -v cargo
+          cargo --version
+          rustc -V
       - name: Capture and filter type sizes (diagnostic only)
         working-directory: ${{ matrix.label }}
         env:
           CARGO_TERM_COLOR: never
         run: |
-          if ! mbx cargo rustc -j1 -p whatsapp-rust --lib --profile test --all-features -- -Zprint-type-sizes > "type-sizes-${{ matrix.label }}-raw.txt" 2>&1; then
-            echo "layout diagnostic compile failed (raw dump withheld)"
-            exit 1
+          set +e
+          cargo rustc -j1 -p whatsapp-rust --lib --profile test --all-features -- -Zprint-type-sizes > "type-sizes-${{ matrix.label }}-raw.txt" 2>&1
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ]; then
+            echo "layout diagnostic compile failed (exit $status, raw dump withheld); tool-level errors:"
+            grep -E "^error" "type-sizes-${{ matrix.label }}-raw.txt" | head -n 20 || true
+            exit "$status"
           fi
           awk '
             function istarget(line,   p, rest, e, name, n, parts) {
