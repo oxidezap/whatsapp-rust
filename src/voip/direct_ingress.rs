@@ -2249,7 +2249,7 @@ mod tests {
         let host = Host::new();
         let group_outgoing = host.call_registry().insert_group(CallSession::new_outgoing(
             "DIRECT-INGRESS",
-            Jid::new("DIRECT-INGRESS", wacore_binary::Server::Call),
+            Jid::new("DIRECT-INGRESS", Server::Call),
             own(),
         ));
         host.call_registry()
@@ -2259,7 +2259,7 @@ mod tests {
         let host = Host::new();
         let group_incoming = host.call_registry().insert_group(CallSession::new_incoming(
             "DIRECT-INGRESS",
-            Jid::new("DIRECT-INGRESS", wacore_binary::Server::Call),
+            Jid::new("DIRECT-INGRESS", Server::Call),
             own(),
         ));
         host.call_registry()
