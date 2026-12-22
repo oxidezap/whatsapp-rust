@@ -491,6 +491,7 @@ fn is_public_ipv4(ip: Ipv4Addr) -> bool {
         || (o[0] == 172 && (16..=31).contains(&o[1]))
         || (o[0] == 192 && o[1] == 0 && o[2] == 0)
         || (o[0] == 192 && o[1] == 0 && o[2] == 2)
+        || (o[0] == 192 && o[1] == 88 && o[2] == 99)
         || (o[0] == 192 && o[1] == 168)
         || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
         || (o[0] == 198 && o[1] == 51 && o[2] == 100)
@@ -533,8 +534,12 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
         ]));
     }
     // Teredo 2001::/32, the IETF special /23 below 2001:0200, documentation
-    // 2001:db8::/32 and the discard prefix 100::/64 are not web servers.
+    // 2001:db8::/32 (RFC 3849) and 3fff::/20 (RFC 9637), and the discard
+    // prefix 100::/64 are not web servers.
     if s[0] == 0x2001 && (s[1] < 0x0200 || s[1] == 0x0db8) {
+        return false;
+    }
+    if s[0] == 0x3fff && s[1] < 0x1000 {
         return false;
     }
     if s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0 {
@@ -1552,6 +1557,7 @@ mod tests {
             v4(100, 127, 255, 254),
             v4(0, 1, 2, 3),
             v4(192, 0, 2, 1),
+            v4(192, 88, 99, 1),
             v4(198, 51, 100, 1),
             v4(203, 0, 113, 1),
             v4(198, 18, 0, 1),
@@ -1565,6 +1571,9 @@ mod tests {
             "fd12::1".parse().unwrap(),
             "ff02::1".parse().unwrap(),
             "2001:db8::1".parse().unwrap(),
+            "3fff::1".parse().unwrap(),
+            "3fff:0fff:ffff:ffff:ffff:ffff:ffff:ffff".parse().unwrap(),
+            "::ffff:192.88.99.1".parse().unwrap(),
             "100::1".parse().unwrap(),
             "2001::1".parse().unwrap(),
             "::ffff:10.0.0.1".parse().unwrap(),
@@ -1583,6 +1592,9 @@ mod tests {
             "::ffff:808:808".parse().unwrap(),
             "64:ff9b::808:808".parse().unwrap(),
             "2002:0808:0808::1".parse().unwrap(),
+            "3fff:1000::1".parse().unwrap(),
+            v4(192, 88, 98, 1),
+            v4(192, 88, 100, 1),
         ] {
             assert!(is_public_ip(ip), "{ip} must be public");
         }
