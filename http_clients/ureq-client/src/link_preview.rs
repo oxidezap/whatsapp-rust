@@ -552,7 +552,10 @@ fn parse_http_url(url: &str) -> Result<Uri, LinkPreviewError> {
     let without_fragment = url.split('#').next().unwrap_or(url);
     let uri = Uri::try_from(without_fragment)
         .map_err(|_| LinkPreviewError::InvalidUrl(url.to_string()))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+    if !uri
+        .scheme_str()
+        .is_some_and(|s| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https"))
+    {
         return Err(LinkPreviewError::InvalidUrl(url.to_string()));
     }
     let authority = uri
@@ -1943,6 +1946,8 @@ mod tests {
     fn url_validation_requires_http_and_rejects_credentials() {
         assert!(parse_http_url("https://example.com/a?b=1").is_ok());
         assert!(parse_http_url("http://example.com").is_ok());
+        assert!(parse_http_url("HTTPS://example.com/a?b=1").is_ok());
+        assert!(parse_http_url("Http://example.com").is_ok());
         for bad in [
             "ftp://example.com/",
             "https://user:pw@example.com/",
@@ -2014,6 +2019,29 @@ mod tests {
                 "{location} must be refused"
             );
         }
+    }
+
+    #[test]
+    fn fetch_preview_accepts_uppercase_schemes_and_redirects() {
+        let html = b"<html><head><meta property=\"og:title\" content=\"Upper\"></head></html>";
+        let (final_port, final_server) = serve_script(vec![(
+            "/final".into(),
+            http_response("200 OK", &[("Content-Type", "text/html")], html),
+        )]);
+        let redirect_target = format!("HTTP://preview.test:{final_port}/final");
+        let (start_port, start_server) = serve_script(vec![(
+            "/start".into(),
+            http_response("302 Found", &[("Location", &redirect_target)], b""),
+        )]);
+        let agent = test_agent(SocketAddr::from(([127, 0, 0, 1], start_port)));
+        let deadline = wacore::time::Instant::now() + std::time::Duration::from_secs(5);
+        let start_url = format!("HTTP://preview.test:{start_port}/start");
+        let preview = fetch_preview(&agent, &start_url, &FetchOptions::default(), deadline)
+            .expect("uppercase HTTP scheme and redirect must succeed");
+        start_server.join().expect("start server thread");
+        final_server.join().expect("final server thread");
+        assert_eq!(preview.title.as_deref(), Some("Upper"));
+        assert_eq!(preview.url, start_url);
     }
 
     #[test]
