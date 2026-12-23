@@ -929,7 +929,7 @@ impl CoreEventBus {
         // already queued when the next dispatch runs, so queue behind it
         // instead of trying the mailbox. Lossy observations keep their
         // drop-on-full contract and never queue.
-        let blocked: Vec<*const ()> =
+        let blocked: Vec<usize> =
             if guaranteed && self.inner.captured_len.load(Ordering::Acquire) > 0 {
                 let capture = self
                     .inner
@@ -940,7 +940,7 @@ impl CoreEventBus {
                     .queue
                     .iter()
                     .flat_map(|entry| entry.pending.iter())
-                    .map(|handler| Arc::as_ptr(handler) as *const ())
+                    .map(|handler| Arc::as_ptr(handler) as usize)
                     .collect()
             } else {
                 Vec::new()
@@ -952,7 +952,7 @@ impl CoreEventBus {
             if !entry.interest.wants(kind) {
                 continue;
             }
-            let queued_behind = blocked.contains(&(Arc::as_ptr(&entry.handler) as *const ()));
+            let queued_behind = blocked.contains(&(Arc::as_ptr(&entry.handler) as usize));
             if queued_behind || !entry.handler.try_handle_event(Arc::clone(&event)) {
                 refused
                     .get_or_insert_with(Vec::new)
@@ -1307,12 +1307,12 @@ impl GuaranteedSection {
                 // A handler unsubscribed since refusing has nobody left to
                 // guarantee delivery to; release it as dropped instead of
                 // letting a stale entry block every later producer.
-                let subscribed: Vec<*const ()> = self
+                let subscribed: Vec<usize> = self
                     .bus
                     .snapshot()
                     .handlers
                     .iter()
-                    .map(|entry| Arc::as_ptr(&entry.handler) as *const ())
+                    .map(|entry| Arc::as_ptr(&entry.handler) as usize)
                     .collect();
                 // Listeners first, retry second: space freeing between the
                 // failed retry and registration would otherwise notify
@@ -1320,13 +1320,13 @@ impl GuaranteedSection {
                 // listener stays paired with its handler, so the wait below
                 // only ever parks on handlers still refusing after the
                 // retry — never on one that just accepted.
-                let listeners: Vec<(*const (), Option<event_listener::EventListener>)> = pending
+                let listeners: Vec<(usize, Option<event_listener::EventListener>)> = pending
                     .iter()
-                    .map(|handler| (Arc::as_ptr(handler) as *const (), handler.space_listener()))
+                    .map(|handler| (Arc::as_ptr(handler) as usize, handler.space_listener()))
                     .collect();
                 let mut remaining = Vec::new();
                 for handler in pending {
-                    if !subscribed.contains(&(Arc::as_ptr(&handler) as *const ())) {
+                    if !subscribed.contains(&(Arc::as_ptr(&handler) as usize)) {
                         handler.on_event_dropped();
                     } else if !handler.try_handle_event(Arc::clone(&event)) {
                         remaining.push(handler);
@@ -1349,9 +1349,9 @@ impl GuaranteedSection {
                     inner.capture_progress.notify(usize::MAX);
                     continue;
                 }
-                let remaining_ptrs: Vec<*const ()> = remaining
+                let remaining_ptrs: Vec<usize> = remaining
                     .iter()
-                    .map(|handler| Arc::as_ptr(handler) as *const ())
+                    .map(|handler| Arc::as_ptr(handler) as usize)
                     .collect();
                 let mut waiters: Vec<event_listener::EventListener> = Vec::new();
                 let mut unsignalled = false;
