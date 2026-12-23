@@ -342,6 +342,68 @@ impl EventKind {
     /// Bit-index ceiling: [`EventInterest`] packs each kind's discriminant into a
     /// `u128`, so there can be at most 128 kinds.
     pub const CAPACITY: u8 = 128;
+
+    /// Whether losing this event can strand state the server will not resend.
+    ///
+    /// Most inbound facts are acked, or advance a persisted cursor, before
+    /// dispatch: a message, receipt or app-state mutation dropped by a full
+    /// consumer mailbox is gone for good, because the ack/cursor already told
+    /// the server not to redeliver it. Those are [`DeliveryClass::Guaranteed`]
+    /// and SDK-owned adapters must retain them past any mailbox capacity.
+    /// Only superseded observations — presence, pairing codes, raw taps —
+    /// are [`DeliveryClass::Lossy`], where the next observation replaces the
+    /// dropped one. A kind added later is guaranteed until classified lossy
+    /// here, so a new acked fact cannot silently become droppable.
+    pub const fn delivery_class(self) -> DeliveryClass {
+        match self {
+            Self::PairingQrCode
+            | Self::PairingCode
+            | Self::PairingCodeRefresh
+            | Self::ChatPresence
+            | Self::Presence
+            | Self::PictureUpdate
+            | Self::UserAboutUpdate
+            | Self::RawNode
+            | Self::SentFrame => DeliveryClass::Lossy,
+            _ => DeliveryClass::Guaranteed,
+        }
+    }
+}
+
+/// Delivery guarantee one [`EventKind`] carries; see
+/// [`EventKind::delivery_class`] for which kinds get which.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DeliveryClass {
+    /// Acked or cursor-advancing: an adapter must not drop it for capacity.
+    Guaranteed,
+    /// Superseded by the next observation: a bounded mailbox may shed it.
+    Lossy,
+}
+
+/// Whether an event consumer has lost anything it was owed. A dropped
+/// guaranteed event is not a statistic to discover later: it is the state
+/// a health check reports, because the server will not resend what it
+/// acked. Lossy sheds count too — they prove the consumer is behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum EventDeliveryHealth {
+    Healthy,
+    Degraded { dropped: u64 },
+}
+
+impl EventDeliveryHealth {
+    pub const fn from_dropped(dropped: u64) -> Self {
+        if dropped == 0 {
+            Self::Healthy
+        } else {
+            Self::Degraded { dropped }
+        }
+    }
+
+    pub const fn is_healthy(self) -> bool {
+        matches!(self, Self::Healthy)
+    }
 }
 
 // Build-time tripwire: a new variant that would overflow EventInterest's bitmask
@@ -462,13 +524,23 @@ pub struct ChannelEventStats {
     pub closed: u64,
 }
 
+impl ChannelEventStats {
+    /// Degraded once a bounded mailbox has shed anything: those events were
+    /// already acked or cursor-advanced and will not be redelivered.
+    pub const fn health(&self) -> EventDeliveryHealth {
+        EventDeliveryHealth::from_dropped(self.dropped_full)
+    }
+}
+
 impl ChannelEventHandler {
-    /// Bounded by default: 256 waiting events, dropping newest on overflow.
-    /// This replaces the historical unlimited default; use [`Self::unbounded`]
-    /// only when the host supplies its own memory/consumer lifetime bound.
-    /// See [`Self::stats`] for enqueue, full and closed outcomes.
+    /// Unlimited mailbox, deliberately: dispatch happens after the ack or
+    /// app-state cursor for most events, so a bounded default that drops on
+    /// overflow loses read state and receipts the server will not resend —
+    /// exactly the long-offline backlog this handler must survive. The host
+    /// bounds memory by narrowing interest and keeping up; a host that
+    /// prefers shedding to retaining opts in via [`Self::with_capacity`].
     pub fn new() -> (Arc<Self>, async_channel::Receiver<Arc<Event>>) {
-        Self::with_capacity(256)
+        Self::unbounded()
     }
 
     /// Explicitly unlimited mailbox. Slow or absent consumers can retain every
@@ -478,10 +550,14 @@ impl ChannelEventHandler {
         (Arc::new(Self::from_sender(tx)), rx)
     }
 
-    /// Create a channel-backed handler with a bounded mailbox. A zero capacity
-    /// request is clamped to one because dispatch must retain one event without
-    /// introducing a rendezvous that could wait. Dispatch stays synchronous
-    /// and never waits; overload is reported by [`Self::stats`].
+    /// Create a channel-backed handler with a bounded, lossy mailbox: on
+    /// overflow the newest event is dropped, guaranteed kinds included.
+    /// That is only sound for a consumer whose facts are superseded or
+    /// reconciled elsewhere — never as the sole sink for messages, receipts
+    /// or app-state updates. A zero capacity request is clamped to one
+    /// because dispatch must retain one event without introducing a
+    /// rendezvous that could wait. Dispatch stays synchronous and never
+    /// waits; overload is reported by [`Self::stats`] and its health.
     pub fn with_capacity(capacity: usize) -> (Arc<Self>, async_channel::Receiver<Arc<Event>>) {
         let (tx, rx) = async_channel::bounded(capacity.max(1));
         (Arc::new(Self::from_sender(tx)), rx)
@@ -513,7 +589,13 @@ impl EventHandler for ChannelEventHandler {
                 self.enqueued.fetch_add(1, Ordering::Relaxed);
             }
             Err(async_channel::TrySendError::Full(_)) => {
-                self.dropped_full.fetch_add(1, Ordering::Relaxed);
+                if self.dropped_full.fetch_add(1, Ordering::Relaxed) == 0 {
+                    log::warn!(
+                        "ChannelEventHandler mailbox full: dropping events that were \
+                         already acked or cursor-advanced; delivery health is degraded \
+                         (see ChannelEventStats::health)"
+                    );
+                }
             }
             Err(async_channel::TrySendError::Closed(_)) => {
                 self.closed.fetch_add(1, Ordering::Relaxed);
@@ -4360,6 +4442,7 @@ mod tests {
         assert_eq!(handler.stats().enqueued, 1);
         assert_eq!(handler.stats().dropped_full, 1);
         assert_eq!(handler.stats().closed, 0);
+        assert!(!handler.stats().health().is_healthy());
         assert!(matches!(
             &*receiver.try_recv().expect("first event remains queued"),
             Event::PairingCode(code) if code.code == "first"
@@ -4408,23 +4491,54 @@ mod tests {
         );
     }
 
+    /// The default handler is the sink acked/cursor-advanced events land in:
+    /// a long-offline backlog far past the old 256 cap must arrive whole,
+    /// because nothing redelivers what the ack already covered. Shedding is
+    /// the explicit `with_capacity` opt-in, and it reports degraded health.
     #[test]
-    fn channel_default_is_bounded_and_unlimited_is_explicit() {
+    fn channel_default_retains_an_acked_backlog_and_bounded_is_explicit_loss() {
         let (handler, receiver) = ChannelEventHandler::new();
-        assert_eq!(receiver.capacity(), Some(256));
-        for _ in 0..300 {
+        assert_eq!(receiver.capacity(), None);
+        for _ in 0..5_000 {
             handler.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
         }
-        assert_eq!(receiver.len(), 256);
-        assert_eq!(handler.stats().enqueued, 256);
-        assert_eq!(handler.stats().dropped_full, 44);
-        let (unlimited, receiver) = ChannelEventHandler::unbounded();
-        assert_eq!(receiver.capacity(), None);
+        assert_eq!(receiver.len(), 5_000);
+        assert_eq!(handler.stats().enqueued, 5_000);
+        assert_eq!(handler.stats().dropped_full, 0);
+        assert_eq!(handler.stats().health(), EventDeliveryHealth::Healthy);
+
+        let (bounded, receiver) = ChannelEventHandler::with_capacity(256);
         for _ in 0..300 {
-            unlimited.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
+            bounded.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
         }
-        assert_eq!(receiver.len(), 300);
-        assert_eq!(unlimited.stats().dropped_full, 0);
+        assert_eq!(receiver.len(), 256);
+        assert_eq!(bounded.stats().dropped_full, 44);
+        assert_eq!(
+            bounded.stats().health(),
+            EventDeliveryHealth::Degraded { dropped: 44 }
+        );
+    }
+
+    #[test]
+    fn acked_and_cursor_kinds_are_guaranteed_and_presence_is_lossy() {
+        for kind in [
+            EventKind::Messages,
+            EventKind::Receipt,
+            EventKind::MarkChatAsReadUpdate,
+            EventKind::HistorySync,
+            EventKind::ServerAck,
+            EventKind::OfflineSyncCompleted,
+            EventKind::Notification,
+        ] {
+            assert_eq!(kind.delivery_class(), DeliveryClass::Guaranteed, "{kind:?}");
+        }
+        for kind in [
+            EventKind::ChatPresence,
+            EventKind::Presence,
+            EventKind::PairingCode,
+        ] {
+            assert_eq!(kind.delivery_class(), DeliveryClass::Lossy, "{kind:?}");
+        }
     }
 
     #[test]

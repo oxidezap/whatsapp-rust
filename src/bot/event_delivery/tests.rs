@@ -51,10 +51,10 @@ async fn worker_pool_bounds_real_callbacks_and_exact_overflow() {
     assert_eq!(adapter.stats().accepted, 5);
     assert_eq!(adapter.stats().dropped_full, 98);
     assert_eq!(client.stats.events_dropped(), 98);
-    let Delivery::Queued(tx) = &adapter.delivery else {
+    let Delivery::Queued(mailbox) = &adapter.delivery else {
         panic!("queued mode")
     };
-    assert_eq!(tx.len(), 2);
+    assert_eq!(mailbox.len(), 2);
     adapter.cancel();
     poll_until("cancelled pool", || {
         adapter.stats().callbacks_active == 0 && adapter.stats().discarded == 2
@@ -81,10 +81,10 @@ async fn zero_capacity_and_concurrency_are_clamped_not_unbounded() {
     adapter.handle_event(event("first"));
     adapter.handle_event(event("overflow"));
     assert_eq!(adapter.stats().dropped_full, 1);
-    let Delivery::Queued(tx) = &adapter.delivery else {
+    let Delivery::Queued(mailbox) = &adapter.delivery else {
         panic!("queued mode")
     };
-    assert_eq!(tx.capacity(), Some(1));
+    assert_eq!(mailbox.capacity, 1);
     // No worker has been polled on this current-thread executor. Abort must
     // still release the queued payload and its accounting guard.
     adapter.cancel();
@@ -380,4 +380,73 @@ async fn concurrent_panics_are_isolated_and_counted() {
     assert_eq!(adapter.stats().callbacks_panicked, 2);
     assert_eq!(adapter.stats().callbacks_active, 0);
     assert_eq!(adapter.stats().callbacks_cancelled, 0);
+}
+
+/// A consumer parked through a long-offline drain: guaranteed events past
+/// capacity are retained whole (the ack already advanced), while lossy
+/// events shed and degrade health. Volume is the point — the old 256
+/// drop-newest mailbox lost read state exactly at backlog scale.
+#[tokio::test]
+async fn guaranteed_events_survive_a_parked_consumer_at_backlog_volume() {
+    let client = create_test_client().await;
+    let (started_tx, started_rx) = async_channel::bounded::<()>(1);
+    let (release_tx, release_rx) = async_channel::bounded::<()>(1);
+    let (seen_tx, seen_rx) = async_channel::unbounded::<EventKind>();
+    let adapter = CallbackEventHandler::from_callback(
+        &client,
+        EventInterest::ALL,
+        EventDelivery::Ordered { capacity: 2 },
+        move |event, _client| {
+            let started = started_tx.clone();
+            let release = release_rx.clone();
+            let seen = seen_tx.clone();
+            async move {
+                let _ = started.try_send(());
+                let _ = release.recv().await;
+                let _ = seen.try_send(event.kind());
+            }
+        },
+    );
+    let subscription = client.subscribe_handler(adapter.clone());
+    let guaranteed = || {
+        Arc::new(Event::Connected(
+            crate::types::events::Connected::builder().build(),
+        ))
+    };
+    adapter.handle_event(guaranteed());
+    started_rx.recv().await.unwrap();
+    // Parked worker, capacity 2: 1_000 guaranteed events must all be kept.
+    for _ in 0..1_000 {
+        adapter.handle_event(guaranteed());
+    }
+    // Lossy events past the same full mailbox shed.
+    for _ in 0..10 {
+        adapter.handle_event(event("presence"));
+    }
+    let stats = adapter.stats();
+    assert_eq!(stats.dropped_full, 10, "only the lossy events shed");
+    assert!(
+        stats.overflow_retained >= 998,
+        "guaranteed backlog retained past capacity: {}",
+        stats.overflow_retained
+    );
+    assert_eq!(
+        stats.health(),
+        wacore::types::events::EventDeliveryHealth::Degraded { dropped: 10 }
+    );
+    assert_eq!(client.stats.events_dropped(), 10);
+
+    // Release the gate: every guaranteed event is delivered, in order.
+    for _ in 0..1_001 {
+        release_tx.send(()).await.unwrap();
+    }
+    for _ in 0..1_001 {
+        assert_eq!(seen_rx.recv().await.unwrap(), EventKind::Connected);
+    }
+    poll_until("backlog drained", || {
+        adapter.stats().callbacks_completed == 1_001
+    })
+    .await;
+    assert_eq!(adapter.stats().discarded, 0);
+    drop(subscription);
 }
