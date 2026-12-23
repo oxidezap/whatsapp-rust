@@ -8953,6 +8953,11 @@ impl Client {
         // would cover it. Bounded like message publication: this may
         // run inside a consumer callback that must return before the
         // mailbox can move.
+        if self.core.event_bus.captured_pending() == 0 {
+            self.app_state_dispatch
+                .acceptance_owed
+                .store(false, Ordering::Release);
+        }
         if self
             .app_state_dispatch
             .acceptance_owed
@@ -9030,6 +9035,11 @@ impl Client {
             // intact copy so a failed drain replays the real update,
             // not a hollowed-out mutation.
             let replay_copy = mutation.clone();
+            // Owed before the await: cancellation mid-drain must leave
+            // the acceptance requirement behind for the next sync.
+            self.app_state_dispatch
+                .acceptance_owed
+                .store(true, Ordering::Release);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
@@ -9038,13 +9048,10 @@ impl Client {
                 Some((collection, version, position, total)),
             )
             .await;
-            // Bounded per mutation: a sync issued from a consumer
-            // callback must return before that callback can dequeue,
-            // so an unbounded wait deadlocks both. On failure the
-            // current mutation goes back to the head of the retained
-            // tail — its event may have been dropped by capture
-            // overflow, and the cursor behind it already advanced.
-            // Replay is at-least-once if the event was merely retained.
+            // On failure the current mutation goes back to the head
+            // of the retained tail: its event may have been dropped
+            // by capture overflow, and the cursor already advanced.
+            // Replay is at-least-once if it was merely retained.
             if !self
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
@@ -9057,6 +9064,11 @@ impl Client {
                     batch.mutations.push_front(replay_copy);
                 }
                 return false;
+            }
+            if self.core.event_bus.captured_pending() == 0 {
+                self.app_state_dispatch
+                    .acceptance_owed
+                    .store(false, Ordering::Release);
             }
         }
         let batch = guard.batch.take().expect("batch present until complete");

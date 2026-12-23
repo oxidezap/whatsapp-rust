@@ -1332,22 +1332,31 @@ impl GuaranteedSection {
                 notify: true,
             };
             loop {
-                let head = {
+                // Events retained after this section closed (ordinary
+                // producers queueing behind the capture) have no drainer
+                // of their own; deliver them opportunistically while
+                // space allows, without extending this section's
+                // acknowledgement boundary or waiting on them.
+                let (head, beyond_target) = {
                     let capture = inner
                         .capture
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if capture.drained_seq.is_some_and(|seq| seq >= target)
-                        || capture.queue.front().is_none_or(|entry| entry.seq > target)
-                    {
+                    if capture.queue.is_empty() {
                         let outcome = self.outcome(&capture, target);
                         drop(capture);
                         return self.finish(outcome);
                     }
-                    capture
+                    let beyond = capture
                         .queue
                         .front()
-                        .map(|entry| (entry.seq, Arc::clone(&entry.event), entry.pending.clone()))
+                        .is_some_and(|entry| entry.seq > target);
+                    (
+                        capture.queue.front().map(|entry| {
+                            (entry.seq, Arc::clone(&entry.event), entry.pending.clone())
+                        }),
+                        beyond,
+                    )
                 };
                 let Some((seq, event, pending)) = head else {
                     let capture = inner
@@ -1438,6 +1447,15 @@ impl GuaranteedSection {
                     {
                         entry.pending = remaining;
                     }
+                }
+                if beyond_target {
+                    let capture = inner
+                        .capture
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let outcome = self.outcome(&capture, target);
+                    drop(capture);
+                    return self.finish(outcome);
                 }
                 if unsignalled {
                     // A still-refusing handler cannot signal freed space;

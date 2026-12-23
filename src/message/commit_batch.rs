@@ -2338,11 +2338,9 @@ impl Client {
         }
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
-        // Bounded: this runs under message-processing permits a callback
-        // reply may need before it can dequeue (see the helper). On
-        // timeout a detached drain still delivers the retained events
-        // once the consumer catches up; the acknowledgement stays
-        // withheld, so redelivery remains the at-least-once backstop.
+        // On timeout a detached drain still delivers the retained
+        // events once the consumer catches up; the acknowledgement
+        // stays withheld, so redelivery is the backstop.
         let mut section = section;
         match section.completed_outcome() {
             Some(wacore::types::events::SectionDrain::Accepted) => true,
@@ -2362,16 +2360,23 @@ impl Client {
                                     return;
                                 };
                                 let section = client.core.event_bus.begin_retained_drain_section();
-                                if client
-                                    .drain_guaranteed_section_bounded(
-                                        section,
-                                        Duration::from_secs(5),
-                                    )
-                                    .await
+                                if client.shutdown_signal().is_fired()
+                                    || client
+                                        .drain_guaranteed_section_bounded(
+                                            section,
+                                            Duration::from_secs(5),
+                                        )
+                                        .await
                                     || client.core.event_bus.captured_pending() == 0
                                 {
                                     return;
                                 }
+                                // Yield between retries: a shutdown
+                                // drain returns immediately, and this
+                                // loop must never spin a worker.
+                                let runtime = client.runtime.clone();
+                                drop(client);
+                                runtime.sleep(Duration::from_millis(50)).await;
                             }
                         }))
                         .detach();
