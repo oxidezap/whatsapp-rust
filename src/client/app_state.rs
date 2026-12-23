@@ -9038,9 +9038,10 @@ impl Client {
             let replay_copy = mutation.clone();
             // Owed before the await: cancellation mid-drain must leave
             // the acceptance requirement behind for the next sync.
-            self.app_state_dispatch
+            let owed_before = self
+                .app_state_dispatch
                 .acceptance_owed
-                .store(true, Ordering::Release);
+                .swap(true, Ordering::AcqRel);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
@@ -9072,11 +9073,12 @@ impl Client {
             // unrelated events retained after the target must not
             // keep the requirement alive.
             let target = drain_target;
-            if self
-                .core
-                .event_bus
-                .oldest_captured_seq()
-                .is_none_or(|seq| seq > target)
+            if !owed_before
+                || self
+                    .core
+                    .event_bus
+                    .oldest_captured_seq()
+                    .is_none_or(|seq| seq > target)
             {
                 self.app_state_dispatch
                     .acceptance_owed
