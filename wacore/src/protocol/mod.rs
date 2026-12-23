@@ -69,6 +69,35 @@ pub enum ProtocolNodeError {
     UnknownWireValue(#[from] UnknownWireValue),
 }
 
+/// Converts a derive-generated parse failure into a node's error type.
+///
+/// `tag` is the derive's protocol tag. This is the one place a custom error
+/// type records which node a missing attribute belonged to, since
+/// [`ProtocolNodeError::MissingAttribute`] carries only the attribute name.
+pub trait ProtocolNodeErrorFactory: Sized {
+    fn from_node_error(tag: &'static str, error: ProtocolNodeError) -> Self;
+}
+
+impl ProtocolNodeErrorFactory for ProtocolNodeError {
+    fn from_node_error(_tag: &'static str, error: ProtocolNodeError) -> Self {
+        error
+    }
+}
+
+/// Text content of the first child with `tag`, when it is present and holds
+/// string content or UTF-8 byte content.
+///
+/// Used by the `ProtocolNode` derive macro for `#[child(..., text)]` fields.
+pub fn optional_child_text(node: &NodeRef<'_>, tag: &str) -> Option<String> {
+    use wacore_binary::NodeContentRef;
+
+    match node.get_optional_child(tag)?.content.as_ref() {
+        Some(NodeContentRef::String(s)) => Some(s.to_string()),
+        Some(NodeContentRef::Bytes(b)) => std::str::from_utf8(b).ok().map(ToString::to_string),
+        _ => None,
+    }
+}
+
 /// Trait for parsing a string enum from a `&str`.
 ///
 /// Automatically implemented by the `WireEnum` derive macro for both

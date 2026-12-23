@@ -16161,7 +16161,7 @@ mod retry_scheduler_coalescing_tests {
         let dyn_clock: Arc<dyn crate::Clock> = clock;
         let backend: Arc<dyn wacore::store::traits::Backend> =
             Arc::new(wacore::store::InMemoryBackend::new().with_clock(Arc::clone(&dyn_clock)));
-        let runtime: Arc<dyn Runtime> = Arc::new(crate::ClockedRuntime::new(
+        let runtime: Arc<dyn Runtime> = Arc::new(crate::ClockedRuntime::new_erased(
             Arc::new(crate::TokioRuntime),
             dyn_clock,
         ));

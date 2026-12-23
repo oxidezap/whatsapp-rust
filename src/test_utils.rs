@@ -1555,7 +1555,7 @@ async fn primary_client_with_factory_and_identity_policy(
         .cloned()
         .expect("primary fixtures require an explicit backend clock");
     let runtime: Arc<dyn wacore::runtime::Runtime> =
-        Arc::new(ClockedRuntime::new(Arc::new(TokioRuntime), clock));
+        Arc::new(ClockedRuntime::new_erased(Arc::new(TokioRuntime), clock));
     let persistence = Arc::new(PersistenceManager::new(backend).await.unwrap());
     let environment = MobileEnvironment::new(
         "synthetic-startup",
