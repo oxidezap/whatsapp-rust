@@ -51,6 +51,7 @@
 
 use crate::WireEnum;
 use crate::iq::spec::IqSpec;
+use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
 use crate::types::message::AddressingMode;
 use wacore_binary::builder::NodeBuilder;
@@ -151,14 +152,19 @@ pub enum PrivacyValue {
     Other(String),
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "category", error = "PrivacySettingsParseError")]
 pub struct PrivacySetting {
+    #[attr(name = "name", string_enum)]
     pub category: PrivacyCategory,
+    #[attr(name = "value", string_enum)]
     pub value: PrivacyValue,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "privacy", error = "PrivacySettingsParseError")]
 pub struct PrivacySettingsResponse {
+    #[child(name = "category")]
     pub settings: Vec<PrivacySetting>,
 }
 
@@ -194,6 +200,22 @@ pub enum PrivacySettingsParseError {
     MissingCategoryName,
     #[error("missing value in category")]
     MissingCategoryValue,
+    #[error("{0}")]
+    Protocol(#[from] crate::protocol::ProtocolNodeError),
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for PrivacySettingsParseError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "name" => {
+                Self::MissingCategoryName
+            }
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "value" => {
+                Self::MissingCategoryValue
+            }
+            other => Self::Protocol(other),
+        }
+    }
 }
 
 impl IqSpec for PrivacySettingsSpec {
@@ -205,39 +227,29 @@ impl IqSpec for PrivacySettingsSpec {
             PRIVACY_NAMESPACE,
             Jid::new("", Server::Pn),
             Some(NodeContent::Nodes(vec![
-                NodeBuilder::new("privacy").build(),
+                PrivacySettingsResponse::default().into_node(),
             ])),
         )
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        use crate::iq::node::{optional_attr, required_child};
+        use crate::iq::node::required_child;
 
         let privacy_node = required_child(response, "privacy")?;
-
-        let mut settings = Vec::new();
-        for child in privacy_node.get_children_by_tag("category") {
-            let name = optional_attr(child, "name")
-                .ok_or(PrivacySettingsParseError::MissingCategoryName)?;
-            let value = optional_attr(child, "value")
-                .ok_or(PrivacySettingsParseError::MissingCategoryValue)?;
-
-            settings.push(PrivacySetting {
-                category: PrivacyCategory::from(name.as_ref()),
-                value: PrivacyValue::from(value.as_ref()),
-            });
-        }
-
-        Ok(PrivacySettingsResponse { settings })
+        PrivacySettingsResponse::try_from_node_ref(privacy_node)
     }
 }
 
 pub use crate::types::wire_enums::DisallowedListAction;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "user")]
 pub struct DisallowedListUserEntry {
+    #[attr(name = "action", string_enum)]
     pub action: DisallowedListAction,
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
+    #[attr(name = "pn_jid", jid, optional)]
     pub pn_jid: Option<Jid>,
 }
 
@@ -312,15 +324,7 @@ impl IqSpec for SetPrivacySettingSpec {
             let user_nodes: Vec<Node> = update
                 .users
                 .iter()
-                .map(|entry| {
-                    let mut user = NodeBuilder::new("user")
-                        .attr("action", entry.action.as_str())
-                        .attr("jid", &entry.jid);
-                    if let Some(ref pn) = entry.pn_jid {
-                        user = user.attr("pn_jid", pn);
-                    }
-                    user.build()
-                })
+                .map(|entry| entry.clone().into_node())
                 .collect();
 
             category_node = category_node.children(user_nodes);
