@@ -4020,6 +4020,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The fatal-sync outcome gate is test-only too; charge its cell by
     // representation rather than raising the fixed base.
     expected += size_of::<std::sync::Mutex<Option<Arc<FatalSyncOutcomeGate>>>>();
+    // Retry admission carries its semaphore and saturation counter inline;
+    // derive their cost from the representations rather than raising the base.
+    expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
