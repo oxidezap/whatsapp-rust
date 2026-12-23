@@ -40,6 +40,22 @@ pub enum MediaConnParseError {
     MissingResponseNode,
     #[error("Missing 'auth' attribute in media_conn response")]
     MissingResponseAuth,
+    #[error("{0}")]
+    Node(#[from] crate::protocol::ProtocolNodeError),
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for MediaConnParseError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "auth" => {
+                Self::MissingAuth
+            }
+            crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            other => Self::Node(other),
+        }
+    }
 }
 
 debug_as_display!(MediaConnParseError);
@@ -291,14 +307,22 @@ pub struct MediaConnResponse {
 }
 
 /// Extended media connection response with all server-side attributes.
-#[derive(Clone)]
+#[derive(Clone, crate::ProtocolNode)]
+#[protocol(tag = "media_conn", error = "MediaConnParseError", empty_children)]
 pub struct MediaConnResponseExtended {
+    #[attr(name = "auth")]
     pub auth: String,
+    #[attr(name = "ttl", u64, default = "0")]
     pub ttl: u64,
+    #[attr(name = "auth_ttl", u64, optional)]
     pub auth_ttl: Option<u64>,
+    #[attr(name = "max_buckets", u64, optional)]
     pub max_buckets: Option<u64>,
+    #[attr(name = "ip_token", optional)]
     pub ip_token: Option<String>,
+    #[attr(name = "set_ip_token", u64, optional)]
     pub set_ip_token: Option<u64>,
+    #[child(name = "host")]
     pub hosts: Vec<MediaConnHostExtended>,
 }
 
@@ -340,73 +364,6 @@ impl MediaConnResponseExtended {
             set_ip_token: Some(1),
             hosts,
         }
-    }
-}
-
-impl ProtocolNode for MediaConnResponseExtended {
-    type Error = MediaConnParseError;
-
-    fn tag(&self) -> &'static str {
-        "media_conn"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("media_conn")
-            .attr("auth", &self.auth)
-            .attr("ttl", self.ttl);
-
-        if let Some(auth_ttl) = self.auth_ttl {
-            builder = builder.attr("auth_ttl", auth_ttl);
-        }
-        if let Some(max_buckets) = self.max_buckets {
-            builder = builder.attr("max_buckets", max_buckets);
-        }
-        if let Some(ref ip_token) = self.ip_token {
-            builder = builder.attr("ip_token", ip_token);
-        }
-        if let Some(set_ip_token) = self.set_ip_token {
-            builder = builder.attr("set_ip_token", set_ip_token);
-        }
-
-        let host_nodes: Vec<Node> = self.hosts.into_iter().map(|h| h.into_node()).collect();
-        builder = builder.children(host_nodes);
-
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "media_conn" {
-            return Err(MediaConnParseError::UnexpectedTag {
-                expected: "media_conn",
-                actual: node.tag.to_string(),
-            });
-        }
-
-        let mut attrs = node.attrs();
-        let auth = attrs
-            .optional_string("auth")
-            .ok_or(MediaConnParseError::MissingAuth)?
-            .into_owned();
-        let ttl = attrs.optional_u64("ttl").unwrap_or(0);
-        let auth_ttl = attrs.optional_u64("auth_ttl");
-        let max_buckets = attrs.optional_u64("max_buckets");
-        let ip_token = attrs.optional_string("ip_token").map(|s| s.into_owned());
-        let set_ip_token = attrs.optional_u64("set_ip_token");
-
-        let hosts = node
-            .get_children_by_tag("host")
-            .map(MediaConnHostExtended::try_from_node_ref)
-            .collect::<Result<Vec<_>, _>>()?;
-
-        Ok(Self {
-            auth,
-            ttl,
-            auth_ttl,
-            max_buckets,
-            ip_token,
-            set_ip_token,
-            hosts,
-        })
     }
 }
 
