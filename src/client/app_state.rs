@@ -8764,10 +8764,6 @@ fn log_mutation_dispatched(
     }
 }
 
-/// One committed app-state batch whose dispatch has not completed. The
-/// cursor behind it already advanced, so an abandoned dispatch retains the
-/// undispatched tail here for replay before the next batch instead of
-/// dropping it.
 /// Dispatch ordering state, allocated once so `Client` pays one pointer
 /// for the queue, the serializer and the sequence together.
 pub(crate) struct AppStateDispatchState {
@@ -8794,6 +8790,10 @@ impl AppStateDispatchState {
     }
 }
 
+/// One committed app-state batch whose dispatch has not completed. The
+/// cursor behind it already advanced, so an abandoned dispatch retains the
+/// undispatched tail here for replay before the next batch instead of
+/// dropping it.
 pub(crate) struct PendingAppStateDispatch {
     seq: u64,
     pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
@@ -8965,6 +8965,7 @@ impl Client {
             && self.core.event_bus.captured_pending() > 0
         {
             let section = self.core.event_bus.begin_retained_drain_section();
+            let drain_target = self.core.event_bus.captured_next_seq().saturating_sub(1);
             if !self
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
@@ -9040,7 +9041,7 @@ impl Client {
             self.app_state_dispatch
                 .acceptance_owed
                 .store(true, Ordering::Release);
-            let mut section = self.core.event_bus.begin_guaranteed_section();
+            let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
                 event_full_sync,
@@ -9070,7 +9071,7 @@ impl Client {
             // accepted directly) delivers nothing earlier, while
             // unrelated events retained after the target must not
             // keep the requirement alive.
-            let target = section.target_seq().unwrap_or(0);
+            let target = drain_target;
             if self
                 .core
                 .event_bus

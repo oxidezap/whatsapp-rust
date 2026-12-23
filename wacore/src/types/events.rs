@@ -1079,9 +1079,6 @@ impl CoreEventBus {
         }
     }
 
-    /// Events currently retained for guaranteed sections. Zero on the warm
-    /// path; nonzero means a bounded consumer is behind and a producer is
-    /// (or is about to be) backpressured at its drain.
     /// Sequence of the oldest retained event, if any.
     pub fn oldest_captured_seq(&self) -> Option<u64> {
         self.inner
@@ -1091,6 +1088,18 @@ impl CoreEventBus {
             .queue
             .front()
             .map(|entry| entry.seq)
+    }
+
+    /// Events currently retained for guaranteed sections. Zero on the warm
+    /// path; nonzero means a bounded consumer is behind and a producer is
+    /// (or is about to be) backpressured at its drain.
+    /// Next capture sequence a refused guaranteed event will take.
+    pub fn captured_next_seq(&self) -> u64 {
+        self.inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .next_seq
     }
 
     pub fn captured_pending(&self) -> usize {
@@ -1249,11 +1258,6 @@ impl GuaranteedSection {
     /// without waiting. Producers racing the drain against shutdown check
     /// this first, so a section that completed before shutdown fired is
     /// not reported abandoned.
-    /// Last sequence this section waits for, once closed.
-    pub fn target_seq(&mut self) -> Option<u64> {
-        self.close()
-    }
-
     pub fn completed_outcome(&mut self) -> Option<SectionDrain> {
         if let Some(outcome) = self.final_outcome {
             return Some(outcome);
