@@ -891,6 +891,27 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
                         AttrType::String
                     };
 
+                    // A numeric default is parsed again in generated code, so
+                    // reject a literal that cannot parse here, at the attribute.
+                    // The generated `expect` then only fires on a macro bug.
+                    if let Some(literal) = &default {
+                        match &attr_type {
+                            AttrType::U64 => literal.parse::<u64>().map_err(|_| {
+                                syn::Error::new_spanned(
+                                    attr,
+                                    format!("default `{literal}` is not a valid u64"),
+                                )
+                            })?,
+                            AttrType::U32 => literal.parse::<u32>().map_err(|_| {
+                                syn::Error::new_spanned(
+                                    attr,
+                                    format!("default `{literal}` is not a valid u32"),
+                                )
+                            })?,
+                            _ => {}
+                        };
+                    }
+
                     // Determine if optional: either explicit marker or Option<T> type
                     let optional = explicit_optional || is_optional;
 
