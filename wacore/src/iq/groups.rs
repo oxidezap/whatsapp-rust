@@ -76,6 +76,8 @@ pub enum GroupNodeError {
         maximum: u32,
         value: u64,
     },
+    #[error("'{name}' attribute exceeds u32::MAX")]
+    AttributeExceedsU32 { name: &'static str },
     #[error("{0}")]
     Binary(#[source] crate::error::BoxedErrorSource<wacore_binary::BinaryError>),
     #[error("{0}")]
@@ -99,6 +101,29 @@ impl From<wacore_binary::BinaryError> for GroupNodeError {
 impl From<crate::iq::node::IqParseError> for GroupNodeError {
     fn from(error: crate::iq::node::IqParseError) -> Self {
         Self::Structure(crate::error::BoxedErrorSource::new(error))
+    }
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for GroupNodeError {
+    fn from_node_error(tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } => {
+                Self::MissingNodeAttribute {
+                    node: tag,
+                    attribute: name,
+                }
+            }
+            crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            crate::protocol::ProtocolNodeError::AttributeOverflow { name } => {
+                Self::AttributeExceedsU32 { name }
+            }
+            crate::protocol::ProtocolNodeError::Binary(e) => {
+                Self::Binary(crate::error::BoxedErrorSource::new(e))
+            }
+            crate::protocol::ProtocolNodeError::UnknownWireValue(e) => Self::Wire(e),
+        }
     }
 }
 
@@ -820,47 +845,36 @@ impl ProtocolNode for GroupParticipantResponse {
 }
 
 /// Disappearing-message settings carried by a group's `<ephemeral>` node.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(tag = "ephemeral", error = "GroupNodeError", validate = "validate")]
 pub struct GroupEphemeralSettings {
+    #[attr(name = "expiration", u32, optional)]
     pub expiration: Option<u32>,
+    #[attr(name = "trigger", u32, optional)]
     pub trigger: Option<u32>,
 }
 
-impl ProtocolNode for GroupEphemeralSettings {
-    type Error = GroupNodeError;
-
-    fn tag(&self) -> &'static str {
-        "ephemeral"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("ephemeral");
-        if let Some(expiration) = self.expiration {
-            builder = builder.attr("expiration", expiration);
-        }
-        if let Some(trigger) = self.trigger {
-            builder = builder.attr("trigger", trigger);
-        }
-        builder.build()
-    }
-
-    #[inline(never)]
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "ephemeral" {
-            return Err(GroupNodeError::UnexpectedTag {
-                expected: "ephemeral",
-                actual: node.tag.to_string(),
+impl GroupEphemeralSettings {
+    fn validate(&self) -> Result<(), GroupNodeError> {
+        if let Some(expiration) = self.expiration
+            && expiration > GROUP_EPHEMERAL_EXPIRATION_MAX
+        {
+            return Err(GroupNodeError::AttributeOverflow {
+                name: "expiration",
+                maximum: GROUP_EPHEMERAL_EXPIRATION_MAX,
+                value: expiration.into(),
             });
         }
-
-        Ok(Self {
-            expiration: optional_bounded_u32_attr(
-                node,
-                "expiration",
-                GROUP_EPHEMERAL_EXPIRATION_MAX,
-            )?,
-            trigger: optional_bounded_u32_attr(node, "trigger", GROUP_SETTING_TRIGGER_MAX)?,
-        })
+        if let Some(trigger) = self.trigger
+            && trigger > GROUP_SETTING_TRIGGER_MAX
+        {
+            return Err(GroupNodeError::AttributeOverflow {
+                name: "trigger",
+                maximum: GROUP_SETTING_TRIGGER_MAX,
+                value: trigger.into(),
+            });
+        }
+        Ok(())
     }
 }
 
