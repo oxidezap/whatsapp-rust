@@ -3202,10 +3202,13 @@ define_group_property_toggle_iq!(
 // ---------------------------------------------------------------------------
 
 /// Response for a single group in a link/unlink operation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "group", error = "GroupNodeError")]
 pub struct LinkedGroupResult {
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
     /// Error code if the operation failed for this group (e.g. 406 = community full).
+    #[attr(name = "error", u32, optional)]
     pub error: Option<u32>,
 }
 
@@ -3322,17 +3325,7 @@ impl IqSpec for LinkSubgroupsIq {
         let links_node = required_child(response, "links")?;
         let link_node = required_child(links_node, "link")?;
 
-        let mut groups = Vec::new();
-        for child in link_node.get_children_by_tag("group") {
-            let jid_str = required_attr(child, "jid")?;
-            let jid: Jid = jid_str.parse()?;
-            let error = child
-                .attrs()
-                .optional_string("error")
-                .and_then(|s| s.parse::<u32>().ok());
-            groups.push(LinkedGroupResult { jid, error });
-        }
-
+        let groups = collect_children::<LinkedGroupResult>(link_node, "group")?;
         Ok(LinkSubgroupsResponse { groups })
     }
 }
@@ -3396,17 +3389,7 @@ impl IqSpec for UnlinkSubgroupsIq {
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let unlink_node = required_child(response, "unlink")?;
 
-        let mut groups = Vec::new();
-        for child in unlink_node.get_children_by_tag("group") {
-            let jid_str = required_attr(child, "jid")?;
-            let jid: Jid = jid_str.parse()?;
-            let error = child
-                .attrs()
-                .optional_string("error")
-                .and_then(|s| s.parse::<u32>().ok());
-            groups.push(LinkedGroupResult { jid, error });
-        }
-
+        let groups = collect_children::<LinkedGroupResult>(unlink_node, "group")?;
         Ok(UnlinkSubgroupsResponse { groups })
     }
 }
