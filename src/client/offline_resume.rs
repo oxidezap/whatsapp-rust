@@ -983,9 +983,7 @@ async fn send_batch(client: &Client, generation: u64, count: u32) -> Result<(), 
 /// can never double-send a booking a duplicate preview also claimed. Every
 /// attempt rechecks that the request may still leave and shifts the
 /// watchdog window, so a drain whose pull is being retried is not completed
-/// behind the retry's back. When the budget is spent the pull is recorded
-/// as failed for a repeat preview or a watchdog window to resend; the
-/// booking itself is never remade.
+/// behind the retry's back.
 async fn send_pull_retrying(
     client: &Client,
     generation: u64,

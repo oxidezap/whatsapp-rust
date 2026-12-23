@@ -156,9 +156,6 @@ impl Client {
                 Some(SectionDrain::Accepted) => return true,
                 Some(SectionDrain::Dropped) => return false,
                 Some(SectionDrain::Waiting) => {
-                    // The head retained event waits on a host-owned
-                    // receiver that cannot signal freed space; a short
-                    // timer retry is what observes the freed slot.
                     let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
                     let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
                     futures::pin_mut!(retry, terminal);

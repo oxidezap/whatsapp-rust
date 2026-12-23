@@ -9040,7 +9040,7 @@ impl Client {
             self.app_state_dispatch
                 .acceptance_owed
                 .store(true, Ordering::Release);
-            let section = self.core.event_bus.begin_guaranteed_section();
+            let mut section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
                 event_full_sync,
@@ -9065,12 +9065,22 @@ impl Client {
                 }
                 return false;
             }
-            // This section's drain delivered through its target,
-            // which covers any earlier owed event; unrelated events
-            // retained after it do not keep the requirement alive.
-            self.app_state_dispatch
-                .acceptance_owed
-                .store(false, Ordering::Release);
+            // Clear only when nothing retained predates this
+            // section's target: an empty section (every subscriber
+            // accepted directly) delivers nothing earlier, while
+            // unrelated events retained after the target must not
+            // keep the requirement alive.
+            let target = section.target_seq().unwrap_or(0);
+            if self
+                .core
+                .event_bus
+                .oldest_captured_seq()
+                .is_none_or(|seq| seq > target)
+            {
+                self.app_state_dispatch
+                    .acceptance_owed
+                    .store(false, Ordering::Release);
+            }
         }
         let batch = guard.batch.take().expect("batch present until complete");
         if batch.collection == WAPatchName::Regular {
