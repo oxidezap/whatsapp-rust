@@ -115,7 +115,7 @@ fn clock_reading_dyn_global(bencher: Bencher) {
     let clock: std::sync::Arc<dyn Clock> = black_box(std::sync::Arc::new(GlobalClock));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            let _ = black_box(clock.reading());
+            let _ = black_box(black_box(&clock).reading());
         }
     });
 }
@@ -147,7 +147,7 @@ fn clock_reading_dyn_virtual(bencher: Bencher) {
     ));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            let _ = black_box(clock.reading());
+            let _ = black_box(black_box(&clock).reading());
         }
     });
 }

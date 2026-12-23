@@ -68,7 +68,7 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 ///   Numeric fields can also be `Option<u64>` / `Option<u32>` for optional attributes.
 /// - `#[protocol(tag = "...", error = "ParseError")]` - Use a custom error type.
 ///   It must implement `ProtocolNodeErrorFactory`, plus `From` for each child
-///   error type and for `BinaryError` if a required string attribute is used.
+///   error type.
 /// - `#[protocol(tag = "...", empty_children)]` - Always emit a children list,
 ///   even when no child field produced a node. Without it, an all-empty child
 ///   set emits no content, matching a node built without `.children(...)`.
