@@ -3600,22 +3600,13 @@ impl Client {
                 // sender key for forward secrecy. When addressing mode is known,
                 // delete only that namespace; otherwise both.
                 let addressing_mode = cached_group_info.as_ref().map(|g| g.addressing_mode);
-                let jids_to_delete: Vec<_> = match addressing_mode {
-                    Some(wacore::types::message::AddressingMode::Lid) => {
-                        device_snapshot.lid.as_ref().into_iter().collect()
-                    }
-                    Some(wacore::types::message::AddressingMode::Pn) => {
-                        device_snapshot.pn.as_ref().into_iter().collect()
-                    }
-                    None => device_snapshot
-                        .lid
-                        .as_ref()
-                        .into_iter()
-                        .chain(device_snapshot.pn.as_ref())
-                        .collect(),
+                use wacore::types::message::AddressingMode;
+                let own = match addressing_mode {
+                    Some(AddressingMode::Lid) => [device_snapshot.lid.as_ref(), None],
+                    Some(AddressingMode::Pn) => [device_snapshot.pn.as_ref(), None],
+                    None => [device_snapshot.lid.as_ref(), device_snapshot.pn.as_ref()],
                 };
-
-                for own_jid in jids_to_delete {
+                for own_jid in own.into_iter().flatten() {
                     use wacore::libsignal::store::sender_key_name::SenderKeyName;
                     let sk_name = SenderKeyName::from_parts(
                         &group_jid,
@@ -4359,14 +4350,18 @@ impl Client {
             let enqueue = socket.enqueue_send(plaintext.into());
             futures::pin_mut!(enqueue);
             let mut validation = None;
+            let mut roster = None;
+            let mut waited = false;
             let admission = std::future::poll_fn(|cx| {
                 use std::future::Future;
                 use std::task::Poll;
-                // Recheck the exact mapping after each capacity wait. A pending
-                // enqueue releases the alias lock before yielding to other writers.
+                // A pending roster read or enqueue drops this guard. Each
+                // subsequent poll must validate the mapping again.
                 let _mutation = if let Some(alias) = &alias_check {
                     let check = validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
-                    let Some(lock) = std::task::ready!(check.as_mut().poll(cx)) else {
+                    let result = check.as_mut().poll(cx);
+                    waited |= result.is_pending();
+                    let Some(lock) = std::task::ready!(result) else {
                         return Poll::Ready(None);
                     };
                     check.as_mut().set(alias.validate(self));
@@ -4374,6 +4369,17 @@ impl Client {
                 } else {
                     None
                 };
+                // The group lane serializes writes, but cannot pin a cache
+                // entry. The initial check suffices only until the first wait.
+                if waited {
+                    let check = roster
+                        .get_or_insert_with(|| Box::pin(guard.matches_retry_snapshot(expected)));
+                    if !std::task::ready!(check.as_mut().poll(cx)) {
+                        return Poll::Ready(None);
+                    }
+                    check.as_mut().set(guard.matches_retry_snapshot(expected));
+                }
+                waited = true;
                 enqueue.as_mut().poll(cx).map(Some)
             });
             let receiver = wacore::runtime::timeout(
@@ -4385,6 +4391,7 @@ impl Client {
             .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
             .flatten()
             .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??;
+            drop(roster);
             drop(guard);
             crate::socket::NoiseSocket::await_send(receiver).await?;
             return Ok(None);
@@ -7317,6 +7324,19 @@ mod tests {
         );
     }
 
+    async fn fill_retry_queue(
+        socket: &crate::socket::NoiseSocket,
+        transport: &crate::transport::mock::CapturingMockTransport,
+    ) {
+        drop(socket.enqueue_send(bytes::Bytes::new()).await.unwrap());
+        while transport.sends_started() == 0 {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..8 {
+            drop(socket.enqueue_send(bytes::Bytes::new()).await.unwrap());
+        }
+    }
+
     #[tokio::test]
     async fn group_retry_holds_membership_until_queue_admission_only() {
         for (full, rebind) in [(true, false), (false, false), (true, true)] {
@@ -7333,13 +7353,7 @@ mod tests {
             let blocked = transport.hold_sends().await;
             let socket = f.client.get_noise_socket().unwrap();
             if full {
-                drop(socket.enqueue_send(bytes::Bytes::new()).await.unwrap());
-                while transport.sends_started() == 0 {
-                    tokio::task::yield_now().await;
-                }
-                for _ in 0..8 {
-                    drop(socket.enqueue_send(bytes::Bytes::new()).await.unwrap());
-                }
+                fill_retry_queue(&socket, &transport).await;
             }
             let marshaled = f
                 .client
@@ -7391,6 +7405,60 @@ mod tests {
                 task.await.unwrap().unwrap();
                 assert_eq!(transport.sent_count(), 1);
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn group_retry_rechecks_eviction_after_queue_capacity_wait() {
+        for (alias, evict) in [(false, true), (true, true), (false, false), (true, false)] {
+            let f = OwnDeviceRetryFixture::new("retry_capacity").await;
+            let transport = install_capturing_roster_socket(&f);
+            let group: Jid = "120363021033254949@g.us".parse().unwrap();
+            let id = "GROUP-RETRY-CAPACITY";
+            if alias {
+                f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+                crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+            }
+            seed_roster_cache(&f, &group, vec![f.peer_pn.clone()]).await;
+            bind_peer(&f, &group, id, &hello()).await;
+            let blocked = transport.hold_sends().await;
+            let socket = f.client.get_noise_socket().unwrap();
+            fill_retry_queue(&socket, &transport).await;
+            let marshaled = f
+                .client
+                .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+            let request = peer_request(&f, &group, hello(), id);
+            let client = f.client.clone();
+            let task = tokio::spawn(async move { client.retransmit_message(request).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), marshaled)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!task.is_finished());
+            assert!(f.client.try_group_distribution_lock(&group).await.is_none());
+            if evict {
+                // CLOCK gives the recently read roster a second chance.
+                for n in 0..2 * f.client.cache_config.group_cache.capacity {
+                    let other: Jid = format!("1203630000001{n:05}@g.us").parse().unwrap();
+                    seed_roster_cache(&f, &other, vec![f.peer_pn.clone()]).await;
+                }
+                assert!(f.client.get_group_cache().get(&group).await.is_none());
+            }
+            drop(blocked);
+            let result = task.await.unwrap();
+            socket.encrypt_and_send(bytes::Bytes::new()).await.unwrap();
+            if evict {
+                assert_eq!(
+                    transport.sent_count(),
+                    10,
+                    "only fillers and the barrier may reach the wire"
+                );
+                assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+            } else {
+                result.unwrap();
+                assert_eq!(transport.sent_count(), 11);
+            }
+            assert!(f.client.try_group_distribution_lock(&group).await.is_some());
         }
     }
 

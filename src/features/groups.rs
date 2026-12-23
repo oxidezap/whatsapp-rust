@@ -2306,6 +2306,7 @@ enum CacheSource<'a> {
     Promotion(BlobId),
 }
 
+#[inline(never)]
 fn same_routing_snapshot(
     expected: Option<&Arc<GroupRoutingInfo>>,
     current: Option<&Arc<GroupRoutingInfo>>,
@@ -2446,6 +2447,10 @@ impl GroupMetadataGuard<'_> {
         // (a failed patch write behind a newer warm roster) does not
         // suppress the warm entry.
         self.client.groups().routing_snapshot(self.jid).await
+    }
+
+    pub(crate) async fn matches_retry_snapshot(&self, expected: &Arc<GroupRoutingInfo>) -> bool {
+        same_routing_snapshot(Some(expected), self.current().await.as_ref())
     }
 
     async fn publish_retry_snapshot(
@@ -3909,11 +3914,10 @@ impl<'a> Groups<'a> {
             async {
                 let guard = self.client.lock_group_metadata(jid).await;
                 let info = if let Some(expected) = expected {
-                    let current = guard.current().await;
-                    if !same_routing_snapshot(Some(expected), current.as_ref()) {
+                    if !guard.matches_retry_snapshot(expected).await {
                         return Err(RetryPrepareError::GroupRecipientUnauthorized);
                     }
-                    current
+                    None
                 } else {
                     guard.retry_snapshot(true).await?
                 };
