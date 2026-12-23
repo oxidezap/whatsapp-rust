@@ -952,7 +952,8 @@ impl CoreEventBus {
             if !entry.interest.wants(kind) {
                 continue;
             }
-            let queued_behind = blocked.contains(&(Arc::as_ptr(&entry.handler) as *const () as usize));
+            let queued_behind =
+                blocked.contains(&(Arc::as_ptr(&entry.handler) as *const () as usize));
             if queued_behind || !entry.handler.try_handle_event(Arc::clone(&event)) {
                 refused
                     .get_or_insert_with(Vec::new)
@@ -1268,7 +1269,7 @@ impl GuaranteedSection {
                 progress.await;
                 continue;
             }
-            let mut guard = DrainerGuard {
+            let guard = DrainerGuard {
                 inner: Arc::clone(inner),
                 notify: true,
             };
@@ -1322,7 +1323,12 @@ impl GuaranteedSection {
                 // retry — never on one that just accepted.
                 let listeners: Vec<(usize, Option<event_listener::EventListener>)> = pending
                     .iter()
-                    .map(|handler| (Arc::as_ptr(handler) as *const () as usize, handler.space_listener()))
+                    .map(|handler| {
+                        (
+                            Arc::as_ptr(handler) as *const () as usize,
+                            handler.space_listener(),
+                        )
+                    })
                     .collect();
                 let mut remaining = Vec::new();
                 for handler in pending {
@@ -1378,8 +1384,10 @@ impl GuaranteedSection {
                 if unsignalled {
                     // A still-refusing handler cannot signal freed space;
                     // hand back to the producer's timer retry instead of
-                    // parking on a different handler's signal.
-                    guard.notify = false;
+                    // parking on a different handler's signal. The guard
+                    // still notifies on drop: concurrent drains waiting on
+                    // progress must wake to take their own Waiting outcome
+                    // and timer-retry, not park behind this drainer.
                     return SectionDrain::Waiting;
                 }
                 // Also wake on capture progress: an unsubscribe notifies it,

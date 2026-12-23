@@ -2611,6 +2611,9 @@ pub struct Client {
     /// are user-paced, so there is nothing to gain from finer granularity.
     /// Inline: only ever locked via `&self` on the `Arc`-held `Client`.
     pub(crate) app_state_send_lock: Mutex<()>,
+    /// Serializes app-state mutation dispatch so a retained tail replay
+    /// cannot be overtaken by a newer batch from a concurrent sync.
+    pub(crate) app_state_dispatch_lock: Mutex<()>,
     #[cfg(test)]
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,

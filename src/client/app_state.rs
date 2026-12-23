@@ -8840,6 +8840,9 @@ impl Client {
         event_full_sync: bool,
         log_full_sync: bool,
     ) -> bool {
+        // Serialize dispatch: a retained tail replaying here must not be
+        // overtaken by a newer batch from a concurrent sync.
+        let _dispatch_lock = self.app_state_dispatch_lock.lock().await;
         // Guard the incoming batch before any replay that can suspend:
         // shutdown or cancellation during an older tail's replay retains
         // this batch behind it instead of dropping mutations whose cursor

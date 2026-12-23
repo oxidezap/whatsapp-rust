@@ -2429,7 +2429,7 @@ mod tests {
         let mut calls = Vec::new();
         let mut saw_history = false;
         for event in &events {
-            match &*event {
+            match &**event {
                 Event::HistorySync(lazy) => {
                     assert!(calls.is_empty());
                     assert_eq!(lazy.get().unwrap().call_log_records.len(), 300);
