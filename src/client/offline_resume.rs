@@ -817,7 +817,6 @@ pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usi
         return;
     }
     let runtime = client.runtime.clone();
-    // Subscribed at the spawn, as the watchdog does, for this connection.
     let shutdown = client.connection_shutdown_signal();
     runtime
         .spawn(Box::pin(async move {
@@ -1071,7 +1070,6 @@ pub(crate) fn spawn_scheduled_continuation(client: Arc<Client>, generation: u64)
 
 fn spawn_debounce(client: Arc<Client>, generation: u64) {
     let runtime = client.runtime.clone();
-    // Subscribed at the spawn, as the watchdog does, for this connection.
     let shutdown = client.connection_shutdown_signal();
     runtime
         .spawn(Box::pin(async move {
@@ -1147,7 +1145,6 @@ fn spawn_release_sender(
     released: async_channel::Receiver<()>,
 ) {
     let runtime = client.runtime.clone();
-    // Subscribed at the spawn, as the watchdog does, for this connection.
     let shutdown = client.connection_shutdown_signal();
     runtime
         .spawn(Box::pin(async move {
