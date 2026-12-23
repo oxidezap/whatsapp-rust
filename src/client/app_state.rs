@@ -9029,7 +9029,17 @@ impl Client {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                queue.batches.pop_front()
+                match queue.batches.pop_front() {
+                    Some(pending) => Some(pending),
+                    None => {
+                        // Release under the same lock that saw the
+                        // queue empty: a contender retaining after
+                        // this point becomes the next holder instead
+                        // of stranding its batch.
+                        queue.holder = false;
+                        None
+                    }
+                }
             };
             let Some(pending) = pending else {
                 break;
