@@ -3751,6 +3751,23 @@ impl<'a> Groups<'a> {
             .ok_or_else(|| GroupError::InvalidRequest("retry roster publication failed".into()))
     }
 
+    /// A confirmed departure still requires retirement after eviction. A
+    /// conflicting roster or failed read cannot confirm that decision.
+    pub(crate) async fn lock_history_retirement<'g>(
+        &self,
+        jid: &'g Jid,
+        expected: &GroupRoutingInfo,
+    ) -> Option<GroupMetadataGuard<'g>>
+    where
+        'a: 'g,
+    {
+        let (guard, current) = self.lock_retry_routing(jid, true).await.ok()?;
+        current
+            .as_deref()
+            .is_none_or(|info| info.same_roster(expected))
+            .then_some(guard)
+    }
+
     pub(crate) async fn lock_matching_retry_snapshot<'g>(
         &self,
         jid: &'g Jid,
@@ -12868,6 +12885,46 @@ mod tests {
         assert_eq!(bulk_persisted_participants(&client, &group).await, None);
         assert_eq!(bulk_cached_participants(&client, &group).await, None);
         assert_eq!(transport.sent_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn history_retirement_rejects_conflicting_or_unreadable_routing() {
+        let (client, _) = crate::test_utils::create_iq_test_client().await;
+        let group: Jid = "120363000000000257@g.us".parse().unwrap();
+        let expected = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
+        let mut changed = expected.clone();
+        changed.participants.push(Jid::pn("1555000598"));
+        changed.refresh_publication_token();
+        let groups = client.groups();
+        client
+            .get_group_cache()
+            .insert(group.clone(), Arc::new(changed.clone()))
+            .await;
+        assert!(
+            groups
+                .lock_history_retirement(&group, &expected)
+                .await
+                .is_none()
+        );
+        client
+            .get_group_cache()
+            .try_invalidate(&group)
+            .await
+            .unwrap();
+        for blob in [serde_json::to_vec(&changed).unwrap(), b"invalid".to_vec()] {
+            client
+                .persistence_manager
+                .backend()
+                .put_group_metadata(&group.to_string(), &blob)
+                .await
+                .unwrap();
+            assert!(
+                groups
+                    .lock_history_retirement(&group, &expected)
+                    .await
+                    .is_none()
+            );
+        }
     }
 
     #[tokio::test]

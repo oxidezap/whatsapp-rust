@@ -3719,9 +3719,7 @@ impl Client {
                             &routing,
                             addresses,
                         )
-                        && let Some(guard) = groups
-                            .lock_matching_retry_snapshot(chat, &routing, false)
-                            .await
+                        && let Some(guard) = groups.lock_history_retirement(chat, &routing).await
                         && self
                             .connection_generation
                             .load(std::sync::atomic::Ordering::Acquire)
@@ -7506,6 +7504,33 @@ mod tests {
     #[tokio::test]
     async fn cold_history_notice_retires_keys_when_history_confirms_departure() {
         let (client, transport, owner) = setup_history_retry_contract_client(true).await;
+        assert_history_departure_retires_keys(client, transport, owner).await;
+    }
+
+    #[tokio::test]
+    async fn history_retry_retirement_survives_roster_eviction() {
+        for persist in [true, false] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            probe.noop_group_metadata_put = !persist;
+            let config = crate::cache_config::CacheConfig::default()
+                .with_group_cache(crate::cache_config::CacheEntryConfig::new(None, 0));
+            let (client, transport) =
+                crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                    Arc::new(probe),
+                    Arc::new(crate::runtime_impl::TokioRuntime),
+                    config,
+                )
+                .await;
+            let owner = configure_history_retry_contract(&client, true).await;
+            assert_history_departure_retires_keys(client, transport, owner).await;
+        }
+    }
+
+    async fn assert_history_departure_retires_keys(
+        client: Arc<Client>,
+        transport: Arc<crate::transport::mock::CapturingMockTransport>,
+        owner: Jid,
+    ) {
         let group: Jid = "120363021033254949@g.us".parse().unwrap();
         let requester = Jid::pn("15550000022");
         let other = Jid::pn("15550000033");
@@ -10265,8 +10290,6 @@ mod tests {
         Arc<crate::transport::mock::CapturingMockTransport>,
         Jid,
     ) {
-        use wacore::iq::abprops;
-
         let backend = crate::test_utils::create_test_backend().await;
         let (client, transport) = crate::test_utils::create_iq_test_client_with_http(
             backend,
@@ -10275,6 +10298,12 @@ mod tests {
             Arc::new(MockHttpClient),
         )
         .await;
+        let owner = configure_history_retry_contract(&client, after_join_enabled).await;
+        (client, transport, owner)
+    }
+
+    async fn configure_history_retry_contract(client: &Client, after_join_enabled: bool) -> Jid {
+        use wacore::iq::abprops;
         let own_pn = Jid::pn("15550000001");
         let own_lid = Jid::lid("100000000000001");
         client
@@ -10321,7 +10350,7 @@ mod tests {
                 .into_iter(),
             )
             .await;
-        (client, transport, own_pn)
+        own_pn
     }
 
     async fn answer_history_iq(
