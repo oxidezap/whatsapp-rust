@@ -9021,7 +9021,21 @@ impl Client {
                 Some((collection, version, position, total)),
             )
             .await;
-            if !self.drain_guaranteed_section(section).await {
+            // Bounded per mutation: a sync issued from a consumer
+            // callback must return before that callback can dequeue,
+            // so an unbounded wait deadlocks both. On failure the
+            // current mutation goes back to the head of the retained
+            // tail — its event may have been dropped by capture
+            // overflow, and the cursor behind it already advanced.
+            // Replay is at-least-once if the event was merely retained.
+            if !self
+                .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                .await
+            {
+                if let Some(batch) = guard.batch.as_mut() {
+                    batch.dispatched = batch.dispatched.saturating_sub(1);
+                    batch.mutations.push_front(mutation);
+                }
                 return false;
             }
         }
