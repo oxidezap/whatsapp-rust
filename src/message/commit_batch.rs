@@ -2290,11 +2290,18 @@ impl Client {
         if is_drain && accepted {
             self.flush_offline_receipts();
         }
-        self.complete_dispatch_publication(
-            publication,
-            pending.iter().map(|item| &item.info),
-            false,
-        );
+        if accepted {
+            self.complete_dispatch_publication(
+                publication,
+                pending.iter().map(|item| &item.info),
+                false,
+            );
+        } else {
+            // Abandon the publication claims: the event was dropped, the
+            // ACK withheld, and a redelivery must be able to publish
+            // again instead of being suppressed as already dispatched.
+            drop(publication);
+        }
         if accepted {
             PendingCommitOutcome::DELIVERED
         } else {

@@ -753,8 +753,6 @@ impl Client {
                 crate::retry::RETRY_TASK_CAPACITY,
             )),
 
-            ack_task_permits: Arc::new(async_lock::Semaphore::new(64)),
-
             retry_task_saturation_drops: AtomicUsize::new(0),
 
             history_payload_ids: Default::default(),

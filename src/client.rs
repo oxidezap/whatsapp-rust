@@ -2487,12 +2487,6 @@ pub struct Client {
     /// [`crate::retry::RETRY_TASK_CAPACITY`].
     pub(crate) retry_task_permits: Arc<async_lock::Semaphore>,
 
-    /// Admission ceiling for detached ack-bearing stanza tasks (receipt,
-    /// notification, call), whose guaranteed-section drain can wait on a
-    /// full consumer mailbox. Past it the read loop processes inline, so
-    /// waiting tasks stay bounded instead of piling up per stanza.
-    pub(crate) ack_task_permits: Arc<async_lock::Semaphore>,
-
     /// Receipts dropped since the last successful retry-task admission,
     /// for the aggregated saturation diagnostic. Reset on recovery.
     pub(crate) retry_task_saturation_drops: AtomicUsize,

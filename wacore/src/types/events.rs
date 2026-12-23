@@ -1213,6 +1213,14 @@ impl GuaranteedSection {
             .capture
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Overflow already decided this section: report Dropped without
+        // waiting for the retained queue, so a flood of overflowed
+        // producers exits instead of piling up behind a stuck consumer.
+        // Retained events stay queued for the next drain.
+        if capture.overflowed(self.start_seq, target) {
+            drop(capture);
+            return Some(self.finish(SectionDrain::Dropped));
+        }
         let drained = capture.drained_seq.is_some_and(|seq| seq >= target)
             || capture.queue.front().is_none_or(|entry| entry.seq > target);
         if !drained {
@@ -1269,7 +1277,7 @@ impl GuaranteedSection {
                 progress.await;
                 continue;
             }
-            let guard = DrainerGuard {
+            let _guard = DrainerGuard {
                 inner: Arc::clone(inner),
                 notify: true,
             };
