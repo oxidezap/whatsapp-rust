@@ -249,8 +249,8 @@ impl MessageRetransmission {
     }
 
     /// Ordinary group retries use local routing by default. An external
-    /// recipient needs a local membership record or an explicit
-    /// [`Freshness::Refresh`] to request a full group query.
+    /// recipient needs a warm roster or an explicit [`Freshness::Refresh`].
+    /// A disk-only snapshot can supply an own device's addressing mode.
     pub fn with_group_metadata_freshness(mut self, freshness: Freshness) -> Self {
         self.group_metadata_freshness = freshness;
         self

@@ -1072,19 +1072,60 @@ async fn verified_history_retry_addresses(
     Some([wire.clone(), alias.unwrap_or_else(|| encryption.clone())])
 }
 
-async fn history_notice_requester_is_member(
+enum NoticeMembership {
+    Unverified,
+    Member,
+    Absent([Jid; 2]),
+}
+
+async fn history_notice_membership(
     client: &Client,
     members: &[crate::features::GroupParticipant],
     addresses: &[Jid; 2],
-) -> bool {
+) -> NoticeMembership {
     let Some(recipients) = verified_history_retry_addresses(client, addresses).await else {
-        return false;
+        return NoticeMembership::Unverified;
     };
-    members.iter().any(|member| {
+    if members.iter().any(|member| {
         recipients
             .iter()
             .any(|jid| crate::features::group_participant_matches_jid(member, jid))
-    })
+    }) {
+        NoticeMembership::Member
+    } else {
+        NoticeMembership::Absent(recipients)
+    }
+}
+
+fn notice_confirms_departure(
+    chat: &Jid,
+    message: &wa::Message,
+    metadata: &crate::features::GroupMetadata,
+    routing: &wacore::client::context::GroupRoutingInfo,
+    addresses: &[Jid; 2],
+) -> bool {
+    use wacore::types::message::AddressingMode;
+    // The history policy and routing answers must agree. A partial roster,
+    // migration or unrelated notice cannot establish a departure.
+    addresses[0].is_pn()
+        && metadata.id == *chat
+        && metadata.addressing_mode == AddressingMode::Pn
+        && routing.addressing_mode == AddressingMode::Pn
+        && !metadata.has_missing_participant_identification
+        && metadata
+            .participant_count
+            .is_none_or(|n| n as usize <= metadata.participants.len())
+        && message
+            .message_history_notice
+            .as_option()
+            .and_then(|notice| notice.message_history_metadata.as_option())
+            .is_some_and(|audience| {
+                history_retry_recipient_allowed(audience, addresses, None, None)
+            })
+        && !routing
+            .participants
+            .iter()
+            .any(|p| addresses.iter().any(|a| same_history_address(p, a)))
 }
 
 fn validate_history_bundle_audience(
@@ -3374,9 +3415,19 @@ impl Client {
             && (original_msg.message_history_notice.is_unset() || cached_group_info.is_some())
         {
             let group_jid = info.chat.to_string();
-            let is_known_participant = cached_group_info
-                .as_ref()
-                .is_some_and(|g| g.participants.iter().any(|p| p.user == info.requester.user));
+            // WAWebApiParticipantStore distinguishes a tracked device from
+            // an unknown PN. Tracking alone never grants resend permission.
+            let is_known_participant = match &cached_group_info {
+                _ if is_peer => true,
+                Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
+                None if !authorized => {
+                    let devices = self.skdm_device_map(&group_jid).await;
+                    [&info.requester, &resolved_jid]
+                        .iter()
+                        .any(|jid| devices.device_has_key(&jid.user, jid.device()).is_some())
+                }
+                None => true,
+            };
 
             if !is_known_participant {
                 log::warn!(
@@ -3538,6 +3589,7 @@ impl Client {
         message: &'a wa::Message,
         recipients: &'a [Jid; 2],
         prepared_routing: Option<Arc<wacore::client::context::GroupRoutingInfo>>,
+        cold_receipt_generation: Option<u64>,
     ) -> wacore::runtime::BoxFuture<'a, Result<HistoryRetryAuthorization, SendError>> {
         Box::pin(async move {
             let before_wire = prepared_routing.is_some();
@@ -3602,15 +3654,39 @@ impl Client {
                     Some(history_deadline.min(deadline.unwrap_or(u64::MAX)))
                 }
                 HistoryPayloadKind::Notice => {
-                    if !crate::features::notice_receivers_are_current(
-                        message,
-                        &policy.metadata.participants,
-                    ) || !history_notice_requester_is_member(
-                        self,
-                        &policy.metadata.participants,
-                        recipients,
-                    )
-                    .await
+                    let membership =
+                        history_notice_membership(self, &policy.metadata.participants, recipients)
+                            .await;
+                    if let (NoticeMembership::Absent(addresses), Some(generation)) =
+                        (&membership, cold_receipt_generation)
+                        && notice_confirms_departure(
+                            chat,
+                            message,
+                            &policy.metadata,
+                            &routing,
+                            addresses,
+                        )
+                        && let Some(guard) = groups
+                            .lock_matching_retry_snapshot(chat, &routing, false)
+                            .await
+                        && self
+                            .connection_generation
+                            .load(std::sync::atomic::Ordering::Acquire)
+                            == generation
+                        && owner_matches()
+                        && let Err(error) = guard.force_retire_sender_key_on_remove().await
+                    {
+                        warn!(
+                            "Failed to retire group sender key after history retry for {}: {}",
+                            chat.observe(),
+                            crate::features::sender_key_failure_reason(&error)
+                        );
+                    }
+                    if !matches!(membership, NoticeMembership::Member)
+                        || !crate::features::notice_receivers_are_current(
+                            message,
+                            &policy.metadata.participants,
+                        )
                     {
                         return Err(RetryPrepareError::HistoryNoticeRequiresGroupMembers.into());
                     }
@@ -3739,6 +3815,10 @@ impl Client {
         } = request;
         let mut group_info = None;
         let mut check_membership = false;
+        let explicit_refresh = matches!(
+            roster,
+            Some(RetryRoster::Public(crate::cache::Freshness::Refresh))
+        );
         let has_any_history_payload = wacore::send::contains_group_history_payload(&message);
         let history = !message.message_history_bundle.is_unset()
             || !message.message_history_notice.is_unset();
@@ -3760,8 +3840,22 @@ impl Client {
             let recipients = history_recipients
                 .as_ref()
                 .ok_or(RetryPrepareError::HistoryProvenanceUnavailable)?;
+            let cold_receipt_generation = match &roster {
+                Some(RetryRoster::Receipt {
+                    info: None,
+                    generation,
+                }) => Some(*generation),
+                _ => None,
+            };
             let authorization = self
-                .authorize_history_retry_send(&chat, &provenance, &message, recipients, None)
+                .authorize_history_retry_send(
+                    &chat,
+                    &provenance,
+                    &message,
+                    recipients,
+                    None,
+                    cold_receipt_generation,
+                )
                 .await?;
             group_info = Some(authorization.routing);
             (Some(provenance), authorization.deadline)
@@ -3840,6 +3934,9 @@ impl Client {
                 }
                 _ => self.groups().routing_snapshot(&chat).await,
             };
+            if own_request && group_info.is_none() {
+                group_info = self.groups().retry_routing_for_own_device(&chat).await;
+            }
             let authorized = envelope_authorizes(
                 self,
                 bytes,
@@ -4084,6 +4181,7 @@ impl Client {
                     &message,
                     recipients,
                     Some(routing),
+                    None,
                 )
                 .await?;
             if self
@@ -4112,7 +4210,11 @@ impl Client {
                 .as_ref()
                 .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
             let socket = self.get_noise_socket()?;
-            if !self.groups().retry_snapshot_matches(&chat, expected).await
+            if self
+                .groups()
+                .lock_matching_retry_snapshot(&chat, expected, explicit_refresh)
+                .await
+                .is_none()
                 || self
                     .connection_generation
                     .load(std::sync::atomic::Ordering::Acquire)
@@ -6996,49 +7098,188 @@ mod tests {
 
     #[tokio::test]
     async fn group_retry_rechecks_membership_after_session_wait() {
-        let f = OwnDeviceRetryFixture::new("retry_departure").await;
-        let transport = install_capturing_roster_socket(&f);
-        let group: Jid = "120363021033254949@g.us".parse().unwrap();
-        let id = "RETRY-DEPARTURE";
-        seed_roster_cache(&f, &group, vec![f.peer_pn.to_non_ad()]).await;
-        bind_peer(&f, &group, id, &hello()).await;
-        let key = group.to_string();
-        let device = f.peer_pn.to_string();
-        f.client
-            .persistence_manager
-            .set_sender_key_status(&key, &[(&device, true)])
+        for evict in [false, true] {
+            let f = OwnDeviceRetryFixture::new("retry_departure").await;
+            let transport = install_capturing_roster_socket(&f);
+            let group: Jid = "120363021033254949@g.us".parse().unwrap();
+            let id = "RETRY-DEPARTURE";
+            seed_roster_cache(&f, &group, vec![f.peer_pn.to_non_ad()]).await;
+            let initial = f.client.get_group_cache().get(&group).await.unwrap();
+            f.client
+                .persistence_manager
+                .backend()
+                .put_group_metadata(&group.to_string(), &serde_json::to_vec(&initial).unwrap())
+                .await
+                .unwrap();
+            bind_peer(&f, &group, id, &hello()).await;
+            let key = group.to_string();
+            let device = f.peer_pn.to_string();
+            f.client
+                .persistence_manager
+                .set_sender_key_status(&key, &[(&device, true)])
+                .await
+                .unwrap();
+            let lock = f
+                .client
+                .session_lock_for(f.peer_pn.to_protocol_address().as_str())
+                .await;
+            let guard = lock.lock().await;
+            let request = peer_request(&f, &group, hello(), id);
+            let client = f.client.clone();
+            let task = tokio::spawn(async move { client.retransmit_message(request).await });
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !f
+                    .client
+                    .persistence_manager
+                    .get_sender_key_devices(&key)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(jid, warm)| jid == &device && !warm)
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
             .unwrap();
-        let lock = f
-            .client
-            .session_lock_for(f.peer_pn.to_protocol_address().as_str())
+            if evict {
+                f.client
+                    .get_group_cache()
+                    .try_invalidate(&group)
+                    .await
+                    .unwrap();
+            } else {
+                seed_roster_cache(&f, &group, vec![Jid::pn("15550000099")]).await;
+            }
+            drop(guard);
+            assert_retry_prepare_error(
+                &task.await.unwrap().unwrap_err(),
+                "not a verified recipient",
+            );
+            assert_eq!(transport.sent_count(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn denied_retry_from_tracked_pn_device_does_not_rotate_on_cache_miss() {
+        let client = retry_repair_client("tracked_cold_retry").await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let participant = "15550000022@s.whatsapp.net";
+        let other = "15550000033@s.whatsapp.net";
+        client
+            .add_recent_message(&group, "NO-AUDIENCE", &hello(), None)
             .await;
-        let guard = lock.lock().await;
-        let request = peer_request(&f, &group, hello(), id);
-        let client = f.client.clone();
-        let task = tokio::spawn(async move { client.retransmit_message(request).await });
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            while !f
-                .client
+        client
+            .persistence_manager
+            .set_sender_key_status(&group.to_string(), &[(participant, true), (other, true)])
+            .await
+            .unwrap();
+        drive_group_retry(&client, &group, participant, "NO-AUDIENCE", false).await;
+        let states = client
+            .persistence_manager
+            .get_sender_key_devices(&group.to_string())
+            .await
+            .unwrap();
+        assert!(states.contains(&(other.to_owned(), true)));
+        assert!(states.contains(&(participant.to_owned(), true)));
+    }
+
+    #[test]
+    fn history_retry_retirement_requires_agreeing_complete_pn_rosters() {
+        use wacore::client::context::GroupRoutingInfo;
+        use wacore::types::message::AddressingMode;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let requester = Jid::pn("15550000022");
+        let other = Jid::pn("15550000033");
+        let notice = synthetic_history_notice_message(&requester);
+        let pair = [requester.clone(), requester.clone()];
+        let mut metadata = crate::features::GroupMetadata::new(group.clone());
+        metadata.addressing_mode = AddressingMode::Pn;
+        metadata
+            .participants
+            .push(crate::features::GroupParticipant::new(other.clone()));
+        let mut routing = GroupRoutingInfo::new(vec![other.clone()], AddressingMode::Pn);
+        let confirms = |message: &wa::Message,
+                        metadata: &crate::features::GroupMetadata,
+                        routing: &GroupRoutingInfo| {
+            notice_confirms_departure(&group, message, metadata, routing, &pair)
+        };
+        assert!(confirms(&notice, &metadata, &routing));
+        assert!(!confirms(
+            &synthetic_history_notice_message(&other),
+            &metadata,
+            &routing
+        ));
+        metadata.participant_count = Some(2);
+        assert!(!confirms(&notice, &metadata, &routing));
+        metadata.participant_count = None;
+        routing.addressing_mode = AddressingMode::Lid;
+        assert!(!confirms(&notice, &metadata, &routing));
+        routing.addressing_mode = AddressingMode::Pn;
+        routing.participants.push(requester);
+        assert!(!confirms(&notice, &metadata, &routing));
+    }
+
+    #[tokio::test]
+    async fn cold_history_notice_retires_keys_when_history_confirms_departure() {
+        let (client, transport, owner) = setup_history_retry_contract_client(true).await;
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let requester = Jid::pn("15550000022");
+        let other = Jid::pn("15550000033");
+        let id = "HISTORY-DEPARTURE";
+        let message = synthetic_history_notice_message(&requester);
+        client.note_history_payload(
+            group.clone(),
+            id.into(),
+            HistoryPayloadKind::Notice,
+            crate::features::GroupHistoryShareKind::PostJoin {
+                newest_timestamp: std::num::NonZeroU64::new(
+                    client.runtime.wall_time_secs_u64() - 60,
+                )
+                .unwrap(),
+            },
+            &message,
+        );
+        client
+            .persistence_manager
+            .set_sender_key_status(&group.to_string(), &[(&other.to_string(), true)])
+            .await
+            .unwrap();
+        let mut request = prepared_history_retry(&group, &requester, message, id);
+        request.group_info = Some(RetryRoster::Receipt {
+            info: None,
+            generation: client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire),
+        });
+        let sender = client.clone();
+        let task = tokio::spawn(async move { sender.retransmit_message_prepared(request).await });
+        let answer = |id: &str| {
+            synthetic_history_group_query_response(id, &group, &owner, false, (&other, None))
+        };
+        answer_history_iq(&client, &transport, 0, answer).await;
+        answer_history_iq(
+            &client,
+            &transport,
+            1,
+            synthetic_history_group_props_response,
+        )
+        .await;
+        answer_history_iq(&client, &transport, 2, answer).await;
+        let error = task.await.unwrap().unwrap_err();
+        assert_retry_prepare_error(
+            &error,
+            &RetryPrepareError::HistoryNoticeRequiresGroupMembers.to_string(),
+        );
+        assert_eq!(transport.sent_count(), 3);
+        assert!(
+            client
                 .persistence_manager
-                .get_sender_key_devices(&key)
+                .get_sender_key_devices(&group.to_string())
                 .await
                 .unwrap()
-                .iter()
-                .any(|(jid, warm)| jid == &device && !warm)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        seed_roster_cache(&f, &group, vec![Jid::pn("15550000099")]).await;
-        drop(guard);
-        assert_retry_prepare_error(
-            &task.await.unwrap().unwrap_err(),
-            "not a verified recipient",
+                .is_empty()
         );
-        assert_eq!(transport.sent_count(), 0);
     }
 
     #[tokio::test]
@@ -7118,6 +7359,68 @@ mod tests {
             "lid"
         );
         assert!(f.client.get_group_cache().get(&group).await.is_none());
+
+        let other = "15550000033@s.whatsapp.net";
+        f.client
+            .persistence_manager
+            .set_sender_key_status(&group.to_string(), &[(other, true)])
+            .await
+            .unwrap();
+        f.client
+            .add_recent_message(&group, "COLD-OWN-AUTO", &hello(), None)
+            .await;
+        drive_retry(
+            &f.client,
+            &group,
+            Some(&f.own_phone),
+            "COLD-OWN-AUTO",
+            "1",
+            false,
+            [],
+        )
+        .await
+        .unwrap();
+        assert_eq!(transport.sent_count(), 2);
+        let sent = crate::test_utils::decode_sent_iq(&transport, 1).await;
+        assert_eq!(
+            sent.get()
+                .attrs()
+                .required_string("addressing_mode")
+                .unwrap(),
+            "lid"
+        );
+        assert_eq!(
+            f.client
+                .persistence_manager
+                .get_sender_key_devices(&group.to_string())
+                .await
+                .unwrap(),
+            vec![(other.to_owned(), true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn disk_only_roster_cannot_authorize_group_retry() {
+        let f = OwnDeviceRetryFixture::new("retry_disk_only").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let id = "DISK-ONLY-ROSTER";
+        bind_peer(&f, &group, id, &hello()).await;
+        let old = wacore::client::context::GroupRoutingInfo::new(
+            vec![f.peer_pn.clone()],
+            wacore::types::message::AddressingMode::Pn,
+        );
+        f.client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&old).unwrap())
+            .await
+            .unwrap();
+        let request = peer_request(&f, &group, hello(), id);
+        let error = f.client.retransmit_message(request).await.unwrap_err();
+        assert_retry_prepare_error(&error, "not a verified recipient");
+        drive_group_retry(&f.client, &group, &f.peer_pn.to_string(), id, false).await;
+        assert_eq!(transport.sent_count(), 0);
     }
 
     #[tokio::test]
@@ -9855,14 +10158,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(
-            !history_notice_requester_is_member(
-                &client,
-                std::slice::from_ref(&member),
-                &recipients,
-            )
-            .await
-        );
+        assert!(!matches!(
+            history_notice_membership(&client, std::slice::from_ref(&member), &recipients,).await,
+            NoticeMembership::Member
+        ));
 
         let mapping = |jid: &Jid, timestamp| {
             crate::lid_pn_cache::LidPnEntry::with_timestamp(
@@ -9873,11 +10172,14 @@ mod tests {
             )
         };
         client.lid_pn_cache.add(&mapping(&lid, 100)).await;
-        assert!(
-            history_notice_requester_is_member(&client, std::slice::from_ref(&member), &recipients)
-                .await
-        );
-        assert!(!history_notice_requester_is_member(&client, &[], &recipients).await);
+        assert!(matches!(
+            history_notice_membership(&client, std::slice::from_ref(&member), &recipients).await,
+            NoticeMembership::Member
+        ));
+        assert!(!matches!(
+            history_notice_membership(&client, &[], &recipients).await,
+            NoticeMembership::Member
+        ));
         assert!(
             validate_history_bundle_retry(&client, &policy, &bundle, &recipients)
                 .await
@@ -9898,14 +10200,15 @@ mod tests {
             .await
             .is_err()
         );
-        assert!(
-            history_notice_requester_is_member(
+        assert!(matches!(
+            history_notice_membership(
                 &client,
                 std::slice::from_ref(&member),
                 &[lid.clone(), lid.clone()]
             )
-            .await
-        );
+            .await,
+            NoticeMembership::Member
+        ));
         let hosted = lid.with_device_hosting(3, true);
         let alias = client.known_history_recipient_alias(&hosted).await.unwrap();
         assert_eq!(alias.server, wacore_binary::Server::Hosted);
@@ -9923,7 +10226,10 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert!(!history_notice_requester_is_member(&client, &[member], &old).await);
+        assert!(!matches!(
+            history_notice_membership(&client, &[member], &old).await,
+            NoticeMembership::Member
+        ));
     }
 
     #[tokio::test]
