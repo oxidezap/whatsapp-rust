@@ -110,18 +110,31 @@ impl Client {
 
     pub(crate) async fn drain_guaranteed_section_in_generation(
         &self,
-        mut section: wacore::types::events::GuaranteedSection,
+        section: wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
     ) -> bool {
+        self.drain_guaranteed_section_outcome(section, generation)
+            .await
+            == wacore::types::events::SectionDrain::Accepted
+    }
+
+    /// Outcome variant: `Waiting` is shutdown, reconnect or timeout
+    /// abandoning the drain with events still retained, as opposed to
+    /// `Dropped`, where capture overflow actually lost an event.
+    pub(crate) async fn drain_guaranteed_section_outcome(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        generation: Option<u64>,
+    ) -> wacore::types::events::SectionDrain {
         use wacore::types::events::SectionDrain;
         match section.completed_outcome() {
-            Some(SectionDrain::Accepted) => return true,
+            Some(SectionDrain::Accepted) => return SectionDrain::Accepted,
             // Overflow already dropped this producer's event; waiting
             // behind the same stuck queue would pile up one task per
             // stanza. Retained events drain on the next section, and
             // the withheld acknowledgement brings the redelivery that
             // opens it.
-            Some(SectionDrain::Dropped) => return false,
+            Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
             _ => {}
         }
         let shutdown = self.shutdown_signal();
@@ -131,7 +144,7 @@ impl Client {
                     self.connection_generation.load(Ordering::Acquire) != generation
                 })
             {
-                return false;
+                return SectionDrain::Waiting;
             }
             // With a generation to watch, wake periodically to observe a
             // reconnect the terminal signal does not cover; the drain is
@@ -153,8 +166,8 @@ impl Client {
                 }
             };
             match outcome {
-                Some(SectionDrain::Accepted) => return true,
-                Some(SectionDrain::Dropped) => return false,
+                Some(SectionDrain::Accepted) => return SectionDrain::Accepted,
+                Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
                 Some(SectionDrain::Waiting) => {
                     let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
                     let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
@@ -180,12 +193,22 @@ impl Client {
         section: wacore::types::events::GuaranteedSection,
         limit: Duration,
     ) -> bool {
-        let drain = self.drain_guaranteed_section(section).fuse();
+        self.drain_guaranteed_section_bounded_outcome(section, limit)
+            .await
+            == wacore::types::events::SectionDrain::Accepted
+    }
+
+    pub(crate) async fn drain_guaranteed_section_bounded_outcome(
+        &self,
+        section: wacore::types::events::GuaranteedSection,
+        limit: Duration,
+    ) -> wacore::types::events::SectionDrain {
+        let drain = self.drain_guaranteed_section_outcome(section, None).fuse();
         let tick = self.runtime.sleep(limit).fuse();
         futures::pin_mut!(drain, tick);
         futures::select_biased! {
-            accepted = drain => accepted,
-            _ = tick => false,
+            outcome = drain => outcome,
+            _ = tick => wacore::types::events::SectionDrain::Waiting,
         }
     }
 

@@ -2242,9 +2242,10 @@ impl Client {
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
             if let Some(items) = unpublished.take()
-                && !self
+                && self
                     .publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
+                    == wacore::types::events::SectionDrain::Dropped
             {
                 // Shutdown abandoned the drain before every mailbox
                 // accepted. The journal rows stay for replay and nothing
@@ -2269,10 +2270,15 @@ impl Client {
         // receipt-scope pending count here, even when this commit does not
         // itself acknowledge (replay): the release is what unblocks a
         // protocol-only sibling's earlier ack request.
+        // Only an actual capture-overflow drop withholds the ACK and
+        // fails receipt scopes. Shutdown/timeout leaves the event
+        // retained for the detached drain, and the receipt must still
+        // marshal during a graceful disconnect drain.
         let accepted = match unpublished {
             Some(items) => {
                 self.publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
+                    != wacore::types::events::SectionDrain::Dropped
             }
             None => true,
         };
@@ -2325,16 +2331,15 @@ impl Client {
     }
 
     /// Publish one committed batch inside a guaranteed section and wait for
-    /// every interested mailbox to accept it. `false` is shutdown abandoning
-    /// the drain; the caller then withholds cleanup and ACK.
+    /// every interested mailbox to accept it.
     async fn publish_pending_messages_guaranteed(
         self: &Arc<Self>,
         items: Arc<[InboundMessage]>,
         origin: BatchOrigin,
         hook_committed: bool,
-    ) -> bool {
+    ) -> wacore::types::events::SectionDrain {
         if items.is_empty() {
-            return true;
+            return wacore::types::events::SectionDrain::Accepted;
         }
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
@@ -2343,13 +2348,16 @@ impl Client {
         // stays withheld, so redelivery is the backstop.
         let mut section = section;
         match section.completed_outcome() {
-            Some(wacore::types::events::SectionDrain::Accepted) => true,
-            Some(wacore::types::events::SectionDrain::Dropped) => false,
+            Some(outcome @ wacore::types::events::SectionDrain::Accepted) => outcome,
+            Some(outcome @ wacore::types::events::SectionDrain::Dropped) => outcome,
             _ => {
-                let accepted = self
-                    .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                let outcome = self
+                    .drain_guaranteed_section_bounded_outcome(
+                        section,
+                        std::time::Duration::from_secs(5),
+                    )
                     .await;
-                if !accepted {
+                if outcome == wacore::types::events::SectionDrain::Waiting {
                     // Weak: a detached drain must not keep the client
                     // alive past the host dropping its last reference.
                     let client = Arc::downgrade(self);
@@ -2381,7 +2389,7 @@ impl Client {
                         }))
                         .detach();
                 }
-                accepted
+                outcome
             }
         }
     }
