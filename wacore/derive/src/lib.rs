@@ -45,10 +45,11 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 
 /// Derive macro for implementing `ProtocolNode` on structs with attributes.
 ///
-/// Child fields are intentionally not accepted by this derive. Child
-/// cardinality and duplicate handling differ across protocol responses, so
-/// child-bearing nodes use an explicit implementation, optionally reusing the
-/// shared parsing helpers, instead of hiding those decisions in generated code.
+/// Child fields declare their cardinality in the field type: `Vec<T>` is
+/// every child with that tag, `Option<T>` is at most one, and `Option<String>`
+/// with `text` is the child's text content. Required single children and
+/// duplicate handling stay explicit, because they differ across protocol
+/// responses.
 ///
 /// # Attributes
 ///
@@ -65,6 +66,15 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 /// - `#[attr(name = "attrname", u64)]` - Marks a u64 numeric attribute.
 /// - `#[attr(name = "attrname", u32)]` - Marks a u32 numeric attribute.
 ///   Numeric fields can also be `Option<u64>` / `Option<u32>` for optional attributes.
+/// - `#[protocol(tag = "...", error = "ParseError")]` - Use a custom error type.
+///   It must implement `ProtocolNodeErrorFactory`, plus `From` for each child
+///   error type and for `BinaryError` if a required string attribute is used.
+/// - `#[protocol(tag = "...", empty_children)]` - Always emit a children list,
+///   even when no child field produced a node. Without it, an all-empty child
+///   set emits no content, matching a node built without `.children(...)`.
+/// - `#[child(name = "tag")]` - Repeated (`Vec<T>`) or optional (`Option<T>`)
+///   child nodes parsed through `T`'s `ProtocolNode` implementation.
+/// - `#[child(name = "tag", text)]` - Optional text-content child (`Option<String>`).
 ///
 /// # Example
 ///
@@ -85,14 +95,14 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 ///     pub sender_lid: Option<Jid>,
 /// }
 /// ```
-#[proc_macro_derive(ProtocolNode, attributes(protocol, attr))]
+#[proc_macro_derive(ProtocolNode, attributes(protocol, attr, child))]
 pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
 
     let name = &input.ident;
 
-    let tag = match extract_tag(&input.attrs) {
-        Ok(Some(tag)) => tag,
+    let (tag, error_ty, empty_children) = match extract_protocol_config(&input.attrs) {
+        Ok(Some(config)) => config,
         Ok(None) => {
             return syn::Error::new_spanned(
                 &input.ident,
@@ -128,11 +138,21 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
     };
 
     let mut attr_fields = Vec::with_capacity(fields.len());
+    let mut child_fields = Vec::new();
     for field in fields {
-        match extract_attr_info(field) {
-            Ok(Some(attr_info)) => attr_fields.push(attr_info),
-            Ok(None) => {}
-            Err(e) => return e.to_compile_error().into(),
+        match (extract_attr_info(field), extract_child_info(field)) {
+            (Ok(Some(_)), Ok(Some(_))) => {
+                return syn::Error::new_spanned(
+                    field,
+                    "field cannot carry both #[attr(...)] and #[child(...)]",
+                )
+                .to_compile_error()
+                .into();
+            }
+            (Ok(Some(attr_info)), Ok(None)) => attr_fields.push(attr_info),
+            (Ok(None), Ok(Some(child_info))) => child_fields.push(child_info),
+            (Ok(None), Ok(None)) => {}
+            (Err(e), _) | (_, Err(e)) => return e.to_compile_error().into(),
         }
     }
 
@@ -205,7 +225,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::Jid, false, _) => {
                     quote! {
                         #field_ident: node.attrs().optional_jid(#attr_name)
-                            .ok_or(::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name })?
+                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
                     }
                 }
                 (AttrType::Jid, true, _) => {
@@ -243,29 +263,30 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     quote! {
                         #field_ident: ::wacore::protocol::parse_string_enum(
                             node.attrs().optional_string(#attr_name).as_deref().unwrap_or(#default)
-                        )?
+                        ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
                     }
                 }
                 (AttrType::StringEnum, false, None) => {
                     quote! {
                         #field_ident: ::wacore::protocol::parse_string_enum(
                             &node.attrs().optional_string(#attr_name)
-                                .ok_or(::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name })?
-                        )?
+                                .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
+                        ).map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
                     }
                 }
                 (AttrType::StringEnum, true, _) => {
                     quote! {
                         #field_ident: node.attrs().optional_string(#attr_name)
                             .map(|s| ::wacore::protocol::parse_string_enum(&s))
-                            .transpose()?
+                            .transpose()
+                            .map_err(|e| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::UnknownWireValue(e)))?
                     }
                 }
                 // Numeric types
                 (AttrType::U64, false, _) => {
                     quote! {
                         #field_ident: node.attrs().optional_u64(#attr_name)
-                            .ok_or(::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name })?
+                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
                     }
                 }
                 (AttrType::U64, true, _) => {
@@ -278,8 +299,8 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         #field_ident: node.attrs().optional_u64(#attr_name)
                             .map(|v| u32::try_from(v))
                             .transpose()
-                            .map_err(|_| ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name })?
-                            .ok_or(::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name })?
+                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?
                     }
                 }
                 (AttrType::U32, true, _) => {
@@ -287,12 +308,82 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         #field_ident: node.attrs().optional_u64(#attr_name)
                             .map(|v| u32::try_from(v))
                             .transpose()
-                            .map_err(|_| ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name })?
+                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
                     }
                 }
             }
         })
         .collect();
+
+    let child_setters: Vec<_> = child_fields
+        .iter()
+        .map(|info| {
+            let field_ident = &info.field_ident;
+            let child_name = &info.child_name;
+            match &info.kind {
+                ChildKind::Many(elem_ty) => quote! {
+                    children.extend(
+                        self.#field_ident
+                            .into_iter()
+                            .map(<#elem_ty as ::wacore::protocol::ProtocolNode>::into_node),
+                    );
+                },
+                ChildKind::OptionalSingle(elem_ty) => quote! {
+                    if let Some(child) = self.#field_ident {
+                        children.push(<#elem_ty as ::wacore::protocol::ProtocolNode>::into_node(child));
+                    }
+                },
+                ChildKind::Text => quote! {
+                    if let Some(text) = self.#field_ident {
+                        children.push(
+                            ::wacore_binary::builder::NodeBuilder::new(#child_name)
+                                .string_content(text)
+                                .build(),
+                        );
+                    }
+                },
+            }
+        })
+        .collect();
+
+    let child_parsers: Vec<_> = child_fields
+        .iter()
+        .map(|info| {
+            let field_ident = &info.field_ident;
+            let child_name = &info.child_name;
+            match &info.kind {
+                ChildKind::Many(elem_ty) => quote! {
+                    #field_ident: node
+                        .get_children_by_tag(#child_name)
+                        .map(|child| {
+                            <#elem_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref(child)
+                                .map_err(::core::convert::Into::into)
+                        })
+                        .collect::<::core::result::Result<::std::vec::Vec<_>, #error_ty>>()?
+                },
+                ChildKind::OptionalSingle(elem_ty) => quote! {
+                    #field_ident: node
+                        .get_optional_child(#child_name)
+                        .map(<#elem_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref)
+                        .transpose()
+                        .map_err(::core::convert::Into::into)?
+                },
+                ChildKind::Text => quote! {
+                    #field_ident: ::wacore::protocol::optional_child_text(node, #child_name)
+                },
+            }
+        })
+        .collect();
+
+    let children_finish = if empty_children {
+        quote! { builder = builder.children(children); }
+    } else {
+        quote! {
+            if !children.is_empty() {
+                builder = builder.children(children);
+            }
+        }
+    };
 
     // Only generate Default impl if all fields have defaults or are optional or have Default impl
     let all_have_defaults = attr_fields.iter().all(|info| {
@@ -321,6 +412,14 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 }
             })
             .collect();
+        let mut default_fields = default_fields;
+        default_fields.extend(child_fields.iter().map(|info| {
+            let field_ident = &info.field_ident;
+            match &info.kind {
+                ChildKind::Many(_) => quote! { #field_ident: ::std::vec::Vec::new() },
+                ChildKind::OptionalSingle(_) | ChildKind::Text => quote! { #field_ident: None },
+            }
+        }));
 
         quote! {
             impl ::core::default::Default for #name {
@@ -335,29 +434,52 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         quote! {}
     };
 
+    let into_node_body = if child_fields.is_empty() {
+        quote! {
+            let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
+            #(#attr_setters)*
+            builder.build()
+        }
+    } else {
+        quote! {
+            let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
+            #(#attr_setters)*
+            let mut children: ::std::vec::Vec<::wacore_binary::node::Node> =
+                ::std::vec::Vec::new();
+            #(#child_setters)*
+            #children_finish
+            builder.build()
+        }
+    };
+
+    // The struct literal needs a comma between the attribute and child
+    // groups when both are present; an empty group expands to nothing.
+    let all_field_parsers: Vec<_> = field_parsers.iter().chain(child_parsers.iter()).collect();
+
     let expanded = quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
-            type Error = ::wacore::protocol::ProtocolNodeError;
+            type Error = #error_ty;
 
             fn tag(&self) -> &'static str {
                 #tag
             }
 
             fn into_node(self) -> ::wacore_binary::node::Node {
-                let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
-                #(#attr_setters)*
-                builder.build()
+                #into_node_body
             }
 
             fn try_from_node_ref(node: &::wacore_binary::node::NodeRef<'_>) -> ::core::result::Result<Self, Self::Error> {
                 if node.tag != #tag {
-                    return Err(::wacore::protocol::ProtocolNodeError::UnexpectedTag {
-                        expected: #tag,
-                        actual: node.tag.as_ref().to_owned(),
-                    });
+                    return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                        #tag,
+                        ::wacore::protocol::ProtocolNodeError::UnexpectedTag {
+                            expected: #tag,
+                            actual: node.tag.as_ref().to_owned(),
+                        },
+                    ));
                 }
                 Ok(Self {
-                    #(#field_parsers),*
+                    #(#all_field_parsers),*
                 })
             }
         }
@@ -433,6 +555,142 @@ fn generate_empty_impl(name: &syn::Ident, tag: &str) -> proc_macro2::TokenStream
             }
         }
     }
+}
+
+enum ChildKind {
+    Many(syn::Type),
+    OptionalSingle(syn::Type),
+    Text,
+}
+
+struct ChildFieldInfo {
+    field_ident: syn::Ident,
+    child_name: String,
+    kind: ChildKind,
+}
+
+fn extract_protocol_config(
+    attrs: &[syn::Attribute],
+) -> Result<Option<(String, proc_macro2::TokenStream, bool)>, syn::Error> {
+    for attr in attrs {
+        if attr.path().is_ident("protocol") {
+            let mut tag = None;
+            let mut error_ty: Option<proc_macro2::TokenStream> = None;
+            let mut empty_children = false;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("tag") {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    tag = Some(value.value());
+                } else if meta.path.is_ident("error") {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    let path: syn::Path = value.parse()?;
+                    error_ty = Some(quote!(#path));
+                } else if meta.path.is_ident("empty_children") {
+                    empty_children = true;
+                }
+                Ok(())
+            })?;
+            if tag.is_some() {
+                let error_ty =
+                    error_ty.unwrap_or_else(|| quote!(::wacore::protocol::ProtocolNodeError));
+                return Ok(Some((tag.unwrap(), error_ty, empty_children)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_child_info(field: &syn::Field) -> Result<Option<ChildFieldInfo>, syn::Error> {
+    let field_ident = match field.ident.clone() {
+        Some(ident) => ident,
+        None => return Ok(None),
+    };
+
+    for attr in &field.attrs {
+        if attr.path().is_ident("child") {
+            let mut child_name = None;
+            let mut is_text = false;
+            attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("name") {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    child_name = Some(value.value());
+                } else if meta.path.is_ident("text") {
+                    is_text = true;
+                }
+                Ok(())
+            })?;
+
+            let child_name = match child_name {
+                Some(name) => name,
+                None => {
+                    return Err(syn::Error::new_spanned(
+                        attr,
+                        "missing required `name` in #[child(...)]",
+                    ));
+                }
+            };
+
+            let kind = if is_text {
+                if is_option_type(&field.ty) {
+                    ChildKind::Text
+                } else {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "#[child(..., text)] requires an Option<String> field",
+                    ));
+                }
+            } else if is_vec_type(&field.ty) {
+                let elem_ty = inner_generic_type(&field.ty).ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        field,
+                        "#[child(...)] on Vec<T> requires a type argument",
+                    )
+                })?;
+                ChildKind::Many(elem_ty)
+            } else if is_option_type(&field.ty) {
+                let elem_ty = inner_generic_type(&field.ty).ok_or_else(|| {
+                    syn::Error::new_spanned(
+                        field,
+                        "#[child(...)] on Option<T> requires a type argument",
+                    )
+                })?;
+                ChildKind::OptionalSingle(elem_ty)
+            } else {
+                return Err(syn::Error::new_spanned(
+                    field,
+                    "#[child(...)] requires Vec<T>, Option<T>, or Option<String> with text",
+                ));
+            };
+
+            return Ok(Some(ChildFieldInfo {
+                field_ident,
+                child_name,
+                kind,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+/// Check if a type is Vec<T>
+fn is_vec_type(ty: &syn::Type) -> bool {
+    if let syn::Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+    {
+        return segment.ident == "Vec";
+    }
+    false
+}
+
+fn inner_generic_type(ty: &syn::Type) -> Option<syn::Type> {
+    if let syn::Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+        && let syn::PathArguments::AngleBracketed(args) = &segment.arguments
+        && let Some(syn::GenericArgument::Type(inner)) = args.args.first()
+    {
+        return Some(inner.clone());
+    }
+    None
 }
 
 enum AttrType {
