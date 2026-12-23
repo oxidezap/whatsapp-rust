@@ -2242,10 +2242,12 @@ impl Client {
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
             if let Some(items) = unpublished.take()
-                && self
-                    .publish_pending_messages_guaranteed(items, origin, hook_committed)
-                    .await
-                    != wacore::types::events::SectionDrain::Accepted
+                && !matches!(
+                    self.publish_pending_messages_guaranteed(items, origin, hook_committed)
+                        .await,
+                    wacore::types::events::SectionDrain::Accepted
+                )
+                && !self.shutdown_signal().is_fired()
             {
                 // Shutdown abandoned the drain before every mailbox
                 // accepted. The journal rows stay for replay and nothing
@@ -2272,9 +2274,15 @@ impl Client {
         // protocol-only sibling's earlier ack request.
         let accepted = match unpublished {
             Some(items) => {
+                // A graceful shutdown flush must still marshal the
+                // receipt: the event stays retained for the consumer,
+                // and withholding here only loses the receipt against
+                // the closing socket. Timeout without shutdown still
+                // withholds for redelivery.
                 self.publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
                     == wacore::types::events::SectionDrain::Accepted
+                    || self.shutdown_signal().is_fired()
             }
             None => true,
         };
@@ -2351,6 +2359,7 @@ impl Client {
                     .drain_guaranteed_section_bounded_outcome(
                         section,
                         std::time::Duration::from_secs(5),
+                        true,
                     )
                     .await;
                 if outcome == wacore::types::events::SectionDrain::Waiting {

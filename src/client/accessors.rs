@@ -208,7 +208,7 @@ impl Client {
         section: wacore::types::events::GuaranteedSection,
         limit: Duration,
     ) -> bool {
-        self.drain_guaranteed_section_bounded_outcome(section, limit)
+        self.drain_guaranteed_section_bounded_outcome(section, limit, false)
             .await
             == wacore::types::events::SectionDrain::Accepted
     }
@@ -217,9 +217,10 @@ impl Client {
         &self,
         section: wacore::types::events::GuaranteedSection,
         limit: Duration,
+        ignore_shutdown: bool,
     ) -> wacore::types::events::SectionDrain {
         let drain = self
-            .drain_guaranteed_section_outcome(section, None, true)
+            .drain_guaranteed_section_outcome(section, None, ignore_shutdown)
             .fuse();
         let tick = self.runtime.sleep(limit).fuse();
         futures::pin_mut!(drain, tick);
