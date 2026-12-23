@@ -408,7 +408,10 @@ impl<'a> Polls<'a> {
         // is only stored when it differs from the key. Last-vote-wins.
         let mut latest_votes: HashMap<String, (Option<String>, Vec<usize>)> =
             HashMap::with_capacity(votes.len());
-        for (voter_jid, ciphertext) in votes {
+        // Reusable per-option generation marker so a ballot repeating the same
+        // option hash cannot inflate vote counts or allocate past `poll_options.len()`.
+        let mut seen_option_gen = vec![0usize; option_hashes.len()];
+        for (vote_idx, (voter_jid, ciphertext)) in votes.iter().enumerate() {
             let voter = voter_jid.to_non_ad();
             let voter_str = voter.to_string();
             let voter_alt = self.swapped_user(&voter).await;
@@ -436,17 +439,20 @@ impl<'a> Polls<'a> {
                     } else {
                         None
                     };
-                    if hashes.is_empty() {
+                    let vote_gen = vote_idx + 1;
+                    let mut selected_indices = Vec::new();
+                    for hash in &hashes {
+                        if let Ok(arr) = <[u8; 32]>::try_from(hash.as_slice())
+                            && let Some(idx) = option_hashes.iter().position(|(oh, _)| *oh == arr)
+                            && seen_option_gen[idx] != vote_gen
+                        {
+                            seen_option_gen[idx] = vote_gen;
+                            selected_indices.push(idx);
+                        }
+                    }
+                    if selected_indices.is_empty() {
                         latest_votes.remove(canonical_voter.as_str());
                     } else {
-                        let selected_indices: Vec<usize> = hashes
-                            .iter()
-                            .filter_map(|h| {
-                                <[u8; 32]>::try_from(h.as_slice()).ok().and_then(|arr| {
-                                    option_hashes.iter().position(|(oh, _)| *oh == arr)
-                                })
-                            })
-                            .collect();
                         latest_votes.insert(canonical_voter, (display_jid, selected_indices));
                     }
                 }
@@ -1153,5 +1159,140 @@ mod tests {
             results.iter().all(|r| r.voters.is_empty()),
             "the LID clear-vote must remove the earlier PN 'Yes'"
         );
+    }
+
+    #[tokio::test]
+    async fn aggregate_deduplicates_repeated_option_hashes_in_single_ballot() {
+        let client: Arc<Client> = create_test_client().await;
+        let secret = [0x61u8; 32];
+        let stanza_id = "3EB0DUPHASH";
+        let options = vec!["Yes".to_string(), "No".to_string(), "Maybe".to_string()];
+
+        let creator = Jid::pn("5511777777777");
+        let voter1 = Jid::pn("5511888888888");
+        let voter2 = Jid::pn("5511999999999");
+
+        let yes_hash = poll::compute_option_hash("Yes").to_vec();
+        let no_hash = poll::compute_option_hash("No").to_vec();
+
+        // Ballot repeats "Yes" three times and "No" twice.
+        let (enc1, iv1) = poll::encrypt_poll_vote_with_secret(
+            &[
+                yes_hash.clone(),
+                yes_hash.clone(),
+                no_hash.clone(),
+                yes_hash.clone(),
+                no_hash,
+            ],
+            &secret,
+            stanza_id,
+            &creator.to_string(),
+            &voter1.to_string(),
+        )
+        .unwrap();
+
+        // Second distinct voter legitimately votes "Yes".
+        let (enc2, iv2) = poll::encrypt_poll_vote_with_secret(
+            &[yes_hash],
+            &secret,
+            stanza_id,
+            &creator.to_string(),
+            &voter2.to_string(),
+        )
+        .unwrap();
+
+        let votes: Vec<(&Jid, PollVoteCiphertext)> = vec![
+            (
+                &voter1,
+                PollVoteCiphertext {
+                    enc_payload: &enc1,
+                    enc_iv: &iv1,
+                },
+            ),
+            (
+                &voter2,
+                PollVoteCiphertext {
+                    enc_payload: &enc2,
+                    enc_iv: &iv2,
+                },
+            ),
+        ];
+
+        let results = client
+            .polls()
+            .aggregate_votes(&options, &votes, &secret, stanza_id, &creator)
+            .await
+            .unwrap();
+
+        let yes = results.iter().find(|r| r.name == "Yes").unwrap();
+        let no = results.iter().find(|r| r.name == "No").unwrap();
+        let maybe = results.iter().find(|r| r.name == "Maybe").unwrap();
+
+        assert_eq!(
+            yes.voters.len(),
+            2,
+            "each distinct voter must be counted once for 'Yes'"
+        );
+        assert!(yes.voters.contains(&voter1.to_string()));
+        assert!(yes.voters.contains(&voter2.to_string()));
+        assert_eq!(
+            no.voters,
+            vec![voter1.to_string()],
+            "duplicate 'No' hashes in one ballot must only count once"
+        );
+        assert!(maybe.voters.is_empty());
+    }
+
+    #[tokio::test]
+    async fn aggregate_unknown_only_ballot_clears_previous_vote() {
+        let client: Arc<Client> = create_test_client().await;
+        let secret = [0x62u8; 32];
+        let stanza_id = "3EB0UNKNOWN";
+        let options = vec!["Yes".to_string(), "No".to_string()];
+
+        let creator = Jid::pn("5511777777777");
+        let voter = Jid::pn("5511888888888");
+
+        let (enc1, iv1) = poll::encrypt_poll_vote_with_secret(
+            &[poll::compute_option_hash("Yes").to_vec()],
+            &secret,
+            stanza_id,
+            &creator.to_string(),
+            &voter.to_string(),
+        )
+        .unwrap();
+        let (enc2, iv2) = poll::encrypt_poll_vote_with_secret(
+            &[vec![0xAA; 32], vec![0xBB; 12]],
+            &secret,
+            stanza_id,
+            &creator.to_string(),
+            &voter.to_string(),
+        )
+        .unwrap();
+
+        let votes: Vec<(&Jid, PollVoteCiphertext)> = vec![
+            (
+                &voter,
+                PollVoteCiphertext {
+                    enc_payload: &enc1,
+                    enc_iv: &iv1,
+                },
+            ),
+            (
+                &voter,
+                PollVoteCiphertext {
+                    enc_payload: &enc2,
+                    enc_iv: &iv2,
+                },
+            ),
+        ];
+
+        let results = client
+            .polls()
+            .aggregate_votes(&options, &votes, &secret, stanza_id, &creator)
+            .await
+            .unwrap();
+
+        assert!(results.iter().all(|r| r.voters.is_empty()));
     }
 }
