@@ -2347,7 +2347,7 @@ impl Client {
             Some(wacore::types::events::SectionDrain::Dropped) => false,
             _ => {
                 let accepted = self
-                    .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
+                    .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
                     .await;
                 if !accepted {
                     // Weak: a detached drain must not keep the client
@@ -2364,7 +2364,7 @@ impl Client {
                                     || client
                                         .drain_guaranteed_section_bounded(
                                             section,
-                                            Duration::from_secs(5),
+                                            std::time::Duration::from_secs(5),
                                         )
                                         .await
                                     || client.core.event_bus.captured_pending() == 0
@@ -2376,7 +2376,7 @@ impl Client {
                                 // loop must never spin a worker.
                                 let runtime = client.runtime.clone();
                                 drop(client);
-                                runtime.sleep(Duration::from_millis(50)).await;
+                                runtime.sleep(std::time::Duration::from_millis(50)).await;
                             }
                         }))
                         .detach();
