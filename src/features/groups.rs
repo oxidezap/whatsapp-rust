@@ -2151,10 +2151,11 @@ mod publication {
                     .map(|(store, ns)| Store::Cache(store.as_ptr().cast::<()>() as usize, ns)),
             }
         }
+    }
 
-        fn overlaps(self, other: Self) -> bool {
-            self.backend == other.backend || (self.cache.is_some() && self.cache == other.cache)
-        }
+    pub(super) enum Change {
+        Roster,
+        CacheOnly,
     }
 
     // A bulk IQ does not know its group IDs until the reply. Register only
@@ -2183,16 +2184,17 @@ mod publication {
         }
     }
 
-    pub(super) fn note_mutation(client: &Client, jid: &Jid) {
+    pub(super) fn note_mutation(client: &Client, jid: &Jid, change: Change) {
         let readers = BULK.lock().unwrap_or_else(|p| p.into_inner());
         if readers.is_empty() {
             return;
         }
         let stores = Stores::of(client);
         for (other, reader) in readers.iter() {
-            if stores.overlaps(*other)
-                && let Some(registry) = reader.upgrade()
-            {
+            let affected = reader.as_ptr() == Arc::as_ptr(&client.group_metadata_inflight)
+                || (stores.cache.is_some() && stores.cache == other.cache)
+                || (matches!(change, Change::Roster) && stores.backend == other.backend);
+            if affected && let Some(registry) = reader.upgrade() {
                 registry.note_bulk_mutation(jid);
             }
         }
@@ -2443,7 +2445,10 @@ impl GroupMetadataGuard<'_> {
                 return false;
             }
         };
-        if !self.install_cache(Arc::clone(info)).await {
+        if !self
+            .install_cache(Arc::clone(info), publication::Change::Roster)
+            .await
+        {
             return false;
         }
         // Backends without group persistence acknowledge a put and return
@@ -2508,7 +2513,7 @@ impl GroupMetadataGuard<'_> {
             return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
         let persisted = self
-            .read_persisted()
+            .read_routing_blob()
             .await
             .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)?;
         if warm_rejected && persisted.is_none() {
@@ -2536,6 +2541,20 @@ impl GroupMetadataGuard<'_> {
             .fill_group_info_pns(&mut info)
             .await;
         Ok(Some(Arc::new(info)))
+    }
+
+    async fn read_routing_blob(&self) -> Result<Option<GroupRoutingInfo>, GroupMetadataStoreError> {
+        // A shared cache can front independent disks. Only the publication
+        // that missed the cache may supply addressing or a conditional phash.
+        let expected = match recovery_state::rejection(self.client, self.jid) {
+            None => None,
+            Some(recovery_state::Rejection::Persisted(id)) => Some(id),
+            Some(recovery_state::Rejection::Blocked) => return Ok(None),
+        };
+        Ok(self
+            .read_persisted()
+            .await?
+            .filter(|info| expected.is_none_or(|id| id == info.publication_identity())))
     }
 
     async fn read_persisted(&self) -> Result<Option<GroupRoutingInfo>, GroupMetadataStoreError> {
@@ -2576,7 +2595,7 @@ impl GroupMetadataGuard<'_> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return false;
         }
-        publication::note_mutation(self.client, self.jid);
+        publication::note_mutation(self.client, self.jid, publication::Change::Roster);
         true
     }
 
@@ -2587,8 +2606,12 @@ impl GroupMetadataGuard<'_> {
         self.client.get_group_cache().try_invalidate(self.jid).await
     }
 
-    async fn install_cache(&self, info: Arc<GroupRoutingInfo>) -> bool {
-        self.note_membership_mutation(None);
+    async fn install_cache(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+        change: publication::Change,
+    ) -> bool {
+        publication::note_mutation(self.client, self.jid, change);
         self.client
             .group_metadata_inflight
             .drop_group_server_refresh(self.jid);
@@ -2599,11 +2622,16 @@ impl GroupMetadataGuard<'_> {
             .is_ok()
     }
 
-    async fn cache(&self, info: Arc<GroupRoutingInfo>) {
-        if self.install_cache(info).await {
+    async fn cache(
+        &self,
+        info: Arc<GroupRoutingInfo>,
+        change: publication::Change,
+        persisted: Option<(u64, u64)>,
+    ) {
+        if self.install_cache(info, change).await {
             recovery_state::warm_rejected_forget(self.client, self.jid);
         } else {
-            recovery_state::warm_rejected_remember(self.client, self.jid);
+            recovery_state::reject_cache(self.client, self.jid, persisted);
         }
     }
 
@@ -2866,7 +2894,9 @@ impl GroupMetadataGuard<'_> {
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
-        self.cache(info).await;
+        let persisted = res.is_ok().then(|| info.publication_identity());
+        self.cache(info, publication::Change::Roster, persisted)
+            .await;
 
         res.map(|()| blob)
     }
@@ -3571,7 +3601,13 @@ mod recovery_state {
         }
     }
 
-    type WarmEntries = Vec<(WarmKey, Jid)>;
+    #[derive(Clone, Copy)]
+    pub(super) enum Rejection {
+        Blocked,
+        Persisted((u64, u64)),
+    }
+
+    type WarmEntries = Vec<(WarmKey, Jid, Rejection)>;
 
     static WARM_STATE: Mutex<Option<WarmEntries>> = Mutex::new(None);
 
@@ -3586,7 +3622,7 @@ mod recovery_state {
     fn warm_with<R>(f: impl FnOnce(&mut Option<WarmEntries>) -> R) -> R {
         let mut guard = WARM_STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entries) = guard.as_mut() {
-            entries.retain(|(key, _)| key.alive());
+            entries.retain(|(key, _, _)| key.alive());
             if entries.is_empty() {
                 *guard = None;
             }
@@ -3683,55 +3719,66 @@ mod recovery_state {
         flag_op(client, jid, BLOB_SURVIVED, FlagOp::Has)
     }
 
-    #[derive(Clone, Copy)]
     enum WarmOp {
-        Remember,
+        Remember(Rejection),
         Forget,
-        Contains,
+        Read,
     }
 
-    fn warm_op(client: &Client, jid: &Jid, op: WarmOp) -> bool {
+    fn warm_op(client: &Client, jid: &Jid, op: WarmOp) -> Option<Rejection> {
         let key = warm_key(client);
-        warm_with(|state| match op {
-            WarmOp::Remember => {
-                let entries = state.get_or_insert_default();
-                if !entries
+        warm_with(|state| {
+            let index = state.as_ref().and_then(|entries| {
+                entries
                     .iter()
-                    .any(|(entry_key, entry_jid)| entry_key.matches(&key) && entry_jid == jid)
-                {
-                    entries.push((key, jid.clone()));
+                    .position(|(cache, group, _)| cache.matches(&key) && group == jid)
+            });
+            match op {
+                WarmOp::Remember(rejection) => {
+                    let entries = state.get_or_insert_default();
+                    if let Some(i) = index {
+                        entries[i].2 = rejection;
+                    } else {
+                        entries.push((key, jid.clone(), rejection));
+                    }
                 }
-                true
-            }
-            WarmOp::Forget => {
-                if let Some(entries) = state {
-                    entries.retain(|(entry_key, entry_jid)| {
-                        !(entry_key.matches(&key) && entry_jid == jid)
-                    });
+                WarmOp::Forget => {
+                    let entries = state.as_mut()?;
+                    entries.swap_remove(index?);
                     if entries.is_empty() {
                         *state = None;
                     }
                 }
-                true
+                WarmOp::Read => return Some(state.as_ref()?[index?].2),
             }
-            WarmOp::Contains => state.as_ref().is_some_and(|entries| {
-                entries
-                    .iter()
-                    .any(|(entry_key, entry_jid)| entry_key.matches(&key) && entry_jid == jid)
-            }),
+            None
         })
     }
 
+    pub(super) fn reject_cache(client: &Client, jid: &Jid, persisted: Option<(u64, u64)>) {
+        let rejection = match persisted {
+            Some((namespace, token)) if namespace != 0 && token != 0 => {
+                Rejection::Persisted((namespace, token))
+            }
+            _ => Rejection::Blocked,
+        };
+        warm_op(client, jid, WarmOp::Remember(rejection));
+    }
+
     pub(super) fn warm_rejected_remember(client: &Client, jid: &Jid) {
-        warm_op(client, jid, WarmOp::Remember);
+        reject_cache(client, jid, None);
     }
 
     pub(super) fn warm_rejected_forget(client: &Client, jid: &Jid) {
         warm_op(client, jid, WarmOp::Forget);
     }
 
+    pub(super) fn rejection(client: &Client, jid: &Jid) -> Option<Rejection> {
+        warm_op(client, jid, WarmOp::Read)
+    }
+
     pub(super) fn warm_rejected_contains(client: &Client, jid: &Jid) -> bool {
-        warm_op(client, jid, WarmOp::Contains)
+        rejection(client, jid).is_some()
     }
 
     pub(super) fn rotation_remember(client: &Client, jid: &Jid) {
@@ -4085,8 +4132,6 @@ impl<'a> Groups<'a> {
         // cloning the slow path for each statically known freshness policy.
         #[inline(never)]
         async move {
-            let jid_str = jid.to_string();
-            let backend = self.client.persistence_manager.backend();
             loop {
                 // Send the persisted participant phash (WA Web queryGroup phash) so
                 // the server can omit <group> for an unchanged snapshot. On a cold
@@ -4102,17 +4147,7 @@ impl<'a> Groups<'a> {
                         drop(metadata);
                         continue;
                     }
-                    // A blob an invalidation failed to delete must not feed
-                    // the phash: the server would answer not-modified and
-                    // the stale snapshot would come back.
-                    let persisted = if recovery_state::blob_contains(self.client, jid) {
-                        None
-                    } else {
-                        match backend.get_group_metadata(&jid_str).await {
-                            Ok(Some(blob)) => serde_json::from_slice(&blob).ok(),
-                            _ => None,
-                        }
-                    };
+                    let persisted = metadata.read_routing_blob().await.ok().flatten();
                     (persisted, Some(metadata))
                 };
                 let phash = cached.as_deref().or(persisted.as_ref()).and_then(|info| {
@@ -4153,9 +4188,16 @@ impl<'a> Groups<'a> {
                             // Promotion publishes the decoded blob as a
                             // new cache entry, so it mints its own token
                             // instead of keeping the blob writer's.
+                            let persisted = info.publication_identity();
                             info.refresh_publication_token();
                             let info = Arc::new(info);
-                            metadata.cache(Arc::clone(&info)).await;
+                            metadata
+                                .cache(
+                                    Arc::clone(&info),
+                                    publication::Change::CacheOnly,
+                                    Some(persisted),
+                                )
+                                .await;
                             return Ok(info);
                         }
 
@@ -12537,7 +12579,13 @@ mod tests {
         let promoted = Arc::new(GroupRoutingInfo::new(members, AddressingMode::Pn));
         {
             let metadata = client.lock_group_metadata(&group).await;
-            metadata.cache(Arc::clone(&promoted)).await;
+            metadata
+                .cache(
+                    Arc::clone(&promoted),
+                    publication::Change::CacheOnly,
+                    Some(published.publication_identity()),
+                )
+                .await;
         }
 
         let scope = client.sync_scope(None);
@@ -13161,6 +13209,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_cache_promotion_preserves_peer_bulk_reply_on_shared_backend() {
+        check_promotion_during_bulk(false).await;
+    }
+
+    #[tokio::test]
+    async fn shared_cache_promotion_invalidates_peer_bulk_reply() {
+        check_promotion_during_bulk(true).await;
+    }
+
+    async fn check_promotion_during_bulk(share_cache: bool) {
+        let ((client, transport), (peer, socket)) = if share_cache {
+            let store = Arc::new(CountingMapCacheStore::new());
+            (
+                iq_client_with_group_store(store.clone()).await,
+                iq_client_with_group_store(store).await,
+            )
+        } else {
+            let backend = crate::test_utils::create_test_backend().await;
+            (
+                crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await,
+                crate::test_utils::create_iq_test_client_with_backend(backend).await,
+            )
+        };
+        peer.enter_live_mode_for_tests();
+        let backend = client.persistence_manager.backend();
+        let group: Jid = "120363000000000265@g.us".parse().unwrap();
+        let old = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
+        backend
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&old).unwrap())
+            .await
+            .unwrap();
+        let refresh = spawn_bulk_refresh(&peer);
+        let (bulk, _) = bulk_sent_frame(&socket, 0).await;
+        let groups = client.groups();
+        let (promoted, ()) = tokio::join!(groups.routing_info(&group), async {
+            let id = pending_group_query(&transport, 0).await;
+            crate::test_utils::answer_iq(&client, &id, &iq_result(&id, &group)).await;
+        });
+        assert_eq!(promoted.unwrap().participants, old.participants);
+        let new = vec![Jid::pn("1555000598")];
+        crate::test_utils::answer_iq(
+            &peer,
+            &bulk,
+            &bulk_groups_result(&bulk, vec![bulk_full_group_node(&group, &new)]),
+        )
+        .await;
+        let result = refresh.await.unwrap();
+        if share_cache {
+            assert!(matches!(result, Err(GroupRefreshError::Incomplete(_))));
+            assert_eq!(
+                bulk_cached_participants(&peer, &group).await,
+                Some(old.participants)
+            );
+            assert_eq!(bulk_persisted_participants(&peer, &group).await, None);
+        } else {
+            result.unwrap();
+            assert_eq!(
+                bulk_cached_participants(&peer, &group).await,
+                Some(new.clone())
+            );
+            assert_eq!(bulk_persisted_participants(&peer, &group).await, Some(new));
+        }
+        peer.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn shared_cache_rejection_blocks_stale_addressing_from_a_peer() {
+        use std::sync::atomic::AtomicBool;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        probe.fail_before_method = Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
+        let store = Arc::new(CountingMapCacheStore::new());
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.cache_stores.group_cache = Some(store.clone());
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let (peer, socket) = iq_client_with_group_store(store).await;
+        let group: Jid = "120363000000000266@g.us".parse().unwrap();
+        let old = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
+        peer.persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&old).unwrap())
+            .await
+            .unwrap();
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+            let id = pending_group_query(&transport, 0).await;
+            let mut reply = routing_full_result(&id, &group, &[Jid::lid("100000000000102")]);
+            let Some(wacore_binary::NodeContent::Nodes(children)) = &mut reply.content else {
+                unreachable!()
+            };
+            children[0].attrs.insert("addressing_mode", "lid");
+            crate::test_utils::answer_iq(&client, &id, &reply).await;
+        });
+        assert!(result.is_err());
+        assert!(recovery_state::warm_rejected_contains(&peer, &group));
+        assert!(!recovery_state::blob_contains(&peer, &group));
+        assert!(matches!(
+            peer.groups().retry_routing_for_own_device(&group).await,
+            Err(RetryPrepareError::GroupRoutingUnavailable)
+        ));
+
+        let peer_groups = peer.groups();
+        let (recovered, ()) = tokio::join!(peer_groups.routing_info(&group), async {
+            let id = pending_group_query(&socket, 0).await;
+            let sent = crate::test_utils::decode_sent_iq(&socket, 0).await;
+            assert!(
+                sent.get()
+                    .get_optional_child("query")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("phash")
+                    .is_none()
+            );
+            crate::test_utils::answer_iq(
+                &peer,
+                &id,
+                &routing_full_result(&id, &group, &[Jid::pn("1555000598")]),
+            )
+            .await;
+        });
+        assert_eq!(recovered.unwrap().participants, vec![Jid::pn("1555000598")]);
+        assert!(!recovery_state::warm_rejected_contains(&peer, &group));
+    }
+
+    #[tokio::test]
     async fn failed_retry_refresh_invalidates_an_older_bulk_reply() {
         assert_failed_retry_supersedes_bulk(false, false).await;
     }
@@ -13235,7 +13412,7 @@ mod tests {
         let (client, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
             crate::test_utils::create_test_backend().await,
             Arc::new(crate::runtime_impl::TokioRuntime),
-            config,
+            config.clone(),
         )
         .await;
         let group: Jid = "120363000000000262@g.us".parse().unwrap();
@@ -13256,6 +13433,23 @@ mod tests {
             .unwrap();
         assert_eq!(saved.addressing_mode, AddressingMode::Lid);
         assert!(client.groups().routing_snapshot(&group).await.is_none());
+
+        let (peer, _) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let other = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
+        peer.persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&other).unwrap())
+            .await
+            .unwrap();
+        assert!(matches!(
+            peer.groups().retry_routing_for_own_device(&group).await,
+            Err(RetryPrepareError::GroupRoutingUnavailable)
+        ));
     }
 
     #[tokio::test]
