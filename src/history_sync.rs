@@ -2404,7 +2404,10 @@ mod tests {
             .event_bus
             .subscribe_handler(handler.clone())
             .detach();
-        process_call_history_chunk(
+        // 301 events into the 256-slot default mailbox: the chunk
+        // backpressures instead of dropping, so consume concurrently and
+        // expect every record, in order, with nothing dropped.
+        let process = process_call_history_chunk(
             &client,
             (0..300)
                 .map(|n| {
@@ -2414,11 +2417,18 @@ mod tests {
                 })
                 .collect(),
             4,
-        )
-        .await;
+        );
+        let collect = async {
+            let mut events = Vec::new();
+            while events.len() < 301 {
+                events.push(receiver.recv().await.expect("mailbox open"));
+            }
+            events
+        };
+        let (_, events) = tokio::join!(process, collect);
         let mut calls = Vec::new();
         let mut saw_history = false;
-        while let Ok(event) = receiver.try_recv() {
+        for event in &events {
             match &*event {
                 Event::HistorySync(lazy) => {
                     assert!(calls.is_empty());
@@ -2433,11 +2443,11 @@ mod tests {
             }
         }
         assert!(saw_history);
-        assert!(!calls.is_empty());
+        assert_eq!(calls.len(), 300);
         for (n, id) in calls.iter().enumerate() {
             assert_eq!(id, &format!("call-{n}"));
         }
-        assert!(handler.stats().dropped_full > 0);
+        assert_eq!(handler.stats().dropped_full, 0);
     }
 
     #[tokio::test]

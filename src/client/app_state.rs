@@ -8750,6 +8750,39 @@ fn log_mutation_dispatched(
     }
 }
 
+/// One committed app-state batch whose dispatch has not completed. The
+/// cursor behind it already advanced, so an abandoned dispatch retains the
+/// undispatched tail here for replay before the next batch instead of
+/// dropping it.
+pub(crate) struct PendingAppStateDispatch {
+    pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
+    collection: WAPatchName,
+    version: u64,
+    event_full_sync: bool,
+    log_full_sync: bool,
+    dispatched: usize,
+    total: usize,
+}
+
+/// Retains a batch's undispatched tail on drop unless the batch completed.
+struct PendingDispatchGuard {
+    queue: Arc<std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>>,
+    batch: Option<PendingAppStateDispatch>,
+}
+
+impl Drop for PendingDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take()
+            && !batch.mutations.is_empty()
+        {
+            self.queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_front(batch);
+        }
+    }
+}
+
 impl Client {
     /// Dispatch every mutation of one applied collection, returning whether
     /// every event was accepted by every interested consumer mailbox.
@@ -8759,9 +8792,11 @@ impl Client {
     /// delivery gate left, and each mutation therefore dispatches inside a
     /// guaranteed section that drains before the next mutation proceeds. A
     /// slow consumer backpressures the sync instead of losing mutations
-    /// behind an advanced cursor. `false` is shutdown abandoning a drain;
-    /// remaining mutations are not dispatched and the caller must not
-    /// report the collection synced.
+    /// behind an advanced cursor. `false` is shutdown, capture overflow or
+    /// cancellation abandoning a drain; the undispatched tail is retained
+    /// on the client and replayed before the next batch, and the caller
+    /// must not report the collection synced. Retention is in-memory: a
+    /// process exit before the next sync still loses the tail.
     #[inline(never)]
     async fn dispatch_collection_mutations(
         &self,
@@ -8771,31 +8806,92 @@ impl Client {
         event_full_sync: bool,
         log_full_sync: bool,
     ) -> bool {
-        wacore::telemetry::appstate_mutations(mutations.len() as u64);
+        // Retained tails from an abandoned dispatch replay first, in the
+        // order they were committed, before any newer batch.
+        loop {
+            let pending = self
+                .app_state_pending_dispatch
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .pop_front();
+            let Some(pending) = pending else {
+                break;
+            };
+            if !Box::pin(self.dispatch_mutation_batch(pending)).await {
+                return false;
+            }
+        }
         let total = mutations.len();
-        // Borrow the iterator's yielded value so the coroutine owns one mutation,
-        // not both the iterator temporary and a moved copy across dispatch.
-        for (position, ref mut mutation) in mutations.into_iter().enumerate() {
-            let section = self.core.event_bus.begin_guaranteed_section();
-            self.dispatch_app_state_mutation_inner(
-                mutation,
+        Box::pin(self.dispatch_mutation_batch(PendingAppStateDispatch {
+            mutations: mutations.into(),
+            collection,
+            version,
+            event_full_sync,
+            log_full_sync,
+            dispatched: 0,
+            total,
+        }))
+        .await
+    }
+
+    async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
+        wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
+        // The guard retains the undispatched tail on every exit that does
+        // not complete the batch — shutdown return, cancellation and panic
+        // alike — because the cursor behind it has already advanced.
+        let mut guard = PendingDispatchGuard {
+            queue: Arc::clone(&self.app_state_pending_dispatch),
+            batch: Some(batch),
+        };
+        loop {
+            let (
+                mut mutation,
+                collection,
+                version,
                 event_full_sync,
                 log_full_sync,
-                Some((collection, version, position + 1, total)),
+                position,
+                total,
+            ) = {
+                let batch = guard.batch.as_mut().expect("batch present until complete");
+                let Some(mutation) = batch.mutations.pop_front() else {
+                    break;
+                };
+                batch.dispatched += 1;
+                (
+                    mutation,
+                    batch.collection,
+                    batch.version,
+                    batch.event_full_sync,
+                    batch.log_full_sync,
+                    batch.dispatched,
+                    batch.total,
+                )
+            };
+            let section = self.core.event_bus.begin_guaranteed_section();
+            self.dispatch_app_state_mutation_inner(
+                &mut mutation,
+                event_full_sync,
+                log_full_sync,
+                Some((collection, version, position, total)),
             )
             .await;
             if !self.drain_guaranteed_section(section).await {
                 return false;
             }
         }
-        if collection == WAPatchName::Regular {
+        let batch = guard.batch.take().expect("batch present until complete");
+        if batch.collection == WAPatchName::Regular {
             // The batch has dispatched in full, whatever its tail
             // held. Release its committed alias resolutions before
             // the prune flush. The identity guard keeps a delayed
             // finish for this batch from clearing a successor
             // batch stash a newer preparation already installed.
             self.chat_assignments()
-                .clear_committed_alternates(version, u32::try_from(total).unwrap_or(u32::MAX))
+                .clear_committed_alternates(
+                    batch.version,
+                    u32::try_from(batch.total).unwrap_or(u32::MAX),
+                )
                 .await;
             self.chat_assignments().flush_pending_prune().await;
         }
@@ -25992,6 +26088,86 @@ mod critical_bootstrap_tests {
         assert_eq!(consumer.await.unwrap(), MUTATIONS);
         assert_eq!(channel.stats().dropped_full, 0);
         assert_eq!(client.core.event_bus.captured_pending(), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_collection_dispatch_retains_and_replays_its_tail() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        // The cursor already advanced: cancelling a dispatch parked on a
+        // full mailbox must retain the undispatched tail, and the next
+        // dispatch replays it before newer work instead of losing it.
+        let client = crate::test_utils::create_test_client().await;
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe(EventInterest::ALL, channel.clone());
+        let mutation = |i: usize| {
+            let mut value = wa::SyncActionValue::default().with_timestamp(0);
+            value
+                .label_sublist_action
+                .get_or_insert_default()
+                .sub_list_id = Some(2);
+            crate::appstate_sync::Mutation {
+                index: vec![
+                    "label_sublist".into(),
+                    i.to_string(),
+                    "12025550111@s.whatsapp.net".into(),
+                ],
+                operation: wa::syncd_mutation::SyncdOperation::Set,
+                action_value: Some(value),
+            }
+        };
+        let dispatching = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move {
+                client
+                    .dispatch_collection_mutations(
+                        (0..3).map(mutation).collect(),
+                        WAPatchName::RegularLow,
+                        7,
+                        false,
+                        false,
+                    )
+                    .await
+            })
+        };
+        // First event in the mailbox, second retained, third undispatched.
+        while client.core.event_bus.captured_pending() == 0 {
+            tokio::task::yield_now().await;
+        }
+        dispatching.abort();
+        let _ = dispatching.await;
+        let retained: usize = client
+            .app_state_pending_dispatch
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|batch| batch.mutations.len())
+            .sum();
+        assert_eq!(retained, 1, "undispatched tail retained after cancellation");
+
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < 3 {
+                receiver.recv().await.expect("channel stays open");
+                received += 1;
+            }
+            received
+        });
+        assert!(
+            client
+                .dispatch_collection_mutations(Vec::new(), WAPatchName::RegularLow, 8, false, false)
+                .await,
+            "replay completes the retained tail"
+        );
+        assert_eq!(consumer.await.unwrap(), 3);
+        assert_eq!(channel.stats().dropped_full, 0);
+        assert!(
+            client.app_state_pending_dispatch.lock().unwrap().is_empty(),
+            "nothing retained after replay"
+        );
     }
 
     /// `note_edit` must be claimed by the client dispatcher, not fall through

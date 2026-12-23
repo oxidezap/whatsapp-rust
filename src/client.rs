@@ -951,6 +951,9 @@ pub struct MemoryReport {
     /// entry count reads at most its cap. Reads empty until the first ask.
     pub link_preview_cache: CollectionStats,
     pub app_state_syncing: usize,
+    /// Committed app-state mutations retained after an abandoned dispatch,
+    /// awaiting replay before the next batch. Zero outside that window.
+    pub app_state_pending_dispatch: usize,
     /// Synced audience retention. `entries` counts top-level JIDs, custom-list
     /// records, and JIDs inside those lists. `bytes` attributes the shared
     /// action allocation once.
@@ -1159,6 +1162,10 @@ impl MemoryReport {
                 n(self.app_state_unrequested_recoveries_queued),
             ),
             ("app_state_syncing", n(self.app_state_syncing)),
+            (
+                "app_state_pending_dispatch",
+                n(self.app_state_pending_dispatch),
+            ),
             ("status_privacy", self.status_privacy.entries),
             ("signal_sessions", self.signal_sessions.entries),
             ("signal_identities", self.signal_identities.entries),
@@ -1316,6 +1323,11 @@ impl std::fmt::Display for MemoryReport {
             self.app_state_unrequested_recoveries_queued_bytes
         )?;
         writeln!(f, "  app_state_syncing:      {}", self.app_state_syncing)?;
+        writeln!(
+            f,
+            "  app_state_pending_dispatch: {}",
+            self.app_state_pending_dispatch
+        )?;
         line(f, "status_privacy:", &self.status_privacy)?;
         writeln!(f, "--- Signal store caches ---")?;
         for (name, c) in &collections[LID_PN_END..LID_PN_END + SIGNAL_CACHES] {
@@ -2475,6 +2487,12 @@ pub struct Client {
     /// [`crate::retry::RETRY_TASK_CAPACITY`].
     pub(crate) retry_task_permits: Arc<async_lock::Semaphore>,
 
+    /// Admission ceiling for detached ack-bearing stanza tasks (receipt,
+    /// notification, call), whose guaranteed-section drain can wait on a
+    /// full consumer mailbox. Past it the read loop processes inline, so
+    /// waiting tasks stay bounded instead of piling up per stanza.
+    pub(crate) ack_task_permits: Arc<async_lock::Semaphore>,
+
     /// Receipts dropped since the last successful retry-task admission,
     /// for the aggregated saturation diagnostic. Reset on recovery.
     pub(crate) retry_task_saturation_drops: AtomicUsize,
@@ -2577,6 +2595,11 @@ pub struct Client {
     /// Tracks collections currently being synced to prevent duplicate sync tasks.
     /// Matches WA Web's in-flight tracking set in WAWebSyncdCollectionsStateMachine.
     pub(crate) app_state_syncing: Arc<SyncInFlight>,
+    /// Committed app-state batches whose dispatch was abandoned (shutdown,
+    /// overflow, cancellation) before every mutation dispatched. Replayed
+    /// before the next batch; empty outside that failure window.
+    pub(crate) app_state_pending_dispatch:
+        Arc<std::sync::Mutex<std::collections::VecDeque<app_state::PendingAppStateDispatch>>>,
     /// Serializes outgoing app-state patch sends.
     ///
     /// `w:sync:app:state` is optimistic-concurrency: a patch names the base

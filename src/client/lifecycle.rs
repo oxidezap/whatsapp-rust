@@ -753,6 +753,8 @@ impl Client {
                 crate::retry::RETRY_TASK_CAPACITY,
             )),
 
+            ack_task_permits: Arc::new(async_lock::Semaphore::new(64)),
+
             retry_task_saturation_drops: AtomicUsize::new(0),
 
             history_payload_ids: Default::default(),
@@ -808,6 +810,9 @@ impl Client {
             app_state_processor: std::sync::OnceLock::new(),
             app_state_key_requests: Mutex::new(HashMap::new()),
             app_state_syncing: SyncInFlight::new(),
+            app_state_pending_dispatch: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
             app_state_send_lock: Mutex::new(()),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),

@@ -90,48 +90,77 @@ impl Client {
     }
 
     /// Drain a guaranteed event section, returning whether every retained
-    /// event was accepted. `false` means terminal shutdown abandoned the
-    /// drain: the caller must not acknowledge the stanza (or report the
-    /// sync complete) on the strength of events nobody accepted. Retained
-    /// events stay queued for a later drain either way.
+    /// event was accepted. `false` means terminal shutdown, a reconnect
+    /// past `generation`, or capture overflow abandoned the drain: the
+    /// caller must not acknowledge the stanza (or report the sync
+    /// complete) on the strength of events nobody accepted. Retained
+    /// events stay queued for a later drain either way. A section that
+    /// already completed before shutdown fired still reports its outcome.
     ///
     /// Handlers that signal freed space wake the drain directly; only a
     /// host-owned receiver (no signal) falls back to a short timer retry,
     /// and only while such an event is actually retained.
     pub(crate) async fn drain_guaranteed_section(
         &self,
-        mut section: wacore::types::events::GuaranteedSection,
+        section: wacore::types::events::GuaranteedSection,
     ) -> bool {
+        self.drain_guaranteed_section_in_generation(section, None)
+            .await
+    }
+
+    pub(crate) async fn drain_guaranteed_section_in_generation(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        generation: Option<u64>,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        if let Some(outcome) = section.completed_outcome() {
+            return outcome == SectionDrain::Accepted;
+        }
         let shutdown = self.shutdown_signal();
-        if shutdown.is_fired() {
-            return false;
-        }
-        if self.core.event_bus.captured_pending() == 0 {
-            // Warm path: nothing was refused, so there is nothing to wait
-            // for and no timer or listener is armed.
-            return section.drain().await;
-        }
         loop {
-            let drain = section.drain().fuse();
-            let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
-            futures::pin_mut!(drain, terminal);
-            let drained = futures::select_biased! {
-                _ = terminal => return false,
-                drained = drain => drained,
-            };
-            if drained {
-                return true;
+            if shutdown.is_fired()
+                || generation.is_some_and(|generation| {
+                    self.connection_generation.load(Ordering::Acquire) != generation
+                })
+            {
+                return false;
             }
-            // The head retained event waits on a host-owned receiver that
-            // cannot signal freed space; a short timer retry is what
-            // observes the freed slot. Signalled handlers never take this
-            // path: their drain waits internally and returns true.
-            let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
-            let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
-            futures::pin_mut!(retry, terminal);
-            futures::select_biased! {
-                _ = terminal => return false,
-                _ = retry => {}
+            // With a generation to watch, wake periodically to observe a
+            // reconnect the terminal signal does not cover; the drain is
+            // cancellation-safe and resumes from the retained queue.
+            let slice = if generation.is_some() {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_secs(3600)
+            };
+            let outcome = {
+                let drain = section.drain().fuse();
+                let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+                let tick = self.runtime.sleep(slice).fuse();
+                futures::pin_mut!(drain, terminal, tick);
+                futures::select_biased! {
+                    outcome = drain => Some(outcome),
+                    _ = terminal => None,
+                    _ = tick => None,
+                }
+            };
+            match outcome {
+                Some(SectionDrain::Accepted) => return true,
+                Some(SectionDrain::Dropped) => return false,
+                Some(SectionDrain::Waiting) => {
+                    // The head retained event waits on a host-owned
+                    // receiver that cannot signal freed space; a short
+                    // timer retry is what observes the freed slot.
+                    let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
+                    let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+                    futures::pin_mut!(retry, terminal);
+                    futures::select_biased! {
+                        _ = terminal => {}
+                        _ = retry => {}
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -514,6 +543,13 @@ impl Client {
             .len();
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
+        let app_state_pending_dispatch = self
+            .app_state_pending_dispatch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|batch| batch.mutations.len())
+            .sum();
         // `get()`, not the builder: a report must not be what constructs the
         // processor, so an un-synced client still reports zero.
         let (app_state_key_cache, app_state_recovery_requests) =
@@ -756,6 +792,7 @@ impl Client {
             link_preview_pending,
             link_preview_cache,
             app_state_syncing,
+            app_state_pending_dispatch,
             status_privacy,
             signal_sessions,
             signal_identities,

@@ -526,12 +526,25 @@ impl Client {
                         self.stats
                             .mark_recv_activity_at(self.runtime.monotonic_time());
                     }
-                    if self.processes_inline(node.get()) {
+                    // Ack-bearing stanzas wait on consumer acceptance at
+                    // their drain, so detached copies are admission-bounded:
+                    // past the bound the read loop itself backpressures
+                    // instead of piling up waiting tasks behind one full
+                    // mailbox.
+                    let ack_permit = match StanzaTag::try_from(node.get().tag.as_ref()) {
+                        Ok(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call) => {
+                            Some(self.ack_task_permits.try_acquire_arc())
+                        }
+                        _ => None,
+                    };
+                    if self.processes_inline(node.get()) || matches!(ack_permit, Some(None)) {
                         self.process_decrypted_node_scoped(node, shutdown).await;
                     } else {
                         let client = self.clone();
                         let shutdown = shutdown.clone();
+                        let _ack_permit = ack_permit.flatten();
                         self.runtime.spawn_detached(Box::pin(async move {
+                            let _ack_permit = _ack_permit;
                             client.process_decrypted_node_scoped(node, &shutdown).await;
                         }));
                     }
@@ -1134,7 +1147,10 @@ impl Client {
                 *offline = self.offline_batch.admit(generation, &node);
             }
             let accepted = match section.take() {
-                Some(section) => self.drain_guaranteed_section(section).await,
+                Some(section) => {
+                    self.drain_guaranteed_section_in_generation(section, Some(generation))
+                        .await
+                }
                 None => true,
             };
             if accepted
@@ -1235,7 +1251,10 @@ impl Client {
         // dispatched are still owed acceptance. The ack itself additionally
         // requires the drain to have completed.
         let accepted = match section.take() {
-            Some(section) => self.drain_guaranteed_section(section).await,
+            Some(section) => {
+                self.drain_guaranteed_section_in_generation(section, Some(generation))
+                    .await
+            }
             None => true,
         };
         if accepted

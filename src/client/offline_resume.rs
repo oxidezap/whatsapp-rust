@@ -42,10 +42,6 @@ const REQUEST_DEBOUNCE: Duration = Duration::from_millis(100);
 /// on every offline stanza, and on expiry completes the session itself.
 const STANZA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Parked in `stanza_activity` by the watchdog that completes a stalled drain,
-/// so a stanza racing that decision loses the CAS instead of being ignored.
-const INACTIVE_CLAIMED: u64 = u64::MAX;
-
 /// One booked pull request's send budget: the first attempt plus retries at
 /// doubling backoff from `SEND_RETRY_BACKOFF`. A transport failure poisons
 /// the socket's encoder, so retrying forever on it cannot succeed; when the
@@ -169,11 +165,20 @@ impl OfflineBatchCoordinator {
                 let pacing = Arc::clone(pacing);
                 let note = {
                     let mut state = pacing.state();
+                    if state.completing {
+                        return PreviewNote::Stale;
+                    }
                     // Revive an exhausted drain in the transition that adds
                     // the count. Restore the spent election slot and mark
                     // one continuation pending, unless a debounce is already
-                    // pending to book the addition.
-                    let revives = state.unbooked == 0 && state.first_booked && total > 0;
+                    // pending to book the addition. A watchdog inactive
+                    // claim is revoked here, in the same transition, so the
+                    // watchdog's completion confirmation fails and the
+                    // admitted backlog stays requestable.
+                    let revives = (state.unbooked == 0 || state.inactive_claimed)
+                        && state.first_booked
+                        && total > 0;
+                    state.inactive_claimed = false;
                     state.announced_total = state.announced_total.saturating_add(total);
                     state.unbooked = state.unbooked.saturating_add(total);
                     let mut schedule_continuation = false;
@@ -443,6 +448,15 @@ struct PacingState {
     /// the task, cleared in the transition that reserves, so an arrival and
     /// a reviving preview cannot each spawn a competing debounce.
     continuation_pending: bool,
+    /// The watchdog claimed a silent drain as inactive. A late preview
+    /// revokes the claim in the same transition that admits its backlog,
+    /// so accepted stanzas always remain requestable.
+    inactive_claimed: bool,
+    /// The watchdog confirmed completion after its inactive claim. Preview
+    /// admission and this transition share the state lock: whichever lands
+    /// first decides, and a preview after it is stale, never accepted into
+    /// a drain that is already completing.
+    completing: bool,
 }
 
 enum Work {
@@ -487,14 +501,36 @@ impl Pacing {
     }
 
     /// Claim a drain as inactive, but only if no stanza has arrived since
-    /// `seen`. A bump landing between the watchdog's read and its decision
-    /// fails the CAS, so a drain that is still being fed is never completed
-    /// behind the server's back. The sentinel it parks on is never a value
-    /// `note_stanza_activity` can reach from a fresh `arm()`.
+    /// `seen`. The claim lives in the pacing state, under the same lock
+    /// preview admission takes: a late preview revokes it while admitting
+    /// its backlog, and [`Self::confirm_inactive_completion`] then fails
+    /// instead of completing over accepted stanzas.
     fn try_claim_inactive(&self, seen: u64) -> bool {
-        self.stanza_activity
-            .compare_exchange(seen, INACTIVE_CLAIMED, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
+        if self.stanza_activity() != seen {
+            return false;
+        }
+        let mut state = self.state();
+        if self.stanza_activity() != seen || state.inactive_claimed || state.completing {
+            return false;
+        }
+        state.inactive_claimed = true;
+        true
+    }
+
+    /// Confirm an inactive claim into completion, as one transition with
+    /// preview admission. `false` means a late preview revoked the claim
+    /// (or backlog appeared) and the drain stays open.
+    fn confirm_inactive_completion(&self) -> bool {
+        let mut state = self.state();
+        if !state.inactive_claimed {
+            return false;
+        }
+        state.inactive_claimed = false;
+        if state.unbooked > 0 || state.admitted > 0 || state.failed_pulls > 0 {
+            return false;
+        }
+        state.completing = true;
+        true
     }
 
     /// Try to claim the "first arrival of just-sent batch" slot. Atomically
@@ -869,6 +905,13 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                 if !pacing.try_claim_inactive(seen) {
                     // A stanza arrived while this was deciding; the drain is
                     // alive after all, so give it another window.
+                    seen = pacing.stanza_activity();
+                    continue;
+                }
+                if !pacing.confirm_inactive_completion() {
+                    // A late preview revoked the claim while admitting its
+                    // backlog; that backlog remains requestable and the
+                    // drain stays open for it.
                     seen = pacing.stanza_activity();
                     continue;
                 }
@@ -1963,6 +2006,48 @@ mod tests {
                 "its stanzas are owed, and the two arrived batches are settled"
             );
         }
+    }
+
+    /// A late preview landing after the watchdog claimed inactivity
+    /// revokes the claim while admitting its backlog: completion cannot
+    /// confirm over accepted stanzas, and they remain requestable. Once
+    /// completion does confirm, a later preview is stale instead of being
+    /// accepted into a completing drain.
+    #[test]
+    fn late_preview_revokes_inactive_claim_and_stays_requestable() {
+        let coord = OfflineBatchCoordinator::new();
+        let _released = coord.arm(7, 200);
+        assert_eq!(coord.unbooked(), 0);
+        let pacing = coord.current_pacing(7).expect("armed");
+        let seen = coord.stanza_activity();
+        assert!(pacing.try_claim_inactive(seen));
+        match coord.note_preview(7, 400) {
+            PreviewNote::Accumulated {
+                announced,
+                schedule_continuation,
+                ..
+            } => {
+                assert_eq!(announced, 600);
+                assert!(
+                    schedule_continuation,
+                    "revived backlog books a continuation"
+                );
+            }
+            _ => panic!("late preview must accumulate"),
+        }
+        assert!(
+            !pacing.confirm_inactive_completion(),
+            "completion must not confirm over the accepted backlog"
+        );
+        assert_eq!(coord.unbooked(), 400);
+
+        let coord = OfflineBatchCoordinator::new();
+        let _released = coord.arm(7, 200);
+        let pacing = coord.current_pacing(7).expect("armed");
+        assert!(pacing.try_claim_inactive(coord.stanza_activity()));
+        assert!(pacing.confirm_inactive_completion());
+        assert!(matches!(coord.note_preview(7, 400), PreviewNote::Stale));
+        assert_eq!(coord.unbooked(), 0);
     }
 
     /// S4: a window of silence while we hold the drain open is our own
