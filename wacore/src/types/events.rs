@@ -940,7 +940,7 @@ impl CoreEventBus {
                     .queue
                     .iter()
                     .flat_map(|entry| entry.pending.iter())
-                    .map(|handler| Arc::as_ptr(handler) as usize)
+                    .map(|handler| Arc::as_ptr(handler) as *const () as usize)
                     .collect()
             } else {
                 Vec::new()
@@ -952,7 +952,7 @@ impl CoreEventBus {
             if !entry.interest.wants(kind) {
                 continue;
             }
-            let queued_behind = blocked.contains(&(Arc::as_ptr(&entry.handler) as usize));
+            let queued_behind = blocked.contains(&(Arc::as_ptr(&entry.handler) as *const () as usize));
             if queued_behind || !entry.handler.try_handle_event(Arc::clone(&event)) {
                 refused
                     .get_or_insert_with(Vec::new)
@@ -1312,7 +1312,7 @@ impl GuaranteedSection {
                     .snapshot()
                     .handlers
                     .iter()
-                    .map(|entry| Arc::as_ptr(&entry.handler) as usize)
+                    .map(|entry| Arc::as_ptr(&entry.handler) as *const () as usize)
                     .collect();
                 // Listeners first, retry second: space freeing between the
                 // failed retry and registration would otherwise notify
@@ -1322,11 +1322,11 @@ impl GuaranteedSection {
                 // retry — never on one that just accepted.
                 let listeners: Vec<(usize, Option<event_listener::EventListener>)> = pending
                     .iter()
-                    .map(|handler| (Arc::as_ptr(handler) as usize, handler.space_listener()))
+                    .map(|handler| (Arc::as_ptr(handler) as *const () as usize, handler.space_listener()))
                     .collect();
                 let mut remaining = Vec::new();
                 for handler in pending {
-                    if !subscribed.contains(&(Arc::as_ptr(&handler) as usize)) {
+                    if !subscribed.contains(&(Arc::as_ptr(&handler) as *const () as usize)) {
                         handler.on_event_dropped();
                     } else if !handler.try_handle_event(Arc::clone(&event)) {
                         remaining.push(handler);
@@ -1351,7 +1351,7 @@ impl GuaranteedSection {
                 }
                 let remaining_ptrs: Vec<usize> = remaining
                     .iter()
-                    .map(|handler| Arc::as_ptr(handler) as usize)
+                    .map(|handler| Arc::as_ptr(handler) as *const () as usize)
                     .collect();
                 let mut waiters: Vec<event_listener::EventListener> = Vec::new();
                 let mut unsignalled = false;
@@ -1400,7 +1400,7 @@ impl Drop for GuaranteedSection {
             // Abandoned section: its retained events stay queued for the
             // next drain, and its overflow records may now be pruned —
             // no producer will report this section's outcome.
-            self.finish(SectionDrain::Dropped);
+            let _ = self.finish(SectionDrain::Dropped);
         }
     }
 }
