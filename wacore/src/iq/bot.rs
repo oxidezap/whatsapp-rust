@@ -19,7 +19,7 @@
 
 use crate::WireEnum;
 use crate::download::{Downloadable, MediaType};
-use crate::iq::node::{IqParseError, optional_attr, required_child};
+use crate::iq::node::{IqParseError, required_child};
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
@@ -265,16 +265,40 @@ impl BotDefault {
 /// only uses `type` for presentation, so filtering to `type="all"` here would
 /// silently drop the bots that a `category` or `featured` section is the sole
 /// carrier of.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, crate::ProtocolNode)]
+#[protocol(
+    tag = "bot",
+    error = "BotParseError",
+    empty_children,
+    validate = "validate"
+)]
 #[non_exhaustive]
 pub struct BotList {
+    #[attr(name = "v", string_enum)]
     pub version: BotListVersion,
     /// Cache handle for the directory; `v="3"` only.
+    #[attr(name = "bhash", optional)]
     pub bhash: Option<String>,
     /// The bot the client should offer by default. Mandatory in `v="2"`,
     /// optional in `v="3"`, and not necessarily repeated inside a section.
+    #[child(name = "default")]
     pub default_bot: Option<BotDefault>,
+    #[child(name = "section")]
     pub sections: Vec<BotListSection>,
+}
+
+impl BotList {
+    // Each version has one attribute the other does not require, and the official
+    // parser rejects its whole variant when that one is absent: <default> for v2,
+    // bhash for v3. An unknown version is an unknown contract, so it is held to
+    // neither rule.
+    fn validate(&self) -> Result<(), BotParseError> {
+        match self.version {
+            BotListVersion::V2 if self.default_bot.is_none() => Err(BotParseError::MissingDefault),
+            BotListVersion::V3 if self.bhash.is_none() => Err(BotParseError::MissingBhash),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl BotList {
@@ -305,62 +329,6 @@ impl BotList {
     /// The default bot's JID, if the server named one.
     pub fn default_jid(&self) -> Option<&Jid> {
         self.default_bot.as_ref().map(|bot| &bot.jid)
-    }
-}
-
-impl ProtocolNode for BotList {
-    type Error = BotParseError;
-
-    fn tag(&self) -> &'static str {
-        "bot"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("bot").attr("v", self.version.as_str());
-        if let Some(bhash) = self.bhash {
-            builder = builder.attr("bhash", bhash);
-        }
-        let mut children = Vec::with_capacity(self.sections.len() + 1);
-        if let Some(default_bot) = self.default_bot {
-            children.push(default_bot.into_node());
-        }
-        children.extend(self.sections.into_iter().map(ProtocolNode::into_node));
-        builder.children(children).build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        let version = optional_attr(node, "v").ok_or(BotParseError::MissingAttribute {
-            tag: "bot",
-            attribute: "v",
-        })?;
-        let version = BotListVersion::from(version.as_ref());
-        let default_bot = node
-            .get_optional_child("default")
-            .map(BotDefault::try_from_node_ref)
-            .transpose()?;
-        let bhash = optional_attr(node, "bhash").map(|v| v.to_string());
-        // Each version has one attribute the other does not require, and the official
-        // parser rejects its whole variant when that one is absent: <default> for v2,
-        // bhash for v3. An unknown version is an unknown contract, so it is held to
-        // neither rule.
-        match version {
-            BotListVersion::V2 if default_bot.is_none() => {
-                return Err(BotParseError::MissingDefault);
-            }
-            BotListVersion::V3 if bhash.is_none() => {
-                return Err(BotParseError::MissingBhash);
-            }
-            _ => {}
-        }
-        Ok(Self {
-            version,
-            bhash,
-            default_bot,
-            sections: node
-                .get_children_by_tag("section")
-                .map(BotListSection::try_from_node_ref)
-                .collect::<Result<Vec<_>, _>>()?,
-        })
     }
 }
 
