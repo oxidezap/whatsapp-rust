@@ -819,15 +819,11 @@ impl Client {
                         }
                     } else {
                         // The coordinator owns the announcement. The first preview
-                        // of a generation starts the counts, an early repeat adds
-                        // to the total without touching processed work, and a
-                        // late repeat is dropped. Use stronger memory ordering
-                        // for these state transitions.
-                        match self.offline_batch.note_preview(
-                            generation,
-                            count,
-                            self.runtime.monotonic_time(),
-                        ) {
+                        // of a generation starts the counts and a repeat adds
+                        // to the total without touching processed work, however
+                        // late it lands. Use stronger memory ordering for these
+                        // state transitions.
+                        match self.offline_batch.note_preview(generation, count) {
                             offline_resume::PreviewNote::Started { announced } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -849,6 +845,7 @@ impl Client {
                             offline_resume::PreviewNote::Accumulated {
                                 announced,
                                 schedule_continuation,
+                                retry_failed_pull,
                             } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -859,6 +856,16 @@ impl Client {
                                     // the backlog. Spawn its debounced task. No
                                     // first batch is claimed here.
                                     offline_resume::spawn_scheduled_continuation(
+                                        Arc::clone(self),
+                                        generation,
+                                    );
+                                }
+                                if retry_failed_pull {
+                                    // The coordinator claimed one recorded
+                                    // failed pull in the same transition.
+                                    // Resend that booked request; nothing
+                                    // new is booked for it.
+                                    offline_resume::spawn_failed_pull_retry(
                                         Arc::clone(self),
                                         generation,
                                     );
@@ -877,8 +884,7 @@ impl Client {
                                         .store(true, Ordering::Release);
                                 }
                             }
-                            offline_resume::PreviewNote::RejectedLate
-                            | offline_resume::PreviewNote::Stale => {}
+                            offline_resume::PreviewNote::Stale => {}
                         }
                     }
                 }

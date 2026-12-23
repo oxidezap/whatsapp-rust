@@ -46,13 +46,22 @@ const STANZA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 /// so a stanza racing that decision loses the CAS instead of being ignored.
 const INACTIVE_CLAIMED: u64 = u64::MAX;
 
-/// Mirrors `WAWebOfflineResumeConst.OFFLINE_PREVIEW_PERIOD_MS`, measured on
-/// the monotonic clock from the first preview and never sliding.
-const PREVIEW_ACCUMULATE_WINDOW: Duration = Duration::from_millis(1_000);
+/// One booked pull request's send budget: the first attempt plus retries at
+/// doubling backoff from `SEND_RETRY_BACKOFF`. A transport failure poisons
+/// the socket's encoder, so retrying forever on it cannot succeed; when the
+/// budget is spent the pull is recorded as failed and a later preview or
+/// watchdog window resends it, by which time a live socket may stand behind
+/// the same generation. The booking is never remade: a resend asks for the
+/// batch already counted in `outstanding`.
+const SEND_ATTEMPTS: u32 = 4;
+const SEND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// What one preview did to the announcement of its generation.
 /// `schedule_continuation` marks that this repeat revived an exhausted
 /// drain and already marked one continuation pending for the caller to spawn.
+/// `retry_failed_pull` marks that this repeat claimed one recorded failed
+/// pull for the caller to resend; claiming it in the same transition is what
+/// keeps two repeats from resending the same booked request twice.
 pub(crate) enum PreviewNote {
     Started {
         announced: usize,
@@ -60,8 +69,8 @@ pub(crate) enum PreviewNote {
     Accumulated {
         announced: usize,
         schedule_continuation: bool,
+        retry_failed_pull: bool,
     },
-    RejectedLate,
     Stale,
 }
 
@@ -143,15 +152,14 @@ impl OfflineBatchCoordinator {
     }
 
     /// Record one preview against its generation announcement. The first
-    /// preview creates pacing unbooked and unarmed. A repeat inside the
-    /// monotonic window adds its count. A later repeat adds nothing. Either
+    /// preview creates pacing unbooked and unarmed. A repeat of the same
+    /// generation always adds its count, however late it lands: the server
+    /// announcing more backlog is the only signal that backlog exists, and
+    /// dropping it would strand those stanzas until a reconnect. A repeat
+    /// that revives an exhausted drain marks one continuation pending, and
+    /// one that finds a recorded failed pull claims its resend. Either
     /// repeat shifts the inactivity window. Older generations are stale.
-    pub(crate) fn note_preview(
-        &self,
-        generation: u64,
-        total: usize,
-        now: wacore::time::Instant,
-    ) -> PreviewNote {
+    pub(crate) fn note_preview(&self, generation: u64, total: usize) -> PreviewNote {
         let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pacing) = slot.as_ref() {
             if pacing.generation > generation {
@@ -161,34 +169,34 @@ impl OfflineBatchCoordinator {
                 let pacing = Arc::clone(pacing);
                 let note = {
                     let mut state = pacing.state();
-                    let first = *state.first_preview.get_or_insert(now);
-                    if now.saturating_duration_since(first) < PREVIEW_ACCUMULATE_WINDOW {
-                        // Revive an exhausted drain in the transition that
-                        // adds the count. Restore the spent election slot
-                        // and mark one continuation pending, unless a
-                        // debounce is already pending to book the addition.
-                        let revives = state.unbooked == 0 && state.first_booked && total > 0;
-                        state.announced_total = state.announced_total.saturating_add(total);
-                        state.unbooked = state.unbooked.saturating_add(total);
-                        let mut schedule_continuation = false;
-                        if revives {
-                            let _ = pacing.prev_batch_inflight.compare_exchange(
-                                false,
-                                true,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
-                            if !state.continuation_pending {
-                                state.continuation_pending = true;
-                                schedule_continuation = true;
-                            }
+                    // Revive an exhausted drain in the transition that adds
+                    // the count. Restore the spent election slot and mark
+                    // one continuation pending, unless a debounce is already
+                    // pending to book the addition.
+                    let revives = state.unbooked == 0 && state.first_booked && total > 0;
+                    state.announced_total = state.announced_total.saturating_add(total);
+                    state.unbooked = state.unbooked.saturating_add(total);
+                    let mut schedule_continuation = false;
+                    if revives {
+                        let _ = pacing.prev_batch_inflight.compare_exchange(
+                            false,
+                            true,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if !state.continuation_pending {
+                            state.continuation_pending = true;
+                            schedule_continuation = true;
                         }
-                        PreviewNote::Accumulated {
-                            announced: state.announced_total,
-                            schedule_continuation,
-                        }
-                    } else {
-                        PreviewNote::RejectedLate
+                    }
+                    let retry_failed_pull = state.failed_pulls > 0;
+                    if retry_failed_pull {
+                        state.failed_pulls -= 1;
+                    }
+                    PreviewNote::Accumulated {
+                        announced: state.announced_total,
+                        schedule_continuation,
+                        retry_failed_pull,
                     }
                 };
                 pacing.note_stanza_activity();
@@ -200,7 +208,6 @@ impl OfflineBatchCoordinator {
         // through the old generation's armed flag.
         self.armed.store(false, Ordering::Release);
         let pacing = Arc::new(Pacing::new(generation, total));
-        pacing.state().first_preview = Some(now);
         *slot = Some(pacing);
         PreviewNote::Started { announced: total }
     }
@@ -353,6 +360,19 @@ impl OfflineBatchCoordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn failed_pulls(&self) -> usize {
+        self.test_pacing()
+            .map_or(0, |pacing| pacing.state().failed_pulls)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mark_failed_pull(&self) {
+        if let Some(pacing) = self.test_pacing() {
+            pacing.mark_failed_pull();
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn continuation_pending(&self) -> bool {
         self.test_pacing()
             .is_some_and(|pacing| pacing.state().continuation_pending)
@@ -404,10 +424,12 @@ struct PacingState {
     /// `outstanding`, so neither of those still holds the announcement once
     /// work has moved.
     announced_total: usize,
-    /// Monotonic time of the first preview, origin of the accumulation
-    /// window. Set once by the creating note. Monotonic so a wall adjustment
-    /// cannot extend the window.
-    first_preview: Option<wacore::time::Instant>,
+    /// Booked pull requests whose send budget was spent without the request
+    /// leaving. Each one is still counted in `outstanding`; a resend claimed
+    /// by a repeat preview or a watchdog window asks for that same batch
+    /// again and books nothing new. Counted, not flagged, so two failed
+    /// requests are owed two resends.
+    failed_pulls: usize,
     /// The first batch has been booked. Set in the same transition that books
     /// it, so no second claim can book, or send, another.
     first_booked: bool,
@@ -439,10 +461,19 @@ enum Reservation {
 }
 
 /// What a whole window of silence means for the drain.
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SilentDrain {
-    /// Our own pacing is holding the drain open: wait instead of completing.
-    Backpressure,
-    /// Nothing is in a lane: the server stopped, and the resume completes.
+    /// A booked pull never left: resend it instead of completing. The claim
+    /// is taken in the same transition that decides it, so one failed pull
+    /// is resent once per window, never by two windows at once.
+    RetryPull,
+    /// The drain is still owed work — stanzas in a lane, or announced
+    /// backlog no request has booked yet: wait instead of completing.
+    /// Completing here would suppress the continuation that backlog is
+    /// waiting for and strand it until a reconnect.
+    Waiting,
+    /// Nothing is in a lane and nothing is left unbooked: the server
+    /// stopped, and the resume completes.
     Idle,
 }
 
@@ -616,15 +647,29 @@ impl Pacing {
         released
     }
 
+    /// Record one booked pull request that never left, for a repeat preview
+    /// or a watchdog window to resend.
+    fn mark_failed_pull(&self) {
+        let mut state = self.state();
+        state.failed_pulls = state.failed_pulls.saturating_add(1);
+    }
+
     /// Decide what a window without a single offline stanza means.
     ///
     /// Silence never settles what the server still owes: a late response is
     /// not an absent one, and booking another batch on top of it is exactly
-    /// how a lane would be handed a third. With no pending local work, the resume
-    /// completes as it did before pacing, and no further request leaves.
+    /// how a lane would be handed a third. While announced backlog is still
+    /// unbooked the drain is not done either, however quiet the wire is —
+    /// completing would suppress its continuation. A pull that never left
+    /// is resent. Only with nothing admitted, nothing unbooked and no
+    /// failed pull does the resume complete as it did before pacing.
     fn settle_silent(&self) -> SilentDrain {
-        if self.state().admitted > 0 {
-            SilentDrain::Backpressure
+        let mut state = self.state();
+        if state.failed_pulls > 0 {
+            state.failed_pulls -= 1;
+            SilentDrain::RetryPull
+        } else if state.admitted > 0 || state.unbooked > 0 {
+            SilentDrain::Waiting
         } else {
             SilentDrain::Idle
         }
@@ -736,12 +781,11 @@ pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usi
         return;
     }
     let runtime = client.runtime.clone();
+    // Subscribed at the spawn, as the watchdog does, for this connection.
+    let shutdown = client.connection_shutdown_signal();
     runtime
         .spawn(Box::pin(async move {
-            if !first_batch_allowed(&client, generation) {
-                return;
-            }
-            let _ = send_batch(&client, BATCH_SIZE).await;
+            send_pull_retrying(&client, generation, &shutdown, first_batch_allowed).await;
         }))
         .detach();
 }
@@ -752,9 +796,7 @@ pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usi
 pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
     let generation = client.connection_generation.load(Ordering::Acquire);
     // Fixtures reach the claim without the read loop tracker, so note first.
-    let _ = client
-        .offline_batch
-        .note_preview(generation, total, client.runtime.monotonic_time());
+    let _ = client.offline_batch.note_preview(generation, total);
     if !arm_preview(&client, generation, total) {
         return;
     }
@@ -762,6 +804,9 @@ pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
     // after the await: an arrival (primer) processed concurrently with this
     // send may have legitimately won the CAS already, and republishing would
     // let a second arrival win again and schedule a duplicate continuation.
+    // One attempt, no retry budget and no failed-pull record: fixtures arm
+    // drains on clients with no socket, and the arming is what they are
+    // after. Production first batches go through `spawn_first_batch`.
     let _ = send_batch(&client, BATCH_SIZE).await;
 }
 
@@ -806,15 +851,20 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                     continue;
                 }
                 // Silence alone does not mean the server gave up: the drain may
-                // be waiting on local work that will release a parked request.
+                // be waiting on local work that will release a parked request,
+                // or on announced backlog no request has booked yet.
                 // Completing it now would prevent that request from going out.
-                // Decided before the claim, so a drain that stays open is never
-                // left parked on the inactive sentinel.
-                if matches!(
-                    client.offline_batch.settle_silent_drain(generation),
-                    SilentDrain::Backpressure
-                ) {
-                    continue;
+                // A pull that never left is resent instead. Decided before
+                // the claim, so a drain that stays open is never left parked
+                // on the inactive sentinel.
+                match client.offline_batch.settle_silent_drain(generation) {
+                    SilentDrain::RetryPull => {
+                        resend_failed_pull(&client, generation).await;
+                        seen = pacing.stanza_activity();
+                        continue;
+                    }
+                    SilentDrain::Waiting => continue,
+                    SilentDrain::Idle => {}
                 }
                 if !pacing.try_claim_inactive(seen) {
                     // A stanza arrived while this was deciding; the drain is
@@ -875,6 +925,78 @@ async fn send_batch(client: &Client, count: u32) -> Result<(), ()> {
     Ok(())
 }
 
+/// Send one already-booked pull request, retrying a failed send inside the
+/// task that owns the booking. Exactly one task owns each booking — the
+/// first-batch claim, a reservation, a deferred release — so retries here
+/// can never double-send a booking a duplicate preview also claimed. Every
+/// attempt rechecks that the request may still leave and shifts the
+/// watchdog window, so a drain whose pull is being retried is not completed
+/// behind the retry's back. When the budget is spent the pull is recorded
+/// as failed for a repeat preview or a watchdog window to resend; the
+/// booking itself is never remade.
+async fn send_pull_retrying(
+    client: &Client,
+    generation: u64,
+    shutdown: &wacore::runtime::ShutdownSignal,
+    allowed: fn(&Client, u64) -> bool,
+) {
+    let mut backoff = SEND_RETRY_BACKOFF;
+    for attempt in 1..=SEND_ATTEMPTS {
+        if !allowed(client, generation) {
+            return;
+        }
+        if let Some(pacing) = client.offline_batch.current_pacing(generation) {
+            pacing.note_stanza_activity();
+        }
+        if send_batch(client, BATCH_SIZE).await.is_ok() {
+            return;
+        }
+        if attempt == SEND_ATTEMPTS {
+            break;
+        }
+        futures::select! {
+            _ = client.runtime.sleep(backoff).fuse() => {}
+            _ = wacore::runtime::wait_for_shutdown(shutdown).fuse() => return,
+        }
+        backoff *= 2;
+    }
+    if let Some(pacing) = client.offline_batch.current_pacing(generation) {
+        pacing.mark_failed_pull();
+    }
+}
+
+/// Resend one recorded failed pull the caller already claimed, booking
+/// nothing new. A resend that may not leave, or that fails again, is
+/// recorded again for the next claim; a generation whose pacing is gone
+/// has nothing left to record on.
+async fn resend_failed_pull(client: &Client, generation: u64) {
+    let Some(pacing) = client.offline_batch.current_pacing(generation) else {
+        return;
+    };
+    if !continuation_allowed(client, generation) {
+        pacing.mark_failed_pull();
+        return;
+    }
+    // The resend's first arrival elects the next continuation, as any
+    // batch request's does.
+    pacing.note_stanza_activity();
+    pacing.mark_batch_inflight();
+    if send_batch(client, BATCH_SIZE).await.is_err() {
+        pacing.mark_failed_pull();
+    }
+}
+
+/// Spawn the resend of one failed pull a repeat preview claimed in
+/// `note_preview`. The tracker calls this only for that claimed transition.
+pub(crate) fn spawn_failed_pull_retry(client: Arc<Client>, generation: u64) {
+    let runtime = client.runtime.clone();
+    runtime
+        .spawn(Box::pin(async move {
+            resend_failed_pull(&client, generation).await;
+        }))
+        .detach();
+}
+
 fn schedule_continuation(client: Arc<Client>, generation: u64) {
     let Some(pacing) = client.offline_batch.current_pacing(generation) else {
         return;
@@ -896,6 +1018,8 @@ pub(crate) fn spawn_scheduled_continuation(client: Arc<Client>, generation: u64)
 
 fn spawn_debounce(client: Arc<Client>, generation: u64) {
     let runtime = client.runtime.clone();
+    // Subscribed at the spawn, as the watchdog does, for this connection.
+    let shutdown = client.connection_shutdown_signal();
     runtime
         .spawn(Box::pin(async move {
             client.runtime.sleep(REQUEST_DEBOUNCE).await;
@@ -913,7 +1037,7 @@ fn spawn_debounce(client: Arc<Client>, generation: u64) {
                         "Continuation batch (count={})",
                         BATCH_SIZE,
                     );
-                    send_continuation(&client, generation).await;
+                    send_continuation(&client, generation, &shutdown).await;
                 }
                 // Parked under the lock that settles finishes, so the finish
                 // that opens the gate always sees it. Nothing here waits.
@@ -944,7 +1068,11 @@ fn continuation_allowed(client: &Client, generation: u64) -> bool {
             .is_some_and(|queues| queues.draining.load(Ordering::Acquire))
 }
 
-async fn send_continuation(client: &Client, generation: u64) {
+async fn send_continuation(
+    client: &Client,
+    generation: u64,
+    shutdown: &wacore::runtime::ShutdownSignal,
+) {
     let Some(pacing) = client.offline_batch.current_pacing(generation) else {
         return;
     };
@@ -953,7 +1081,7 @@ async fn send_continuation(client: &Client, generation: u64) {
     // arrival during the send cannot be overwritten by its completion.
     pacing.note_stanza_activity();
     pacing.mark_batch_inflight();
-    let _ = send_batch(client, BATCH_SIZE).await;
+    send_pull_retrying(client, generation, shutdown, continuation_allowed).await;
 }
 
 /// The generation's one sender of parked requests: each message on `released`
@@ -985,7 +1113,7 @@ fn spawn_release_sender(
                     "Deferred continuation batch (count={}) after inbound work caught up",
                     BATCH_SIZE,
                 );
-                send_continuation(&client, generation).await;
+                send_continuation(&client, generation, &shutdown).await;
             }
         }))
         .detach();
@@ -995,10 +1123,6 @@ fn spawn_release_sender(
 mod tests {
     use super::*;
     use std::sync::Barrier;
-
-    fn at(ms: u64) -> wacore::time::Instant {
-        wacore::time::Instant::ZERO + Duration::from_millis(ms)
-    }
 
     async fn gated_client() -> (
         Arc<Client>,
@@ -1122,7 +1246,11 @@ mod tests {
         assert!(client.offline_batch.try_claim_first_arrival());
         let seen = client.offline_batch.stanza_activity();
         let send_client = client.clone();
-        let sender = tokio::spawn(async move { send_continuation(&send_client, generation).await });
+        let shutdown = client.connection_shutdown_signal();
+        let sender =
+            tokio::spawn(
+                async move { send_continuation(&send_client, generation, &shutdown).await },
+            );
         started.recv().await.unwrap();
         let activity = client.offline_batch.stanza_activity();
         assert!(
@@ -1147,7 +1275,11 @@ mod tests {
         let generation = client.connection_generation.load(Ordering::Acquire);
         client.offline_batch.arm(generation, 1_000);
         let send_client = client.clone();
-        let sender = tokio::spawn(async move { send_continuation(&send_client, generation).await });
+        let shutdown = client.connection_shutdown_signal();
+        let sender =
+            tokio::spawn(
+                async move { send_continuation(&send_client, generation, &shutdown).await },
+            );
         started.recv().await.unwrap();
         client.offline_batch.reset();
         client.set_generation_for_test(generation + 1, Ordering::Release);
@@ -1241,14 +1373,14 @@ mod tests {
         );
     }
 
-    /// The accumulation window mirrors Web's one second from the first
-    /// preview: inside it a repeat adds to the announcement, at the boundary
-    /// it is dropped, and neither repeat can claim another first batch.
+    /// A repeat preview adds to the announcement however late it lands:
+    /// there is no accumulation window to fall out of, and no repeat can
+    /// claim another first batch.
     #[test]
-    fn repeated_previews_accumulate_early_and_stop_at_the_window_boundary() {
+    fn repeated_previews_always_accumulate() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 1_000, at(10_000)),
+            coord.note_preview(7, 1_000),
             PreviewNote::Started { announced: 1_000 }
         ));
         let _released = coord
@@ -1258,10 +1390,11 @@ mod tests {
         assert_eq!(coord.unbooked(), 800);
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(10_999)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 1_400,
-                schedule_continuation: false
+                schedule_continuation: false,
+                retry_failed_pull: false
             }
         ));
         assert_eq!(coord.announced_total(), 1_400);
@@ -1274,14 +1407,19 @@ mod tests {
 
         let activity = coord.stanza_activity();
         assert!(matches!(
-            coord.note_preview(7, 400, at(11_000)),
-            PreviewNote::RejectedLate
+            coord.note_preview(7, 400),
+            PreviewNote::Accumulated {
+                announced: 1_800,
+                schedule_continuation: false,
+                retry_failed_pull: false
+            }
         ));
-        assert_eq!(coord.announced_total(), 1_400);
-        assert_eq!(coord.unbooked(), 1_200);
+        assert_eq!(coord.announced_total(), 1_800);
+        assert_eq!(coord.unbooked(), 1_600);
+        assert_eq!(coord.outstanding(), 200, "still nothing rebooked");
         assert!(
             coord.stanza_activity() > activity,
-            "a rejected repeat still shifts the inactivity window"
+            "a repeat shifts the inactivity window"
         );
         assert!(
             coord.claim_first_batch(7).is_none(),
@@ -1297,7 +1435,7 @@ mod tests {
     fn an_exhausted_drain_revives_when_a_preview_adds_backlog() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 2, at(1_000)),
+            coord.note_preview(7, 2),
             PreviewNote::Started { announced: 2 }
         ));
         assert!(coord.claim_first_batch(7).is_some());
@@ -1315,10 +1453,11 @@ mod tests {
         assert!(!pacing.try_claim_first_arrival(), "the election is spent");
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(1_500)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 402,
-                schedule_continuation: true
+                schedule_continuation: true,
+                retry_failed_pull: false
             }
         ));
         assert!(
@@ -1336,10 +1475,11 @@ mod tests {
         // Eligibility is restored, so the next arrival can elect again.
         assert!(pacing.try_claim_first_arrival());
         assert!(matches!(
-            coord.note_preview(7, 10, at(1_600)),
+            coord.note_preview(7, 10),
             PreviewNote::Accumulated {
                 announced: 412,
-                schedule_continuation: false
+                schedule_continuation: false,
+                retry_failed_pull: false
             }
         ));
         assert!(matches!(
@@ -1357,7 +1497,7 @@ mod tests {
     fn a_preview_added_while_a_debounce_is_pending_books_once() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 2, at(1_000)),
+            coord.note_preview(7, 2),
             PreviewNote::Started { announced: 2 }
         ));
         assert!(coord.claim_first_batch(7).is_some());
@@ -1366,10 +1506,11 @@ mod tests {
         assert!(pacing.try_mark_continuation_pending());
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(1_500)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 402,
-                schedule_continuation: false
+                schedule_continuation: false,
+                retry_failed_pull: false
             }
         ));
         assert!(matches!(
@@ -1393,7 +1534,7 @@ mod tests {
                 let line_up = Arc::clone(&line_up);
                 handles.push(scope.spawn(move || {
                     line_up.wait();
-                    let _ = coord.note_preview(7, 500, at(1_000));
+                    let _ = coord.note_preview(7, 500);
                     coord.claim_first_batch(7).is_some()
                 }));
             }
@@ -1415,21 +1556,18 @@ mod tests {
     fn a_stale_generation_preview_leaves_the_live_announcement_alone() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(9, 1_000, at(1_000)),
+            coord.note_preview(9, 1_000),
             PreviewNote::Started { announced: 1_000 }
         ));
         assert!(coord.claim_first_batch(9).is_some());
 
-        assert!(matches!(
-            coord.note_preview(7, 500, at(1_010)),
-            PreviewNote::Stale
-        ));
+        assert!(matches!(coord.note_preview(7, 500), PreviewNote::Stale));
         assert!(coord.claim_first_batch(7).is_none());
         assert_eq!(coord.announced_total(), 1_000);
         assert_eq!(coord.outstanding(), 200);
 
         assert!(matches!(
-            coord.note_preview(10, 400, at(1_020)),
+            coord.note_preview(10, 400),
             PreviewNote::Started { announced: 400 }
         ));
         assert!(coord.claim_first_batch(10).is_some());
@@ -1437,33 +1575,42 @@ mod tests {
         assert_eq!(coord.outstanding(), 200);
     }
 
-    /// A first send that fails keeps its booking, and a duplicate preview
-    /// does not resend it. A delayed preview from the retired generation
-    /// sends nothing on the new one, which claims its own first batch.
+    /// A first send that fails keeps its booking and retries inside its own
+    /// task's budget; a duplicate preview during that budget claims no
+    /// parallel resend. Once the budget is spent the pull is recorded as
+    /// failed, and the next repeat preview claims exactly one resend of the
+    /// same booking. A delayed preview from the retired generation sends
+    /// nothing on the new one, which claims its own first batch.
     #[tokio::test]
-    async fn a_failed_first_send_is_not_resent_for_a_duplicate_preview() {
-        struct FailingTransport {
+    async fn a_failed_first_send_retries_then_resends_on_a_repeat_preview() {
+        struct FlakyTransport {
             sends: Arc<std::sync::atomic::AtomicUsize>,
+            failing: Arc<AtomicBool>,
         }
         #[async_trait::async_trait]
-        impl crate::transport::Transport for FailingTransport {
+        impl crate::transport::Transport for FlakyTransport {
             async fn send(&self, _: bytes::Bytes) -> Result<(), crate::transport::TransportError> {
                 self.sends.fetch_add(1, Ordering::AcqRel);
-                Err(std::io::Error::other("synthetic send failure").into())
+                if self.failing.load(Ordering::Acquire) {
+                    Err(std::io::Error::other("synthetic send failure").into())
+                } else {
+                    Ok(())
+                }
             }
             async fn disconnect(&self) {}
         }
         let (client, _) = crate::test_utils::create_iq_test_client().await;
         client.enter_drain_mode_for_tests();
         let sends = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        // A failed send tears the installed socket down, so the new
-        // generation's attempt below installs a fresh one over the same
-        // counting transport.
+        let failing = Arc::new(AtomicBool::new(true));
+        // A failed send poisons the installed socket's encoder, so a resend
+        // that can succeed installs a fresh socket over the same transport.
         let install = || {
             *client.noise_socket.lock().unwrap() = Some(Arc::new(crate::socket::NoiseSocket::new(
                 client.runtime.clone(),
-                Arc::new(FailingTransport {
+                Arc::new(FlakyTransport {
                     sends: Arc::clone(&sends),
+                    failing: Arc::clone(&failing),
                 }),
                 wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
                 wacore::handshake::NoiseCipher::new(&[0; 32]).unwrap(),
@@ -1475,9 +1622,7 @@ mod tests {
 
         // The tracker notes the preview before the handler claims it. These
         // fixtures drive the claim directly, so note first.
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(1_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
         crate::test_utils::poll_until("the first batch send to be attempted", || {
             sends.load(Ordering::Acquire) == 1
@@ -1489,9 +1634,18 @@ mod tests {
             "the failed send keeps its booking"
         );
 
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 400, at(1_500));
+        // A duplicate preview while the retry budget is still running adds
+        // its count but claims no resend of its own: the booking's one task
+        // is already retrying it.
+        let note = client.offline_batch.note_preview(generation, 400);
+        assert!(matches!(
+            note,
+            PreviewNote::Accumulated {
+                announced: 1_400,
+                retry_failed_pull: false,
+                ..
+            }
+        ));
         spawn_first_batch(Arc::clone(&client), generation, 400);
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -1499,31 +1653,70 @@ mod tests {
         assert_eq!(
             sends.load(Ordering::Acquire),
             1,
-            "a duplicate preview does not resend the first batch"
+            "a duplicate preview does not resend the first batch in parallel"
         );
         assert_eq!(client.offline_batch.outstanding(), 200);
 
+        // The budget spends itself against the poisoned socket and the pull
+        // is recorded as failed, still booked exactly once.
+        crate::test_utils::poll_until("the failed pull to be recorded", || {
+            client.offline_batch.failed_pulls() == 1
+        })
+        .await;
+        assert_eq!(client.offline_batch.outstanding(), 200);
+
+        // A live socket stands behind the generation again. The next repeat
+        // preview claims the recorded pull and resends the same booking.
+        failing.store(false, Ordering::Release);
+        install();
+        let note = client.offline_batch.note_preview(generation, 10);
+        assert!(matches!(
+            note,
+            PreviewNote::Accumulated {
+                retry_failed_pull: true,
+                ..
+            }
+        ));
+        spawn_failed_pull_retry(Arc::clone(&client), generation);
+        crate::test_utils::poll_until("the claimed resend to leave", || {
+            sends.load(Ordering::Acquire) == 2
+        })
+        .await;
+        assert_eq!(
+            client.offline_batch.outstanding(),
+            200,
+            "the resend books nothing new"
+        );
+        assert_eq!(client.offline_batch.failed_pulls(), 0);
+        let note = client.offline_batch.note_preview(generation, 10);
+        assert!(
+            matches!(
+                note,
+                PreviewNote::Accumulated {
+                    retry_failed_pull: false,
+                    ..
+                }
+            ),
+            "the claimed pull is not resent twice"
+        );
+
         client.offline_batch.reset();
         client.set_generation_for_test(generation + 1, Ordering::Release);
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(2_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
         for _ in 0..64 {
             tokio::task::yield_now().await;
         }
         assert_eq!(
             sends.load(Ordering::Acquire),
-            1,
+            2,
             "a delayed old-generation preview sends nothing"
         );
         install();
-        let _ = client
-            .offline_batch
-            .note_preview(generation + 1, 1_000, at(2_000));
+        let _ = client.offline_batch.note_preview(generation + 1, 1_000);
         spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
         crate::test_utils::poll_until("the new generation's first batch send", || {
-            sends.load(Ordering::Acquire) == 2
+            sends.load(Ordering::Acquire) == 3
         })
         .await;
     }
@@ -1536,9 +1729,7 @@ mod tests {
         let (client, started, release) = gated_client().await;
         client.enter_drain_mode_for_tests();
         let generation = client.connection_generation.load(Ordering::Acquire);
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(1_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
 
         client.offline_batch.reset();
@@ -1552,9 +1743,7 @@ mod tests {
             "the retired generation's send never reached the socket"
         );
 
-        let _ = client
-            .offline_batch
-            .note_preview(generation + 1, 1_000, at(1_010));
+        let _ = client.offline_batch.note_preview(generation + 1, 1_000);
         spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
         tokio::time::timeout(Duration::from_secs(5), started.recv())
             .await
@@ -1777,9 +1966,11 @@ mod tests {
     }
 
     /// S4: a window of silence while we hold the drain open is our own
-    /// backpressure, not the server giving up. Once nothing is in a lane the
-    /// resume may complete, but silence never forgives what the server still
-    /// owes: the parked request stays parked and nothing more is booked.
+    /// backpressure, not the server giving up. Announced backlog that is
+    /// still unbooked holds the drain open the same way, however empty the
+    /// lanes are: completing would suppress its continuation. Silence never
+    /// forgives what the server still owes either: the parked request stays
+    /// parked and nothing more is booked.
     #[tokio::test]
     async fn silence_we_cause_is_not_reported_as_a_stalled_drain() {
         let client = armed_client(7, 1_000).await;
@@ -1787,8 +1978,9 @@ mod tests {
         let node = offline_message_node();
         let guard = coord.admit(7, &node).expect("armed");
 
-        assert!(
-            matches!(coord.settle_silent_drain(7), SilentDrain::Backpressure),
+        assert_eq!(
+            coord.settle_silent_drain(7),
+            SilentDrain::Waiting,
             "a lane we are still feeding is not a stalled drain"
         );
 
@@ -1797,9 +1989,11 @@ mod tests {
         assert!(matches!(pacing.reserve(), Reservation::Request));
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
         let owed = coord.outstanding();
-        assert!(
-            matches!(coord.settle_silent_drain(7), SilentDrain::Idle),
-            "nothing is in a lane, so the watchdog may complete"
+        assert!(coord.unbooked() > 0, "backlog is still unbooked");
+        assert_eq!(
+            coord.settle_silent_drain(7),
+            SilentDrain::Waiting,
+            "unbooked backlog holds the drain open with nothing in a lane"
         );
         assert_eq!(
             coord.outstanding(),
@@ -1809,6 +2003,34 @@ mod tests {
         assert!(
             coord.deferred(),
             "and must not book the parked request on top of it"
+        );
+    }
+
+    /// Silence completes only a drain with nothing admitted, nothing
+    /// unbooked and no failed pull. A recorded failed pull is claimed for
+    /// resend by the silent window instead, once per window, even when
+    /// everything announced is already booked.
+    #[tokio::test]
+    async fn silence_resends_a_failed_pull_and_completes_only_when_nothing_is_owed() {
+        let client = armed_client(7, 200).await;
+        let coord = &client.offline_batch;
+        assert_eq!(coord.unbooked(), 0, "the first batch booked everything");
+        assert_eq!(coord.settle_silent_drain(7), SilentDrain::Idle);
+
+        coord.mark_failed_pull();
+        coord.mark_failed_pull();
+        assert_eq!(
+            coord.settle_silent_drain(7),
+            SilentDrain::RetryPull,
+            "a pull that never left is resent, not completed over"
+        );
+        assert_eq!(coord.failed_pulls(), 1, "one claim per silent window");
+        assert_eq!(coord.settle_silent_drain(7), SilentDrain::RetryPull);
+        assert_eq!(coord.failed_pulls(), 0);
+        assert_eq!(
+            coord.settle_silent_drain(7),
+            SilentDrain::Idle,
+            "with every failed pull claimed, silence may complete again"
         );
     }
 

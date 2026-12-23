@@ -9651,7 +9651,8 @@ async fn offline_resume_inactivity_timeout_completes_the_drain() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    // Fully booked: nothing unbooked holds the drain open.
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     offline_resume::spawn_inactivity_watchdog(
         Arc::clone(&client),
@@ -9676,7 +9677,7 @@ async fn offline_resume_inactivity_timer_is_rearmed_by_progress() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    arm_offline_drain(&client, 711, 5).await;
+    arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     let timeout = Duration::from_millis(30);
     offline_resume::spawn_inactivity_watchdog(Arc::clone(&client), generation, timeout);
@@ -10118,9 +10119,9 @@ async fn repeated_offline_previews_do_not_restart_the_pull() {
         1
     );
 
-    // The server repeats the preview with an added count, well inside the
-    // window of the first preview. It adds to the announcement and leaves the
-    // booked and processed counts alone, and it sends no batch of its own.
+    // The server repeats the preview with an added count. It adds to the
+    // announcement and leaves the booked and processed counts alone, and it
+    // sends no batch of its own.
     client
         .process_node(node_to_owned_ref(offline_preview(400)))
         .await;
@@ -10202,10 +10203,9 @@ async fn repeated_offline_previews_do_not_restart_the_pull() {
     );
 }
 
-/// A drain small enough to reach its first announced total inside the
-/// accumulation window stops counting there. An incremental preview in the
-/// same window adds items, and counting resumes for them without resetting
-/// what was already processed.
+/// A drain small enough to reach its first announced total stops counting
+/// there. An incremental preview adds items whenever it lands, and counting
+/// resumes for them without resetting what was already processed.
 #[tokio::test]
 async fn an_incremental_preview_extends_a_drain_that_reached_its_first_total() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
@@ -10720,12 +10720,14 @@ async fn group_notifications_queued_in_a_lane_obey_the_same_bound() {
     .await;
 }
 
-/// Review of whatsapp-rust#1814: a watchdog window without a stanza does not
-/// mean the server dropped what it still owes. The resume completes as it did
-/// before pacing, but no request leaves on top of the late responses, so they
-/// can never add up to a third batch in one lane.
+/// A watchdog window without a stanza does not mean the server dropped what
+/// it still owes, and announced backlog that is still unbooked holds the
+/// drain open however quiet the wire is: completing would suppress the
+/// parked continuation and strand the unbooked remainder. No request leaves
+/// on top of the late responses either, so they can never add up to a third
+/// batch in one lane.
 #[tokio::test(start_paused = true)]
-async fn silence_does_not_forgive_responses_the_server_still_owes() {
+async fn silence_with_unbooked_backlog_does_not_complete_the_drain() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;
     client.enter_drain_mode_for_tests();
     let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
@@ -10747,14 +10749,21 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         offline_batch_requests(&recorder).len() == 2
     })
     .await;
-    // The second batch's first stanza parks the third request: 398 are owed.
+    // The second batch's first stanza parks the third request: 398 are owed
+    // and 600 are still unbooked.
     client.process_node(offline_receipt(&chat, 1)).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(client.offline_batch.unbooked() > 0);
 
     tokio::time::sleep(Duration::from_secs(121)).await;
     assert!(
-        client.offline_sync_completed.load(Ordering::Acquire),
-        "with nothing in a lane, silence still completes the resume"
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "silence must not complete a drain with unbooked backlog"
+    );
+    assert_ne!(
+        client.offline_batch.stanza_activity(),
+        u64::MAX,
+        "a drain held open by unbooked backlog is not claimed as inactive"
     );
     assert_eq!(
         offline_batch_requests(&recorder),
@@ -10762,13 +10771,54 @@ async fn silence_does_not_forgive_responses_the_server_still_owes() {
         "silence must not release a request while 398 stanzas are still owed"
     );
 
-    // The late responses arrive after all; nothing else was asked for.
+    // The late responses arrive after all; nothing else was asked for, and
+    // the drain is still the one silence refused to complete.
     for id in 0..398 {
         client.process_node(offline_message(&chat, id)).await;
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(offline_batch_requests(&recorder), vec![200, 200]);
     assert_eq!(lane.queue_tx.len(), 398);
+    assert!(!client.offline_sync_completed.load(Ordering::Acquire));
+}
+
+/// A booked pull whose send budget was spent is recorded as failed. A silent
+/// watchdog window resends that same booking instead of completing over it,
+/// and books nothing new for the resend.
+#[tokio::test(start_paused = true)]
+async fn a_silent_watchdog_window_resends_a_failed_pull() {
+    let (client, _transport) = crate::test_utils::create_iq_test_client().await;
+    client.enter_drain_mode_for_tests();
+    let recorder = Arc::new(crate::test_utils::SentFrameRecorder::default());
+    let _subscription = client.subscribe_handler(recorder.clone());
+    let _lease = client.acquire_sent_frame_forwarding();
+
+    client
+        .process_node(node_to_owned_ref(offline_preview(1_000)))
+        .await;
+    crate::test_utils::poll_until("the resume's first batch request", || {
+        offline_batch_requests(&recorder).len() == 1
+    })
+    .await;
+    let booked = client.offline_batch.outstanding();
+    client.offline_batch.mark_failed_pull();
+
+    // Two watchdog windows of silence: the first resends the failed pull.
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    crate::test_utils::poll_until("the watchdog's resend of the failed pull", || {
+        offline_batch_requests(&recorder).len() == 2
+    })
+    .await;
+    assert_eq!(
+        client.offline_batch.outstanding(),
+        booked,
+        "the resend asks for the batch already booked"
+    );
+    assert_eq!(client.offline_batch.failed_pulls(), 0);
+    assert!(
+        !client.offline_sync_completed.load(Ordering::Acquire),
+        "the watchdog resends instead of completing"
+    );
 }
 
 /// Review of whatsapp-rust#1814: a message a stanza interceptor claims never
