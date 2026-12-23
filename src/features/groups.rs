@@ -2286,21 +2286,32 @@ impl GroupMetadataGuard<'_> {
             self.evict_current().await;
             return false;
         }
-        let Some(blob) = self.publish_best_effort_blob(Arc::clone(info)).await else {
-            return false;
+        // Refresh sets both rejection marks before handing off the lane.
+        // Keep them through readback, including while the new cache entry exists.
+        let blob = match self.write_snapshot_blob(info).await {
+            Ok(blob) => blob,
+            Err(error) => {
+                log::warn!(
+                    "Failed to persist retry roster for {}: {}",
+                    self.jid.observe(),
+                    publish_failure_reason(&error)
+                );
+                return false;
+            }
         };
+        if !self.install_cache(Arc::clone(info)).await {
+            return false;
+        }
         // Backends without group persistence acknowledge a put and return
         // None. A different retained blob would revive old membership on eviction.
         let verify = async {
             let Ok(stored) = self.read_group_metadata_logged("after retry refresh").await else {
                 return false;
             };
-            if stored.as_ref().is_some_and(|bytes| bytes != &blob)
-                || recovery_state::warm_rejected_contains(self.client, self.jid)
-            {
+            if stored.as_ref().is_some_and(|bytes| bytes != &blob) {
                 return false;
             }
-            match self.current().await {
+            match self.client.get_group_cache().get(self.jid).await {
                 Some(current) => same_routing_snapshot(Some(info), Some(&current)),
                 None => {
                     stored.is_some()
@@ -2323,8 +2334,9 @@ impl GroupMetadataGuard<'_> {
             .await,
             Ok(true)
         );
-        if !confirmed {
-            self.reject_marks();
+        if confirmed {
+            recovery_state::blob_forget(self.client, self.jid);
+            recovery_state::warm_rejected_forget(self.client, self.jid);
         }
         confirmed
     }
@@ -2425,22 +2437,20 @@ impl GroupMetadataGuard<'_> {
         self.client.get_group_cache().try_invalidate(self.jid).await
     }
 
-    async fn cache(&self, info: Arc<GroupRoutingInfo>) {
+    async fn install_cache(&self, info: Arc<GroupRoutingInfo>) -> bool {
         self.note_membership_mutation(None);
         self.client
             .group_metadata_inflight
             .drop_group_server_refresh(self.jid);
-        // Only a confirmed replacement clears the warm-rejected mark: a
-        // durable blob write does not prove this install landed in a custom
-        // cache, and a failed install must keep serving nothing from the
-        // superseded warm entry.
-        if self
-            .client
+        self.client
             .get_group_cache()
             .try_insert(self.jid.clone(), info)
             .await
             .is_ok()
-        {
+    }
+
+    async fn cache(&self, info: Arc<GroupRoutingInfo>) {
+        if self.install_cache(info).await {
             recovery_state::warm_rejected_forget(self.client, self.jid);
         } else {
             recovery_state::warm_rejected_remember(self.client, self.jid);
@@ -2592,28 +2602,25 @@ impl GroupMetadataGuard<'_> {
         })
     }
 
-    async fn put_blob(&self, blob: &[u8]) -> Result<(), GroupMetadataStoreError> {
-        let res = self
-            .client
+    async fn write_blob(&self, blob: &[u8]) -> Result<(), GroupMetadataStoreError> {
+        self.client
             .persistence_manager
             .backend()
             .put_group_metadata(&self.jid.to_string(), blob)
-            .await;
-        if res.is_ok() {
-            recovery_state::blob_forget(self.client, self.jid);
-        }
-        res.map_err(|error| GroupMetadataStoreError::Persist {
-            jid: self.jid.clone(),
-            source: error,
-        })
+            .await
+            .map_err(|error| GroupMetadataStoreError::Persist {
+                jid: self.jid.clone(),
+                source: error,
+            })
     }
 
-    /// Persist without installing the snapshot in L1. A roster patched from
-    /// a disk-only snapshot stays uncached, so the next routing read sends
-    /// its phash and validates it before trusting it.
-    async fn persist_only(&self, info: &GroupRoutingInfo) -> Result<(), GroupMetadataStoreError> {
+    async fn write_snapshot_blob(
+        &self,
+        info: &GroupRoutingInfo,
+    ) -> Result<Vec<u8>, GroupMetadataStoreError> {
         let blob = Self::serialize(info, self.jid)?;
-        self.put_blob(&blob).await
+        self.write_blob(&blob).await?;
+        Ok(blob)
     }
 
     /// Mark the persisted blob unusable after a failed write left it stale
@@ -2662,7 +2669,9 @@ impl GroupMetadataGuard<'_> {
                 if scope.is_some_and(|scope| !scope.is_current(self.client)) {
                     return Err(GroupMetadataStoreError::StaleScope);
                 }
-                self.persist_only(&info).await
+                self.write_snapshot_blob(&info).await?;
+                recovery_state::blob_forget(self.client, self.jid);
+                Ok(())
             }
         }
     }
@@ -2700,7 +2709,10 @@ impl GroupMetadataGuard<'_> {
             return Err(GroupMetadataStoreError::StaleScope);
         }
         let blob = Self::serialize(&info, self.jid)?;
-        let res = self.put_blob(&blob).await;
+        let res = self.write_blob(&blob).await;
+        if res.is_ok() {
+            recovery_state::blob_forget(self.client, self.jid);
+        }
 
         // Once storage starts, finish cache publication under the same lock.
         // Retirement cannot undo a storage commit.
@@ -12986,6 +12998,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_refresh_keeps_the_roster_hidden_until_readback() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered, reading) = async_channel::bounded(1);
+        let (release, paused) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_skip = 1;
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(paused);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000260@g.us".parse().unwrap();
+        let members = [Jid::pn("1555000597")];
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+            let id = pending_group_query(&transport, 0).await;
+            crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+                .await;
+            tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(groups.routing_snapshot(&group).await.is_none());
+            release.send(()).await.unwrap();
+        });
+        assert_eq!(result.unwrap().participants, members);
+        assert_eq!(
+            groups.routing_snapshot(&group).await.unwrap().participants,
+            members
+        );
+    }
+
+    #[tokio::test]
     async fn retry_refresh_suppresses_stale_entries_after_failed_publication() {
         use std::sync::atomic::{AtomicBool, Ordering};
         for fail_blob in [false, true] {
@@ -13029,6 +13074,10 @@ mod tests {
             )
             .await;
             assert!(query.await.unwrap().is_err());
+            assert!(
+                client.groups().routing_snapshot(&group).await.is_none(),
+                "a failed refresh must not authorize a later retry before eviction"
+            );
             if fail_blob {
                 client
                     .get_group_cache()
@@ -13037,6 +13086,22 @@ mod tests {
                     .unwrap();
             }
             assert!(client.groups().routing_snapshot(&group).await.is_none());
+            store.fail_set.store(false, Ordering::SeqCst);
+            fail_put.store(false, Ordering::SeqCst);
+            let groups = client.groups();
+            let (recovered, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+                let id = pending_group_query(&transport, 1).await;
+                crate::test_utils::answer_iq(
+                    &client,
+                    &id,
+                    &routing_full_result(&id, &group, &[Jid::pn("1555000599")]),
+                )
+                .await;
+            });
+            assert!(same_routing_snapshot(
+                Some(&recovered.unwrap()),
+                groups.routing_snapshot(&group).await.as_ref()
+            ));
         }
     }
 
