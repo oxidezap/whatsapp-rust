@@ -8938,17 +8938,22 @@ impl Client {
             }
         }
         let batch = incoming.batch.take().expect("incoming batch present");
-        let own_empty = batch.mutations.is_empty();
         if !Box::pin(self.dispatch_mutation_batch(batch)).await {
             return false;
         }
-        // An empty batch opens no section of its own, so acceptance
-        // owed by an earlier cancelled batch (its last event retained
-        // in the bus, tail already empty) is drained explicitly
-        // before this sync may report complete.
-        if own_empty && self.core.event_bus.captured_pending() > 0 {
+        // Acceptance owed by an earlier cancelled batch (its last
+        // event retained in the bus, tail already empty) is drained
+        // explicitly before this sync may report complete; a batch
+        // whose mutations dispatched no event opens no section that
+        // would cover it. Bounded like message publication: this may
+        // run inside a consumer callback that must return before the
+        // mailbox can move.
+        if self.core.event_bus.captured_pending() > 0 {
             let section = self.core.event_bus.begin_retained_drain_section();
-            if !self.drain_guaranteed_section(section).await {
+            if !self
+                .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                .await
+            {
                 return false;
             }
         }

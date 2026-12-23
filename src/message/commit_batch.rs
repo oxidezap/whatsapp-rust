@@ -2313,7 +2313,7 @@ impl Client {
     /// every interested mailbox to accept it. `false` is shutdown abandoning
     /// the drain; the caller then withholds cleanup and ACK.
     async fn publish_pending_messages_guaranteed(
-        &self,
+        self: &Arc<Self>,
         items: Arc<[InboundMessage]>,
         origin: BatchOrigin,
         hook_committed: bool,
@@ -2324,9 +2324,30 @@ impl Client {
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
         // Bounded: this runs under message-processing permits a callback
-        // reply may need before it can dequeue (see the helper).
-        self.drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
-            .await
+        // reply may need before it can dequeue (see the helper). On
+        // timeout a detached drain still delivers the retained events
+        // once the consumer catches up; the acknowledgement stays
+        // withheld, so redelivery remains the at-least-once backstop.
+        let mut section = section;
+        match section.completed_outcome() {
+            Some(wacore::types::events::SectionDrain::Accepted) => true,
+            Some(wacore::types::events::SectionDrain::Dropped) => false,
+            _ => {
+                let accepted = self
+                    .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                    .await;
+                if !accepted {
+                    let client = Arc::clone(self);
+                    let section = self.core.event_bus.begin_retained_drain_section();
+                    self.runtime
+                        .spawn(Box::pin(async move {
+                            client.drain_guaranteed_section(section).await;
+                        }))
+                        .detach();
+                }
+                accepted
+            }
+        }
     }
 
     fn acknowledge_pending_delivery(

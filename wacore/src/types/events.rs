@@ -1051,18 +1051,26 @@ impl CoreEventBus {
     /// that owes acceptance of an earlier abandoned drain (an empty
     /// app-state batch after a cancelled one) rather than its own events.
     pub fn begin_retained_drain_section(&self) -> GuaranteedSection {
-        {
+        let start_seq = {
             let mut capture = self
                 .inner
                 .capture
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            capture.active_starts.push(0);
-        }
+            // Overflow before the first retained event was already
+            // reported to its producer; it must not block this drain.
+            let start_seq = capture
+                .queue
+                .front()
+                .map_or(capture.next_seq, |entry| entry.seq);
+            capture.active_starts.push(start_seq);
+            capture.prune_overflow();
+            start_seq
+        };
         self.inner.active_sections.fetch_add(1, Ordering::AcqRel);
         GuaranteedSection {
             bus: self.clone(),
-            start_seq: 0,
+            start_seq,
             target: None,
             closed: false,
             final_outcome: None,
