@@ -1917,7 +1917,7 @@ mod tests {
     }
 
     struct PushNameCounter {
-        count: std::sync::atomic::AtomicUsize,
+        count: AtomicUsize,
     }
 
     impl wacore::types::events::EventHandler for PushNameCounter {
@@ -3392,7 +3392,7 @@ mod tests {
         // Positive control: a live run updates the push name and notifies once.
         let (client, _transport, _) = history_receipt_client(None).await;
         let recorder = Arc::new(PushNameCounter {
-            count: std::sync::atomic::AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
         });
         let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
         let notification = push_name_chunk_notification();
@@ -3411,7 +3411,7 @@ mod tests {
         // no callback.
         let (client, _transport, _) = history_receipt_client(None).await;
         let recorder = Arc::new(PushNameCounter {
-            count: std::sync::atomic::AtomicUsize::new(0),
+            count: AtomicUsize::new(0),
         });
         let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
         let notification = push_name_chunk_notification();
