@@ -76,8 +76,6 @@ pub enum GroupNodeError {
         maximum: u32,
         value: u64,
     },
-    #[error("'{name}' attribute exceeds u32::MAX")]
-    AttributeExceedsU32 { name: &'static str },
     #[error("{0}")]
     Binary(#[source] crate::error::BoxedErrorSource<wacore_binary::BinaryError>),
     #[error("{0}")]
@@ -101,29 +99,6 @@ impl From<wacore_binary::BinaryError> for GroupNodeError {
 impl From<crate::iq::node::IqParseError> for GroupNodeError {
     fn from(error: crate::iq::node::IqParseError) -> Self {
         Self::Structure(crate::error::BoxedErrorSource::new(error))
-    }
-}
-
-impl crate::protocol::ProtocolNodeErrorFactory for GroupNodeError {
-    fn from_node_error(tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
-        match error {
-            crate::protocol::ProtocolNodeError::MissingAttribute { name } => {
-                Self::MissingNodeAttribute {
-                    node: tag,
-                    attribute: name,
-                }
-            }
-            crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
-                Self::UnexpectedTag { expected, actual }
-            }
-            crate::protocol::ProtocolNodeError::AttributeOverflow { name } => {
-                Self::AttributeExceedsU32 { name }
-            }
-            crate::protocol::ProtocolNodeError::Binary(e) => {
-                Self::Binary(crate::error::BoxedErrorSource::new(e))
-            }
-            crate::protocol::ProtocolNodeError::UnknownWireValue(e) => Self::Wire(e),
-        }
     }
 }
 
@@ -3218,13 +3193,14 @@ define_group_property_toggle_iq!(
 // ---------------------------------------------------------------------------
 
 /// Response for a single group in a link/unlink operation.
-#[derive(Debug, Clone, crate::ProtocolNode)]
-#[protocol(tag = "group", error = "GroupNodeError")]
+///
+/// Parsed by hand in the link/unlink specs. Each row reports its own outcome,
+/// so an `error` attribute that does not parse as `u32` reads as `None` on
+/// that row instead of discarding every other result with it.
+#[derive(Debug, Clone)]
 pub struct LinkedGroupResult {
-    #[attr(name = "jid", jid)]
     pub jid: Jid,
     /// Error code if the operation failed for this group (e.g. 406 = community full).
-    #[attr(name = "error", u32, optional)]
     pub error: Option<u32>,
 }
 
@@ -3341,7 +3317,17 @@ impl IqSpec for LinkSubgroupsIq {
         let links_node = required_child(response, "links")?;
         let link_node = required_child(links_node, "link")?;
 
-        let groups = collect_children::<LinkedGroupResult>(link_node, "group")?;
+        let mut groups = Vec::new();
+        for child in link_node.get_children_by_tag("group") {
+            let jid_str = required_attr(child, "jid")?;
+            let jid: Jid = jid_str.parse()?;
+            let error = child
+                .attrs()
+                .optional_string("error")
+                .and_then(|s| s.parse::<u32>().ok());
+            groups.push(LinkedGroupResult { jid, error });
+        }
+
         Ok(LinkSubgroupsResponse { groups })
     }
 }
@@ -3405,7 +3391,17 @@ impl IqSpec for UnlinkSubgroupsIq {
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
         let unlink_node = required_child(response, "unlink")?;
 
-        let groups = collect_children::<LinkedGroupResult>(unlink_node, "group")?;
+        let mut groups = Vec::new();
+        for child in unlink_node.get_children_by_tag("group") {
+            let jid_str = required_attr(child, "jid")?;
+            let jid: Jid = jid_str.parse()?;
+            let error = child
+                .attrs()
+                .optional_string("error")
+                .and_then(|s| s.parse::<u32>().ok());
+            groups.push(LinkedGroupResult { jid, error });
+        }
+
         Ok(UnlinkSubgroupsResponse { groups })
     }
 }
