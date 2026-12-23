@@ -2,7 +2,6 @@ use crate::WireEnum;
 use crate::iq::spec::IqSpec;
 use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
@@ -125,6 +124,7 @@ impl IqSpec for CleanDirtyBitsSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::builder::NodeBuilder;
 
     #[test]
     fn test_clean_dirty_bits_spec_single() {

@@ -57,7 +57,7 @@ pub enum DeviceNotificationError {
 impl crate::protocol::ProtocolNodeErrorFactory for DeviceNotificationError {
     fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
         match error {
-            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "jid" => {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "jid" } => {
                 Self::MissingDeviceJid
             }
             crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {

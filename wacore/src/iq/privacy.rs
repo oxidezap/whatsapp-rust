@@ -207,10 +207,10 @@ pub enum PrivacySettingsParseError {
 impl crate::protocol::ProtocolNodeErrorFactory for PrivacySettingsParseError {
     fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
         match error {
-            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "name" => {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "name" } => {
                 Self::MissingCategoryName
             }
-            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "value" => {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "value" } => {
                 Self::MissingCategoryValue
             }
             other => Self::Protocol(other),

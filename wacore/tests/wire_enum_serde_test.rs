@@ -1120,7 +1120,7 @@ fn derived_protocol_node_validate_hook_and_numeric_defaults() {
         level: 3,
     }
     .into_node();
-    assert_eq!(built.attrs.get("count").map(|v| v.as_str()), Some("11"));
+    assert!(built.attrs.get("count").is_some_and(|v| v == "11"));
 
     #[derive(Debug, wacore::ProtocolNode)]
     #[protocol(tag = "sealed", validate = "check")]

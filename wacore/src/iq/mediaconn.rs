@@ -47,7 +47,7 @@ pub enum MediaConnParseError {
 impl crate::protocol::ProtocolNodeErrorFactory for MediaConnParseError {
     fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
         match error {
-            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "auth" => {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name: "auth" } => {
                 Self::MissingAuth
             }
             crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
