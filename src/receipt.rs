@@ -499,12 +499,74 @@ fn build_delivery_receipt_node(info: &MessageInfo, active: bool) -> wacore_binar
         .build()
 }
 
+/// Delivery receipts buffered during an offline drain, with the epoch that
+/// fences a failed flush's requeue: `clear` (connection reset, non-durable
+/// tail) bumps the epoch under the same lock that empties the entries, so a
+/// flush task that fails after the clear cannot resurrect its receipts into
+/// the next connection's aggregate — the server redelivers those messages
+/// and they are re-acked fresh there.
+#[derive(Default)]
+pub(crate) struct OfflineReceiptBuffer {
+    epoch: u64,
+    entries: Vec<Arc<MessageInfo>>,
+}
+
+impl OfflineReceiptBuffer {
+    pub(crate) fn push(&mut self, info: Arc<MessageInfo>) {
+        self.entries.push(info);
+    }
+
+    /// Take every entry for a flush, stamped with the epoch a failed send
+    /// must still match to requeue. The backing capacity leaves with the
+    /// entries, so nothing is retained between offline windows.
+    fn take(&mut self) -> (u64, Vec<Arc<MessageInfo>>) {
+        (self.epoch, std::mem::take(&mut self.entries))
+    }
+
+    fn clear(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.entries = Vec::new();
+    }
+
+    /// Put a failed flush's entries back ahead of anything buffered since
+    /// the take — they are the older receipts. Refused once a `clear` has
+    /// moved the epoch on.
+    fn requeue(&mut self, epoch: u64, mut failed: Vec<Arc<MessageInfo>>) -> bool {
+        if epoch != self.epoch {
+            return false;
+        }
+        failed.append(&mut self.entries);
+        self.entries = failed;
+        true
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Arc<MessageInfo>> {
+        self.entries.iter()
+    }
+}
+
 /// One buffered-offline delivery group: every entry shares identical
-/// receipt-level attrs, derived from the representative `rep`. Peer groups
-/// always contain a single message in `rep`, so their `ids` stays empty.
+/// receipt-level attrs, derived from the representative `rep`. Entries are
+/// indices into the flushed batch, so a failed chunk requeues exactly its
+/// own messages. Peer groups always contain a single message in `rep`, so
+/// their `indices` stays empty and `rep_index` names it.
 struct DeliveryReceiptGroup<'a> {
     rep: &'a MessageInfo,
-    ids: Vec<&'a str>,
+    rep_index: usize,
+    indices: Vec<usize>,
 }
 
 /// Group buffered offline messages in first-appearance order. Non-peer groups
@@ -515,7 +577,7 @@ struct DeliveryReceiptGroup<'a> {
 /// the type attr, and the self-fanout recipient. Splitting more finely than
 /// WA Web (e.g. on recipient device) is always wire-safe; merging across any
 /// of these would corrupt the receipt. Keys are borrowed, no per-entry
-/// allocation beyond the non-peer ids vec.
+/// allocation beyond the non-peer indices vec.
 fn group_delivery_receipts<'a>(
     infos: &'a [Arc<MessageInfo>],
     active: bool,
@@ -531,18 +593,18 @@ fn group_delivery_receipts<'a>(
 
     let mut index: std::collections::HashMap<Key, usize> = std::collections::HashMap::new();
     // An offline backlog is many messages over few chats, so growing each
-    // group's ids one entry at a time was this function's churn. Counting
-    // first lets every ids vec be allocated once at its final length.
-    let mut heads: Vec<(&'a MessageInfo, usize)> = Vec::new();
+    // group's indices one entry at a time was this function's churn. Counting
+    // first lets every indices vec be allocated once at its final length.
+    let mut heads: Vec<(&'a MessageInfo, usize, usize)> = Vec::new();
     let mut slots: Vec<usize> = Vec::with_capacity(infos.len());
-    for info in infos {
+    for (entry_index, info) in infos.iter().enumerate() {
         // Aggregate syntax supports peer_msg, but that does not establish that
         // the server consumes its list ids in this offline flow (issue #1619).
         // Keep peers buffered until the same durable flush, then preserve each
         // original id at the receipt root, as on the live peer path.
         if info.category == MessageCategory::Peer {
             slots.push(heads.len());
-            heads.push((info, 0));
+            heads.push((info, entry_index, 0));
             continue;
         }
         let is_status = info.has_status_receipt_class();
@@ -568,24 +630,25 @@ fn group_delivery_receipts<'a>(
             std::collections::hash_map::Entry::Vacant(e) => {
                 let slot = heads.len();
                 e.insert(slot);
-                heads.push((info, 0));
+                heads.push((info, entry_index, 0));
                 slot
             }
         };
-        heads[slot].1 += 1;
+        heads[slot].2 += 1;
         slots.push(slot);
     }
 
     let mut groups: Vec<DeliveryReceiptGroup<'a>> = heads
         .iter()
-        .map(|&(rep, count)| DeliveryReceiptGroup {
+        .map(|&(rep, rep_index, count)| DeliveryReceiptGroup {
             rep,
-            ids: Vec::with_capacity(count),
+            rep_index,
+            indices: Vec::with_capacity(count),
         })
         .collect();
-    for (info, &slot) in infos.iter().zip(&slots) {
+    for (entry_index, (info, &slot)) in infos.iter().zip(&slots).enumerate() {
         if info.category != MessageCategory::Peer {
-            groups[slot].ids.push(&info.id);
+            groups[slot].indices.push(entry_index);
         }
     }
     groups
@@ -596,27 +659,42 @@ fn group_delivery_receipts<'a>(
 /// the rest become `<list><item id=.../></list>`, the same shape WA Web's
 /// `sendAggregateReceipts` emits and `collect_simple_message_ids` parses on
 /// ingest. `t` mirrors the offline aggregate path passing `unixTime()`.
+fn build_aggregate_delivery_receipt_node(
+    rep: &MessageInfo,
+    infos: &[Arc<MessageInfo>],
+    chunk: &[usize],
+    active: bool,
+    timestamp: &str,
+) -> wacore_binary::Node {
+    let mut builder = DeliveryReceipt::new(rep, active)
+        .builder()
+        .attr("id", &infos[chunk[0]].id)
+        .attr("t", timestamp);
+    if chunk.len() > 1 {
+        let items: Vec<wacore_binary::Node> = chunk[1..]
+            .iter()
+            .map(|&index| {
+                NodeBuilder::new("item")
+                    .attr("id", &infos[index].id)
+                    .build()
+            })
+            .collect();
+        builder = builder.children(vec![NodeBuilder::new("list").children(items).build()]);
+    }
+    builder.build()
+}
+
+#[cfg(test)]
 fn build_aggregate_delivery_receipt_nodes(
     rep: &MessageInfo,
-    ids: &[&str],
+    infos: &[Arc<MessageInfo>],
+    indices: &[usize],
     active: bool,
     timestamp: &str,
 ) -> Vec<wacore_binary::Node> {
-    ids.chunks(MAX_RECEIPT_IDS_PER_STANZA)
-        .map(|chunk| {
-            let mut builder = DeliveryReceipt::new(rep, active)
-                .builder()
-                .attr("id", chunk[0])
-                .attr("t", timestamp);
-            if chunk.len() > 1 {
-                let items: Vec<wacore_binary::Node> = chunk[1..]
-                    .iter()
-                    .map(|id| NodeBuilder::new("item").attr("id", *id).build())
-                    .collect();
-                builder = builder.children(vec![NodeBuilder::new("list").children(items).build()]);
-            }
-            builder.build()
-        })
+    indices
+        .chunks(MAX_RECEIPT_IDS_PER_STANZA)
+        .map(|chunk| build_aggregate_delivery_receipt_node(rep, infos, chunk, active, timestamp))
         .collect()
 }
 
@@ -836,9 +914,11 @@ impl Client {
         // enc_rekey_retry never use the aggregated shape, so this short-circuits
         // before the retry pipeline below.
         //
-        // Aggregate parsing never reads `recipient`. Status deaggregation still
-        // classifies each actor through the same Status handler; no stanza-level
-        // recipient may be assigned to those individual receipts.
+        // Aggregate parsing never reads `recipient`. Status and group
+        // deaggregation still classify each actor through the same handler as
+        // the simple shape, so a read our own account authored in a group is
+        // a `ReadSelf` there too; no stanza-level recipient may be assigned
+        // to those individual receipts.
         if let Some(part_node) = nr.get_optional_child("participants") {
             let (agg_msg_id, agg_key, users) =
                 wacore::stanza::receipt::parse_participants(part_node);
@@ -877,12 +957,12 @@ impl Client {
                     ),
                     None => receipt_type.clone(),
                 };
-                let addressing = if from.is_status_broadcast() {
+                let addressing = if from.is_status_broadcast() || is_group {
                     address_receipt(
                         from.clone(),
                         None,
                         effective_type,
-                        false,
+                        is_group,
                         self.is_own_jid(&user.jid),
                     )
                 } else {
@@ -896,6 +976,7 @@ impl Client {
                         sender: user.jid,
                         sender_alt,
                         is_from_me: addressing.is_from_me,
+                        recipient: addressing.recipient,
                         ..Default::default()
                     })
                     .timestamp(user_ts)
@@ -1080,24 +1161,27 @@ impl Client {
 
     /// Drain the offline receipt buffer, sending peer receipts individually
     /// and other receipts aggregated per (chat, author, type, recipient),
-    /// chunked at 256 ids. The drain `mem::take`s the buffer so no capacity is
+    /// chunked at 256 ids. The drain takes the buffer so no capacity is
     /// retained between offline windows, and the send runs as an
     /// `outbound_flush` task so shutdown flushes it like any other receipt
-    /// (issue #571).
+    /// (issue #571). A stanza whose send fails requeues exactly its own
+    /// entries for the next flush (the next drain snapshot, or the
+    /// teardown/shutdown drain); successes are never resent. The requeue is
+    /// fenced by the buffer epoch and the flush scope, so a failure landing
+    /// after a connection reset or during teardown drops instead — the
+    /// server redelivers those messages and they are re-acked fresh.
     pub(crate) fn flush_offline_receipts(&self) {
-        let infos = std::mem::take(
-            &mut *self
-                .offline_receipt_buffer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner()),
-        );
+        let (epoch, infos) = self
+            .offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
         if infos.is_empty() {
             return;
         }
         let Some(client) = self.self_weak.get().and_then(std::sync::Weak::upgrade) else {
             // Shutdown teardown: receipts stay unsent and the server
-            // redelivers the messages on the next connect, same as a failed
-            // send today.
+            // redelivers the messages on the next connect.
             return;
         };
         self.outbound_flush.spawn(&*self.runtime, async move {
@@ -1110,39 +1194,82 @@ impl Client {
                 infos.len(),
                 groups.len()
             );
+            let mut failed: Vec<usize> = Vec::new();
             for group in &groups {
                 if group.rep.category == MessageCategory::Peer {
                     if let Err(e) = client
                         .send_node(build_delivery_receipt_node(group.rep, active))
                         .await
-                        && !matches!(e, crate::client::ClientError::NotConnected)
                     {
-                        log::warn!(
-                            target: "Client/Receipt",
-                            "Failed to send offline peer delivery receipt for message {} in chat {}: {:?}",
-                            group.rep.id,
-                            group.rep.source.chat.observe(),
-                            e
-                        );
+                        if !matches!(e, crate::client::ClientError::NotConnected) {
+                            log::warn!(
+                                target: "Client/Receipt",
+                                "Failed to send offline peer delivery receipt for message {} in chat {}: {:?}",
+                                group.rep.id,
+                                group.rep.source.chat.observe(),
+                                e
+                            );
+                        }
+                        failed.push(group.rep_index);
                     }
                     continue;
                 }
-                for node in build_aggregate_delivery_receipt_nodes(
-                    group.rep, &group.ids, active, &timestamp,
-                ) {
-                    if let Err(e) = client.send_node(node).await
-                        && !matches!(e, crate::client::ClientError::NotConnected)
-                    {
-                        log::warn!(
-                            target: "Client/Receipt",
-                            "Failed to send offline delivery receipt for chat {}: {:?}",
-                            group.rep.source.chat.observe(),
-                            e
-                        );
+                // One chunk built at a time: a large backlog must not
+                // materialize every stanza before the first send.
+                for chunk in group.indices.chunks(MAX_RECEIPT_IDS_PER_STANZA) {
+                    let node = build_aggregate_delivery_receipt_node(
+                        group.rep,
+                        &infos,
+                        chunk,
+                        active,
+                        &timestamp,
+                    );
+                    if let Err(e) = client.send_node(node).await {
+                        if !matches!(e, crate::client::ClientError::NotConnected) {
+                            log::warn!(
+                                target: "Client/Receipt",
+                                "Failed to send offline delivery receipt for chat {}: {:?}",
+                                group.rep.source.chat.observe(),
+                                e
+                            );
+                        }
+                        failed.extend_from_slice(chunk);
                     }
                 }
             }
+            if !failed.is_empty() {
+                // Group-major collection, original arrival order restored:
+                // the requeued entries precede anything buffered since.
+                failed.sort_unstable();
+                let failed = failed
+                    .into_iter()
+                    .map(|index| Arc::clone(&infos[index]))
+                    .collect();
+                client.requeue_failed_offline_receipts(epoch, failed);
+            }
         });
+    }
+
+    fn requeue_failed_offline_receipts(&self, epoch: u64, failed: Vec<Arc<MessageInfo>>) {
+        let count = failed.len();
+        let mut buffer = self
+            .offline_receipt_buffer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // A closed scope is teardown: its drain already decided these stay
+        // unacked for redelivery, and reopening belongs to a new connection
+        // whose reset clears the buffer anyway.
+        if self.outbound_flush.is_closed() || !buffer.requeue(epoch, failed) {
+            debug!(
+                target: "Client/Receipt",
+                "Dropping {count} offline delivery receipt(s) whose flush failed after teardown or a connection reset"
+            );
+            return;
+        }
+        debug!(
+            target: "Client/Receipt",
+            "Requeued {count} offline delivery receipt(s) whose flush failed"
+        );
     }
 
     /// Drop receipts a teardown drain missed. Called from the connection-state
@@ -1152,10 +1279,10 @@ impl Client {
     /// would mix a dead connection's receipts into the next connection's
     /// aggregate flush.
     pub(crate) fn clear_offline_receipt_buffer(&self) {
-        *self
-            .offline_receipt_buffer
+        self.offline_receipt_buffer
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Vec::new();
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
     }
 
     /// Spawn an async nack so the caller doesn't await network I/O while
@@ -3178,11 +3305,11 @@ mod tests {
         assert_eq!(receipts[0].source.recipient, None);
     }
 
-    /// Aggregated receipts stay untouched: WA Web only ever aggregates group and
-    /// broadcast acks, and each `<user>` names a different peer, so no single
-    /// stanza-level `recipient` could re-address them.
+    /// A DM-shaped aggregate stays untouched: each `<user>` names a different
+    /// peer, so no single stanza-level `recipient` could re-address them the
+    /// way the simple DM shape moves to the peer thread.
     #[tokio::test]
-    async fn an_aggregated_receipt_is_never_classified_as_ours() {
+    async fn an_aggregated_dm_receipt_is_never_classified_as_ours() {
         let (client, collector) = setup_client_with_identities().await;
         client
             .handle_receipt(node_to_arc(
@@ -3216,6 +3343,82 @@ mod tests {
             assert!(!receipt.source.is_from_me);
             assert_eq!(receipt.message_ids, vec!["AGG-MESSAGE"]);
         }
+    }
+
+    /// In a group aggregate each `<user>` is an actor exactly like the simple
+    /// shape's `participant`, so our own account's read/play is a self
+    /// receipt there too — while its delivery stays unclassified, as on the
+    /// simple shape, and a peer's read stays a peer read.
+    #[tokio::test]
+    async fn an_aggregated_group_receipt_classifies_our_own_user_like_the_simple_shape() {
+        let (client, collector) = setup_client_with_identities().await;
+        client
+            .handle_receipt(node_to_arc(
+                NodeBuilder::new("receipt")
+                    .attr("from", "120363000000000001@g.us")
+                    .attr("id", "AGG-GROUP-STANZA")
+                    .attr("t", "1700000000")
+                    .children([NodeBuilder::new("participants")
+                        .attr("message_id", "AGG-GROUP-MESSAGE")
+                        .children([
+                            NodeBuilder::new("user")
+                                .attr("jid", "100000000000001:2@lid")
+                                .attr("type", "read")
+                                .build(),
+                            NodeBuilder::new("user")
+                                .attr("jid", "5511000000001:3@s.whatsapp.net")
+                                .attr("type", "played")
+                                .build(),
+                            NodeBuilder::new("user")
+                                .attr("jid", "100000000000001@lid")
+                                .attr("type", "delivery")
+                                .build(),
+                            NodeBuilder::new("user")
+                                .attr("jid", "200000000000002@lid")
+                                .attr("type", "read")
+                                .build(),
+                        ])
+                        .build()])
+                    .build(),
+            ))
+            .await;
+        // Aggregated by type: the receipt-level type is ours to classify too.
+        client
+            .handle_receipt(node_to_arc(
+                NodeBuilder::new("receipt")
+                    .attr("from", "120363000000000001@g.us")
+                    .attr("id", "AGG-GROUP-BY-TYPE")
+                    .attr("type", "read")
+                    .attr("t", "1700000000")
+                    .children([NodeBuilder::new("participants")
+                        .attr("key", "AGG-GROUP-KEY")
+                        .children([NodeBuilder::new("user")
+                            .attr("jid", "100000000000001@lid")
+                            .build()])
+                        .build()])
+                    .build(),
+            ))
+            .await;
+
+        let receipts = dispatched_receipts(&collector);
+        assert_eq!(receipts.len(), 5);
+        let expected = [
+            (ReceiptType::ReadSelf, true),
+            (ReceiptType::PlayedSelf, true),
+            (ReceiptType::Delivered, false),
+            (ReceiptType::Read, false),
+            (ReceiptType::ReadSelf, true),
+        ];
+        for (receipt, (receipt_type, is_from_me)) in receipts.iter().zip(expected) {
+            assert_eq!(receipt.r#type, receipt_type);
+            assert_eq!(receipt.source.is_from_me, is_from_me);
+            assert_eq!(receipt.source.chat, jid("120363000000000001@g.us"));
+            assert_eq!(receipt.source.recipient, None);
+        }
+        assert_eq!(receipts[0].message_ids, vec!["AGG-GROUP-MESSAGE"]);
+        assert_eq!(receipts[4].message_ids, vec!["AGG-GROUP-KEY"]);
+        // The device stays on `sender`: it names which of our devices read.
+        assert_eq!(receipts[0].source.sender, jid("100000000000001:2@lid"));
     }
 
     /// Verify that enc_rekey_retry receipt is dispatched as a Receipt event
@@ -4376,6 +4579,206 @@ mod tests {
         assert!(node.children().is_none());
     }
 
+    fn buffered_receipt_ids(client: &Client) -> Vec<String> {
+        client
+            .offline_receipt_buffer
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|info| info.id.to_string())
+            .collect()
+    }
+
+    /// A failed stanza requeues exactly its own entries — successes are
+    /// not resent — ahead of anything buffered since, and a second failure
+    /// requeues again instead of losing or duplicating the receipts. A
+    /// transport failure also poisons the sender, so every stanza after
+    /// the failed one fails locally and requeues with it.
+    #[tokio::test]
+    async fn a_failed_offline_flush_requeues_only_the_failed_stanzas() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.inbound_commit_batch.reset();
+        let chat_a = "5511999990000@s.whatsapp.net";
+        let chat_b = "5511888880000@s.whatsapp.net";
+        let mut peer =
+            (*offline_info("PEER_1", chat_a, "5511999990000:7@s.whatsapp.net", false)).clone();
+        peer.category = MessageCategory::Peer;
+        peer.source.is_from_me = true;
+        for info in [
+            offline_info("A1", chat_a, chat_a, false),
+            offline_info("A2", chat_a, chat_a, false),
+            offline_info("B1", chat_b, chat_b, false),
+            Arc::new(peer),
+        ] {
+            client.ack_received_message(&info);
+        }
+        assert_eq!(buffered_receipt_ids(&client), ["A1", "A2", "B1", "PEER_1"]);
+        assert!(transport.sent().is_empty());
+
+        // The chat-A aggregate lands; the chat-B stanza fails on the
+        // transport and the peer stanza behind it fails locally on the
+        // poisoned sender. Only those two requeue, in arrival order.
+        transport.fail_sends_after(1, 1);
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(transport.failed_sends(), 1);
+        let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+        assert_eq!(frames.len(), 1, "only the chat-A aggregate went out");
+        let sent = wacore_binary::marshal::unmarshal_packed_ref(&frames[0]).unwrap();
+        assert_eq!(sent.get_attr("id").unwrap().as_str(), "A1");
+        let list_ids: Vec<String> = sent
+            .get_optional_child("list")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|item| item.get_attr("id").unwrap().as_str().into_owned())
+            .collect();
+        assert_eq!(list_ids, ["A2"]);
+        assert_eq!(
+            buffered_receipt_ids(&client),
+            ["B1", "PEER_1"],
+            "the succeeded stanza is gone; the failed ones requeue"
+        );
+
+        // A newer entry buffers behind the requeued ones, and failing the
+        // retry on the poisoned sender requeues everything again intact.
+        client.ack_received_message(&offline_info("A3", chat_a, chat_a, false));
+        assert_eq!(buffered_receipt_ids(&client), ["B1", "PEER_1", "A3"]);
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(
+            transport.failed_sends(),
+            1,
+            "the poisoned sender rejects locally without touching transport"
+        );
+        assert_eq!(buffered_receipt_ids(&client), ["B1", "PEER_1", "A3"]);
+
+        // The fixture's replacement socket stands in for a send path that
+        // recovers without a connection reset clearing the buffer: the
+        // requeued entries flush once, regrouped, with nothing duplicated.
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+        assert_eq!(frames.len(), 3);
+        let nodes: Vec<_> = frames
+            .iter()
+            .map(|frame| wacore_binary::marshal::unmarshal_packed_ref(frame).unwrap())
+            .collect();
+        assert_eq!(
+            nodes
+                .iter()
+                .map(|node| node.get_attr("id").unwrap().as_str())
+                .collect::<Vec<_>>(),
+            ["B1", "PEER_1", "A3"],
+            "the already-sent A1/A2 aggregate is not resent"
+        );
+        assert!(buffered_receipt_ids(&client).is_empty());
+        assert_eq!(client.offline_receipt_buffer.lock().unwrap().capacity(), 0);
+    }
+
+    /// The peer branch requeues its single entry the same way, and a
+    /// connection reset after the requeue drops it for redelivery instead
+    /// of leaking it into the next connection's flush.
+    #[tokio::test]
+    async fn a_failed_offline_peer_flush_requeues_until_a_reset_drops_it() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.inbound_commit_batch.reset();
+        let mut peer = (*offline_info(
+            "PEER_1",
+            "99000000000001@lid",
+            "99000000000001:7@lid",
+            false,
+        ))
+        .clone();
+        peer.category = MessageCategory::Peer;
+        peer.source.is_from_me = true;
+        client.ack_received_message(&Arc::new(peer));
+        assert_eq!(buffered_receipt_ids(&client), ["PEER_1"]);
+
+        transport.fail_next_sends(1);
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert_eq!(transport.failed_sends(), 1);
+        assert!(transport.sent().is_empty());
+        assert_eq!(buffered_receipt_ids(&client), ["PEER_1"]);
+
+        client.clear_offline_receipt_buffer();
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert!(transport.sent().is_empty());
+        assert!(buffered_receipt_ids(&client).is_empty());
+    }
+
+    /// Chunk granularity across a failure and its retry: 257 ids in one
+    /// group fail as two chunks, requeue whole, and flush again as the
+    /// same 256 + 1 split with no id lost or duplicated.
+    #[tokio::test]
+    async fn a_failed_offline_flush_requeues_every_chunk() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        client.inbound_commit_batch.reset();
+        let chat = "5511999990000@s.whatsapp.net";
+        for i in 0..257 {
+            client.ack_received_message(&offline_info(&format!("M{i:03}"), chat, chat, false));
+        }
+        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 257);
+
+        transport.fail_next_sends(1);
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert!(transport.sent().is_empty());
+        let buffered = buffered_receipt_ids(&client);
+        assert_eq!(buffered.len(), 257);
+        assert_eq!(buffered.first().map(String::as_str), Some("M000"));
+        assert_eq!(buffered.last().map(String::as_str), Some("M256"));
+
+        let transport = Arc::new(crate::transport::mock::CapturingMockTransport::new());
+        crate::test_utils::install_iq_test_socket(&client, transport.clone());
+        client.flush_offline_receipts();
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
+        assert_eq!(frames.len(), 2, "the retry keeps the 256 + 1 chunk split");
+        let first = wacore_binary::marshal::unmarshal_packed_ref(&frames[0]).unwrap();
+        assert_eq!(first.get_attr("id").unwrap().as_str(), "M000");
+        assert_eq!(
+            first
+                .get_optional_child("list")
+                .unwrap()
+                .children()
+                .unwrap()
+                .len(),
+            255
+        );
+        let tail = wacore_binary::marshal::unmarshal_packed_ref(&frames[1]).unwrap();
+        assert_eq!(tail.get_attr("id").unwrap().as_str(), "M256");
+        assert!(buffered_receipt_ids(&client).is_empty());
+    }
+
+    /// The epoch fence itself: a requeue stamped before a `clear` is
+    /// refused, and one stamped after prepends ahead of newer entries.
+    #[test]
+    fn offline_receipt_buffer_requeue_is_fenced_by_clear() {
+        let chat = "5511999990000@s.whatsapp.net";
+        let mut buffer = OfflineReceiptBuffer::default();
+        buffer.push(offline_info("OLD", chat, chat, false));
+        let (epoch, taken) = buffer.take();
+        buffer.clear();
+        assert!(
+            !buffer.requeue(epoch, taken),
+            "a flush that failed after the reset must not resurrect its entries"
+        );
+        assert!(buffer.is_empty());
+
+        buffer.push(offline_info("FAILED", chat, chat, false));
+        let (epoch, taken) = buffer.take();
+        buffer.push(offline_info("NEWER", chat, chat, false));
+        assert!(buffer.requeue(epoch, taken));
+        let ids: Vec<String> = buffer.iter().map(|info| info.id.to_string()).collect();
+        assert_eq!(ids, ["FAILED", "NEWER"]);
+    }
+
     #[test]
     fn aggregate_delivery_receipts_group_by_chat_author_and_type() {
         let group_chat = "120363000000000001@g.us";
@@ -4416,13 +4819,15 @@ mod tests {
         // receipt attrs must retain separate original ids (the old singleton
         // peer fixture masked this distinction).
         assert_eq!(groups.len(), 5);
-        assert_eq!(groups[0].ids, vec!["M1", "M2"]);
-        assert_eq!(groups[1].ids, vec!["M3", "M4"]);
-        assert_eq!(groups[2].ids, vec!["M5"]);
+        assert_eq!(groups[0].indices, vec![0, 1]);
+        assert_eq!(groups[1].indices, vec![2, 3]);
+        assert_eq!(groups[2].indices, vec![4]);
         assert_eq!(groups[3].rep.id, "M6");
         assert_eq!(groups[4].rep.id, "M7");
-        assert!(groups[3].ids.is_empty());
-        assert!(groups[4].ids.is_empty());
+        assert!(groups[3].indices.is_empty());
+        assert_eq!(groups[3].rep_index, 5);
+        assert!(groups[4].indices.is_empty());
+        assert_eq!(groups[4].rep_index, 6);
         assert_eq!(
             delivery_receipt_type(groups[3].rep, true),
             Some("peer_msg"),
@@ -4457,7 +4862,8 @@ mod tests {
 
         let nodes = build_aggregate_delivery_receipt_nodes(
             groups[0].rep,
-            &groups[0].ids,
+            &infos,
+            &groups[0].indices,
             true,
             "1760000000",
         );
@@ -4507,7 +4913,8 @@ mod tests {
 
         let nodes = build_aggregate_delivery_receipt_nodes(
             groups[0].rep,
-            &groups[0].ids,
+            &infos,
+            &groups[0].indices,
             true,
             "1760000000",
         );
@@ -4534,7 +4941,7 @@ mod tests {
         assert!(group_delivery_receipts(&[], true).is_empty());
     }
 
-    /// Pre-sizing the id vectors must not disturb what the grouping produces:
+    /// Pre-sizing the index vectors must not disturb what the grouping produces:
     /// groups still come out in first-appearance order and each keeps its ids
     /// in arrival order, at a batch size where the old code reallocated its
     /// way up instead of allocating once.
@@ -4559,7 +4966,12 @@ mod tests {
             let expected: Vec<String> = (0..300)
                 .map(|n| format!("M{:04}", n * 3 + offset))
                 .collect();
-            assert_eq!(group.ids, expected);
+            let ids: Vec<&str> = group
+                .indices
+                .iter()
+                .map(|&i| infos[i].id.as_str())
+                .collect();
+            assert_eq!(ids, expected);
             assert_eq!(group.rep.id, expected[0]);
         }
     }
@@ -4575,7 +4987,7 @@ mod tests {
             })
             .collect();
 
-        // Slot list, group vec, one id vec per group, index map growth: 15.
+        // Slot list, group vec, one index vec per group, index map growth: 15.
         let allocs = crate::test_alloc::min_allocs(16, || group_delivery_receipts(&infos, true));
         assert!(
             allocs <= 16,
@@ -4584,7 +4996,7 @@ mod tests {
     }
 
     #[test]
-    fn grouping_peers_does_not_allocate_per_message_id_vectors() {
+    fn grouping_peers_does_not_allocate_per_message_index_vectors() {
         let infos: Vec<Arc<MessageInfo>> = (0..64)
             .map(|i| {
                 let mut info = info_with("99000000000001@lid", "99000000000001:7@lid", false);
@@ -4602,11 +5014,11 @@ mod tests {
         assert_eq!(groups.len(), infos.len());
         for (group, info) in groups.iter().zip(&infos) {
             assert_eq!(group.rep.id, info.id);
-            assert!(group.ids.is_empty());
+            assert!(group.indices.is_empty());
         }
     }
 
-    /// The opposite shape: every message lands in its own group, so no id
+    /// The opposite shape: every message lands in its own group, so no index
     /// vector holds more than the single entry it was sized for.
     #[test]
     fn aggregate_delivery_receipts_handle_all_distinct_groups() {
@@ -4621,7 +5033,7 @@ mod tests {
 
         assert_eq!(groups.len(), 64);
         for (i, group) in groups.iter().enumerate() {
-            assert_eq!(group.ids, vec![format!("M{i:03}")]);
+            assert_eq!(group.indices, vec![i]);
         }
     }
 

@@ -2638,9 +2638,9 @@ pub struct Client {
     pub(crate) offline_terminal_reported: AtomicU64,
     /// Delivery receipts buffered during offline sync, flushed as aggregate
     /// `<receipt>` stanzas at completion (WA Web `sendAggregateOfflineReceipts`).
-    /// Empty (zero capacity) outside the offline window.
-    pub(crate) offline_receipt_buffer:
-        std::sync::Mutex<Vec<Arc<crate::types::message::MessageInfo>>>,
+    /// Empty (zero capacity) outside the offline window, apart from entries
+    /// a failed flush requeued for the next one.
+    pub(crate) offline_receipt_buffer: std::sync::Mutex<crate::receipt::OfflineReceiptBuffer>,
     /// Task count, retained payload storage, peaks, and idle notification for
     /// history sync work.
     pub(crate) history_sync_activity: Arc<crate::sync_task::HistorySyncActivity>,
