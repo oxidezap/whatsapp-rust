@@ -2592,8 +2592,7 @@ pub struct Client {
     /// Committed app-state batches whose dispatch was abandoned (shutdown,
     /// overflow, cancellation) before every mutation dispatched. Replayed
     /// before the next batch; empty outside that failure window.
-    pub(crate) app_state_pending_dispatch:
-        Arc<std::sync::Mutex<std::collections::VecDeque<app_state::PendingAppStateDispatch>>>,
+    pub(crate) app_state_dispatch: Arc<app_state::AppStateDispatchState>,
     /// Serializes outgoing app-state patch sends.
     ///
     /// `w:sync:app:state` is optimistic-concurrency: a patch names the base
@@ -2605,12 +2604,6 @@ pub struct Client {
     /// are user-paced, so there is nothing to gain from finer granularity.
     /// Inline: only ever locked via `&self` on the `Arc`-held `Client`.
     pub(crate) app_state_send_lock: Mutex<()>,
-    /// Serializes app-state mutation dispatch so a retained tail replay
-    /// cannot be overtaken by a newer batch from a concurrent sync.
-    pub(crate) app_state_dispatch_lock: Mutex<()>,
-    /// Commit-order sequence for app-state dispatch batches, so a retained
-    /// batch never replays ahead of an older batch still in flight.
-    pub(crate) app_state_dispatch_seq: AtomicU64,
     #[cfg(test)]
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,

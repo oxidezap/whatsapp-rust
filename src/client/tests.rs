@@ -3903,6 +3903,9 @@ fn client_size_pins_runtime_cache_config_saving() {
     // The dedicated notifier `reconnect_immediately()` wakes a parked
     // reconnect backoff through (#1903).
     expected += size_of::<event_listener::Event>();
+    // App-state dispatch ordering state (queue, serializer, sequence)
+    // behind one pointer; empty outside an abandoned dispatch.
+    expected += size_of::<Arc<crate::client::app_state::AppStateDispatchState>>();
     if cfg!(feature = "client-lifecycle") {
         expected += size_of::<std::sync::Mutex<()>>() + size_of::<Option<Arc<()>>>();
     }

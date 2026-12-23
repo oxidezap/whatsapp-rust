@@ -8768,6 +8768,27 @@ fn log_mutation_dispatched(
 /// cursor behind it already advanced, so an abandoned dispatch retains the
 /// undispatched tail here for replay before the next batch instead of
 /// dropping it.
+/// Dispatch ordering state, allocated once so `Client` pays one pointer
+/// for the queue, the serializer and the sequence together.
+pub(crate) struct AppStateDispatchState {
+    pub(crate) queue: std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>,
+    /// Serializes mutation dispatch so a retained tail replay cannot be
+    /// overtaken by a newer batch from a concurrent sync. Contended
+    /// callers defer instead of waiting (see dispatch_collection_mutations).
+    pub(crate) lock: Mutex<()>,
+    pub(crate) seq: AtomicU64,
+}
+
+impl AppStateDispatchState {
+    pub(crate) fn new() -> Self {
+        Self {
+            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            lock: Mutex::new(()),
+            seq: AtomicU64::new(0),
+        }
+    }
+}
+
 pub(crate) struct PendingAppStateDispatch {
     seq: u64,
     pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
@@ -8781,14 +8802,14 @@ pub(crate) struct PendingAppStateDispatch {
 
 /// Retains a batch's undispatched tail on drop unless the batch completed.
 struct PendingDispatchGuard {
-    queue: Arc<std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>>,
+    state: Arc<AppStateDispatchState>,
     batch: Option<PendingAppStateDispatch>,
 }
 
 /// Retains an incoming batch behind older pending work on drop, for the
 /// window where its dispatch has not started yet.
 struct IncomingDispatchGuard {
-    queue: Arc<std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>>,
+    state: Arc<AppStateDispatchState>,
     batch: Option<PendingAppStateDispatch>,
 }
 
@@ -8813,7 +8834,7 @@ impl Drop for IncomingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.queue, batch);
+            retain_pending_dispatch(&self.state.queue, batch);
         }
     }
 }
@@ -8823,7 +8844,7 @@ impl Drop for PendingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            retain_pending_dispatch(&self.queue, batch);
+            retain_pending_dispatch(&self.state.queue, batch);
         }
     }
 }
@@ -8857,9 +8878,9 @@ impl Client {
         // cursor already advanced.
         let total = mutations.len();
         let mut incoming = IncomingDispatchGuard {
-            queue: Arc::clone(&self.app_state_pending_dispatch),
+            state: Arc::clone(&self.app_state_dispatch),
             batch: Some(PendingAppStateDispatch {
-                seq: self.app_state_dispatch_seq.fetch_add(1, Ordering::AcqRel),
+                seq: self.app_state_dispatch.seq.fetch_add(1, Ordering::AcqRel),
                 mutations: mutations.into(),
                 collection,
                 version,
@@ -8869,24 +8890,79 @@ impl Client {
                 total,
             }),
         };
-        // Serialize dispatch: a retained tail replaying here must not be
-        // overtaken by a newer batch from a concurrent sync.
-        let _dispatch_lock = self.app_state_dispatch_lock.lock().await;
-        // Retained tails from an abandoned dispatch replay first, in the
-        // order they were committed, before any newer batch.
-        let incoming_seq = incoming.batch.as_ref().expect("incoming batch present").seq;
+        // Serialize dispatch so a retained tail replay cannot be
+        // overtaken, but never wait for the serializer: the holder may
+        // be backpressured on a consumer whose callback is this caller
+        // (a sync issued from an app-state callback), and waiting would
+        // deadlock both. A contended caller retains its batch and
+        // reports deferred; the holder drains the queue before
+        // releasing the serializer, so the batch still dispatches in
+        // order once the consumer moves.
+        let Some(_dispatch_lock) = self.app_state_dispatch.lock.try_lock() else {
+            return false;
+        };
+        // Retained tails replay before this batch when they were
+        // committed earlier, or when they carry an older version of
+        // this collection whose caller reached dispatch late.
+        let (incoming_seq, incoming_collection, incoming_version) = {
+            let batch = incoming.batch.as_ref().expect("incoming batch present");
+            (batch.seq, batch.collection, batch.version)
+        };
         loop {
             let pending = {
                 let mut queue = self
-                    .app_state_pending_dispatch
+                    .app_state_dispatch
+                    .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                // Only batches committed before this one replay ahead of
-                // it; a newer retained batch waits its own turn.
-                match queue.front() {
-                    Some(front) if front.seq < incoming_seq => queue.pop_front(),
-                    _ => None,
+                let position = queue.iter().position(|pending| {
+                    pending.seq < incoming_seq
+                        || (pending.collection == incoming_collection
+                            && pending.version < incoming_version)
+                });
+                position.and_then(|position| queue.remove(position))
+            };
+            let Some(pending) = pending else {
+                break;
+            };
+            if !Box::pin(self.dispatch_mutation_batch(pending)).await {
+                // Retain before releasing the serializer: guard drop
+                // order would otherwise let the next waiter dispatch a
+                // newer batch ahead of this one.
+                if let Some(batch) = incoming.batch.take()
+                    && !batch.mutations.is_empty()
+                {
+                    retain_pending_dispatch(&self.app_state_dispatch.queue, batch);
                 }
+                return false;
+            }
+        }
+        let batch = incoming.batch.take().expect("incoming batch present");
+        let own_empty = batch.mutations.is_empty();
+        if !Box::pin(self.dispatch_mutation_batch(batch)).await {
+            return false;
+        }
+        // An empty batch opens no section of its own, so acceptance
+        // owed by an earlier cancelled batch (its last event retained
+        // in the bus, tail already empty) is drained explicitly
+        // before this sync may report complete.
+        if own_empty && self.core.event_bus.captured_pending() > 0 {
+            let section = self.core.event_bus.begin_retained_drain_section();
+            if !self.drain_guaranteed_section(section).await {
+                return false;
+            }
+        }
+        // Batches retained while this dispatch held the serializer
+        // (contended callers above, cancellations) dispatch now, in
+        // commit order, instead of waiting for another sync.
+        loop {
+            let pending = {
+                let mut queue = self
+                    .app_state_dispatch
+                    .queue
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                queue.pop_front()
             };
             let Some(pending) = pending else {
                 break;
@@ -8895,8 +8971,7 @@ impl Client {
                 return false;
             }
         }
-        let batch = incoming.batch.take().expect("incoming batch present");
-        Box::pin(self.dispatch_mutation_batch(batch)).await
+        true
     }
 
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
@@ -8905,7 +8980,7 @@ impl Client {
         // not complete the batch — shutdown return, cancellation and panic
         // alike — because the cursor behind it has already advanced.
         let mut guard = PendingDispatchGuard {
-            queue: Arc::clone(&self.app_state_pending_dispatch),
+            state: Arc::clone(&self.app_state_dispatch),
             batch: Some(batch),
         };
         loop {
@@ -26205,7 +26280,8 @@ mod critical_bootstrap_tests {
         dispatching.abort();
         let _ = dispatching.await;
         let retained: usize = client
-            .app_state_pending_dispatch
+            .app_state_dispatch
+            .queue
             .lock()
             .unwrap()
             .iter()
@@ -26230,7 +26306,7 @@ mod critical_bootstrap_tests {
         assert_eq!(consumer.await.unwrap(), 3);
         assert_eq!(channel.stats().dropped_full, 0);
         assert!(
-            client.app_state_pending_dispatch.lock().unwrap().is_empty(),
+            client.app_state_dispatch.queue.lock().unwrap().is_empty(),
             "nothing retained after replay"
         );
     }

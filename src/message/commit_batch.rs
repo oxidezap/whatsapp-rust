@@ -2323,7 +2323,10 @@ impl Client {
         }
         let section = self.core.event_bus.begin_guaranteed_section();
         self.publish_pending_messages(items, origin, hook_committed);
-        self.drain_guaranteed_section(section).await
+        // Bounded: this runs under message-processing permits a callback
+        // reply may need before it can dequeue (see the helper).
+        self.drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+            .await
     }
 
     fn acknowledge_pending_delivery(

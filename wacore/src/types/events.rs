@@ -1047,6 +1047,28 @@ impl CoreEventBus {
         }
     }
 
+    /// A section covering everything currently retained, for a producer
+    /// that owes acceptance of an earlier abandoned drain (an empty
+    /// app-state batch after a cancelled one) rather than its own events.
+    pub fn begin_retained_drain_section(&self) -> GuaranteedSection {
+        {
+            let mut capture = self
+                .inner
+                .capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            capture.active_starts.push(0);
+        }
+        self.inner.active_sections.fetch_add(1, Ordering::AcqRel);
+        GuaranteedSection {
+            bus: self.clone(),
+            start_seq: 0,
+            target: None,
+            closed: false,
+            final_outcome: None,
+        }
+    }
+
     /// Events currently retained for guaranteed sections. Zero on the warm
     /// path; nonzero means a bounded consumer is behind and a producer is
     /// (or is about to be) backpressured at its drain.
@@ -1210,6 +1232,12 @@ impl GuaranteedSection {
         let Some(target) = self.close() else {
             return Some(self.finish(SectionDrain::Accepted));
         };
+        // An empty section owes nothing: retained events from before it
+        // opened belong to their own producers, and waiting on them
+        // would stall an unrelated stanza behind a stuck consumer.
+        if target < self.start_seq {
+            return Some(self.finish(SectionDrain::Accepted));
+        }
         let capture = self
             .bus
             .inner
@@ -1255,6 +1283,9 @@ impl GuaranteedSection {
         let Some(target) = self.close() else {
             return self.finish(SectionDrain::Accepted);
         };
+        if target < self.start_seq {
+            return self.finish(SectionDrain::Accepted);
+        }
         let inner = &self.bus.inner;
         loop {
             // Register before checking progress so a drain that finishes

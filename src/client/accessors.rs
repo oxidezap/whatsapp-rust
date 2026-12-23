@@ -114,12 +114,16 @@ impl Client {
         generation: Option<u64>,
     ) -> bool {
         use wacore::types::events::SectionDrain;
-        if section.completed_outcome() == Some(SectionDrain::Accepted) {
-            return true;
+        match section.completed_outcome() {
+            Some(SectionDrain::Accepted) => return true,
+            // Overflow already dropped this producer's event; waiting
+            // behind the same stuck queue would pile up one task per
+            // stanza. Retained events drain on the next section, and
+            // the withheld acknowledgement brings the redelivery that
+            // opens it.
+            Some(SectionDrain::Dropped) => return false,
+            _ => {}
         }
-        // Dropped still drains below: the retained queue must deliver as
-        // space frees instead of staying stuck behind an early return,
-        // even though the acknowledgement is withheld.
         let shutdown = self.shutdown_signal();
         loop {
             if shutdown.is_fired()
@@ -165,6 +169,26 @@ impl Client {
                 }
                 None => {}
             }
+        }
+    }
+
+    /// Bounded variant for producers holding message-processing permits:
+    /// a callback whose reply needs those permits cannot dequeue while
+    /// the producer waits for mailbox space, so an unbounded wait
+    /// deadlocks auto-reply callbacks. On timeout the caller withholds
+    /// the acknowledgement; retained events stay queued and redelivery
+    /// republishes.
+    pub(crate) async fn drain_guaranteed_section_bounded(
+        &self,
+        section: wacore::types::events::GuaranteedSection,
+        limit: Duration,
+    ) -> bool {
+        let drain = self.drain_guaranteed_section(section).fuse();
+        let tick = self.runtime.sleep(limit).fuse();
+        futures::pin_mut!(drain, tick);
+        futures::select_biased! {
+            accepted = drain => accepted,
+            _ = tick => false,
         }
     }
 
@@ -547,7 +571,8 @@ impl Client {
         let app_state_key_requests = self.app_state_key_requests.lock().await.len();
         let app_state_syncing = self.app_state_syncing.len();
         let app_state_pending_dispatch = self
-            .app_state_pending_dispatch
+            .app_state_dispatch
+            .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .iter()
