@@ -2276,16 +2276,31 @@ impl Client {
             }
             None => true,
         };
+        if !accepted {
+            // Mailbox acceptance failed: fail the receipt scopes so a
+            // protocol-only sibling's earlier ack request cannot send
+            // the stanza acknowledgement and kill the redelivery that
+            // recovers the dropped event.
+            for item in pending.iter() {
+                if item.receipt_pending
+                    && let Some(scope) = &item.receipt
+                {
+                    scope.delivery_dropped();
+                }
+            }
+        }
         let acknowledge = acknowledge && accepted;
         match &*pending {
             [] => {}
-            [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
-            entries => {
+            [item] if accepted => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
+            [_] => {}
+            entries if accepted => {
                 let mut sent = Some(std::collections::HashSet::with_capacity(entries.len()));
                 for item in entries {
                     self.acknowledge_pending_delivery(item, acknowledge, &mut sent);
                 }
             }
+            _ => {}
         }
         if is_drain && accepted {
             self.flush_offline_receipts();
