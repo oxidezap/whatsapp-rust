@@ -1055,3 +1055,87 @@ fn derived_protocol_node_children_and_custom_errors() {
         Some(NodeContent::Nodes(Vec::new()))
     );
 }
+
+#[test]
+fn derived_protocol_node_validate_hook_and_numeric_defaults() {
+    use wacore::protocol::{ProtocolNode, ProtocolNodeError};
+
+    #[derive(Debug, PartialEq, wacore::ProtocolNode)]
+    #[protocol(tag = "bounded", validate = "check_bounds")]
+    struct Bounded {
+        #[attr(name = "count", u64, default = "7")]
+        count: u64,
+        #[attr(name = "level", u32, default = "3")]
+        level: u32,
+    }
+
+    impl Bounded {
+        fn check_bounds(&self) -> Result<(), ProtocolNodeError> {
+            if self.count > 10 {
+                return Err(ProtocolNodeError::AttributeOverflow { name: "count" });
+            }
+            Ok(())
+        }
+    }
+
+    // Missing and unparsable numeric attributes read the declared default.
+    let missing = NodeBuilder::new("bounded").build();
+    assert_eq!(
+        Bounded::try_from_node(&missing).expect("defaults apply"),
+        Bounded { count: 7, level: 3 }
+    );
+    let bad = NodeBuilder::new("bounded")
+        .attr("count", "bogus")
+        .attr("level", "bogus")
+        .build();
+    assert_eq!(
+        Bounded::try_from_node(&bad).expect("defaults apply"),
+        Bounded { count: 7, level: 3 }
+    );
+    assert_eq!(
+        Bounded::default(),
+        Bounded { count: 7, level: 3 },
+        "the generated Default uses the same defaults"
+    );
+
+    // Present values win over the default, and validation runs after parsing.
+    let present = NodeBuilder::new("bounded").attr("count", "10").build();
+    assert_eq!(
+        Bounded::try_from_node(&present).expect("in bounds"),
+        Bounded {
+            count: 10,
+            level: 3
+        }
+    );
+    let out_of_bounds = NodeBuilder::new("bounded").attr("count", "11").build();
+    assert!(matches!(
+        Bounded::try_from_node_ref(&out_of_bounds.as_node_ref()),
+        Err(ProtocolNodeError::AttributeOverflow { name: "count" })
+    ));
+
+    // Validation is a parse rule. Building a node from a value the rule would
+    // reject still works, so a caller can round-trip through the wire type.
+    let built = Bounded {
+        count: 11,
+        level: 3,
+    }
+    .into_node();
+    assert_eq!(built.attrs.get("count").map(|v| v.as_str()), Some("11"));
+
+    #[derive(Debug, wacore::ProtocolNode)]
+    #[protocol(tag = "sealed", validate = "check")]
+    struct Sealed;
+
+    impl Sealed {
+        fn check(&self) -> Result<(), ProtocolNodeError> {
+            Err(ProtocolNodeError::MissingAttribute { name: "sealed" })
+        }
+    }
+
+    let sealed = NodeBuilder::new("sealed").build();
+    assert!(matches!(
+        Sealed::try_from_node_ref(&sealed.as_node_ref()),
+        Err(ProtocolNodeError::MissingAttribute { name: "sealed" })
+    ));
+    assert_eq!(Sealed.into_node().tag.as_ref(), "sealed");
+}
