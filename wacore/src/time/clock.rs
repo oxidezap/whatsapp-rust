@@ -189,9 +189,73 @@ impl Clock for VirtualClock {
     }
 }
 
+/// Closed dispatch over the two production clocks.
+///
+/// [`GlobalClock`] is a zero-sized unit and [`VirtualClock`] needs shared
+/// ownership for its `sleep` timers, so the virtual arm carries the `Arc`
+/// callers already hold. Dispatch is a match, which keeps concrete clocks
+/// off the `Clock` vtable without giving up either implementation.
+#[derive(Clone)]
+pub enum AnyClock {
+    Global(GlobalClock),
+    Virtual(std::sync::Arc<VirtualClock>),
+}
+
+impl AnyClock {
+    pub fn global() -> Self {
+        Self::Global(GlobalClock)
+    }
+}
+
+impl Clock for AnyClock {
+    #[cfg(feature = "instance-clock")]
+    fn sleep(
+        self: std::sync::Arc<Self>,
+        duration: Duration,
+    ) -> Option<crate::runtime::BoxFuture<'static, ()>> {
+        match &*self {
+            Self::Global(_) => None,
+            Self::Virtual(clock) => clock.clone().sleep(duration),
+        }
+    }
+
+    fn wall_time_millis(&self) -> i64 {
+        match self {
+            Self::Global(clock) => clock.wall_time_millis(),
+            Self::Virtual(clock) => clock.wall_time_millis(),
+        }
+    }
+
+    fn monotonic_time(&self) -> Instant {
+        match self {
+            Self::Global(clock) => clock.monotonic_time(),
+            Self::Virtual(clock) => clock.monotonic_time(),
+        }
+    }
+
+    fn reading(&self) -> Result<ClockReading, ClockError> {
+        match self {
+            Self::Global(clock) => clock.reading(),
+            Self::Virtual(clock) => clock.reading(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_clock_dispatches_readings_to_the_selected_clock() {
+        let virtual_clock = std::sync::Arc::new(VirtualClock::new(1000, Instant::ZERO).unwrap());
+        let clock = AnyClock::Virtual(virtual_clock.clone());
+        assert_eq!(clock.wall_time_millis(), 1000);
+        assert_eq!(clock.monotonic_time(), Instant::ZERO);
+        virtual_clock.advance(Duration::from_secs(2)).unwrap();
+        assert_eq!(clock.wall_time_millis(), 3000);
+        assert_eq!(clock.reading().unwrap().wall_time_millis(), 3000);
+        assert!(AnyClock::global().wall_time_millis() >= 0);
+    }
 
     #[test]
     fn independent_clocks_do_not_install_process_providers() {

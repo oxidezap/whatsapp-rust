@@ -2,7 +2,10 @@
 
 use divan::{Bencher, black_box, counter::ItemsCount};
 use std::fmt::Write;
-use wacore::time::{ClockReading, Instant, from_millis, from_secs, now_utc};
+use wacore::time::{
+    AnyClock, Clock, ClockReading, GlobalClock, Instant, VirtualClock, from_millis, from_secs,
+    now_utc,
+};
 use wacore::types::message::MessageInfo;
 
 #[global_allocator]
@@ -101,6 +104,73 @@ fn serialize_message_info(bencher: Bencher) {
             serde_json::to_writer(&mut *out, black_box(&info)).unwrap();
             black_box(out.as_slice());
         });
+}
+
+fn reading_typed<C: Clock>(clock: &C) {
+    black_box(clock.reading());
+}
+
+#[divan::bench]
+fn clock_reading_dyn_global(bencher: Bencher) {
+    let clock: std::sync::Arc<dyn Clock> = std::sync::Arc::new(GlobalClock);
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            black_box(clock.reading());
+        }
+    });
+}
+
+#[divan::bench]
+fn clock_reading_generic_global(bencher: Bencher) {
+    let clock = GlobalClock;
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            reading_typed(black_box(&clock));
+        }
+    });
+}
+
+#[divan::bench]
+fn clock_reading_anyclock_global(bencher: Bencher) {
+    let clock = AnyClock::global();
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            black_box(black_box(&clock).reading());
+        }
+    });
+}
+
+#[divan::bench]
+fn clock_reading_dyn_virtual(bencher: Bencher) {
+    let clock: std::sync::Arc<dyn Clock> =
+        std::sync::Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            black_box(clock.reading());
+        }
+    });
+}
+
+#[divan::bench]
+fn clock_reading_generic_virtual(bencher: Bencher) {
+    let clock = VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap();
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            reading_typed(black_box(&clock));
+        }
+    });
+}
+
+#[divan::bench]
+fn clock_reading_anyclock_virtual(bencher: Bencher) {
+    let clock = AnyClock::Virtual(std::sync::Arc::new(
+        VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap(),
+    ));
+    bencher.counter(ItemsCount::new(BATCH)).bench(|| {
+        for _ in 0..BATCH {
+            black_box(black_box(&clock).reading());
+        }
+    });
 }
 
 #[divan::bench]
