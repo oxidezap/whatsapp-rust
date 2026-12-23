@@ -46,9 +46,10 @@ const STANZA_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(60);
 /// so a stanza racing that decision loses the CAS instead of being ignored.
 const INACTIVE_CLAIMED: u64 = u64::MAX;
 
-/// Mirrors `WAWebOfflineResumeConst.OFFLINE_PREVIEW_PERIOD_MS`, measured on
-/// the monotonic clock from the first preview and never sliding.
-const PREVIEW_ACCUMULATE_WINDOW: Duration = Duration::from_millis(1_000);
+/// Bounded send attempts for one booked batch before its booking returns
+/// to the unbooked remainder. The watchdog then re-requests it instead of
+/// completing a drain the server still owes stanzas for.
+const BATCH_SEND_ATTEMPTS: u32 = 5;
 
 /// What one preview did to the announcement of its generation.
 /// `schedule_continuation` marks that this repeat revived an exhausted
@@ -61,7 +62,6 @@ pub(crate) enum PreviewNote {
         announced: usize,
         schedule_continuation: bool,
     },
-    RejectedLate,
     Stale,
 }
 
@@ -124,7 +124,7 @@ impl OfflineBatchCoordinator {
     /// fixtures only: production previews go through `note_preview` and
     /// `claim_first_batch`.
     #[cfg(test)]
-    fn arm(&self, generation: u64, total: usize) -> async_channel::Receiver<()> {
+    fn arm(&self, generation: u64, total: usize) -> async_channel::Receiver<usize> {
         let pacing = Arc::new(Pacing::new(generation, total));
         // The first request is booked with the arm: the primer that follows is
         // part of the batch it announces.
@@ -143,15 +143,12 @@ impl OfflineBatchCoordinator {
     }
 
     /// Record one preview against its generation announcement. The first
-    /// preview creates pacing unbooked and unarmed. A repeat inside the
-    /// monotonic window adds its count. A later repeat adds nothing. Either
-    /// repeat shifts the inactivity window. Older generations are stale.
-    pub(crate) fn note_preview(
-        &self,
-        generation: u64,
-        total: usize,
-        now: wacore::time::Instant,
-    ) -> PreviewNote {
+    /// preview creates pacing unbooked and unarmed. A repeat adds its count
+    /// whenever it arrives: a late repeat is backlog the server still owes,
+    /// and dropping it for arriving past WA Web's one-second accumulation
+    /// window capped the pull below the announced total, stranding the
+    /// remainder until a reconnect. Older generations are stale.
+    pub(crate) fn note_preview(&self, generation: u64, total: usize) -> PreviewNote {
         let mut slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(pacing) = slot.as_ref() {
             if pacing.generation > generation {
@@ -161,34 +158,29 @@ impl OfflineBatchCoordinator {
                 let pacing = Arc::clone(pacing);
                 let note = {
                     let mut state = pacing.state();
-                    let first = *state.first_preview.get_or_insert(now);
-                    if now.saturating_duration_since(first) < PREVIEW_ACCUMULATE_WINDOW {
-                        // Revive an exhausted drain in the transition that
-                        // adds the count. Restore the spent election slot
-                        // and mark one continuation pending, unless a
-                        // debounce is already pending to book the addition.
-                        let revives = state.unbooked == 0 && state.first_booked && total > 0;
-                        state.announced_total = state.announced_total.saturating_add(total);
-                        state.unbooked = state.unbooked.saturating_add(total);
-                        let mut schedule_continuation = false;
-                        if revives {
-                            let _ = pacing.prev_batch_inflight.compare_exchange(
-                                false,
-                                true,
-                                Ordering::AcqRel,
-                                Ordering::Acquire,
-                            );
-                            if !state.continuation_pending {
-                                state.continuation_pending = true;
-                                schedule_continuation = true;
-                            }
+                    // Revive an exhausted drain in the transition that adds
+                    // the count. Restore the spent election slot and mark one
+                    // continuation pending, unless a debounce is already
+                    // pending to book the addition.
+                    let revives = state.unbooked == 0 && state.first_booked && total > 0;
+                    state.announced_total = state.announced_total.saturating_add(total);
+                    state.unbooked = state.unbooked.saturating_add(total);
+                    let mut schedule_continuation = false;
+                    if revives {
+                        let _ = pacing.prev_batch_inflight.compare_exchange(
+                            false,
+                            true,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                        if !state.continuation_pending {
+                            state.continuation_pending = true;
+                            schedule_continuation = true;
                         }
-                        PreviewNote::Accumulated {
-                            announced: state.announced_total,
-                            schedule_continuation,
-                        }
-                    } else {
-                        PreviewNote::RejectedLate
+                    }
+                    PreviewNote::Accumulated {
+                        announced: state.announced_total,
+                        schedule_continuation,
                     }
                 };
                 pacing.note_stanza_activity();
@@ -200,7 +192,6 @@ impl OfflineBatchCoordinator {
         // through the old generation's armed flag.
         self.armed.store(false, Ordering::Release);
         let pacing = Arc::new(Pacing::new(generation, total));
-        pacing.state().first_preview = Some(now);
         *slot = Some(pacing);
         PreviewNote::Started { announced: total }
     }
@@ -228,23 +219,26 @@ impl OfflineBatchCoordinator {
     /// nothing was noted for it, a newer generation owns the slot, a reset
     /// retired it, or it is already booked. Never creates pacing. The armed
     /// flag is published under the slot lock.
-    fn claim_first_batch(&self, generation: u64) -> Option<async_channel::Receiver<()>> {
+    fn claim_first_batch(
+        &self,
+        generation: u64,
+    ) -> Option<(async_channel::Receiver<usize>, usize)> {
         let slot = self.pacing.lock().unwrap_or_else(|p| p.into_inner());
         let pacing = slot
             .as_ref()
             .filter(|pacing| pacing.generation == generation)?
             .clone();
-        {
+        let booked = {
             let mut state = pacing.state();
             if state.first_booked {
                 return None;
             }
-            state.book();
             state.first_booked = true;
-        }
+            state.book()
+        };
         self.armed.store(true, Ordering::Release);
         drop(slot);
-        pacing.take_receiver()
+        pacing.take_receiver().map(|released| (released, booked))
     }
 
     fn is_armed_for(&self, generation: u64) -> bool {
@@ -382,13 +376,14 @@ pub(crate) struct Pacing {
     /// first-batch claim hands it to the sender task. Creating the pacing in
     /// `note_preview`, before that claim, must not drop it: a closed channel
     /// would lose every parked release.
-    start_receiver: std::sync::Mutex<Option<async_channel::Receiver<()>>>,
-    /// One message per released request, for the generation's sender task.
+    start_receiver: std::sync::Mutex<Option<async_channel::Receiver<usize>>>,
+    /// One message per released request, carrying its booked amount so a
+    /// failed send can return exactly that booking, for the sender task.
     /// A channel rather than a client handle: whoever settles a finish (a lane
     /// worker, a queue being torn down) only signals, and a queued message
     /// carries nothing that ties it to the client, which a lane must not do
     /// where the client is not `Send`.
-    released: async_channel::Sender<()>,
+    released: async_channel::Sender<usize>,
 }
 
 #[derive(Default)]
@@ -404,10 +399,6 @@ struct PacingState {
     /// `outstanding`, so neither of those still holds the announcement once
     /// work has moved.
     announced_total: usize,
-    /// Monotonic time of the first preview, origin of the accumulation
-    /// window. Set once by the creating note. Monotonic so a wall adjustment
-    /// cannot extend the window.
-    first_preview: Option<wacore::time::Instant>,
     /// The first batch has been booked. Set in the same transition that books
     /// it, so no second claim can book, or send, another.
     first_booked: bool,
@@ -430,8 +421,8 @@ enum Work {
 
 /// One continuation decision, taken as a single reservation.
 enum Reservation {
-    /// Booked; the caller sends the request.
-    Request,
+    /// Booked this many stanzas; the caller sends the request.
+    Request(usize),
     /// Parked until processing catches up.
     Deferred,
     /// The preview has nothing left to ask for.
@@ -442,7 +433,11 @@ enum Reservation {
 pub(crate) enum SilentDrain {
     /// Our own pacing is holding the drain open: wait instead of completing.
     Backpressure,
-    /// Nothing is in a lane: the server stopped, and the resume completes.
+    /// Announced stanzas are still unbooked and the window has room: ask
+    /// for the next batch instead of completing a drain still owed work.
+    RequestContinuation,
+    /// Nothing is in a lane and nothing is unbooked: the server stopped,
+    /// and the resume completes.
     Idle,
 }
 
@@ -502,7 +497,7 @@ impl Pacing {
     /// Hand the release channel to its one sender task. `None` once handed
     /// out, which is also what stops a second claim from spawning a second
     /// sender for the same generation.
-    fn take_receiver(&self) -> Option<async_channel::Receiver<()>> {
+    fn take_receiver(&self) -> Option<async_channel::Receiver<usize>> {
         self.start_receiver
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -511,11 +506,11 @@ impl Pacing {
 
     /// Hand a request a finish released to the sender task. A closed channel
     /// means the generation's task is gone, and so is the request's purpose.
-    fn notify(&self, released: bool) -> bool {
-        if released {
-            let _ = self.released.try_send(());
+    fn notify(&self, released: Option<usize>) -> bool {
+        if let Some(booked) = released {
+            let _ = self.released.try_send(booked);
         }
-        released
+        released.is_some()
     }
 
     /// The one lock every transition takes. A poisoned mutex still holds a
@@ -534,6 +529,16 @@ impl Pacing {
             state.first_booked = true;
             state.book();
         }
+    }
+
+    /// Return a failed send's booking to the unbooked remainder, so the
+    /// watchdog or a later preview asks for those stanzas again instead of
+    /// the drain completing over a backlog nobody requested.
+    fn requeue_booking(&self, booked: usize) {
+        let mut state = self.state();
+        let returned = booked.min(state.outstanding);
+        state.outstanding -= returned;
+        state.unbooked = state.unbooked.saturating_add(returned);
     }
 
     /// Decide one continuation: check the gate and book the request as one
@@ -563,9 +568,9 @@ impl Pacing {
             state.deferred = true;
             return Reservation::Deferred;
         }
-        state.book();
+        let booked = state.book();
         self.note_stanza_activity();
-        Reservation::Request
+        Reservation::Request(booked)
     }
 
     /// Mark one debounced continuation scheduled, or report that one already
@@ -606,11 +611,11 @@ impl Pacing {
         self.notify(released)
     }
 
-    fn release_deferred(&self, state: &mut PacingState) -> bool {
+    fn release_deferred(&self, state: &mut PacingState) -> Option<usize> {
         let released = state.release_deferred();
         // Publish under the decision lock, before the final guard empties the
         // lane and before the release sender is even polled.
-        if released {
+        if released.is_some() {
             self.note_stanza_activity();
         }
         released
@@ -623,7 +628,15 @@ impl Pacing {
     /// how a lane would be handed a third. With no pending local work, the resume
     /// completes as it did before pacing, and no further request leaves.
     fn settle_silent(&self) -> SilentDrain {
-        if self.state().admitted > 0 {
+        let state = self.state();
+        if state.admitted > 0 {
+            SilentDrain::Backpressure
+        } else if state.unbooked > 0 && state.outstanding <= BATCH_SIZE as usize {
+            // A failed send returned its booking, or a late preview added
+            // backlog nobody booked: silence here is our missing request,
+            // not the server giving up.
+            SilentDrain::RequestContinuation
+        } else if state.unbooked > 0 {
             SilentDrain::Backpressure
         } else {
             SilentDrain::Idle
@@ -637,26 +650,26 @@ impl PacingState {
     }
 
     /// Take one request's worth out of the preview — never more than is left.
-    fn book(&mut self) {
+    fn book(&mut self) -> usize {
         let booking = (BATCH_SIZE as usize).min(self.unbooked);
         self.unbooked -= booking;
         self.outstanding += booking;
+        booking
     }
 
     /// Release a parked continuation if this finish brought the lane back
     /// within one batch. Decided under the same lock that parked it, so the
     /// finish that opens the gate can never miss it.
-    fn release_deferred(&mut self) -> bool {
+    fn release_deferred(&mut self) -> Option<usize> {
         if !self.deferred || self.outstanding > BATCH_SIZE as usize {
-            return false;
+            return None;
         }
         self.deferred = false;
         if self.unbooked == 0 {
             // Everything announced is booked; the end marker ends the drain.
-            return false;
+            return None;
         }
-        self.book();
-        true
+        Some(self.book())
     }
 }
 
@@ -690,10 +703,8 @@ pub(crate) fn build_offline_batch_request(count: u32) -> Node {
 /// Claim the first batch and, only for the winning claim, start the release
 /// sender and watchdog. Synchronous, so the send decision settles where the
 /// preview was handled.
-fn arm_preview(client: &Arc<Client>, generation: u64, total: usize) -> bool {
-    let Some(released) = client.offline_batch.claim_first_batch(generation) else {
-        return false;
-    };
+fn arm_preview(client: &Arc<Client>, generation: u64, total: usize) -> Option<usize> {
+    let (released, booked) = client.offline_batch.claim_first_batch(generation)?;
     spawn_release_sender(Arc::clone(client), generation, released);
     log::info!(
         target: "Client/OfflineResume",
@@ -702,7 +713,7 @@ fn arm_preview(client: &Arc<Client>, generation: u64, total: usize) -> bool {
         BATCH_SIZE,
     );
     spawn_inactivity_watchdog(Arc::clone(client), generation, STANZA_INACTIVITY_TIMEOUT);
-    true
+    Some(booked)
 }
 
 /// Whether a first batch claimed for `generation` may still leave. Checked
@@ -732,16 +743,16 @@ pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usi
     if completion_started(&client, generation) {
         return;
     }
-    if !arm_preview(&client, generation, total) {
+    let Some(booked) = arm_preview(&client, generation, total) else {
         return;
-    }
+    };
     let runtime = client.runtime.clone();
     runtime
         .spawn(Box::pin(async move {
             if !first_batch_allowed(&client, generation) {
                 return;
             }
-            let _ = send_batch(&client, BATCH_SIZE).await;
+            send_batch_with_retry(&client, generation, booked, BatchKind::First).await;
         }))
         .detach();
 }
@@ -752,17 +763,15 @@ pub(crate) fn spawn_first_batch(client: Arc<Client>, generation: u64, total: usi
 pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
     let generation = client.connection_generation.load(Ordering::Acquire);
     // Fixtures reach the claim without the read loop tracker, so note first.
-    let _ = client
-        .offline_batch
-        .note_preview(generation, total, client.runtime.monotonic_time());
-    if !arm_preview(&client, generation, total) {
+    let _ = client.offline_batch.note_preview(generation, total);
+    let Some(booked) = arm_preview(&client, generation, total) else {
         return;
-    }
+    };
     // The claim already published prev_batch_inflight=true. Do NOT republish
     // after the await: an arrival (primer) processed concurrently with this
     // send may have legitimately won the CAS already, and republishing would
     // let a second arrival win again and schedule a duplicate continuation.
-    let _ = send_batch(&client, BATCH_SIZE).await;
+    send_batch_with_retry(&client, generation, booked, BatchKind::First).await;
 }
 
 /// WA Web's `ShiftTimer` (`WAWebBlockingOfflineResumeManager.$12`/`$13`): a
@@ -810,11 +819,19 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                 // Completing it now would prevent that request from going out.
                 // Decided before the claim, so a drain that stays open is never
                 // left parked on the inactive sentinel.
-                if matches!(
-                    client.offline_batch.settle_silent_drain(generation),
-                    SilentDrain::Backpressure
-                ) {
-                    continue;
+                match client.offline_batch.settle_silent_drain(generation) {
+                    SilentDrain::Backpressure => continue,
+                    SilentDrain::RequestContinuation => {
+                        // Unbooked backlog remains (a failed send returned
+                        // its booking, or a late preview added more): ask
+                        // again instead of completing over it. The reserve
+                        // bumps activity, so the next window measures from
+                        // this request.
+                        schedule_continuation(Arc::clone(&client), generation);
+                        seen = pacing.stanza_activity();
+                        continue;
+                    }
+                    SilentDrain::Idle => {}
                 }
                 if !pacing.try_claim_inactive(seen) {
                     // A stanza arrived while this was deciding; the drain is
@@ -862,17 +879,71 @@ pub(crate) fn on_offline_stanza_arrived(
     (!lane_bound).then(|| pacing.track(Work::Booked))
 }
 
-async fn send_batch(client: &Client, count: u32) -> Result<(), ()> {
-    let node = build_offline_batch_request(count);
-    if let Err(e) = client.send_node(node).await {
-        warn!(
-            target: "Client/OfflineResume",
-            "Failed to send <ib><offline_batch count={}>: {:?}",
-            count, e,
-        );
-        return Err(());
+#[derive(Clone, Copy)]
+enum BatchKind {
+    First,
+    Continuation,
+}
+
+impl BatchKind {
+    fn allowed(self, client: &Client, generation: u64) -> bool {
+        match self {
+            Self::First => first_batch_allowed(client, generation),
+            Self::Continuation => continuation_allowed(client, generation),
+        }
     }
-    Ok(())
+}
+
+/// Send one booked batch, retrying transient failures with backoff. The
+/// booking was taken before the send, so discarding a failure stranded the
+/// announced remainder until a reconnect; after the bounded attempts the
+/// booking returns to the unbooked remainder and the watchdog re-requests
+/// it rather than completing the drain over it.
+async fn send_batch_with_retry(
+    client: &Arc<Client>,
+    generation: u64,
+    booked: usize,
+    kind: BatchKind,
+) {
+    let Some(pacing) = client.offline_batch.current_pacing(generation) else {
+        return;
+    };
+    for attempt in 0..BATCH_SEND_ATTEMPTS {
+        if attempt > 0 {
+            if !kind.allowed(client, generation) {
+                break;
+            }
+            client
+                .runtime
+                .sleep(Duration::from_millis(100u64 << (attempt - 1)))
+                .await;
+            if !kind.allowed(client, generation) {
+                break;
+            }
+            pacing.note_stanza_activity();
+        }
+        match client
+            .send_node(build_offline_batch_request(BATCH_SIZE))
+            .await
+        {
+            Ok(()) => return,
+            Err(e) => {
+                warn!(
+                    target: "Client/OfflineResume",
+                    "Failed to send <ib><offline_batch count={}> (attempt {}): {:?}",
+                    BATCH_SIZE,
+                    attempt + 1,
+                    e,
+                );
+                if matches!(e, crate::client::ClientError::NotConnected) {
+                    break;
+                }
+            }
+        }
+    }
+    if kind.allowed(client, generation) {
+        pacing.requeue_booking(booked);
+    }
 }
 
 fn schedule_continuation(client: Arc<Client>, generation: u64) {
@@ -907,13 +978,13 @@ fn spawn_debounce(client: Arc<Client>, generation: u64) {
                 return;
             }
             match pacing.reserve_after_debounce() {
-                Reservation::Request => {
+                Reservation::Request(booked) => {
                     debug!(
                         target: "Client/OfflineResume",
                         "Continuation batch (count={})",
                         BATCH_SIZE,
                     );
-                    send_continuation(&client, generation).await;
+                    send_continuation(&client, generation, booked).await;
                 }
                 // Parked under the lock that settles finishes, so the finish
                 // that opens the gate always sees it. Nothing here waits.
@@ -944,7 +1015,7 @@ fn continuation_allowed(client: &Client, generation: u64) -> bool {
             .is_some_and(|queues| queues.draining.load(Ordering::Acquire))
 }
 
-async fn send_continuation(client: &Client, generation: u64) {
+async fn send_continuation(client: &Arc<Client>, generation: u64, booked: usize) {
     let Some(pacing) = client.offline_batch.current_pacing(generation) else {
         return;
     };
@@ -953,7 +1024,7 @@ async fn send_continuation(client: &Client, generation: u64) {
     // arrival during the send cannot be overwritten by its completion.
     pacing.note_stanza_activity();
     pacing.mark_batch_inflight();
-    let _ = send_batch(client, BATCH_SIZE).await;
+    send_batch_with_retry(client, generation, booked, BatchKind::Continuation).await;
 }
 
 /// The generation's one sender of parked requests: each message on `released`
@@ -963,7 +1034,7 @@ async fn send_continuation(client: &Client, generation: u64) {
 fn spawn_release_sender(
     client: Arc<Client>,
     generation: u64,
-    released: async_channel::Receiver<()>,
+    released: async_channel::Receiver<usize>,
 ) {
     let runtime = client.runtime.clone();
     // Subscribed at the spawn, as the watchdog does, for this connection.
@@ -971,12 +1042,13 @@ fn spawn_release_sender(
     runtime
         .spawn(Box::pin(async move {
             loop {
-                futures::select! {
-                    message = released.recv().fuse() => if message.is_err() {
-                        return;
+                let booked = futures::select! {
+                    message = released.recv().fuse() => match message {
+                        Ok(booked) => booked,
+                        Err(_) => return,
                     },
                     _ = wacore::runtime::wait_for_shutdown(&shutdown).fuse() => return,
-                }
+                };
                 if !continuation_allowed(&client, generation) {
                     return;
                 }
@@ -985,7 +1057,7 @@ fn spawn_release_sender(
                     "Deferred continuation batch (count={}) after inbound work caught up",
                     BATCH_SIZE,
                 );
-                send_continuation(&client, generation).await;
+                send_continuation(&client, generation, booked).await;
             }
         }))
         .detach();
@@ -995,10 +1067,6 @@ fn spawn_release_sender(
 mod tests {
     use super::*;
     use std::sync::Barrier;
-
-    fn at(ms: u64) -> wacore::time::Instant {
-        wacore::time::Instant::ZERO + Duration::from_millis(ms)
-    }
 
     async fn gated_client() -> (
         Arc<Client>,
@@ -1122,7 +1190,9 @@ mod tests {
         assert!(client.offline_batch.try_claim_first_arrival());
         let seen = client.offline_batch.stanza_activity();
         let send_client = client.clone();
-        let sender = tokio::spawn(async move { send_continuation(&send_client, generation).await });
+        let sender = tokio::spawn(async move {
+            send_continuation(&send_client, generation, BATCH_SIZE as usize).await
+        });
         started.recv().await.unwrap();
         let activity = client.offline_batch.stanza_activity();
         assert!(
@@ -1147,7 +1217,9 @@ mod tests {
         let generation = client.connection_generation.load(Ordering::Acquire);
         client.offline_batch.arm(generation, 1_000);
         let send_client = client.clone();
-        let sender = tokio::spawn(async move { send_continuation(&send_client, generation).await });
+        let sender = tokio::spawn(async move {
+            send_continuation(&send_client, generation, BATCH_SIZE as usize).await
+        });
         started.recv().await.unwrap();
         client.offline_batch.reset();
         client.set_generation_for_test(generation + 1, Ordering::Release);
@@ -1167,7 +1239,7 @@ mod tests {
         let coord = OfflineBatchCoordinator::new();
         let released = coord.arm(7, 1_000);
         let pacing = coord.current_pacing(7).unwrap();
-        assert!(matches!(pacing.reserve(), Reservation::Request));
+        assert!(matches!(pacing.reserve(), Reservation::Request(_)));
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
         for _ in 0..400 {
             pacing.admit_work(Work::Booked);
@@ -1241,14 +1313,14 @@ mod tests {
         );
     }
 
-    /// The accumulation window mirrors Web's one second from the first
-    /// preview: inside it a repeat adds to the announcement, at the boundary
-    /// it is dropped, and neither repeat can claim another first batch.
+    /// A repeat preview adds to the announcement whenever it arrives: a late
+    /// repeat is backlog still owed, and dropping it capped the pull below
+    /// the announced total. No repeat can claim another first batch.
     #[test]
-    fn repeated_previews_accumulate_early_and_stop_at_the_window_boundary() {
+    fn repeated_previews_always_accumulate() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 1_000, at(10_000)),
+            coord.note_preview(7, 1_000),
             PreviewNote::Started { announced: 1_000 }
         ));
         let _released = coord
@@ -1258,7 +1330,7 @@ mod tests {
         assert_eq!(coord.unbooked(), 800);
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(10_999)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 1_400,
                 schedule_continuation: false
@@ -1274,14 +1346,17 @@ mod tests {
 
         let activity = coord.stanza_activity();
         assert!(matches!(
-            coord.note_preview(7, 400, at(11_000)),
-            PreviewNote::RejectedLate
+            coord.note_preview(7, 400),
+            PreviewNote::Accumulated {
+                announced: 1_800,
+                schedule_continuation: false
+            }
         ));
-        assert_eq!(coord.announced_total(), 1_400);
-        assert_eq!(coord.unbooked(), 1_200);
+        assert_eq!(coord.announced_total(), 1_800);
+        assert_eq!(coord.unbooked(), 1_600);
         assert!(
             coord.stanza_activity() > activity,
-            "a rejected repeat still shifts the inactivity window"
+            "a late repeat still shifts the inactivity window"
         );
         assert!(
             coord.claim_first_batch(7).is_none(),
@@ -1297,7 +1372,7 @@ mod tests {
     fn an_exhausted_drain_revives_when_a_preview_adds_backlog() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 2, at(1_000)),
+            coord.note_preview(7, 2),
             PreviewNote::Started { announced: 2 }
         ));
         assert!(coord.claim_first_batch(7).is_some());
@@ -1315,7 +1390,7 @@ mod tests {
         assert!(!pacing.try_claim_first_arrival(), "the election is spent");
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(1_500)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 402,
                 schedule_continuation: true
@@ -1336,7 +1411,7 @@ mod tests {
         // Eligibility is restored, so the next arrival can elect again.
         assert!(pacing.try_claim_first_arrival());
         assert!(matches!(
-            coord.note_preview(7, 10, at(1_600)),
+            coord.note_preview(7, 10),
             PreviewNote::Accumulated {
                 announced: 412,
                 schedule_continuation: false
@@ -1344,7 +1419,7 @@ mod tests {
         ));
         assert!(matches!(
             pacing.reserve_after_debounce(),
-            Reservation::Request
+            Reservation::Request(_)
         ));
         assert_eq!(coord.outstanding(), 202);
         assert_eq!(coord.unbooked(), 210);
@@ -1357,7 +1432,7 @@ mod tests {
     fn a_preview_added_while_a_debounce_is_pending_books_once() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(7, 2, at(1_000)),
+            coord.note_preview(7, 2),
             PreviewNote::Started { announced: 2 }
         ));
         assert!(coord.claim_first_batch(7).is_some());
@@ -1366,7 +1441,7 @@ mod tests {
         assert!(pacing.try_mark_continuation_pending());
 
         assert!(matches!(
-            coord.note_preview(7, 400, at(1_500)),
+            coord.note_preview(7, 400),
             PreviewNote::Accumulated {
                 announced: 402,
                 schedule_continuation: false
@@ -1374,7 +1449,7 @@ mod tests {
         ));
         assert!(matches!(
             pacing.reserve_after_debounce(),
-            Reservation::Request
+            Reservation::Request(_)
         ));
         assert_eq!(coord.outstanding(), 202);
         assert_eq!(coord.unbooked(), 200);
@@ -1393,7 +1468,7 @@ mod tests {
                 let line_up = Arc::clone(&line_up);
                 handles.push(scope.spawn(move || {
                     line_up.wait();
-                    let _ = coord.note_preview(7, 500, at(1_000));
+                    let _ = coord.note_preview(7, 500);
                     coord.claim_first_batch(7).is_some()
                 }));
             }
@@ -1415,21 +1490,18 @@ mod tests {
     fn a_stale_generation_preview_leaves_the_live_announcement_alone() {
         let coord = OfflineBatchCoordinator::new();
         assert!(matches!(
-            coord.note_preview(9, 1_000, at(1_000)),
+            coord.note_preview(9, 1_000),
             PreviewNote::Started { announced: 1_000 }
         ));
         assert!(coord.claim_first_batch(9).is_some());
 
-        assert!(matches!(
-            coord.note_preview(7, 500, at(1_010)),
-            PreviewNote::Stale
-        ));
+        assert!(matches!(coord.note_preview(7, 500), PreviewNote::Stale));
         assert!(coord.claim_first_batch(7).is_none());
         assert_eq!(coord.announced_total(), 1_000);
         assert_eq!(coord.outstanding(), 200);
 
         assert!(matches!(
-            coord.note_preview(10, 400, at(1_020)),
+            coord.note_preview(10, 400),
             PreviewNote::Started { announced: 400 }
         ));
         assert!(coord.claim_first_batch(10).is_some());
@@ -1437,11 +1509,13 @@ mod tests {
         assert_eq!(coord.outstanding(), 200);
     }
 
-    /// A first send that fails keeps its booking, and a duplicate preview
-    /// does not resend it. A delayed preview from the retired generation
-    /// sends nothing on the new one, which claims its own first batch.
+    /// A first send that fails through its bounded retries returns its
+    /// booking to the unbooked remainder instead of stranding it, and a
+    /// duplicate preview does not claim a second first batch. A delayed
+    /// preview from the retired generation sends nothing on the new one,
+    /// which claims its own first batch.
     #[tokio::test]
-    async fn a_failed_first_send_is_not_resent_for_a_duplicate_preview() {
+    async fn a_failed_first_send_requeues_its_booking() {
         struct FailingTransport {
             sends: Arc<std::sync::atomic::AtomicUsize>,
         }
@@ -1475,39 +1549,32 @@ mod tests {
 
         // The tracker notes the preview before the handler claims it. These
         // fixtures drive the claim directly, so note first.
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(1_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
         crate::test_utils::poll_until("the first batch send to be attempted", || {
             sends.load(Ordering::Acquire) == 1
         })
         .await;
-        assert_eq!(
-            client.offline_batch.outstanding(),
-            200,
-            "the failed send keeps its booking"
-        );
-
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 400, at(1_500));
+        let _ = client.offline_batch.note_preview(generation, 400);
         spawn_first_batch(Arc::clone(&client), generation, 400);
-        for _ in 0..64 {
-            tokio::task::yield_now().await;
-        }
+        // Retries run against the torn-down socket and never reach the
+        // transport again; once they exhaust, the booking is back in the
+        // unbooked remainder (1_000 announced + 400 late) for the watchdog
+        // to re-request, not stranded in outstanding.
+        crate::test_utils::poll_until("the failed booking to be requeued", || {
+            client.offline_batch.unbooked() == 1_400
+        })
+        .await;
+        assert_eq!(client.offline_batch.outstanding(), 0);
         assert_eq!(
             sends.load(Ordering::Acquire),
             1,
             "a duplicate preview does not resend the first batch"
         );
-        assert_eq!(client.offline_batch.outstanding(), 200);
 
         client.offline_batch.reset();
         client.set_generation_for_test(generation + 1, Ordering::Release);
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(2_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
         for _ in 0..64 {
             tokio::task::yield_now().await;
@@ -1518,9 +1585,7 @@ mod tests {
             "a delayed old-generation preview sends nothing"
         );
         install();
-        let _ = client
-            .offline_batch
-            .note_preview(generation + 1, 1_000, at(2_000));
+        let _ = client.offline_batch.note_preview(generation + 1, 1_000);
         spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
         crate::test_utils::poll_until("the new generation's first batch send", || {
             sends.load(Ordering::Acquire) == 2
@@ -1536,9 +1601,7 @@ mod tests {
         let (client, started, release) = gated_client().await;
         client.enter_drain_mode_for_tests();
         let generation = client.connection_generation.load(Ordering::Acquire);
-        let _ = client
-            .offline_batch
-            .note_preview(generation, 1_000, at(1_000));
+        let _ = client.offline_batch.note_preview(generation, 1_000);
         spawn_first_batch(Arc::clone(&client), generation, 1_000);
 
         client.offline_batch.reset();
@@ -1552,9 +1615,7 @@ mod tests {
             "the retired generation's send never reached the socket"
         );
 
-        let _ = client
-            .offline_batch
-            .note_preview(generation + 1, 1_000, at(1_010));
+        let _ = client.offline_batch.note_preview(generation + 1, 1_000);
         spawn_first_batch(Arc::clone(&client), generation + 1, 1_000);
         tokio::time::timeout(Duration::from_secs(5), started.recv())
             .await
@@ -1609,7 +1670,7 @@ mod tests {
         let pacing = coord.current_pacing(7).expect("armed");
 
         assert!(
-            matches!(pacing.reserve(), Reservation::Request),
+            matches!(pacing.reserve(), Reservation::Request(_)),
             "one batch outstanding still fits another"
         );
         assert_eq!(coord.outstanding(), 2 * BATCH_SIZE as usize);
@@ -1687,7 +1748,7 @@ mod tests {
         let batch = BATCH_SIZE as usize;
         let pacing = client.offline_batch.current_pacing(7).expect("armed");
         assert!(
-            matches!(pacing.reserve(), Reservation::Request),
+            matches!(pacing.reserve(), Reservation::Request(_)),
             "the second request is booked while the first still fits"
         );
         for _ in 0..2 * batch {
@@ -1732,7 +1793,7 @@ mod tests {
             let pacing = Arc::new(Pacing::new(7, total));
             // Two requests out, and the whole of both in one lane.
             pacing.book_first();
-            assert!(matches!(pacing.reserve(), Reservation::Request));
+            assert!(matches!(pacing.reserve(), Reservation::Request(_)));
             for _ in 0..2 * batch {
                 pacing.admit_work(Work::Booked);
             }
@@ -1744,7 +1805,7 @@ mod tests {
                     let line_up = Arc::clone(&line_up);
                     scope.spawn(move || {
                         line_up.wait();
-                        usize::from(matches!(pacing.reserve(), Reservation::Request))
+                        usize::from(matches!(pacing.reserve(), Reservation::Request(_)))
                     })
                 };
                 let finishes = {
@@ -1777,9 +1838,9 @@ mod tests {
     }
 
     /// S4: a window of silence while we hold the drain open is our own
-    /// backpressure, not the server giving up. Once nothing is in a lane the
-    /// resume may complete, but silence never forgives what the server still
-    /// owes: the parked request stays parked and nothing more is booked.
+    /// backpressure, not the server giving up. Silence with unbooked backlog
+    /// never completes the drain: with the window full it waits, and once a
+    /// failed send returns its booking it asks for the next batch.
     #[tokio::test]
     async fn silence_we_cause_is_not_reported_as_a_stalled_drain() {
         let client = armed_client(7, 1_000).await;
@@ -1794,12 +1855,12 @@ mod tests {
 
         let pacing = coord.current_pacing(7).expect("armed");
         drop(guard);
-        assert!(matches!(pacing.reserve(), Reservation::Request));
+        assert!(matches!(pacing.reserve(), Reservation::Request(_)));
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
         let owed = coord.outstanding();
         assert!(
-            matches!(coord.settle_silent_drain(7), SilentDrain::Idle),
-            "nothing is in a lane, so the watchdog may complete"
+            matches!(coord.settle_silent_drain(7), SilentDrain::Backpressure),
+            "unbooked backlog with a full window must not complete the drain"
         );
         assert_eq!(
             coord.outstanding(),
@@ -1809,6 +1870,17 @@ mod tests {
         assert!(
             coord.deferred(),
             "and must not book the parked request on top of it"
+        );
+
+        // A failed send returns its booking: now the window has room and
+        // silence means our request is missing, so the watchdog re-asks.
+        pacing.requeue_booking(BATCH_SIZE as usize);
+        assert!(
+            matches!(
+                coord.settle_silent_drain(7),
+                SilentDrain::RequestContinuation
+            ),
+            "unbooked backlog with window room must be re-requested, not completed over"
         );
     }
 
@@ -1824,7 +1896,7 @@ mod tests {
             .map(|_| coord.admit(7, &node).expect("armed"))
             .collect();
         let pacing = coord.current_pacing(7).expect("armed");
-        assert!(matches!(pacing.reserve(), Reservation::Request));
+        assert!(matches!(pacing.reserve(), Reservation::Request(_)));
         assert!(matches!(pacing.reserve(), Reservation::Deferred));
         assert!(coord.deferred());
 

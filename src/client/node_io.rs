@@ -819,15 +819,11 @@ impl Client {
                         }
                     } else {
                         // The coordinator owns the announcement. The first preview
-                        // of a generation starts the counts, an early repeat adds
-                        // to the total without touching processed work, and a
-                        // late repeat is dropped. Use stronger memory ordering
-                        // for these state transitions.
-                        match self.offline_batch.note_preview(
-                            generation,
-                            count,
-                            self.runtime.monotonic_time(),
-                        ) {
+                        // of a generation starts the counts and a repeat adds
+                        // to the total without touching processed work, whenever
+                        // it arrives. Use stronger memory ordering for these
+                        // state transitions.
+                        match self.offline_batch.note_preview(generation, count) {
                             offline_resume::PreviewNote::Started { announced } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -877,8 +873,7 @@ impl Client {
                                         .store(true, Ordering::Release);
                                 }
                             }
-                            offline_resume::PreviewNote::RejectedLate
-                            | offline_resume::PreviewNote::Stale => {}
+                            offline_resume::PreviewNote::Stale => {}
                         }
                     }
                 }
