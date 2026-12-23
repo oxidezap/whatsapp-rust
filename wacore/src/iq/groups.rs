@@ -845,36 +845,52 @@ impl ProtocolNode for GroupParticipantResponse {
 }
 
 /// Disappearing-message settings carried by a group's `<ephemeral>` node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, crate::ProtocolNode)]
-#[protocol(tag = "ephemeral", error = "GroupNodeError", validate = "validate")]
+///
+/// Stays hand-written. The derive reads a non-numeric bound as absent, but
+/// group metadata must reject malformed settings with `InvalidInteger` and
+/// preserve the configured maximum on overflow (see
+/// [`optional_bounded_u32_attr`], shared with the size and evolution reads).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupEphemeralSettings {
-    #[attr(name = "expiration", u32, optional)]
     pub expiration: Option<u32>,
-    #[attr(name = "trigger", u32, optional)]
     pub trigger: Option<u32>,
 }
 
-impl GroupEphemeralSettings {
-    fn validate(&self) -> Result<(), GroupNodeError> {
-        if let Some(expiration) = self.expiration
-            && expiration > GROUP_EPHEMERAL_EXPIRATION_MAX
-        {
-            return Err(GroupNodeError::AttributeOverflow {
-                name: "expiration",
-                maximum: GROUP_EPHEMERAL_EXPIRATION_MAX,
-                value: expiration.into(),
+impl ProtocolNode for GroupEphemeralSettings {
+    type Error = GroupNodeError;
+
+    fn tag(&self) -> &'static str {
+        "ephemeral"
+    }
+
+    fn into_node(self) -> Node {
+        let mut builder = NodeBuilder::new("ephemeral");
+        if let Some(expiration) = self.expiration {
+            builder = builder.attr("expiration", expiration);
+        }
+        if let Some(trigger) = self.trigger {
+            builder = builder.attr("trigger", trigger);
+        }
+        builder.build()
+    }
+
+    #[inline(never)]
+    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
+        if node.tag != "ephemeral" {
+            return Err(GroupNodeError::UnexpectedTag {
+                expected: "ephemeral",
+                actual: node.tag.to_string(),
             });
         }
-        if let Some(trigger) = self.trigger
-            && trigger > GROUP_SETTING_TRIGGER_MAX
-        {
-            return Err(GroupNodeError::AttributeOverflow {
-                name: "trigger",
-                maximum: GROUP_SETTING_TRIGGER_MAX,
-                value: trigger.into(),
-            });
-        }
-        Ok(())
+
+        Ok(Self {
+            expiration: optional_bounded_u32_attr(
+                node,
+                "expiration",
+                GROUP_EPHEMERAL_EXPIRATION_MAX,
+            )?,
+            trigger: optional_bounded_u32_attr(node, "trigger", GROUP_SETTING_TRIGGER_MAX)?,
+        })
     }
 }
 
