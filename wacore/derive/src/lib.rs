@@ -101,7 +101,8 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
 
     let name = &input.ident;
 
-    let (tag, error_ty, empty_children) = match extract_protocol_config(&input.attrs) {
+    let (tag, error_ty, empty_children, custom_error) = match extract_protocol_config(&input.attrs)
+    {
         Ok(Some(config)) => config,
         Ok(None) => {
             return syn::Error::new_spanned(
@@ -243,9 +244,15 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     }
                 }
                 (AttrType::String, false, None) => {
-                    quote! {
-                        #field_ident: node.attrs().optional_string(#attr_name)
-                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?.into()
+                    if custom_error {
+                        quote! {
+                            #field_ident: node.attrs().optional_string(#attr_name)
+                                .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?.into()
+                        }
+                    } else {
+                        quote! {
+                            #field_ident: node.attrs().required_string(#attr_name)?.into()
+                        }
                     }
                 }
                 (AttrType::String, true, Some(default)) => {
@@ -599,7 +606,7 @@ struct ChildFieldInfo {
 
 fn extract_protocol_config(
     attrs: &[syn::Attribute],
-) -> Result<Option<(String, proc_macro2::TokenStream, bool)>, syn::Error> {
+) -> Result<Option<(String, proc_macro2::TokenStream, bool, bool)>, syn::Error> {
     for attr in attrs {
         if attr.path().is_ident("protocol") {
             let mut tag = None;
@@ -619,9 +626,10 @@ fn extract_protocol_config(
                 Ok(())
             })?;
             if let Some(tag) = tag {
+                let custom_error = error_ty.is_some();
                 let error_ty =
                     error_ty.unwrap_or_else(|| quote!(::wacore::protocol::ProtocolNodeError));
-                return Ok(Some((tag, error_ty, empty_children)));
+                return Ok(Some((tag, error_ty, empty_children, custom_error)));
             }
         }
     }
