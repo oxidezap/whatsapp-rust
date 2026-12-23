@@ -2188,6 +2188,9 @@ mod publication {
     }
 
     pub(super) fn note_mutation(guards: &Guards, client: &Client, jid: &Jid, change: Change) {
+        if guards.stores.cache.is_some() {
+            super::recovery_state::forget_replacement(client, jid);
+        }
         if matches!(change, Change::Roster) {
             guards.stores.backend.begin_change();
         }
@@ -2464,6 +2467,17 @@ impl BlobId {
             mode,
         }
     }
+
+    fn of(info: &GroupRoutingInfo) -> Option<Self> {
+        let (namespace, token) = info.publication_identity();
+        if namespace == 0 || token == 0 {
+            return None;
+        }
+        Some(Self::new(
+            &serde_json::to_vec(info).ok()?,
+            info.addressing_mode,
+        ))
+    }
 }
 
 enum CacheSource<'a> {
@@ -2630,6 +2644,7 @@ impl GroupMetadataGuard<'_> {
         &self,
         info: &Arc<GroupRoutingInfo>,
         preservation: RetirementPreservation,
+        previous: Option<BlobId>,
     ) -> bool {
         if !self.apply_retirement_preservation(preservation).await {
             self.evict_current().await;
@@ -2664,7 +2679,20 @@ impl GroupMetadataGuard<'_> {
                 return false;
             }
             match self.client.get_group_cache().get(self.jid).await {
-                Some(current) => same_routing_snapshot(Some(info), Some(&current)),
+                Some(current) => {
+                    if !same_routing_snapshot(Some(info), Some(&current)) {
+                        return false;
+                    }
+                    if let Some(previous) = previous {
+                        recovery_state::record_replacement(
+                            self.client,
+                            self.jid,
+                            previous,
+                            BlobId::new(&blob, info.addressing_mode),
+                        );
+                    }
+                    true
+                }
                 None => {
                     stored.is_some()
                         && matches!(
@@ -3835,6 +3863,81 @@ mod recovery_state {
         Persisted(BlobId),
     }
 
+    // A shared cache can be newer than the reader's private disk. Only a
+    // verified full reply replacing those exact bytes proves the ordering.
+    struct Replacement {
+        store: Weak<dyn crate::cache_store::CacheStore>,
+        group: Jid,
+        writer: BackendWeak,
+        previous: BlobId,
+        current: BlobId,
+        valid: bool,
+    }
+
+    static REPLACEMENTS: Mutex<Vec<Replacement>> = Mutex::new(Vec::new());
+
+    #[inline(never)]
+    fn replacement<'a>(
+        entries: &'a mut [Replacement],
+        client: &Client,
+        jid: &Jid,
+    ) -> Option<&'a mut Replacement> {
+        let store = client.cache_config.group_cache_store.as_ref()?;
+        entries.iter_mut().find(|entry| {
+            entry.valid
+                && std::ptr::addr_eq(entry.store.as_ptr(), Arc::as_ptr(store))
+                && entry.group == *jid
+        })
+    }
+
+    pub(super) fn forget_replacement(client: &Client, jid: &Jid) {
+        let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(entry) = replacement(&mut entries, client, jid) {
+            entry.valid = false;
+        }
+    }
+
+    pub(super) fn record_replacement(
+        client: &Client,
+        jid: &Jid,
+        previous: BlobId,
+        current: BlobId,
+    ) {
+        let Some(store) = &client.cache_config.group_cache_store else {
+            return;
+        };
+        let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.retain(|entry| entry.valid && entry.store.strong_count() > 0);
+        if entries.len() == super::MAX_GROUP_SERVER_REFRESH_PROOFS {
+            entries.remove(0);
+        }
+        entries.push(Replacement {
+            store: Arc::downgrade(store),
+            group: jid.clone(),
+            writer: backend(client),
+            previous,
+            current,
+            valid: true,
+        });
+    }
+
+    pub(super) fn replaced_by_peer(
+        client: &Client,
+        jid: &Jid,
+        previous: BlobId,
+        current: BlobId,
+    ) -> bool {
+        let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        replacement(&mut entries, client, jid).is_some_and(|entry| {
+            entry.previous == previous
+                && entry.current == current
+                && !std::ptr::addr_eq(
+                    entry.writer.as_ptr(),
+                    client.persistence_manager.backend_ref(),
+                )
+        })
+    }
+
     type WarmEntries = Vec<(WarmKey, Jid, BackendWeak, Rejection)>;
 
     static WARM_STATE: Mutex<Option<WarmEntries>> = Mutex::new(None);
@@ -4082,7 +4185,7 @@ impl<'a> Groups<'a> {
     pub(crate) async fn retry_membership_agrees(
         &self,
         jid: &Jid,
-        mode: AddressingMode,
+        warm: &GroupRoutingInfo,
         member: &Jid,
     ) -> bool {
         if recovery_state::blob_contains(self.client, jid) {
@@ -4091,11 +4194,20 @@ impl<'a> Groups<'a> {
         match self.read_group_blob_bounded(jid).await {
             Ok(Ok(Some(bytes))) => {
                 serde_json::from_slice::<GroupRoutingInfo>(&bytes).is_ok_and(|stored| {
-                    stored.addressing_mode == mode
-                        && stored
+                    stored.addressing_mode == warm.addressing_mode
+                        && (stored
                             .participants
                             .iter()
                             .any(|jid| same_participant_jid(jid, member))
+                            || (self.client.get_group_cache().is_custom()
+                                && BlobId::of(warm).is_some_and(|current| {
+                                    recovery_state::replaced_by_peer(
+                                        self.client,
+                                        jid,
+                                        BlobId::new(&bytes, stored.addressing_mode),
+                                        current,
+                                    )
+                                })))
                 })
             }
             // Cache-only backends implement the optional read as Ok(None).
@@ -4158,7 +4270,55 @@ impl<'a> Groups<'a> {
     pub(crate) async fn refresh_retry_routing(
         &self,
         jid: &Jid,
+        required_pn: Option<&Jid>,
     ) -> Result<RetrySnapshot, GroupError> {
+        self.refresh_retry_inner(jid, required_pn)
+            .await?
+            .1
+            .ok_or_else(|| GroupError::InvalidRequest("retry roster publication failed".into()))
+    }
+
+    pub(crate) async fn refresh_retry_addressing(
+        &self,
+        jid: &Jid,
+    ) -> Result<AddressingMode, GroupError> {
+        self.refresh_retry_inner(jid, None)
+            .await
+            .map(|(mode, _)| mode)
+    }
+
+    // Check before conversion to a map can hide a duplicate LID. A missing
+    // pair still leaves a usable roster, but conflicting pairs cannot be learnt.
+    fn retry_phone_pair(group: &GroupMetadataResponse, pn: &Jid) -> Result<bool, GroupError> {
+        let mut matches = group.participants.iter().filter(|p| {
+            p.phone_number
+                .as_ref()
+                .is_some_and(|phone| same_participant_jid(phone, pn))
+        });
+        let Some(participant) = matches.next() else {
+            return Ok(false);
+        };
+        if !participant.jid.is_lid()
+            || matches.next().is_some()
+            || group
+                .participants
+                .iter()
+                .filter(|p| p.jid.user == participant.jid.user)
+                .count()
+                != 1
+        {
+            return Err(GroupError::InvalidRequest(
+                "ambiguous retry phone mapping".into(),
+            ));
+        }
+        Ok(group.addressing_mode == AddressingMode::Lid)
+    }
+
+    async fn refresh_retry_inner(
+        &self,
+        jid: &Jid,
+        required_pn: Option<&Jid>,
+    ) -> Result<(AddressingMode, Option<RetrySnapshot>), GroupError> {
         let client = self
             .client
             .self_weak
@@ -4194,13 +4354,20 @@ impl<'a> Groups<'a> {
                 "unexpected group in retry response".into(),
             ));
         }
+        let mapping_valid = match required_pn {
+            Some(pn) => Self::retry_phone_pair(&group, pn)?,
+            None => true,
+        };
         let (mut info, wire_map) = Self::build_routing_info(*group);
+        let mode = info.addressing_mode;
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
         }
-        self.fill_group_info_pns(&mut info).await;
-        let metadata = match start {
-            Start::Cold(guard) => guard,
+        if required_pn.is_none() {
+            self.fill_group_info_pns(&mut info).await;
+        }
+        let (metadata, previous) = match start {
+            Start::Cold(guard) => (guard, None),
             Start::Warm(cached) => {
                 let guard = self.client.lock_group_metadata(jid).await;
                 if !guard.matches_retry_snapshot(&cached).await {
@@ -4208,7 +4375,12 @@ impl<'a> Groups<'a> {
                         "group changed during retry".into(),
                     ));
                 }
-                guard
+                let previous = if self.client.get_group_cache().is_custom() {
+                    BlobId::of(&cached.info)
+                } else {
+                    None
+                };
+                (guard, previous)
             }
         };
         if client
@@ -4246,16 +4418,21 @@ impl<'a> Groups<'a> {
                 _guard: guard,
             };
             let info = Arc::new(info);
-            let installed = metadata.publish_retry_snapshot(&info, preservation).await;
+            let installed = metadata
+                .publish_retry_snapshot(&info, preservation, previous)
+                .await;
             let _ = tx.send(installed.then(|| RetrySnapshot {
                 info,
                 checkpoint: metadata._guard.checkpoint(),
             }));
         }));
-        rx.await
-            .ok()
-            .flatten()
-            .ok_or_else(|| GroupError::InvalidRequest("retry roster publication failed".into()))
+        let published = rx.await.map_err(|_| IqError::NotConnected)?;
+        if !mapping_valid {
+            return Err(GroupError::InvalidRequest(
+                "retry needs one explicit phone mapping".into(),
+            ));
+        }
+        Ok((mode, published))
     }
 
     /// Take the lane before the corroborating query. A timeout here can
@@ -13265,7 +13442,8 @@ mod tests {
         let group: Jid = "120363000000000277@g.us".parse().unwrap();
         let member = Jid::pn("1555000597");
         let groups = client.groups();
-        let check = || groups.retry_membership_agrees(&group, AddressingMode::Pn, &member);
+        let warm = GroupRoutingInfo::new(vec![member.clone()], AddressingMode::Pn);
+        let check = || groups.retry_membership_agrees(&group, &warm, &member);
         assert!(!check().await);
         failed.store(false, Ordering::SeqCst);
         let backend = client.persistence_manager.backend();
@@ -13391,7 +13569,7 @@ mod tests {
         let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
         assert!(client.lock_group_metadata(&group).await.publish(info).await);
         let groups = client.groups();
-        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
             let id = pending_group_query(&socket, 0).await;
             remove_participants_roundtrip(
                 &peer,
@@ -13458,7 +13636,9 @@ mod tests {
             let query = {
                 let client = client.clone();
                 let group = group.clone();
-                tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+                tokio::spawn(
+                    async move { client.groups().refresh_retry_routing(&group, None).await },
+                )
             };
             let id = pending_group_query(&transport, 0).await;
             let answer = NodeBuilder::new("iq")
@@ -13518,7 +13698,7 @@ mod tests {
         let query = {
             let client = client.clone();
             let group = group.clone();
-            tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+            tokio::spawn(async move { client.groups().refresh_retry_routing(&group, None).await })
         };
         let id = pending_group_query(&transport, 0).await;
         crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
@@ -13554,7 +13734,7 @@ mod tests {
         let query = {
             let client = client.clone();
             let group = group.clone();
-            tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+            tokio::spawn(async move { client.groups().refresh_retry_routing(&group, None).await })
         };
         let id = pending_group_query(&transport, 0).await;
         query.abort();
@@ -13626,7 +13806,7 @@ mod tests {
         let group: Jid = "120363000000000257@g.us".parse().unwrap();
         let members = vec![Jid::pn("1555000597")];
         let groups = client.groups();
-        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
             let id = pending_group_query(&transport, 0).await;
             crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
                 .await;
@@ -13725,7 +13905,7 @@ mod tests {
             .await
             .unwrap();
         let groups = client.groups();
-        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
             let id = pending_group_query(&transport, 0).await;
             let mut reply = routing_full_result(&id, &group, &[Jid::lid("100000000000102")]);
             let Some(wacore_binary::NodeContent::Nodes(children)) = &mut reply.content else {
@@ -13803,7 +13983,7 @@ mod tests {
         let (old, _) = bulk_sent_frame(&socket, 0).await;
         let index = transport.sent_count();
         let groups = client.groups();
-        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
             let id = pending_group_query(&transport, index).await;
             crate::test_utils::answer_iq(
                 &client,
@@ -14258,7 +14438,7 @@ mod tests {
         let task = {
             let a = a.clone();
             let group = group.clone();
-            tokio::spawn(async move { a.groups().refresh_retry_routing(&group).await })
+            tokio::spawn(async move { a.groups().refresh_retry_routing(&group, None).await })
         };
         let id = pending_group_query(&transport, 0).await;
         let (entered, reading) = async_channel::bounded(1);
@@ -14315,7 +14495,7 @@ mod tests {
         let group: Jid = "120363000000000260@g.us".parse().unwrap();
         let members = [Jid::pn("1555000597")];
         let groups = client.groups();
-        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
             let id = pending_group_query(&transport, 0).await;
             crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
                 .await;
@@ -14367,7 +14547,9 @@ mod tests {
             let query = {
                 let client = client.clone();
                 let group = group.clone();
-                tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+                tokio::spawn(
+                    async move { client.groups().refresh_retry_routing(&group, None).await },
+                )
             };
             let id = pending_group_query(&transport, 0).await;
             crate::test_utils::answer_iq(
@@ -14392,7 +14574,7 @@ mod tests {
             store.fail_set.store(false, Ordering::SeqCst);
             fail_put.store(false, Ordering::SeqCst);
             let groups = client.groups();
-            let (recovered, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+            let (recovered, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
                 let id = pending_group_query(&transport, 1).await;
                 crate::test_utils::answer_iq(
                     &client,

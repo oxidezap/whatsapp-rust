@@ -930,7 +930,7 @@ async fn envelope_authorizes(
     own_pn: Option<&Jid>,
     own_lid: Option<&Jid>,
     participants: Option<&[Jid]>,
-    check_stored: Option<(&Jid, wacore::types::message::AddressingMode)>,
+    check_stored: Option<(&Jid, &wacore::client::context::GroupRoutingInfo)>,
     scheduled_tuple: Option<(u8, i64)>,
     message: &wa::Message,
     pre_encoded: Option<&[u8]>,
@@ -979,10 +979,10 @@ async fn envelope_authorizes(
     ) {
         return Err(RetryPrepareError::GroupRecipientUnauthorized);
     }
-    if let Some((chat, mode)) = check_stored
+    if let Some((chat, warm)) = check_stored
         && !client
             .groups()
-            .retry_membership_agrees(chat, mode, member)
+            .retry_membership_agrees(chat, warm, member)
             .await
     {
         return Err(RetryPrepareError::GroupRecipientUnauthorized);
@@ -1810,7 +1810,10 @@ pub(crate) enum RetryRoster {
     Refreshed {
         info: crate::features::RetrySnapshot,
         generation: u64,
-        own_request: bool,
+    },
+    OwnRefresh {
+        generation: u64,
+        mode: wacore::types::message::AddressingMode,
     },
     Receipt {
         // Both authorization passes share this immutable roster. A remapped
@@ -2754,12 +2757,13 @@ impl Client {
     async fn refresh_retry_roster(
         &self,
         chat: &Jid,
+        required_pn: Option<&Jid>,
     ) -> Result<crate::features::RetrySnapshot, RetryPrepareError> {
         let groups = self.groups();
         match wacore::runtime::timeout(
             &*self.runtime,
             crate::send::OWNED_MARKING_WAIT,
-            groups.refresh_retry_routing(chat),
+            groups.refresh_retry_routing(chat, required_pn),
         )
         .await
         {
@@ -2908,8 +2912,20 @@ impl Client {
                 return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
             }
             let own_request = own_device_verified(&requesters, own.pn.as_ref(), own.lid.as_ref());
-            let mut needs_alias = false;
-            if !own_request {
+            if own_request {
+                drop(evidence);
+                let mode = wacore::runtime::timeout(
+                    &*self.runtime,
+                    crate::send::OWNED_MARKING_WAIT,
+                    self.groups().refresh_retry_addressing(&request.chat),
+                )
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(RetryPrepareError::GroupRoutingUnavailable)?;
+                encryption_jid = self.resolve_encryption_jid(wire).await;
+                Some(RetryRoster::OwnRefresh { generation, mode })
+            } else {
                 let bytes = evidence
                     .as_deref()
                     .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
@@ -2921,29 +2937,25 @@ impl Client {
                 {
                     return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
                 }
-                needs_alias = !hit;
+                let needs_alias = !hit;
+                if needs_alias && (!wire.is_pn() || !has_lid_candidate(bytes, wire)) {
+                    return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
+                }
+                drop(evidence);
+                let info = self
+                    .refresh_retry_roster(&request.chat, needs_alias.then_some(wire))
+                    .await?;
+                encryption_jid = self.resolve_encryption_jid(wire).await;
                 if needs_alias
-                    && (!wire.is_pn() || *wire != encryption_jid || !has_lid_candidate(bytes, wire))
+                    && (!encryption_jid.is_lid()
+                        || !info
+                            .phone_jid_for_lid_user(&encryption_jid.user)
+                            .is_some_and(|pn| same_participant_jid(pn, wire)))
                 {
                     return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
                 }
+                Some(RetryRoster::Refreshed { info, generation })
             }
-            drop(evidence);
-            let info = self.refresh_retry_roster(&request.chat).await?;
-            encryption_jid = self.resolve_encryption_jid(wire).await;
-            if needs_alias
-                && (!encryption_jid.is_lid()
-                    || !info
-                        .phone_jid_for_lid_user(&encryption_jid.user)
-                        .is_some_and(|pn| same_participant_jid(pn, wire)))
-            {
-                return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
-            }
-            Some(RetryRoster::Refreshed {
-                info,
-                generation,
-                own_request,
-            })
         } else {
             ordinary_group.then_some(RetryRoster::Public)
         };
@@ -3559,7 +3571,7 @@ impl Client {
                     .map(|info| info.participants.as_slice()),
                 cached_group_info
                     .as_ref()
-                    .map(|roster| (&info.chat, roster.addressing_mode)),
+                    .map(|roster| (&info.chat, roster.info.as_ref())),
                 scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
                 &original_msg,
                 None,
@@ -3973,6 +3985,7 @@ impl Client {
     ) -> Result<Option<Box<PreparedRetransmission>>, SendError> {
         let mut group_info = None;
         let mut admission_snapshot = None;
+        let mut own_mode = None;
         let mut alias_check = None;
         let has_any_history_payload =
             wacore::send::contains_group_history_payload(&request.message);
@@ -4077,7 +4090,11 @@ impl Client {
             let check_stored = matches!(roster, None | Some(RetryRoster::Public));
             let public = matches!(
                 roster,
-                Some(RetryRoster::Public | RetryRoster::Refreshed { .. })
+                Some(
+                    RetryRoster::Public
+                        | RetryRoster::Refreshed { .. }
+                        | RetryRoster::OwnRefresh { .. }
+                )
             );
             let requesters = [wire_requester.clone(), encryption_jid.clone()];
             if requesters.iter().any(|jid| jid.is_hosted())
@@ -4103,12 +4120,20 @@ impl Client {
                     verified_member = member;
                     info
                 }
-                Some(RetryRoster::Refreshed {
-                    info,
-                    generation,
-                    own_request: original_owner,
-                }) => {
-                    if retry_generation != generation || own_request != original_owner {
+                Some(RetryRoster::OwnRefresh { generation, mode }) => {
+                    if retry_generation != generation
+                        || !own_request
+                        || !requesters.iter().all(|jid| {
+                            history_requester_is_owner(jid, own.pn.as_ref(), own.lid.as_ref())
+                        })
+                    {
+                        return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
+                    }
+                    own_mode = Some(mode);
+                    None
+                }
+                Some(RetryRoster::Refreshed { info, generation }) => {
+                    if retry_generation != generation || own_request {
                         return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
                     }
                     Some(info)
@@ -4120,7 +4145,7 @@ impl Client {
                 admission_snapshot =
                     Some(snapshot.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?);
             }
-            if own_request && group_info.is_none() {
+            if own_request && group_info.is_none() && own_mode.is_none() {
                 group_info = self.groups().retry_routing_for_own_device(&chat).await?;
             }
             alias_check = match envelope_authorizes(
@@ -4136,7 +4161,7 @@ impl Client {
                 group_info
                     .as_ref()
                     .filter(|_| check_stored)
-                    .map(|roster| (&chat, roster.addressing_mode)),
+                    .map(|roster| (&chat, roster.as_ref())),
                 scheduled.map(|retry| (retry.kind as u8, retry.scheduled_at)),
                 &message,
                 pre_encoded.as_deref().map(|v| &**v),
@@ -4298,9 +4323,8 @@ impl Client {
                 recipient,
             },
             RetransmissionRoute::Group => {
-                let addressing_mode = group_info
-                    .as_ref()
-                    .map(|info| info.addressing_mode)
+                let addressing_mode = own_mode
+                    .or_else(|| group_info.as_ref().map(|info| info.addressing_mode))
                     .unwrap_or_default();
                 wacore::send::PairwiseRetryDestination::Participant {
                     to: chat.clone(),
@@ -6113,9 +6137,13 @@ mod tests {
 
     impl OwnDeviceRetryFixture {
         async fn new(prefix: &str) -> Self {
+            let client = retry_repair_client(&format!("{prefix}_sender")).await;
+            Self::with_sender(prefix, client).await
+        }
+
+        async fn with_sender(prefix: &str, client: Arc<Client>) -> Self {
             use crate::store::commands::DeviceCommand;
 
-            let client = retry_repair_client(&format!("{prefix}_sender")).await;
             let own_primary = retry_repair_client(&format!("{prefix}_primary")).await;
             let own_companion_5 = retry_repair_client(&format!("{prefix}_comp5")).await;
             let peer_receiver = retry_repair_client(&format!("{prefix}_peer")).await;
@@ -7576,8 +7604,124 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_retry_refresh_uses_fresh_addressing_only_for_own_device_on_write_failure() {
+        use std::sync::atomic::AtomicBool;
+
+        for own in [false, true] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            probe.fail_before_method =
+                Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
+            let sender = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+            let f = OwnDeviceRetryFixture::with_sender("fresh_addressing", sender).await;
+            let transport = install_capturing_roster_socket(&f);
+            let group: Jid = "120363021033254949@g.us".parse().unwrap();
+            let id = "RETRY-FRESH-ADDRESSING";
+            let requester = if own {
+                f.own_phone.clone()
+            } else {
+                f.peer_pn.clone()
+            };
+            bind_peer(&f, &group, id, &hello()).await;
+            let request = MessageRetransmission::new(
+                group.clone(),
+                requester.clone(),
+                hello(),
+                crate::MessageId::new(id).unwrap(),
+                1,
+            )
+            .with_group_metadata_freshness(crate::cache::Freshness::Refresh);
+            let (result, ()) = tokio::join!(
+                f.client.retransmit_message(request),
+                answer_group_roster_query(&f.client, &transport, 0, |iq_id| {
+                    let participant = if own { &f.own_lid_primary } else { &requester };
+                    let mut reply = crate::test_utils::routing_full_result(
+                        iq_id,
+                        &group,
+                        std::slice::from_ref(participant),
+                    );
+                    if own {
+                        let Some(NodeContent::Nodes(children)) = &mut reply.content else {
+                            unreachable!()
+                        };
+                        children[0].attrs.insert("addressing_mode", "lid");
+                    }
+                    reply
+                })
+            );
+            assert!(f.client.groups().routing_snapshot(&group).await.is_none());
+            assert_eq!(count_group_queries(&transport, 0).await, 1);
+            if own {
+                result.unwrap();
+                let sent = crate::test_utils::decode_sent_iq(&transport, 1).await;
+                assert_eq!(
+                    sent.get()
+                        .attrs()
+                        .required_string("addressing_mode")
+                        .unwrap(),
+                    "lid"
+                );
+                assert_eq!(transport.sent_count(), 2);
+            } else {
+                assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+                assert_eq!(transport.sent_count(), 1);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_retry_refresh_rejects_conflicting_phone_pairs_before_learning() {
+        let f = OwnDeviceRetryFixture::new("retry_conflicting_alias").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let groups = f.client.groups();
+        for (index, (lid, pn)) in [
+            (f.peer_lid.clone(), Jid::pn("1555000999")),
+            (Jid::lid("200000000000044"), f.peer_pn.clone()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (result, ()) = tokio::join!(
+                groups.refresh_retry_routing(&group, Some(&f.peer_pn)),
+                answer_group_roster_query(&f.client, &transport, index, |id| {
+                    let participant = |lid: &Jid, pn: &Jid| {
+                        NodeBuilder::new("participant")
+                            .attr("jid", lid)
+                            .attr("phone_number", pn)
+                            .build()
+                    };
+                    NodeBuilder::new("iq")
+                        .attr("type", "result")
+                        .attr("id", id)
+                        .attr("from", &group)
+                        .children([NodeBuilder::new("group")
+                            .attr("id", group.to_string())
+                            .attr("subject", "Synthetic group")
+                            .attr("addressing_mode", "lid")
+                            .children([
+                                participant(&lid, &pn),
+                                participant(&f.peer_lid, &f.peer_pn),
+                            ])
+                            .build()])
+                        .build()
+                })
+            );
+            assert!(result.is_err());
+            assert_eq!(f.client.resolve_encryption_jid(&f.peer_pn).await, f.peer_pn);
+            assert!(groups.routing_snapshot(&group).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn explicit_retry_refresh_can_verify_a_missing_pn_to_lid_mapping() {
-        for (valid, with_phone) in [(true, true), (false, true), (true, false)] {
+        for (valid, with_phone, stale) in [
+            (true, true, false),
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+            (false, true, true),
+            (true, false, true),
+        ] {
             let f = OwnDeviceRetryFixture::new("retry_unknown_lid").await;
             let transport = install_capturing_roster_socket(&f);
             let group: Jid = "120363021033254949@g.us".parse().unwrap();
@@ -7598,6 +7742,10 @@ mod tests {
                     .await
             );
             assert_eq!(f.client.resolve_encryption_jid(&f.peer_pn).await, f.peer_pn);
+            if stale {
+                rebind_retry_peer(&f).await;
+            }
+            seed_roster_cache(&f, &group, vec![Jid::pn("1555000999")]).await;
             crate::test_utils::seed_peer_session(&f.client, &peer).await;
             let request = peer_request(&f, &group, hello(), id)
                 .with_group_metadata_freshness(crate::cache::Freshness::Refresh);
@@ -7625,6 +7773,15 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            assert_eq!(
+                f.client
+                    .groups()
+                    .routing_snapshot(&group)
+                    .await
+                    .unwrap()
+                    .participants,
+                vec![peer.clone()]
+            );
             if valid && with_phone {
                 result.unwrap();
                 assert_eq!(transport.sent_count(), 2);
@@ -7724,7 +7881,7 @@ mod tests {
             own.pn.as_ref(),
             own.lid.as_ref(),
             Some(&snapshot.participants),
-            Some((&group, snapshot.addressing_mode)),
+            Some((&group, snapshot.info.as_ref())),
             None,
             &request.message,
             None,
@@ -7760,6 +7917,93 @@ mod tests {
         let result = f.client.retransmit_message_prepared(request).await;
         assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
         assert_eq!(transport.sent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn retry_uses_verified_shared_refresh_over_an_older_private_roster() {
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.recent_messages.capacity = 1_000;
+        config.cache_stores.group_cache =
+            Some(Arc::new(crate::test_utils::FailingCacheStore::default()));
+        let sender = crate::test_utils::create_test_client_with_config(
+            "refresh_sender",
+            Arc::new(MockHttpClient),
+            config.clone(),
+        )
+        .await;
+        let f = OwnDeviceRetryFixture::with_sender("fresh_member", sender).await;
+        let transport = install_capturing_roster_socket(&f);
+        let (peer, socket) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let group: Jid = "120363000000000278@g.us".parse().unwrap();
+        let old = Arc::new(wacore::client::context::GroupRoutingInfo::new(
+            vec![f.own_phone.clone()],
+            wacore::types::message::AddressingMode::Pn,
+        ));
+        assert!(
+            f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(old)
+                .await
+        );
+        let groups = peer.groups();
+        let (result, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, None),
+            answer_group_roster_query(&peer, &socket, 0, |iq_id| {
+                crate::test_utils::routing_full_result(
+                    iq_id,
+                    &group,
+                    &[f.own_phone.clone(), f.peer_pn.to_non_ad()],
+                )
+            })
+        );
+        let fresh = result.unwrap();
+        assert!(fresh.participants.contains(&f.peer_pn.to_non_ad()));
+        drop(fresh);
+        for automatic in [false, true] {
+            let id = if automatic {
+                "JOINED-AUTO"
+            } else {
+                "JOINED-PUBLIC"
+            };
+            bind_peer(&f, &group, id, &hello()).await;
+            if automatic {
+                drive_retry(&f.client, &group, Some(&f.peer_pn), id, "1", false, [])
+                    .await
+                    .unwrap();
+            } else {
+                f.client
+                    .retransmit_message(peer_request(&f, &group, hello(), id))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(transport.sent_count(), 2);
+        assert_eq!(count_group_queries(&transport, 0).await, 0);
+        let id = "REMOVED-AGAIN";
+        bind_peer(&f, &group, id, &hello()).await;
+        let newer = wacore::client::context::GroupRoutingInfo::new(
+            vec![f.own_phone.clone()],
+            wacore::types::message::AddressingMode::Pn,
+        );
+        f.client
+            .persistence_manager
+            .backend()
+            .put_group_metadata(&group.to_string(), &serde_json::to_vec(&newer).unwrap())
+            .await
+            .unwrap();
+        let denied = f
+            .client
+            .retransmit_message(peer_request(&f, &group, hello(), id))
+            .await
+            .unwrap_err();
+        assert_retry_prepare_error(&denied, "not a verified recipient");
+        assert_eq!(transport.sent_count(), 2);
     }
 
     #[tokio::test]
@@ -8415,7 +8659,7 @@ mod tests {
             seed_roster_cache(&f, &group, vec![f.peer_pn.to_non_ad()]).await;
             let client = f.client.clone();
             let chat = group.clone();
-            let task = tokio::spawn(async move { client.refresh_retry_roster(&chat).await });
+            let task = tokio::spawn(async move { client.refresh_retry_roster(&chat, None).await });
             crate::test_utils::decode_sent_iq(&transport, 0).await;
             if replace {
                 seed_roster_cache(
@@ -8613,7 +8857,8 @@ mod tests {
         let baseline = transport.sent_count();
         let client = Arc::clone(&f.client);
         let fetch_group = group_jid.clone();
-        let task = tokio::spawn(async move { client.refresh_retry_roster(&fetch_group).await });
+        let task =
+            tokio::spawn(async move { client.refresh_retry_roster(&fetch_group, None).await });
         // Observing the query frame proves the fetch entered its consult
         // branch. Changing the cache now, while it is parked on the reply,
         // must not turn the inserted roster into the result.
