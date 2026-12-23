@@ -2469,6 +2469,16 @@ pub struct Client {
 
     pub(crate) pending_retries: Arc<std::sync::Mutex<crate::retry::PendingRetries>>,
 
+    /// Admission ceiling for detached retry-receipt tasks. Independent of
+    /// the message-processing permit pool: owners are detached continuations
+    /// and never participate in drain/live quiescence. See
+    /// [`crate::retry::RETRY_TASK_CAPACITY`].
+    pub(crate) retry_task_permits: Arc<async_lock::Semaphore>,
+
+    /// Receipts dropped since the last successful retry-task admission,
+    /// for the aggregated saturation diagnostic. Reset on recovery.
+    pub(crate) retry_task_saturation_drops: AtomicUsize,
+
     /// Message IDs of sent group-history bundles and notices with their
     /// payload kind (see [`crate::retry::HistoryPayloadRegistry`}). Lets
     /// retry handling skip sender-key repair for pairwise bundles even on
