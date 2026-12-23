@@ -248,7 +248,9 @@ impl MessageRetransmission {
         self
     }
 
-    /// Select how group metadata is obtained for this operation.
+    /// Ordinary group retries use local routing by default. An external
+    /// recipient needs a local membership record or an explicit
+    /// [`Freshness::Refresh`] to request a full group query.
     pub fn with_group_metadata_freshness(mut self, freshness: Freshness) -> Self {
         self.group_metadata_freshness = freshness;
         self

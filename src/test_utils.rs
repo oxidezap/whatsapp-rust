@@ -1429,6 +1429,46 @@ pub(crate) async fn decode_sent_iq(
     Arc::new(OwnedNodeRef::new(node_bytes.into_owned()).expect("captured frame should decode"))
 }
 
+#[cfg(test)]
+pub(crate) async fn pending_group_query(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> String {
+    let node = decode_sent_iq(transport, index).await;
+    let node_ref = node.get();
+    assert!(
+        node_ref.tag == "iq"
+            && node_ref.attrs().optional_string("xmlns").as_deref() == Some("w:g2"),
+        "frame {index} should be a group query"
+    );
+    node_ref
+        .attrs()
+        .optional_string("id")
+        .expect("an IQ carries an id")
+        .to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn routing_full_result(request_id: &str, group: &Jid, participants: &[Jid]) -> Node {
+    use wacore_binary::builder::NodeBuilder;
+
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", request_id)
+        .attr("from", group)
+        .children([NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Test Group")
+            .attr("addressing_mode", "pn")
+            .children(
+                participants
+                    .iter()
+                    .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
+            )
+            .build()])
+        .build()
+}
+
 /// Deliver `response` to the pending IQ waiter registered under `request_id`, handing back
 /// the very allocation the waiter received so a caller can prove what it got is that one.
 #[cfg(test)]

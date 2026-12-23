@@ -2118,6 +2118,18 @@ pub(crate) enum LoadedGroupMetadata {
     DiskOnly(Arc<GroupRoutingInfo>),
 }
 
+fn same_routing_snapshot(
+    expected: Option<&Arc<GroupRoutingInfo>>,
+    current: Option<&Arc<GroupRoutingInfo>>,
+) -> bool {
+    let (Some(expected), Some(current)) = (expected, current) else {
+        return false;
+    };
+    Arc::ptr_eq(expected, current)
+        || (expected.publication_identity() == current.publication_identity()
+            && expected.same_roster(current))
+}
+
 impl LoadedGroupMetadata {
     pub(crate) fn info(&self) -> &Arc<GroupRoutingInfo> {
         match self {
@@ -2248,6 +2260,71 @@ impl GroupMetadataGuard<'_> {
             return None;
         }
         self.client.get_group_cache().get(self.jid).await
+    }
+
+    async fn publish_retry_snapshot(&self, info: &Arc<GroupRoutingInfo>) -> bool {
+        let Some(blob) = self.publish_with_written_blob(Arc::clone(info)).await else {
+            return false;
+        };
+        // Backends without group persistence acknowledge a put and return
+        // None. A different retained blob would revive old membership on eviction.
+        let verify = async {
+            let Ok(stored) = self.read_group_metadata_logged("after retry refresh").await else {
+                return false;
+            };
+            if stored.as_ref().is_some_and(|bytes| bytes != &blob)
+                || recovery_state::warm_rejected_contains(self.client, self.jid)
+            {
+                return false;
+            }
+            match self.current().await {
+                Some(current) => same_routing_snapshot(Some(info), Some(&current)),
+                None => {
+                    stored.is_some()
+                        && matches!(
+                            self.client
+                                .get_group_cache()
+                                .contains_key_checked(self.jid)
+                                .await,
+                            Ok(false)
+                        )
+                }
+            }
+        };
+        let confirmed = matches!(
+            wacore::runtime::timeout(
+                &*self.client.runtime,
+                crate::send::OWNED_MARKING_WAIT,
+                verify
+            )
+            .await,
+            Ok(true)
+        );
+        if !confirmed {
+            self.reject_marks();
+        }
+        confirmed
+    }
+
+    async fn retry_snapshot(&self) -> Option<Arc<GroupRoutingInfo>> {
+        if recovery_state::warm_rejected_contains(self.client, self.jid) {
+            return None;
+        }
+        if let Some(info) = self.current().await {
+            return Some(info);
+        }
+        // A decode or backend error also looks like a miss. Only a confirmed
+        // absence allows the durable copy to supply membership.
+        if self
+            .client
+            .get_group_cache()
+            .contains_key_checked(self.jid)
+            .await
+            .ok()?
+        {
+            return None;
+        }
+        self.persisted().await.ok()?
     }
 
     pub(crate) async fn current_or_persisted(
@@ -3498,29 +3575,101 @@ impl<'a> Groups<'a> {
             .await
     }
 
-    /// Local roster snapshot without consulting the source: the warm entry,
-    /// unless recovery rejected it, else the persisted blob, unless recovery
-    /// rejected that. Callers that must distinguish a snapshot from a fresh
-    /// consult use this instead of treating a cache hit as proof.
+    /// Retry routing reads the local participant and metadata records, as in
+    /// WAWebGroupMsgSendUtils. A disk read must not promote an unvalidated blob.
     pub(crate) async fn routing_snapshot(&self, jid: &Jid) -> Option<Arc<GroupRoutingInfo>> {
-        if let Some(cached) = self.client.get_group_cache().get(jid).await {
-            return if recovery_state::warm_rejected_contains(self.client, jid) {
-                None
-            } else {
-                Some(cached)
-            };
-        }
-        if recovery_state::blob_contains(self.client, jid) {
+        if recovery_state::warm_rejected_contains(self.client, jid) {
             return None;
         }
-        let blob = self
+        if let Some(info) = self.client.get_group_cache().get(jid).await {
+            return Some(info);
+        }
+        let metadata = self.metadata_guard(jid, true).await.ok()?;
+        metadata.retry_snapshot().await
+    }
+
+    /// Only a caller explicitly requesting Refresh takes this path. A cache
+    /// replacement during the query cannot stand in for the requested answer.
+    pub(crate) async fn refresh_retry_routing(
+        &self,
+        jid: &Jid,
+    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
+        let client = self
             .client
-            .persistence_manager
-            .backend()
-            .get_group_metadata(&jid.to_string())
-            .await
-            .ok()??;
-        serde_json::from_slice(&blob).ok()
+            .self_weak
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+            .ok_or(IqError::NotConnected)?;
+        let generation = client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire);
+        let cached = client.get_group_cache().get(jid).await;
+        let cold = if cached.is_none() || recovery_state::warm_rejected_contains(&client, jid) {
+            Some(client.lock_group_metadata(jid).await)
+        } else {
+            None
+        };
+        let GroupMetadataOutcome::Full(group) = client.execute(GroupQueryIq::new(jid)).await?
+        else {
+            return Err(GroupError::InvalidRequest(
+                "missing group in retry response".into(),
+            ));
+        };
+        if group.id != *jid {
+            return Err(GroupError::InvalidRequest(
+                "unexpected group in retry response".into(),
+            ));
+        }
+        let metadata = match cold {
+            Some(guard) => guard,
+            None => {
+                let guard = client.lock_group_metadata(jid).await;
+                if !same_routing_snapshot(cached.as_ref(), guard.current().await.as_ref()) {
+                    return Err(GroupError::InvalidRequest(
+                        "group changed during retry".into(),
+                    ));
+                }
+                guard
+            }
+        };
+        if client
+            .connection_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+            != generation
+        {
+            return Err(IqError::NotConnected.into());
+        }
+        metadata.reject_marks();
+        let guard = metadata._guard;
+        let jid = jid.clone();
+        let (tx, rx) = futures::channel::oneshot::channel();
+        // Once admitted, the owner keeps the lane through both storage and L1,
+        // even when the request times out or the caller drops its future.
+        self.client.runtime.spawn_detached(Box::pin(async move {
+            let metadata = GroupMetadataGuard {
+                client: &client,
+                jid: &jid,
+                _guard: guard,
+            };
+            let info = client.groups().routing_info_from_response(*group).await;
+            let installed = metadata.publish_retry_snapshot(&info).await;
+            let _ = tx.send(installed.then_some(info));
+        }));
+        rx.await
+            .ok()
+            .flatten()
+            .ok_or_else(|| GroupError::InvalidRequest("retry roster publication failed".into()))
+    }
+
+    pub(crate) async fn retry_snapshot_matches(
+        &self,
+        jid: &Jid,
+        expected: &Arc<GroupRoutingInfo>,
+    ) -> bool {
+        let Ok(metadata) = self.metadata_guard(jid, true).await else {
+            return false;
+        };
+        same_routing_snapshot(Some(expected), metadata.retry_snapshot().await.as_ref())
     }
 
     /// Routing view of a group using the requested cache freshness policy.
@@ -4250,18 +4399,7 @@ impl<'a> Groups<'a> {
         let Some(cached) = nscope.run(self.client, metadata.current()).await else {
             return Err(GroupRefreshError::StaleScope);
         };
-        if cached
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, info))
-        {
-            return Ok(());
-        }
-        // A matching deserialized custom-cache copy is retention by itself:
-        // no backend read is needed, whatever durable storage holds.
-        if cached.as_ref().is_some_and(|current| {
-            current.publication_identity() == info.publication_identity()
-                && current.same_roster(info)
-        }) {
+        if same_routing_snapshot(Some(info), cached.as_ref()) {
             return Ok(());
         }
         let cache_absent_unconfirmed = cached.is_none();
@@ -6754,6 +6892,7 @@ fn extract_code_param(input: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_utils::{pending_group_query, routing_full_result};
 
     #[test]
     fn group_history_upload_reference_uses_receiver_validated_mime_and_lengths() {
@@ -10561,25 +10700,6 @@ mod tests {
         .unwrap_or_else(|_| panic!("{count} caller(s) should join the flight"));
     }
 
-    /// The request id of the group query at `index`, once it reaches the wire.
-    async fn pending_group_query(
-        transport: &Arc<crate::transport::mock::CapturingMockTransport>,
-        index: usize,
-    ) -> String {
-        let node = crate::test_utils::decode_sent_iq(transport, index).await;
-        let node_ref = node.get();
-        assert!(
-            node_ref.tag == "iq"
-                && node_ref.attrs().optional_string("xmlns").as_deref() == Some("w:g2"),
-            "frame {index} should be a group query"
-        );
-        node_ref
-            .attrs()
-            .optional_string("id")
-            .expect("an IQ carries an id")
-            .to_string()
-    }
-
     #[test]
     fn metadata_and_overview_share_hierarchy_and_optional_fields() {
         use wacore::iq::groups::GroupOverviewData;
@@ -11318,30 +11438,6 @@ mod tests {
                 Jid::new("", wacore_binary::Server::Group).to_string(),
             )
             .children([NodeBuilder::new("groups").children(children).build()])
-            .build()
-    }
-
-    fn routing_full_result(
-        request_id: &str,
-        group: &Jid,
-        participants: &[Jid],
-    ) -> wacore_binary::Node {
-        use wacore_binary::builder::NodeBuilder;
-
-        NodeBuilder::new("iq")
-            .attr("type", "result")
-            .attr("id", request_id)
-            .attr("from", group)
-            .children([NodeBuilder::new("group")
-                .attr("id", group.to_string())
-                .attr("subject", "Test Group")
-                .attr("addressing_mode", "pn")
-                .children(
-                    participants
-                        .iter()
-                        .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
-                )
-                .build()])
             .build()
     }
 
@@ -12524,6 +12620,159 @@ mod tests {
             Some(members)
         );
         client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn cancelling_retry_refresh_during_publish_keeps_the_lane_until_both_writes_finish() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered_tx, entered_rx) = async_channel::bounded(1);
+        let (release_tx, release_rx) = async_channel::bounded(1);
+        probe.gate_method = "put_group_metadata";
+        probe.gate_once = true;
+        probe.entered = Some(entered_tx);
+        probe.gate = Some(release_rx);
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000255@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000597")];
+        client
+            .get_group_cache()
+            .insert(
+                group.clone(),
+                Arc::new(GroupRoutingInfo::new(
+                    vec![Jid::pn("1555000598")],
+                    AddressingMode::Pn,
+                )),
+            )
+            .await;
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+            .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        let lane = client.lock_group_metadata(&group);
+        tokio::pin!(lane);
+        assert!(futures::poll!(&mut lane).is_pending());
+        release_tx.send(()).await.unwrap();
+        let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), lane)
+            .await
+            .unwrap();
+        assert_eq!(
+            bulk_persisted_participants(&client, &group).await,
+            Some(members.clone())
+        );
+        assert_eq!(
+            bulk_cached_participants(&client, &group).await,
+            Some(members)
+        );
+        assert_eq!(transport.sent_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelling_cold_retry_query_releases_lane_and_waiter_without_publishing() {
+        let (client, transport) = crate::test_utils::create_iq_test_client().await;
+        let group: Jid = "120363000000000255@g.us".parse().unwrap();
+        let query = {
+            let client = client.clone();
+            let group = group.clone();
+            tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+        };
+        let id = pending_group_query(&transport, 0).await;
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        assert!(!client.response_waiters_guard().contains_key(&id));
+        let _guard = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            client.lock_group_metadata(&group),
+        )
+        .await
+        .unwrap();
+        assert_eq!(bulk_persisted_participants(&client, &group).await, None);
+        assert_eq!(bulk_cached_participants(&client, &group).await, None);
+        assert_eq!(transport.sent_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn retry_refresh_accepts_a_verified_cache_only_backend() {
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        probe.noop_group_metadata_put = true;
+        let (client, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000257@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000597")];
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+            let id = pending_group_query(&transport, 0).await;
+            crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &members))
+                .await;
+        });
+        assert_eq!(result.unwrap().participants, members);
+        assert!(groups.routing_snapshot(&group).await.is_some());
+        assert!(!recovery_state::blob_contains(&client, &group));
+    }
+
+    #[tokio::test]
+    async fn retry_refresh_suppresses_stale_entries_after_failed_publication() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for fail_blob in [false, true] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            let fail_put = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("put_group_metadata", fail_put.clone()));
+            let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+            let mut config = crate::cache_config::CacheConfig::default();
+            config.cache_stores.group_cache = Some(store.clone());
+            let (client, transport) =
+                crate::test_utils::create_iq_test_client_with_runtime_and_config(
+                    Arc::new(probe),
+                    Arc::new(crate::runtime_impl::TokioRuntime),
+                    config,
+                )
+                .await;
+            let group: Jid = "120363000000000256@g.us".parse().unwrap();
+            let stale = Arc::new(GroupRoutingInfo::new(
+                vec![Jid::pn("1555000598")],
+                AddressingMode::Pn,
+            ));
+            assert!(
+                client
+                    .lock_group_metadata(&group)
+                    .await
+                    .publish(stale)
+                    .await
+            );
+            fail_put.store(fail_blob, Ordering::SeqCst);
+            store.fail_set.store(!fail_blob, Ordering::SeqCst);
+            let query = {
+                let client = client.clone();
+                let group = group.clone();
+                tokio::spawn(async move { client.groups().refresh_retry_routing(&group).await })
+            };
+            let id = pending_group_query(&transport, 0).await;
+            crate::test_utils::answer_iq(
+                &client,
+                &id,
+                &routing_full_result(&id, &group, &[Jid::pn("1555000597")]),
+            )
+            .await;
+            assert!(query.await.unwrap().is_err());
+            if fail_blob {
+                client
+                    .get_group_cache()
+                    .try_invalidate(&group)
+                    .await
+                    .unwrap();
+            }
+            assert!(client.groups().routing_snapshot(&group).await.is_none());
+        }
     }
 
     #[tokio::test]
