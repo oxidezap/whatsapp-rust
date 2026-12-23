@@ -813,6 +813,7 @@ impl Client {
             )),
             app_state_send_lock: Mutex::new(()),
             app_state_dispatch_lock: Mutex::new(()),
+            app_state_dispatch_seq: AtomicU64::new(0),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
             catalog_owner_token: std::sync::OnceLock::new(),

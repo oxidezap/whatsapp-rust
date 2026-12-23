@@ -114,9 +114,12 @@ impl Client {
         generation: Option<u64>,
     ) -> bool {
         use wacore::types::events::SectionDrain;
-        if let Some(outcome) = section.completed_outcome() {
-            return outcome == SectionDrain::Accepted;
+        if section.completed_outcome() == Some(SectionDrain::Accepted) {
+            return true;
         }
+        // Dropped still drains below: the retained queue must deliver as
+        // space frees instead of staying stuck behind an early return,
+        // even though the acknowledgement is withheld.
         let shutdown = self.shutdown_signal();
         loop {
             if shutdown.is_fired()

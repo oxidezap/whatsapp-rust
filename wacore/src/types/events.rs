@@ -1189,6 +1189,9 @@ impl GuaranteedSection {
     }
 
     fn outcome(&self, capture: &CaptureState, target: u64) -> SectionDrain {
+        if let Some(outcome) = self.final_outcome {
+            return outcome;
+        }
         if capture.overflowed(self.start_seq, target) {
             SectionDrain::Dropped
         } else {
@@ -1243,8 +1246,11 @@ impl GuaranteedSection {
     /// shutdown signal. Unsubscribing releases the handler's retained
     /// events as dropped: there is nobody left to guarantee delivery to.
     pub async fn drain(&mut self) -> SectionDrain {
-        if let Some(outcome) = self.final_outcome {
-            return outcome;
+        // A cached Dropped outcome still owes delivery of the retained
+        // queue through this section's target; only Accepted is final
+        // without draining.
+        if self.final_outcome == Some(SectionDrain::Accepted) {
+            return SectionDrain::Accepted;
         }
         let Some(target) = self.close() else {
             return self.finish(SectionDrain::Accepted);

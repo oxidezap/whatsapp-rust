@@ -8769,6 +8769,7 @@ fn log_mutation_dispatched(
 /// undispatched tail here for replay before the next batch instead of
 /// dropping it.
 pub(crate) struct PendingAppStateDispatch {
+    seq: u64,
     pub(crate) mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
     collection: WAPatchName,
     version: u64,
@@ -8791,15 +8792,28 @@ struct IncomingDispatchGuard {
     batch: Option<PendingAppStateDispatch>,
 }
 
+fn retain_pending_dispatch(
+    queue: &std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>,
+    batch: PendingAppStateDispatch,
+) {
+    let mut queue = queue
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Commit order, not enqueue order: a newer batch retained while an
+    // older caller was still waiting must not replay ahead of it.
+    let position = queue
+        .iter()
+        .position(|pending| pending.seq > batch.seq)
+        .unwrap_or(queue.len());
+    queue.insert(position, batch);
+}
+
 impl Drop for IncomingDispatchGuard {
     fn drop(&mut self) {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            self.queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push_back(batch);
+            retain_pending_dispatch(&self.queue, batch);
         }
     }
 }
@@ -8809,10 +8823,7 @@ impl Drop for PendingDispatchGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            self.queue
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .push_front(batch);
+            retain_pending_dispatch(&self.queue, batch);
         }
     }
 }
@@ -8848,6 +8859,7 @@ impl Client {
         let mut incoming = IncomingDispatchGuard {
             queue: Arc::clone(&self.app_state_pending_dispatch),
             batch: Some(PendingAppStateDispatch {
+                seq: self.app_state_dispatch_seq.fetch_add(1, Ordering::AcqRel),
                 mutations: mutations.into(),
                 collection,
                 version,
@@ -8862,12 +8874,20 @@ impl Client {
         let _dispatch_lock = self.app_state_dispatch_lock.lock().await;
         // Retained tails from an abandoned dispatch replay first, in the
         // order they were committed, before any newer batch.
+        let incoming_seq = incoming.batch.as_ref().expect("incoming batch present").seq;
         loop {
-            let pending = self
-                .app_state_pending_dispatch
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .pop_front();
+            let pending = {
+                let mut queue = self
+                    .app_state_pending_dispatch
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                // Only batches committed before this one replay ahead of
+                // it; a newer retained batch waits its own turn.
+                match queue.front() {
+                    Some(front) if front.seq < incoming_seq => queue.pop_front(),
+                    _ => None,
+                }
+            };
             let Some(pending) = pending else {
                 break;
             };
