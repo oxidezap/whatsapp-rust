@@ -178,7 +178,14 @@ impl Client {
                 Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
                 Some(SectionDrain::Waiting) => {
                     let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
-                    let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+                    let terminal = async {
+                        if ignore_shutdown {
+                            futures::future::pending::<()>().await;
+                        } else {
+                            wacore::runtime::wait_for_shutdown(&shutdown).await;
+                        }
+                    }
+                    .fuse();
                     futures::pin_mut!(retry, terminal);
                     futures::select_biased! {
                         _ = terminal => {}
