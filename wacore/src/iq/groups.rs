@@ -6588,6 +6588,60 @@ mod tests {
     }
 
     #[test]
+    fn linked_group_oversized_error_code_keeps_sibling_rows() {
+        // Each row reports its own outcome. An error code that does not fit
+        // u32 reads as None on that row and must not discard the valid rows.
+        let parent: Jid = "120363000000000001@g.us".parse().unwrap();
+        let oversized: Jid = "120363000000000002@g.us".parse().unwrap();
+        let valid: Jid = "120363000000000003@g.us".parse().unwrap();
+
+        let group_row = |jid: &Jid, error: &str| {
+            NodeBuilder::new("group")
+                .attr("jid", jid.to_string())
+                .attr("error", error)
+                .build()
+        };
+
+        let link_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("links")
+                .children([NodeBuilder::new("link")
+                    .attr("link_type", "sub_group")
+                    .children([
+                        group_row(&oversized, "4294967296"),
+                        group_row(&valid, "406"),
+                    ])
+                    .build()])
+                .build()])
+            .build();
+        let linked = LinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()])
+            .parse_response(&link_response.as_node_ref())
+            .unwrap();
+        assert_eq!(linked.groups.len(), 2);
+        assert_eq!(linked.groups[0].jid, oversized);
+        assert_eq!(linked.groups[0].error, None);
+        assert_eq!(linked.groups[1].jid, valid);
+        assert_eq!(linked.groups[1].error, Some(406));
+
+        let unlink_response = NodeBuilder::new("iq")
+            .children([NodeBuilder::new("unlink")
+                .attr("unlink_type", "sub_group")
+                .children([
+                    group_row(&oversized, "4294967296"),
+                    group_row(&valid, "406"),
+                ])
+                .build()])
+            .build();
+        let unlinked = UnlinkSubgroupsIq::new(&parent, &[oversized.clone(), valid.clone()], false)
+            .parse_response(&unlink_response.as_node_ref())
+            .unwrap();
+        assert_eq!(unlinked.groups.len(), 2);
+        assert_eq!(unlinked.groups[0].jid, oversized);
+        assert_eq!(unlinked.groups[0].error, None);
+        assert_eq!(unlinked.groups[1].jid, valid);
+        assert_eq!(unlinked.groups[1].error, Some(406));
+    }
+
+    #[test]
     fn test_delete_community_iq_build() {
         let parent: Jid = "120363000000000001@g.us".parse().unwrap();
         let spec = DeleteCommunityIq::new(&parent);
