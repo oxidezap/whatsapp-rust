@@ -1913,8 +1913,11 @@ impl Client {
     /// conditional cleanup → ACK. A hook-confirmed event must precede cleanup
     /// so partially deleted rows cannot lose publication. Completed dispatch
     /// claims suppress a second event on cleanup retry or reconnect. The
-    /// no-hook path retains its at-most-once order: flush → ACK → event.
-    /// Nothing is acked or observable before its durability boundary.
+    /// no-hook path is flush → event → ACK. Publication runs inside a
+    /// guaranteed section and drains before cleanup or ACK, so a bounded
+    /// consumer mailbox backpressures this commit instead of dropping an
+    /// event the server will never redeliver once acked. Nothing is acked
+    /// before its durability boundary and mailbox acceptance.
     ///
     /// Drain commits also flush the Signal cache (bulk signal-store commit per
     /// snapshot, WA Web ordering); live commits leave it to the per-stanza
@@ -2238,8 +2241,16 @@ impl Client {
             // its dedup claims before the first destructive await: cleanup may
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
-            if let Some(items) = unpublished.take() {
-                self.publish_pending_messages(items, origin, hook_committed);
+            if let Some(items) = unpublished.take()
+                && !self
+                    .publish_pending_messages_guaranteed(items, origin, hook_committed)
+                    .await
+            {
+                // Shutdown abandoned the drain before every mailbox
+                // accepted. The journal rows stay for replay and nothing
+                // is acked; retained events remain queued for a later
+                // drain, so redelivery is at-least-once, never lost.
+                return PendingCommitOutcome::BUFFERED;
             }
             self.complete_dispatch_publication(
                 std::mem::take(&mut publication),
@@ -2252,11 +2263,20 @@ impl Client {
                 return PendingCommitOutcome::BUFFERED;
             }
         }
-        // The no-hook path still schedules receipts before synchronous
-        // consumer code can block or panic. Every counted delivery
-        // releases its receipt-scope pending count here, even when this
-        // commit does not itself acknowledge (replay): the release is
-        // what unblocks a protocol-only sibling's earlier ack request.
+        // The no-hook path publishes before acknowledging: an acked batch
+        // is never redelivered, so mailbox acceptance is the last gate
+        // before the receipt. Every counted delivery still releases its
+        // receipt-scope pending count here, even when this commit does not
+        // itself acknowledge (replay): the release is what unblocks a
+        // protocol-only sibling's earlier ack request.
+        let accepted = match unpublished {
+            Some(items) => {
+                self.publish_pending_messages_guaranteed(items, origin, hook_committed)
+                    .await
+            }
+            None => true,
+        };
+        let acknowledge = acknowledge && accepted;
         match &*pending {
             [] => {}
             [item] => self.acknowledge_pending_delivery(item, acknowledge, &mut None),
@@ -2267,18 +2287,36 @@ impl Client {
                 }
             }
         }
-        if is_drain {
+        if is_drain && accepted {
             self.flush_offline_receipts();
-        }
-        if let Some(items) = unpublished {
-            self.publish_pending_messages(items, origin, hook_committed);
         }
         self.complete_dispatch_publication(
             publication,
             pending.iter().map(|item| &item.info),
             false,
         );
-        PendingCommitOutcome::DELIVERED
+        if accepted {
+            PendingCommitOutcome::DELIVERED
+        } else {
+            PendingCommitOutcome::BUFFERED
+        }
+    }
+
+    /// Publish one committed batch inside a guaranteed section and wait for
+    /// every interested mailbox to accept it. `false` is shutdown abandoning
+    /// the drain; the caller then withholds cleanup and ACK.
+    async fn publish_pending_messages_guaranteed(
+        &self,
+        items: Arc<[InboundMessage]>,
+        origin: BatchOrigin,
+        hook_committed: bool,
+    ) -> bool {
+        if items.is_empty() {
+            return true;
+        }
+        let section = self.core.event_bus.begin_guaranteed_section();
+        self.publish_pending_messages(items, origin, hook_committed);
+        self.drain_guaranteed_section(section).await
     }
 
     fn acknowledge_pending_delivery(

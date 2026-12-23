@@ -828,10 +828,6 @@ pub struct MemoryReport {
     /// empty outside the drain. Reported because it is the largest transient
     /// the drain retains after that batch itself.
     pub offline_receipt_buffer: CollectionStats,
-    /// Committed app-state mutations awaiting dispatch (the replay journal).
-    /// Normally zero; a value that stays high means dispatch keeps being
-    /// cancelled or panicking behind an already-advanced cursor.
-    pub app_state_dispatch_journal: CollectionStats,
     /// `messageSecret` captures buffered for write-behind persistence — from
     /// live receives and sends as well as an offline drain, so a slow backend
     /// can saturate this with no drain in progress.
@@ -1046,7 +1042,7 @@ pub struct SubsystemMemory {
 impl MemoryReport {
     /// Common byte-carrying collections used by both totals and `Display`.
     /// Feature-specific collections stay beside their gated report section.
-    fn collections(&self) -> [(&'static str, &CollectionStats); 25] {
+    fn collections(&self) -> [(&'static str, &CollectionStats); 24] {
         [
             ("group_cache:", &self.group_cache),
             ("device_registry_cache:", &self.device_registry_cache),
@@ -1076,7 +1072,6 @@ impl MemoryReport {
             // capacity-only heading below.
             ("blocklist_cache:", &self.blocklist_cache),
             ("link_preview_cache:", &self.link_preview_cache),
-            ("app_state_journal:", &self.app_state_dispatch_journal),
         ]
     }
 
@@ -1352,7 +1347,6 @@ impl std::fmt::Display for MemoryReport {
             collections[OFFLINE_RECEIPTS].0,
             &self.offline_receipt_buffer,
         )?;
-        line(f, "app_state_journal:", &self.app_state_dispatch_journal)?;
         writeln!(f, "  msg_secret_buffer:      {}", self.msg_secret_buffer)?;
         writeln!(f, "  pending_device_sync:    {}", self.pending_device_sync)?;
         writeln!(
@@ -2594,13 +2588,6 @@ pub struct Client {
     /// are user-paced, so there is nothing to gain from finer granularity.
     /// Inline: only ever locked via `&self` on the `Arc`-held `Client`.
     pub(crate) app_state_send_lock: Mutex<()>,
-    /// Committed app-state mutations not yet dispatched, in commit order.
-    /// The processor persists the cursor before dispatch, so a cancelled or
-    /// panicking dispatch must leave its remainder here for the next sync
-    /// to replay instead of stranding it behind the advanced cursor.
-    pub(crate) app_state_dispatch_journal: std::sync::Mutex<app_state::UndispatchedAppState>,
-    /// Serializes journal draining so batches dispatch in commit order.
-    pub(crate) app_state_dispatch_lock: Mutex<()>,
     #[cfg(test)]
     pub(crate) app_state_send_wait_checkpoint:
         std::sync::Mutex<Option<futures::channel::oneshot::Sender<()>>>,

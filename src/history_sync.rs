@@ -1138,6 +1138,12 @@ impl Client {
                 let identity = self.persistence_manager.get_device_snapshot();
                 let identity_known = identity.pn.is_some() || identity.lid.is_some();
 
+                // The chunk is acked (and its journal carrier retired) on the
+                // strength of this outcome, so its events dispatch inside a
+                // guaranteed section: a full consumer mailbox backpressures
+                // the history task instead of dropping a chunk the server
+                // will not redeliver.
+                let section = self.core.event_bus.begin_guaranteed_section();
                 // No interest pre-check: dispatch() evaluates handler interest
                 // against a single bus snapshot (and skips materializing the
                 // Arc when nobody listens), so deferring to it removes the
@@ -1159,9 +1165,8 @@ impl Client {
                         .dispatch(Event::HistorySync(Box::new(lazy_hs)));
                 }
 
-                // Preserve the legacy chunk's place in bounded/drop-newest
-                // mailboxes before the new burst consumes their capacity. This
-                // adds no reliability guarantee for an already-full mailbox.
+                // Call-log records ride the same section as the chunk that
+                // carried them.
                 for record in sync_result.call_log_records {
                     // A handler may request shutdown during inline dispatch;
                     // stop the remaining callbacks and report the existing
@@ -1199,6 +1204,9 @@ impl Client {
                             .maybe_chunk_order(notification.chunk_order)
                             .build(),
                     ));
+                }
+                if !self.drain_guaranteed_section(section).await {
+                    return HistoryTaskOutcome::Failed;
                 }
             }
             Some((Err(e), _)) => {

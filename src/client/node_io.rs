@@ -819,11 +819,15 @@ impl Client {
                         }
                     } else {
                         // The coordinator owns the announcement. The first preview
-                        // of a generation starts the counts and a repeat adds
-                        // to the total without touching processed work, whenever
-                        // it arrives. Use stronger memory ordering for these
-                        // state transitions.
-                        match self.offline_batch.note_preview(generation, count) {
+                        // of a generation starts the counts, an early repeat adds
+                        // to the total without touching processed work, and a
+                        // late repeat is dropped. Use stronger memory ordering
+                        // for these state transitions.
+                        match self.offline_batch.note_preview(
+                            generation,
+                            count,
+                            self.runtime.monotonic_time(),
+                        ) {
                             offline_resume::PreviewNote::Started { announced } => {
                                 self.offline_sync_metrics
                                     .total_messages
@@ -873,7 +877,8 @@ impl Client {
                                         .store(true, Ordering::Release);
                                 }
                             }
-                            offline_resume::PreviewNote::Stale => {}
+                            offline_resume::PreviewNote::RejectedLate
+                            | offline_resume::PreviewNote::Stale => {}
                         }
                     }
                 }
@@ -1063,6 +1068,17 @@ impl Client {
         // their lane work reaches a terminal outcome.
         let should_ack = Self::should_ack_stanza(tag, nr);
         let deferred_ack_node = should_ack.then(|| Arc::clone(&node));
+        // Receipt, notification and call stanzas are handled inline here and
+        // acked below; once acked the server never redelivers them, so their
+        // events dispatch inside a guaranteed section and the ack waits for
+        // every consumer mailbox to accept. Message and status stanzas take
+        // the chat lane, whose commit path carries its own section.
+        let mut section = (should_ack
+            && matches!(
+                tag,
+                Some(StanzaTag::Receipt | StanzaTag::Notification | StanzaTag::Call)
+            ))
+        .then(|| self.core.event_bus.begin_guaranteed_section());
 
         // A claimed group notification still owes an ACK, so persistence must
         // precede both interceptors and the built-in group effects.
@@ -1111,7 +1127,12 @@ impl Client {
             if reaches_message_handler(tag, nr) {
                 *offline = self.offline_batch.admit(generation, &node);
             }
-            if !shutdown.is_fired()
+            let accepted = match section.take() {
+                Some(section) => self.drain_guaranteed_section(section).await,
+                None => true,
+            };
+            if accepted
+                && !shutdown.is_fired()
                 && let Some(node) = ack
                 && group_capture_generation.is_none_or(|generation| {
                     self.connection_generation.load(Ordering::Acquire) == generation
@@ -1204,7 +1225,15 @@ impl Client {
             }
         }
 
-        if !cancelled
+        // Drain even when the handler cancelled its ack: events it already
+        // dispatched are still owed acceptance. The ack itself additionally
+        // requires the drain to have completed.
+        let accepted = match section.take() {
+            Some(section) => self.drain_guaranteed_section(section).await,
+            None => true,
+        };
+        if accepted
+            && !cancelled
             && !shutdown.is_fired()
             && group_capture_generation.is_none_or(|generation| {
                 self.connection_generation.load(Ordering::Acquire) == generation

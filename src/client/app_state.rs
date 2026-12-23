@@ -6401,7 +6401,7 @@ impl Client {
                 // fetching patches for an already-synced collection never enters
                 // the set, which is what keeps it from reading as a full sync.
                 let full_sync = replaying_snapshot.contains(name);
-                Box::pin(self.dispatch_collection_mutations(
+                let dispatched = Box::pin(self.dispatch_collection_mutations(
                     std::mem::take(mutations),
                     name,
                     new_state.version,
@@ -6419,8 +6419,12 @@ impl Client {
                 // collection and move it on; this write would then land after it
                 // and put the older version back, next to the newer MACs.
 
-                // Check if this collection needs more patches
-                if list.has_more_patches {
+                // Check if this collection needs more patches. A drain
+                // abandoned by shutdown never reports synced, whatever the
+                // cursor says: its mutations were not all accepted.
+                if !dispatched {
+                    outcome.retryable.push(name);
+                } else if list.has_more_patches {
                     needs_refetch.push(name);
                 } else if name == WAPatchName::Regular
                     && !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await
@@ -8746,139 +8750,18 @@ fn log_mutation_dispatched(
     }
 }
 
-/// Committed mutations whose dispatch has not finished, in commit order.
-///
-/// The processor persists a collection's version and MACs before returning
-/// its mutations, so by dispatch time the cursor has already moved and no
-/// later sync re-reads them. Journaling the batch before dispatching makes
-/// a cancelled or panicking dispatch replayable by the next sync instead
-/// of permanently losing e.g. a `markChatAsRead` behind the cursor. The
-/// journal is in-memory: process death between cursor persist and dispatch
-/// still loses the batch, which only a durable journal schema could close.
-#[derive(Default)]
-pub(crate) struct UndispatchedAppState {
-    batches: std::collections::VecDeque<JournalBatch>,
-}
-
-struct JournalBatch {
-    mutations: std::collections::VecDeque<crate::appstate_sync::Mutation>,
-    collection: WAPatchName,
-    version: u64,
-    event_full_sync: bool,
-    log_full_sync: bool,
-    total: usize,
-    next_position: usize,
-}
-
-impl UndispatchedAppState {
-    fn push(
-        &mut self,
-        mutations: Vec<crate::appstate_sync::Mutation>,
-        collection: WAPatchName,
-        version: u64,
-        event_full_sync: bool,
-        log_full_sync: bool,
-    ) {
-        if mutations.is_empty() {
-            return;
-        }
-        let total = mutations.len();
-        self.batches.push_back(JournalBatch {
-            mutations: mutations.into(),
-            collection,
-            version,
-            event_full_sync,
-            log_full_sync,
-            total,
-            next_position: 1,
-        });
-    }
-
-    /// Take the head mutation out for dispatch. The batch stays at the head
-    /// (possibly empty) so a guard requeue lands back in its own batch.
-    fn take_next(&mut self) -> Option<JournaledMutation> {
-        loop {
-            let batch = self.batches.front_mut()?;
-            let Some(mutation) = batch.mutations.pop_front() else {
-                self.batches.pop_front();
-                continue;
-            };
-            let journaled = JournaledMutation {
-                mutation: Some(mutation),
-                collection: batch.collection,
-                version: batch.version,
-                event_full_sync: batch.event_full_sync,
-                log_full_sync: batch.log_full_sync,
-                position: batch.next_position,
-                total: batch.total,
-            };
-            batch.next_position += 1;
-            return Some(journaled);
-        }
-    }
-
-    fn requeue(&mut self, journaled: JournaledMutation) {
-        let Some(mutation) = journaled.mutation else {
-            return;
-        };
-        match self.batches.front_mut() {
-            Some(batch)
-                if batch.collection == journaled.collection
-                    && batch.version == journaled.version =>
-            {
-                batch.mutations.push_front(mutation);
-                batch.next_position = journaled.position;
-            }
-            _ => self.batches.push_front(JournalBatch {
-                mutations: [mutation].into(),
-                collection: journaled.collection,
-                version: journaled.version,
-                event_full_sync: journaled.event_full_sync,
-                log_full_sync: journaled.log_full_sync,
-                total: journaled.total,
-                next_position: journaled.position,
-            }),
-        }
-    }
-
-    pub(crate) fn stats(&self) -> wacore::stats::CollectionStats {
-        let mut entries = 0u64;
-        let mut bytes = 0u64;
-        for batch in &self.batches {
-            entries += batch.mutations.len() as u64;
-            bytes +=
-                (batch.mutations.capacity() * size_of::<crate::appstate_sync::Mutation>()) as u64;
-            for mutation in &batch.mutations {
-                bytes += mutation
-                    .index
-                    .iter()
-                    .map(|part| (size_of::<String>() + part.capacity()) as u64)
-                    .sum::<u64>();
-            }
-        }
-        wacore::stats::CollectionStats::new(entries, bytes)
-    }
-
-    #[cfg(test)]
-    fn pending(&self) -> usize {
-        self.batches.iter().map(|b| b.mutations.len()).sum()
-    }
-}
-
-/// One mutation out of the journal for dispatch. Dropping it unfinished —
-/// cancellation or a handler panic unwinding through dispatch — puts it
-/// back at the head of its batch for the next replay.
-struct JournaledMutation {
-    mutation: Option<crate::appstate_sync::Mutation>,
-    collection: WAPatchName,
-    version: u64,
-    event_full_sync: bool,
-    log_full_sync: bool,
-    position: usize,
-    total: usize,
-}
-
 impl Client {
+    /// Dispatch every mutation of one applied collection, returning whether
+    /// every event was accepted by every interested consumer mailbox.
+    ///
+    /// The processor persists the cursor before returning these mutations,
+    /// so a later sync never re-reads them: mailbox acceptance is the only
+    /// delivery gate left, and each mutation therefore dispatches inside a
+    /// guaranteed section that drains before the next mutation proceeds. A
+    /// slow consumer backpressures the sync instead of losing mutations
+    /// behind an advanced cursor. `false` is shutdown abandoning a drain;
+    /// remaining mutations are not dispatched and the caller must not
+    /// report the collection synced.
     #[inline(never)]
     async fn dispatch_collection_mutations(
         &self,
@@ -8887,25 +8770,24 @@ impl Client {
         version: u64,
         event_full_sync: bool,
         log_full_sync: bool,
-    ) {
+    ) -> bool {
         wacore::telemetry::appstate_mutations(mutations.len() as u64);
         let total = mutations.len();
-        // Journal before dispatch, under the dispatch lock: a remainder
-        // from an earlier cancelled dispatch replays first, in commit
-        // order, and this batch cannot be stranded behind its cursor.
-        let _dispatch = self.app_state_dispatch_lock.lock().await;
-        self.app_state_dispatch_journal
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(
-                mutations,
-                collection,
-                version,
+        // Borrow the iterator's yielded value so the coroutine owns one mutation,
+        // not both the iterator temporary and a moved copy across dispatch.
+        for (position, ref mut mutation) in mutations.into_iter().enumerate() {
+            let section = self.core.event_bus.begin_guaranteed_section();
+            self.dispatch_app_state_mutation_inner(
+                mutation,
                 event_full_sync,
                 log_full_sync,
-            );
-        self.drain_app_state_journal().await;
-        drop(_dispatch);
+                Some((collection, version, position + 1, total)),
+            )
+            .await;
+            if !self.drain_guaranteed_section(section).await {
+                return false;
+            }
+        }
         if collection == WAPatchName::Regular {
             // The batch has dispatched in full, whatever its tail
             // held. Release its committed alias resolutions before
@@ -8917,77 +8799,7 @@ impl Client {
                 .await;
             self.chat_assignments().flush_pending_prune().await;
         }
-    }
-
-    /// Replay every journaled mutation in commit order. Caller holds the
-    /// dispatch lock. A mutation whose dispatch is cancelled or panics is
-    /// requeued by its guard and stops this drain, so order is preserved
-    /// for the next sync's replay.
-    async fn drain_app_state_journal(&self) {
-        loop {
-            let Some(mut journaled) = self
-                .app_state_dispatch_journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .take_next()
-            else {
-                return;
-            };
-            let ctx = (
-                journaled.collection,
-                journaled.version,
-                journaled.position,
-                journaled.total,
-            );
-            let (event_full_sync, log_full_sync) =
-                (journaled.event_full_sync, journaled.log_full_sync);
-            // Requeue on drop: cancellation or a handler panic unwinding
-            // through dispatch puts the mutation back at its batch head.
-            struct RequeueOnDrop<'a> {
-                client: &'a Client,
-                journaled: JournaledMutation,
-            }
-            impl Drop for RequeueOnDrop<'_> {
-                fn drop(&mut self) {
-                    if self.journaled.mutation.is_some() {
-                        self.client
-                            .app_state_dispatch_journal
-                            .lock()
-                            .unwrap_or_else(|p| p.into_inner())
-                            .requeue(std::mem::replace(
-                                &mut self.journaled,
-                                JournaledMutation {
-                                    mutation: None,
-                                    collection: WAPatchName::Unknown,
-                                    version: 0,
-                                    event_full_sync: false,
-                                    log_full_sync: false,
-                                    position: 0,
-                                    total: 0,
-                                },
-                            ));
-                    }
-                }
-            }
-            let mut guard = RequeueOnDrop {
-                client: self,
-                journaled,
-            };
-            let mutation = guard
-                .journaled
-                .mutation
-                .as_mut()
-                .expect("journaled mutation present until dispatched");
-            self.dispatch_app_state_mutation_inner(
-                mutation,
-                event_full_sync,
-                log_full_sync,
-                Some(ctx),
-            )
-            .await;
-            // Dispatched: the guard must not requeue it.
-            guard.journaled.mutation = None;
-        }
+        true
     }
 
     pub(crate) async fn dispatch_committed_mutations_from_error(
@@ -10096,57 +9908,6 @@ mod tests {
             cursor.collection, cursor.version, cursor.position, cursor.total
         );
         assert_eq!(rendered, "RegularLow cursor=365 [1/20]");
-    }
-
-    /// The journal replays in commit order across batches, and a mutation
-    /// taken out but not dispatched (cancellation/panic) returns to its
-    /// batch head with its position, ahead of everything committed after.
-    #[test]
-    fn undispatched_journal_replays_in_commit_order_after_a_failed_dispatch() {
-        use crate::appstate_sync::Mutation;
-        let mutation = |name: &str| Mutation {
-            index: vec![name.to_string()],
-            operation: wa::syncd_mutation::SyncdOperation::SET,
-            action_value: None,
-        };
-        let mut journal = UndispatchedAppState::default();
-        journal.push(
-            vec![mutation("markChatAsRead"), mutation("archive")],
-            WAPatchName::RegularLow,
-            10,
-            false,
-            false,
-        );
-        journal.push(
-            vec![mutation("mute")],
-            WAPatchName::RegularHigh,
-            4,
-            false,
-            false,
-        );
-        assert_eq!(journal.pending(), 3);
-        assert_eq!(journal.stats().entries, 3);
-
-        let first = journal.take_next().expect("head mutation");
-        assert_eq!(first.mutation.as_ref().unwrap().index[0], "markChatAsRead");
-        assert_eq!((first.position, first.total), (1, 2));
-        // Dispatch failed: requeue, and it is the head again.
-        journal.requeue(first);
-        let replayed = journal.take_next().expect("replayed head");
-        assert_eq!(
-            replayed.mutation.as_ref().unwrap().index[0],
-            "markChatAsRead"
-        );
-        assert_eq!(replayed.position, 1);
-
-        let second = journal.take_next().expect("second in batch");
-        assert_eq!(second.mutation.as_ref().unwrap().index[0], "archive");
-        assert_eq!(second.position, 2);
-        let third = journal.take_next().expect("next batch");
-        assert_eq!(third.mutation.as_ref().unwrap().index[0], "mute");
-        assert_eq!(third.collection, WAPatchName::RegularHigh);
-        assert!(journal.take_next().is_none());
-        assert_eq!(journal.pending(), 0);
     }
 
     /// Dispatched and not-dispatched must read differently: a malformed
@@ -26180,6 +25941,57 @@ mod critical_bootstrap_tests {
             assert_eq!(update["action_timestamp"], 0);
             assert_eq!(update["from_full_sync"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn collection_dispatch_backpressures_volume_past_mailbox_capacity() {
+        use wacore::types::events::{ChannelEventHandler, EventInterest};
+
+        // The cursor for these mutations has already advanced by the time
+        // they dispatch, so a mailbox far smaller than the collection must
+        // backpressure the dispatch, never drop a mutation behind it.
+        const MUTATIONS: usize = 1_000;
+        let client = crate::test_utils::create_test_client().await;
+        let (channel, receiver) = ChannelEventHandler::with_capacity(4);
+        let _subscription = client
+            .core
+            .event_bus
+            .subscribe(EventInterest::ALL, channel.clone());
+        let consumer = tokio::spawn(async move {
+            let mut received = 0;
+            while received < MUTATIONS {
+                receiver.recv().await.expect("channel stays open");
+                received += 1;
+            }
+            received
+        });
+        let mutations = (0..MUTATIONS)
+            .map(|i| {
+                let mut value = wa::SyncActionValue::default().with_timestamp(0);
+                value
+                    .label_sublist_action
+                    .get_or_insert_default()
+                    .sub_list_id = Some(2);
+                crate::appstate_sync::Mutation {
+                    index: vec![
+                        "label_sublist".into(),
+                        i.to_string(),
+                        "12025550111@s.whatsapp.net".into(),
+                    ],
+                    operation: wa::syncd_mutation::SyncdOperation::Set,
+                    action_value: Some(value),
+                }
+            })
+            .collect();
+        assert!(
+            client
+                .dispatch_collection_mutations(mutations, WAPatchName::RegularLow, 7, false, false)
+                .await,
+            "every mutation event accepted"
+        );
+        assert_eq!(consumer.await.unwrap(), MUTATIONS);
+        assert_eq!(channel.stats().dropped_full, 0);
+        assert_eq!(client.core.event_bus.captured_pending(), 0);
     }
 
     /// `note_edit` must be claimed by the client dispatcher, not fall through

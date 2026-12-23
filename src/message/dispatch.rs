@@ -425,14 +425,20 @@ impl Client {
         };
         // Newsletters dispatch event-only here, with no durability hook gate
         // (see types::durability_hook). Their transport ack is owned by the
-        // classification branch, after this dispatch returns.
+        // classification branch, after this dispatch returns, so acceptance
+        // is guaranteed here: a full consumer mailbox backpressures instead
+        // of dropping a message the ack makes unrecoverable.
         if info.source.chat.is_newsletter() {
+            let section = self.core.event_bus.begin_guaranteed_section();
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()
                     .messages(Arc::from([item]))
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
+            if !self.drain_guaranteed_section(section).await {
+                return InboundCommitState::Failed;
+            }
             return InboundCommitState::Durable;
         }
         self.commit_or_batch_pending(

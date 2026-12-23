@@ -342,68 +342,6 @@ impl EventKind {
     /// Bit-index ceiling: [`EventInterest`] packs each kind's discriminant into a
     /// `u128`, so there can be at most 128 kinds.
     pub const CAPACITY: u8 = 128;
-
-    /// Whether losing this event can strand state the server will not resend.
-    ///
-    /// Most inbound facts are acked, or advance a persisted cursor, before
-    /// dispatch: a message, receipt or app-state mutation dropped by a full
-    /// consumer mailbox is gone for good, because the ack/cursor already told
-    /// the server not to redeliver it. Those are [`DeliveryClass::Guaranteed`]
-    /// and SDK-owned adapters must retain them past any mailbox capacity.
-    /// Only superseded observations — presence, pairing codes, raw taps —
-    /// are [`DeliveryClass::Lossy`], where the next observation replaces the
-    /// dropped one. A kind added later is guaranteed until classified lossy
-    /// here, so a new acked fact cannot silently become droppable.
-    pub const fn delivery_class(self) -> DeliveryClass {
-        match self {
-            Self::PairingQrCode
-            | Self::PairingCode
-            | Self::PairingCodeRefresh
-            | Self::ChatPresence
-            | Self::Presence
-            | Self::PictureUpdate
-            | Self::UserAboutUpdate
-            | Self::RawNode
-            | Self::SentFrame => DeliveryClass::Lossy,
-            _ => DeliveryClass::Guaranteed,
-        }
-    }
-}
-
-/// Delivery guarantee one [`EventKind`] carries; see
-/// [`EventKind::delivery_class`] for which kinds get which.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DeliveryClass {
-    /// Acked or cursor-advancing: an adapter must not drop it for capacity.
-    Guaranteed,
-    /// Superseded by the next observation: a bounded mailbox may shed it.
-    Lossy,
-}
-
-/// Whether an event consumer has lost anything it was owed. A dropped
-/// guaranteed event is not a statistic to discover later: it is the state
-/// a health check reports, because the server will not resend what it
-/// acked. Lossy sheds count too — they prove the consumer is behind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum EventDeliveryHealth {
-    Healthy,
-    Degraded { dropped: u64 },
-}
-
-impl EventDeliveryHealth {
-    pub const fn from_dropped(dropped: u64) -> Self {
-        if dropped == 0 {
-            Self::Healthy
-        } else {
-            Self::Degraded { dropped }
-        }
-    }
-
-    pub const fn is_healthy(self) -> bool {
-        matches!(self, Self::Healthy)
-    }
 }
 
 // Build-time tripwire: a new variant that would overflow EventInterest's bitmask
@@ -481,6 +419,38 @@ pub trait EventHandler: crate::sync_marker::MaybeSendSync {
     /// belong to the implementation, not to the bus or Subscription.
     fn handle_event(&self, event: Arc<Event>);
 
+    /// Accept one bus fact, or refuse it because a bounded mailbox is full.
+    ///
+    /// Returning `false` must mean the event was not accepted and not counted
+    /// as dropped: the bus either retains it for a guaranteed section (see
+    /// [`CoreEventBus::begin_guaranteed_section`]) or reports the drop through
+    /// [`Self::on_event_dropped`]. A handler whose consumer is gone returns
+    /// `true` — there is nobody left to guarantee delivery to, and refusing
+    /// would wedge every guaranteed producer behind a dead mailbox.
+    ///
+    /// The default accepts synchronously through [`Self::handle_event`], so
+    /// raw handlers keep their existing contract and never refuse.
+    fn try_handle_event(&self, event: Arc<Event>) -> bool {
+        self.handle_event(event);
+        true
+    }
+
+    /// The bus could not retain an event this handler refused, so the event
+    /// is dropped for this handler. Bounded adapters count the drop here,
+    /// exactly once, instead of at refusal time.
+    fn on_event_dropped(&self) {}
+
+    /// A listener woken when this handler may accept again after refusing.
+    ///
+    /// `None` means the bus cannot observe space freeing (a host-owned
+    /// receiver); guaranteed producers then retry on a timer instead of
+    /// waiting on this listener. Registering the listener must happen before
+    /// the refusal it is meant to recover from is retried, so a wakeup that
+    /// races the retry is not lost.
+    fn space_listener(&self) -> Option<event_listener::EventListener> {
+        None
+    }
+
     /// Registration-time interest hint used by
     /// [`CoreEventBus::subscribe_handler`]. The bus captures it once; use
     /// [`Subscription::update_interest`] for later changes.
@@ -524,23 +494,13 @@ pub struct ChannelEventStats {
     pub closed: u64,
 }
 
-impl ChannelEventStats {
-    /// Degraded once a bounded mailbox has shed anything: those events were
-    /// already acked or cursor-advanced and will not be redelivered.
-    pub const fn health(&self) -> EventDeliveryHealth {
-        EventDeliveryHealth::from_dropped(self.dropped_full)
-    }
-}
-
 impl ChannelEventHandler {
-    /// Unlimited mailbox, deliberately: dispatch happens after the ack or
-    /// app-state cursor for most events, so a bounded default that drops on
-    /// overflow loses read state and receipts the server will not resend —
-    /// exactly the long-offline backlog this handler must survive. The host
-    /// bounds memory by narrowing interest and keeping up; a host that
-    /// prefers shedding to retaining opts in via [`Self::with_capacity`].
+    /// Bounded by default: 256 waiting events, dropping newest on overflow.
+    /// This replaces the historical unlimited default; use [`Self::unbounded`]
+    /// only when the host supplies its own memory/consumer lifetime bound.
+    /// See [`Self::stats`] for enqueue, full and closed outcomes.
     pub fn new() -> (Arc<Self>, async_channel::Receiver<Arc<Event>>) {
-        Self::unbounded()
+        Self::with_capacity(256)
     }
 
     /// Explicitly unlimited mailbox. Slow or absent consumers can retain every
@@ -550,14 +510,10 @@ impl ChannelEventHandler {
         (Arc::new(Self::from_sender(tx)), rx)
     }
 
-    /// Create a channel-backed handler with a bounded, lossy mailbox: on
-    /// overflow the newest event is dropped, guaranteed kinds included.
-    /// That is only sound for a consumer whose facts are superseded or
-    /// reconciled elsewhere — never as the sole sink for messages, receipts
-    /// or app-state updates. A zero capacity request is clamped to one
-    /// because dispatch must retain one event without introducing a
-    /// rendezvous that could wait. Dispatch stays synchronous and never
-    /// waits; overload is reported by [`Self::stats`] and its health.
+    /// Create a channel-backed handler with a bounded mailbox. A zero capacity
+    /// request is clamped to one because dispatch must retain one event without
+    /// introducing a rendezvous that could wait. Dispatch stays synchronous
+    /// and never waits; overload is reported by [`Self::stats`].
     pub fn with_capacity(capacity: usize) -> (Arc<Self>, async_channel::Receiver<Arc<Event>>) {
         let (tx, rx) = async_channel::bounded(capacity.max(1));
         (Arc::new(Self::from_sender(tx)), rx)
@@ -584,23 +540,31 @@ impl ChannelEventHandler {
 
 impl EventHandler for ChannelEventHandler {
     fn handle_event(&self, event: Arc<Event>) {
+        if !self.try_handle_event(event) {
+            self.on_event_dropped();
+        }
+    }
+
+    fn try_handle_event(&self, event: Arc<Event>) -> bool {
         match self.tx.try_send(event) {
             Ok(()) => {
                 self.enqueued.fetch_add(1, Ordering::Relaxed);
+                true
             }
-            Err(async_channel::TrySendError::Full(_)) => {
-                if self.dropped_full.fetch_add(1, Ordering::Relaxed) == 0 {
-                    log::warn!(
-                        "ChannelEventHandler mailbox full: dropping events that were \
-                         already acked or cursor-advanced; delivery health is degraded \
-                         (see ChannelEventStats::health)"
-                    );
-                }
-            }
+            // Refusal is not a drop yet: a guaranteed section retains the
+            // event and retries once the host receiver frees a slot. The
+            // receiver is host-owned, so no space listener exists and the
+            // producer's timer retry is what observes the freed slot.
+            Err(async_channel::TrySendError::Full(_)) => false,
             Err(async_channel::TrySendError::Closed(_)) => {
                 self.closed.fetch_add(1, Ordering::Relaxed);
+                true
             }
         }
+    }
+
+    fn on_event_dropped(&self) {
+        self.dropped_full.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -620,11 +584,40 @@ struct HandlerSnapshot {
     handlers: Vec<HandlerEntry>,
 }
 
+/// One event a bounded handler refused while a guaranteed section was open,
+/// retained with exactly the handlers that have not accepted it yet. Retrying
+/// only those handlers is what keeps a partial delivery from duplicating the
+/// event for handlers that already took it.
+struct CapturedEvent {
+    seq: u64,
+    event: Arc<Event>,
+    pending: Vec<Arc<dyn EventHandler>>,
+}
+
+/// Retention bound for refused events. A guaranteed producer drains before it
+/// acknowledges anything, so the queue only grows from producers that have
+/// not reached their drain yet; the cap is what keeps a stuck consumer plus
+/// a live flood from turning backpressure into unbounded retention. Past it,
+/// refusals drop and are counted exactly as they were before sections
+/// existed.
+const MAX_CAPTURED_EVENTS: usize = 2048;
+
+#[derive(Default)]
+struct CaptureState {
+    queue: std::collections::VecDeque<CapturedEvent>,
+    next_seq: u64,
+    drained_seq: Option<u64>,
+    draining: bool,
+}
+
 struct CoreEventBusInner {
     handlers: RwLock<Arc<HandlerSnapshot>>,
     next_id: AtomicU64,
     interest_low: AtomicU64,
     interest_high: AtomicU64,
+    capture: std::sync::Mutex<CaptureState>,
+    active_sections: AtomicU64,
+    capture_progress: event_listener::Event,
 }
 
 impl Default for CoreEventBusInner {
@@ -634,6 +627,9 @@ impl Default for CoreEventBusInner {
             next_id: AtomicU64::new(1),
             interest_low: AtomicU64::new(0),
             interest_high: AtomicU64::new(0),
+            capture: std::sync::Mutex::new(CaptureState::default()),
+            active_sections: AtomicU64::new(0),
+            capture_progress: event_listener::Event::new(),
         }
     }
 }
@@ -833,9 +829,23 @@ impl CoreEventBus {
     /// dispatch are intentionally outside this estimate.
     pub fn memory_stats(&self) -> crate::stats::CollectionStats {
         let snapshot = self.snapshot();
+        let capture = self
+            .inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        // Retained events are accounted by their queue slots and pending
+        // handler lists; the payloads themselves ride the same exclusion as
+        // handler closure captures.
+        let captured_bytes = capture.queue.capacity() * size_of::<CapturedEvent>()
+            + capture
+                .queue
+                .iter()
+                .map(|entry| entry.pending.capacity() * size_of::<Arc<dyn EventHandler>>())
+                .sum::<usize>();
         crate::stats::CollectionStats::new(
-            snapshot.handlers.len() as u64,
-            (snapshot.handlers.capacity() * size_of::<HandlerEntry>()) as u64,
+            (snapshot.handlers.len() + capture.queue.len()) as u64,
+            (snapshot.handlers.capacity() * size_of::<HandlerEntry>() + captured_bytes) as u64,
         )
     }
 
@@ -853,11 +863,86 @@ impl CoreEventBus {
         }
         let snapshot = self.snapshot();
         let event = Arc::new(event);
+        // Allocated only when a bounded handler actually refuses; the warm
+        // path stays one refcount bump per interested handler.
+        let mut refused: Option<Vec<Arc<dyn EventHandler>>> = None;
         for entry in &snapshot.handlers {
-            if entry.interest.wants(kind) {
-                entry.handler.handle_event(Arc::clone(&event));
+            if entry.interest.wants(kind) && !entry.handler.try_handle_event(Arc::clone(&event)) {
+                refused
+                    .get_or_insert_with(Vec::new)
+                    .push(Arc::clone(&entry.handler));
             }
         }
+        let Some(pending) = refused else {
+            return;
+        };
+        // A refusal inside a guaranteed section is retained for the
+        // section's drain instead of dropped. The section owner opened the
+        // section before dispatching, so its own events always observe the
+        // counter; a concurrent producer's event may be retained too, which
+        // only ever upgrades it to the same guarantee.
+        if self.inner.active_sections.load(Ordering::Acquire) > 0 {
+            let mut capture = self
+                .inner
+                .capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if capture.queue.len() < MAX_CAPTURED_EVENTS {
+                let seq = capture.next_seq;
+                capture.next_seq += 1;
+                capture.queue.push_back(CapturedEvent {
+                    seq,
+                    event,
+                    pending,
+                });
+                return;
+            }
+        }
+        for handler in pending {
+            handler.on_event_dropped();
+        }
+    }
+
+    /// Open a guaranteed section: events a bounded handler refuses while any
+    /// section is open are retained (bounded by an internal cap) instead of
+    /// dropped, and [`GuaranteedSection::drain`] waits until every event
+    /// retained up to the section's close has been accepted by every handler
+    /// that refused it.
+    ///
+    /// This is the backpressure path for events whose producer is about to
+    /// make them unrecoverable — acknowledging a stanza to the server, or
+    /// proceeding past an app-state cursor that has already advanced. The
+    /// producer opens the section, dispatches, drains, and only then
+    /// acknowledges. A slow consumer therefore stalls the producer instead
+    /// of silently losing an acknowledged event, and retention stays bounded
+    /// because the producer cannot run ahead of its own drain.
+    ///
+    /// The guarantee is acceptance by every interested handler's mailbox,
+    /// not callback completion and not durability across a process crash.
+    /// Concurrent producers share one retention queue, so a drain also waits
+    /// for events retained by sections that overlapped it; ordering against
+    /// concurrent producers is unchanged from ordinary dispatch. A consumer
+    /// callback must not block waiting for the producer's own progress (the
+    /// next event, a sync it is gating): the mailbox only frees when
+    /// callbacks return, so that shape deadlocks until shutdown.
+    pub fn begin_guaranteed_section(&self) -> GuaranteedSection {
+        self.inner.active_sections.fetch_add(1, Ordering::AcqRel);
+        GuaranteedSection {
+            bus: self.clone(),
+            closed: false,
+        }
+    }
+
+    /// Events currently retained for guaranteed sections. Zero on the warm
+    /// path; nonzero means a bounded consumer is behind and a producer is
+    /// (or is about to be) backpressured at its drain.
+    pub fn captured_pending(&self) -> usize {
+        self.inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .queue
+            .len()
     }
 
     /// Dispatch an event that is only built when somebody is listening for
@@ -884,6 +969,185 @@ impl CoreEventBus {
             "dispatch_with gated on a different kind than it built"
         );
         self.dispatch(event);
+    }
+}
+
+/// One open guaranteed section; see [`CoreEventBus::begin_guaranteed_section`].
+///
+/// Dropping it without draining closes the section and leaves any retained
+/// events queued for the next section's drain, so a cancelled producer does
+/// not lose events it already dispatched — the next guaranteed producer
+/// delivers them before it acknowledges its own.
+#[must_use = "dropping the section without draining leaves retained events for the next drain"]
+pub struct GuaranteedSection {
+    bus: CoreEventBus,
+    closed: bool,
+}
+
+/// Releases the single-drainer election on drop, including cancellation, and
+/// wakes producers waiting to take over or observe progress.
+struct DrainerGuard {
+    inner: Arc<CoreEventBusInner>,
+    /// Suppressed only when the drain returns to retry on a timer: waking
+    /// every waiter then would make each one re-elect, fail the same head
+    /// event, and wake the rest again. Cancellation keeps the wakeup, so a
+    /// waiter can take over from an abandoned drain.
+    notify: bool,
+}
+
+impl Drop for DrainerGuard {
+    fn drop(&mut self) {
+        self.inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .draining = false;
+        if self.notify {
+            self.inner.capture_progress.notify(usize::MAX);
+        }
+    }
+}
+
+impl GuaranteedSection {
+    fn close(&mut self) -> Option<u64> {
+        if !self.closed {
+            self.closed = true;
+            self.bus
+                .inner
+                .active_sections
+                .fetch_sub(1, Ordering::AcqRel);
+        }
+        let capture = self
+            .bus
+            .inner
+            .capture
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        capture.next_seq.checked_sub(1)
+    }
+
+    /// Wait until every event retained up to this section's close has been
+    /// accepted by every handler that refused it, returning `true`.
+    ///
+    /// Returns `false` without waiting when the head retained event is
+    /// waiting on a handler that cannot signal freed space (a host-owned
+    /// receiver): the producer retries on a short timer, and only then.
+    /// Signalled handlers wake the drain directly and never poll.
+    ///
+    /// One producer drains the shared queue at a time; others wait for
+    /// progress. Cancellation is safe: retained events stay queued and the
+    /// next drain resumes them. A handler that never accepts again (a
+    /// consumer that stopped reading without closing) stalls the drain —
+    /// that stall is the backpressure, and producers that must not stall
+    /// past shutdown race this future against their shutdown signal.
+    pub async fn drain(&mut self) -> bool {
+        let Some(target) = self.close() else {
+            return true;
+        };
+        let inner = &self.bus.inner;
+        loop {
+            // Register before checking progress so a drain that finishes
+            // between the check and the wait still wakes this producer.
+            let progress = inner.capture_progress.listen();
+            let is_drainer = {
+                let mut capture = inner
+                    .capture
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if capture.drained_seq.is_some_and(|seq| seq >= target) {
+                    return true;
+                }
+                if capture.draining {
+                    false
+                } else {
+                    capture.draining = true;
+                    true
+                }
+            };
+            if !is_drainer {
+                progress.await;
+                continue;
+            }
+            let mut guard = DrainerGuard {
+                inner: Arc::clone(inner),
+                notify: true,
+            };
+            loop {
+                let head = {
+                    let capture = inner
+                        .capture
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if capture.drained_seq.is_some_and(|seq| seq >= target) {
+                        return true;
+                    }
+                    capture
+                        .queue
+                        .front()
+                        .map(|entry| (entry.seq, Arc::clone(&entry.event), entry.pending.clone()))
+                };
+                let Some((seq, event, pending)) = head else {
+                    return true;
+                };
+                // Listeners first, retry second: space freeing between the
+                // failed retry and registration would otherwise notify
+                // nobody and stall the drain behind an idle consumer.
+                let listeners: Vec<_> = pending
+                    .iter()
+                    .filter_map(|handler| handler.space_listener())
+                    .collect();
+                let mut remaining = Vec::new();
+                for handler in pending {
+                    if !handler.try_handle_event(Arc::clone(&event)) {
+                        remaining.push(handler);
+                    }
+                }
+                if remaining.is_empty() {
+                    let mut capture = inner
+                        .capture
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    // Only this drainer pops the head, and producers only
+                    // append, so the head is still the entry just accepted.
+                    debug_assert_eq!(capture.queue.front().map(|entry| entry.seq), Some(seq));
+                    capture.queue.pop_front();
+                    capture.drained_seq = Some(seq);
+                    drop(capture);
+                    inner.capture_progress.notify(usize::MAX);
+                    continue;
+                }
+                {
+                    let mut capture = inner
+                        .capture
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if let Some(entry) = capture.queue.front_mut()
+                        && entry.seq == seq
+                    {
+                        entry.pending = remaining;
+                    }
+                }
+                if listeners.is_empty() {
+                    // No handler can signal freed space; hand back to the
+                    // producer's timer retry instead of parking forever.
+                    guard.notify = false;
+                    return false;
+                } else {
+                    futures::future::select_all(listeners).await;
+                }
+            }
+        }
+    }
+}
+
+impl Drop for GuaranteedSection {
+    fn drop(&mut self) {
+        if !self.closed {
+            self.bus
+                .inner
+                .active_sections
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -4442,7 +4706,6 @@ mod tests {
         assert_eq!(handler.stats().enqueued, 1);
         assert_eq!(handler.stats().dropped_full, 1);
         assert_eq!(handler.stats().closed, 0);
-        assert!(!handler.stats().health().is_healthy());
         assert!(matches!(
             &*receiver.try_recv().expect("first event remains queued"),
             Event::PairingCode(code) if code.code == "first"
@@ -4491,54 +4754,23 @@ mod tests {
         );
     }
 
-    /// The default handler is the sink acked/cursor-advanced events land in:
-    /// a long-offline backlog far past the old 256 cap must arrive whole,
-    /// because nothing redelivers what the ack already covered. Shedding is
-    /// the explicit `with_capacity` opt-in, and it reports degraded health.
     #[test]
-    fn channel_default_retains_an_acked_backlog_and_bounded_is_explicit_loss() {
+    fn channel_default_is_bounded_and_unlimited_is_explicit() {
         let (handler, receiver) = ChannelEventHandler::new();
-        assert_eq!(receiver.capacity(), None);
-        for _ in 0..5_000 {
+        assert_eq!(receiver.capacity(), Some(256));
+        for _ in 0..300 {
             handler.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
         }
-        assert_eq!(receiver.len(), 5_000);
-        assert_eq!(handler.stats().enqueued, 5_000);
-        assert_eq!(handler.stats().dropped_full, 0);
-        assert_eq!(handler.stats().health(), EventDeliveryHealth::Healthy);
-
-        let (bounded, receiver) = ChannelEventHandler::with_capacity(256);
-        for _ in 0..300 {
-            bounded.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
-        }
         assert_eq!(receiver.len(), 256);
-        assert_eq!(bounded.stats().dropped_full, 44);
-        assert_eq!(
-            bounded.stats().health(),
-            EventDeliveryHealth::Degraded { dropped: 44 }
-        );
-    }
-
-    #[test]
-    fn acked_and_cursor_kinds_are_guaranteed_and_presence_is_lossy() {
-        for kind in [
-            EventKind::Messages,
-            EventKind::Receipt,
-            EventKind::MarkChatAsReadUpdate,
-            EventKind::HistorySync,
-            EventKind::ServerAck,
-            EventKind::OfflineSyncCompleted,
-            EventKind::Notification,
-        ] {
-            assert_eq!(kind.delivery_class(), DeliveryClass::Guaranteed, "{kind:?}");
+        assert_eq!(handler.stats().enqueued, 256);
+        assert_eq!(handler.stats().dropped_full, 44);
+        let (unlimited, receiver) = ChannelEventHandler::unbounded();
+        assert_eq!(receiver.capacity(), None);
+        for _ in 0..300 {
+            unlimited.handle_event(Arc::new(Event::Connected(Connected::builder().build())));
         }
-        for kind in [
-            EventKind::ChatPresence,
-            EventKind::Presence,
-            EventKind::PairingCode,
-        ] {
-            assert_eq!(kind.delivery_class(), DeliveryClass::Lossy, "{kind:?}");
-        }
+        assert_eq!(receiver.len(), 300);
+        assert_eq!(unlimited.stats().dropped_full, 0);
     }
 
     #[test]
@@ -4551,6 +4783,148 @@ mod tests {
         assert_eq!(receiver.len(), 1);
         assert_eq!(handler.stats().enqueued, 1);
         assert_eq!(handler.stats().dropped_full, 1);
+    }
+
+    #[test]
+    fn guaranteed_section_backpressures_volume_without_drops() {
+        use std::sync::atomic::AtomicUsize;
+
+        // A bounded mailbox that signals freed space, like the callback
+        // adapter: capacity 4 against 5,000 guaranteed events must deliver
+        // every one, in order, with the producer stalling at each drain
+        // instead of dropping what a later ack would make unrecoverable.
+        struct Bounded {
+            in_flight: AtomicUsize,
+            received: AtomicUsize,
+            dropped: AtomicUsize,
+            space: Arc<event_listener::Event>,
+        }
+        impl EventHandler for Bounded {
+            fn handle_event(&self, event: Arc<Event>) {
+                if !self.try_handle_event(event) {
+                    self.on_event_dropped();
+                }
+            }
+            fn try_handle_event(&self, _: Arc<Event>) -> bool {
+                loop {
+                    let current = self.in_flight.load(Ordering::SeqCst);
+                    if current >= 4 {
+                        return false;
+                    }
+                    if self
+                        .in_flight
+                        .compare_exchange(current, current + 1, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_ok()
+                    {
+                        self.received.fetch_add(1, Ordering::SeqCst);
+                        return true;
+                    }
+                }
+            }
+            fn on_event_dropped(&self) {
+                self.dropped.fetch_add(1, Ordering::SeqCst);
+            }
+            fn space_listener(&self) -> Option<event_listener::EventListener> {
+                Some(self.space.listen())
+            }
+        }
+
+        const EVENTS: usize = 5_000;
+        let bus = CoreEventBus::new();
+        let handler = Arc::new(Bounded {
+            in_flight: AtomicUsize::new(0),
+            received: AtomicUsize::new(0),
+            dropped: AtomicUsize::new(0),
+            space: Arc::new(event_listener::Event::new()),
+        });
+        let _subscription = bus.subscribe_handler(handler.clone());
+        let consumer = {
+            let handler = handler.clone();
+            std::thread::spawn(move || {
+                let mut consumed = 0;
+                while consumed < EVENTS {
+                    if handler.in_flight.load(Ordering::SeqCst) > 0 {
+                        handler.in_flight.fetch_sub(1, Ordering::SeqCst);
+                        consumed += 1;
+                        handler.space.notify(usize::MAX);
+                    } else {
+                        std::thread::yield_now();
+                    }
+                }
+            })
+        };
+        for _ in 0..EVENTS {
+            let mut section = bus.begin_guaranteed_section();
+            bus.dispatch(Event::Connected(Connected::builder().build()));
+            futures::executor::block_on(section.drain());
+        }
+        consumer.join().expect("consumer thread");
+        assert_eq!(handler.received.load(Ordering::SeqCst), EVENTS);
+        assert_eq!(handler.dropped.load(Ordering::SeqCst), 0);
+        assert_eq!(bus.captured_pending(), 0);
+    }
+
+    #[test]
+    fn guaranteed_section_retries_channel_handler_until_accepted() {
+        // The channel receiver is host-owned and cannot signal freed space,
+        // so the producer timer-retries the drain. Partial delivery must not
+        // duplicate: the raw counter accepts immediately and sees each event
+        // exactly once while the channel catches up.
+        use std::sync::atomic::AtomicUsize;
+
+        struct Counter(Arc<AtomicUsize>);
+        impl EventHandler for Counter {
+            fn handle_event(&self, _: Arc<Event>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        const EVENTS: usize = 500;
+        let bus = CoreEventBus::new();
+        let (channel, receiver) = ChannelEventHandler::with_capacity(2);
+        let seen = Arc::new(AtomicUsize::new(0));
+        let _channel_subscription = bus.subscribe_handler(channel.clone());
+        let _counter_subscription = bus.subscribe_handler(Arc::new(Counter(Arc::clone(&seen))));
+        let consumer = std::thread::spawn(move || {
+            let mut received = 0;
+            while received < EVENTS {
+                if receiver.try_recv().is_ok() {
+                    received += 1;
+                } else {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        for _ in 0..EVENTS {
+            let mut section = bus.begin_guaranteed_section();
+            bus.dispatch(Event::Connected(Connected::builder().build()));
+            while !futures::executor::block_on(section.drain()) {
+                // No space signal from a host-owned receiver: timer retry.
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        consumer.join().expect("consumer thread");
+        assert_eq!(seen.load(Ordering::SeqCst), EVENTS);
+        assert_eq!(channel.stats().enqueued, EVENTS as u64);
+        assert_eq!(channel.stats().dropped_full, 0);
+        assert_eq!(bus.captured_pending(), 0);
+    }
+
+    #[test]
+    fn guaranteed_capture_is_bounded_and_overflow_still_counts_as_dropped() {
+        let bus = CoreEventBus::new();
+        let (channel, _receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = bus.subscribe_handler(channel.clone());
+        let section = bus.begin_guaranteed_section();
+        for _ in 0..MAX_CAPTURED_EVENTS + 10 {
+            bus.dispatch(Event::Connected(Connected::builder().build()));
+        }
+        assert_eq!(bus.captured_pending(), MAX_CAPTURED_EVENTS);
+        // One accepted, MAX_CAPTURED_EVENTS retained, the rest dropped and
+        // counted: retention is a bound, not a second unbounded mailbox.
+        assert_eq!(channel.stats().enqueued, 1);
+        assert_eq!(channel.stats().dropped_full, 9);
+        drop(section);
     }
 
     #[test]

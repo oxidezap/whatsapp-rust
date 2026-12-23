@@ -82,12 +82,6 @@ impl ReceiptVisibility {
 /// per chunk, so a large catch-up doesn't produce one oversized stanza.
 const MAX_RECEIPT_IDS_PER_STANZA: usize = 256;
 
-/// Bounded retries for a failed offline-receipt flush chunk before the
-/// receipts stay buffered for the next drain's flush. The send failure that
-/// matters is transient (a write racing a socket swap); a dead connection
-/// reports `NotConnected` and is not retried at all.
-const OFFLINE_RECEIPT_FLUSH_ATTEMPTS: u32 = 5;
-
 /// Whether `chat` names a DM thread — the shape WA Web hands to
 /// `handleChatSimpleReceipt`. Same exclusions as
 /// [`MessageSource::is_self_fanout`](crate::types::message::MessageSource::is_self_fanout),
@@ -883,16 +877,12 @@ impl Client {
                     ),
                     None => receipt_type.clone(),
                 };
-                // A group aggregate authored by our own account is the same
-                // read-sync fact as the simple shape: promote Read/Played to
-                // ReadSelf/PlayedSelf with is_from_me, or a consumer clearing
-                // unread only on ReadSelf keeps a phantom group badge.
-                let addressing = if from.is_status_broadcast() || is_group {
+                let addressing = if from.is_status_broadcast() {
                     address_receipt(
                         from.clone(),
                         None,
                         effective_type,
-                        is_group,
+                        false,
                         self.is_own_jid(&user.jid),
                     )
                 } else {
@@ -1095,10 +1085,6 @@ impl Client {
     /// `outbound_flush` task so shutdown flushes it like any other receipt
     /// (issue #571).
     pub(crate) fn flush_offline_receipts(&self) {
-        self.flush_offline_receipts_attempt(0);
-    }
-
-    fn flush_offline_receipts_attempt(&self, attempt: u32) {
         let infos = std::mem::take(
             &mut *self
                 .offline_receipt_buffer
@@ -1114,9 +1100,6 @@ impl Client {
             // send today.
             return;
         };
-        let generation = self
-            .connection_generation
-            .load(std::sync::atomic::Ordering::Acquire);
         self.outbound_flush.spawn(&*self.runtime, async move {
             let active = client.receipts_are_active();
             let timestamp = client.runtime.wall_time_secs().to_string();
@@ -1127,20 +1110,13 @@ impl Client {
                 infos.len(),
                 groups.len()
             );
-            // A chunk whose send fails is not acked anywhere else: dropping
-            // it here left the sender without a delivered tick until a
-            // reconnect redelivered the message. Collect the failed members
-            // and requeue them for a bounded retry instead.
-            let mut failed: Vec<Arc<MessageInfo>> = Vec::new();
             for group in &groups {
                 if group.rep.category == MessageCategory::Peer {
                     if let Err(e) = client
                         .send_node(build_delivery_receipt_node(group.rep, active))
                         .await
+                        && !matches!(e, crate::client::ClientError::NotConnected)
                     {
-                        if matches!(e, crate::client::ClientError::NotConnected) {
-                            continue;
-                        }
                         log::warn!(
                             target: "Client/Receipt",
                             "Failed to send offline peer delivery receipt for message {} in chat {}: {:?}",
@@ -1148,84 +1124,24 @@ impl Client {
                             group.rep.source.chat.observe(),
                             e
                         );
-                        failed.extend(
-                            infos
-                                .iter()
-                                .filter(|info| std::ptr::eq(&**info, group.rep))
-                                .cloned(),
-                        );
                     }
                     continue;
                 }
-                let nodes = build_aggregate_delivery_receipt_nodes(
+                for node in build_aggregate_delivery_receipt_nodes(
                     group.rep, &group.ids, active, &timestamp,
-                );
-                for (chunk, node) in group.ids.chunks(MAX_RECEIPT_IDS_PER_STANZA).zip(nodes) {
-                    if let Err(e) = client.send_node(node).await {
-                        if matches!(e, crate::client::ClientError::NotConnected) {
-                            continue;
-                        }
+                ) {
+                    if let Err(e) = client.send_node(node).await
+                        && !matches!(e, crate::client::ClientError::NotConnected)
+                    {
                         log::warn!(
                             target: "Client/Receipt",
                             "Failed to send offline delivery receipt for chat {}: {:?}",
                             group.rep.source.chat.observe(),
                             e
                         );
-                        // Cold path: the chunk's id slices point into the
-                        // flushed infos, so pointer identity requeues
-                        // exactly this chunk's members — never a same-id
-                        // message from another chat — without the grouping
-                        // hot path carrying a parallel index vector.
-                        failed.extend(
-                            infos
-                                .iter()
-                                .filter(|info| {
-                                    chunk.iter().any(|id| std::ptr::eq(*id, &*info.id))
-                                })
-                                .cloned(),
-                        );
                     }
                 }
             }
-            if failed.is_empty() {
-                return;
-            }
-            // Requeue only into the connection that owed them: a retired
-            // generation's receipts would leak into the next drain's flush,
-            // and the server redelivers those messages there instead.
-            if client
-                .connection_generation
-                .load(std::sync::atomic::Ordering::Acquire)
-                != generation
-            {
-                return;
-            }
-            let requeued = failed.len();
-            client
-                .offline_receipt_buffer
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .extend(failed);
-            if attempt >= OFFLINE_RECEIPT_FLUSH_ATTEMPTS {
-                log::warn!(
-                    target: "Client/Receipt",
-                    "Offline delivery receipt flush failed {attempt} times; \
-                     {requeued} receipt(s) stay buffered for the next drain flush"
-                );
-                return;
-            }
-            let backoff = std::time::Duration::from_millis(100u64 << attempt.min(4));
-            let retry = Arc::clone(&client);
-            client.outbound_flush.spawn(&*client.runtime, async move {
-                retry.runtime.sleep(backoff).await;
-                if retry
-                    .connection_generation
-                    .load(std::sync::atomic::Ordering::Acquire)
-                    == generation
-                {
-                    retry.flush_offline_receipts_attempt(attempt + 1);
-                }
-            });
         });
     }
 
@@ -3302,43 +3218,6 @@ mod tests {
         }
     }
 
-    /// The aggregated group shape carries the same own-account read as the
-    /// simple shape: the `<user>` naming our account promotes to ReadSelf
-    /// with `is_from_me`, peers in the same stanza stay plain reads.
-    #[tokio::test]
-    async fn an_aggregated_group_read_from_our_own_user_is_a_self_read() {
-        let (client, collector) = setup_client_with_identities().await;
-        client
-            .handle_receipt(node_to_arc(
-                NodeBuilder::new("receipt")
-                    .attr("from", "120363000000000001@g.us")
-                    .attr("id", "AGG-GROUP")
-                    .attr("type", "read")
-                    .children([NodeBuilder::new("participants")
-                        .attr("message_id", "AGG-GROUP-MESSAGE")
-                        .children([
-                            NodeBuilder::new("user")
-                                .attr("jid", "100000000000001:2@lid")
-                                .build(),
-                            NodeBuilder::new("user")
-                                .attr("jid", "200000000000002@lid")
-                                .attr("type", "played")
-                                .build(),
-                        ])
-                        .build()])
-                    .build(),
-            ))
-            .await;
-
-        let receipts = dispatched_receipts(&collector);
-        assert_eq!(receipts.len(), 2);
-        assert_eq!(receipts[0].r#type, ReceiptType::ReadSelf);
-        assert!(receipts[0].source.is_from_me);
-        assert_eq!(receipts[0].source.chat, jid("120363000000000001@g.us"));
-        assert_eq!(receipts[1].r#type, ReceiptType::Played);
-        assert!(!receipts[1].source.is_from_me);
-    }
-
     /// Verify that enc_rekey_retry receipt is dispatched as a Receipt event
     /// with EncRekeyRetry type so consumers can observe it.
     #[tokio::test]
@@ -4347,48 +4226,6 @@ mod tests {
             );
             assert!(node.children().is_none(), "no aggregate list");
         }
-    }
-
-    /// A flush chunk whose send fails is requeued and retried, not dropped:
-    /// 300 buffered receipts are two chunks, the first send fails, and the
-    /// failed chunk's 256 members stay buffered through the bounded retries
-    /// while the second chunk lands. Nothing is acked twice or lost.
-    #[tokio::test]
-    async fn a_failed_offline_receipt_chunk_is_requeued_not_dropped() {
-        let (client, transport) = crate::test_utils::create_iq_test_client().await;
-        client.set_force_active_delivery_receipts(true);
-        client.inbound_commit_batch.reset();
-        client.swap_message_semaphore(1);
-        let peer = "5511999990000@s.whatsapp.net";
-        for i in 0..300 {
-            client.ack_received_message(&offline_info(&format!("FLUSH{i:03}"), peer, peer, false));
-        }
-        assert_eq!(client.offline_receipt_buffer.lock().unwrap().len(), 300);
-
-        transport.fail_next_sends(1);
-        client.flush_offline_receipts();
-        // The retrying flush eventually leaves exactly the failed chunk
-        // buffered (the torn-down socket cannot take the retries) and the
-        // outbound scope settles.
-        crate::test_utils::poll_until("failed chunk requeued and retries settled", || {
-            client.offline_receipt_buffer.lock().unwrap().len() == 256
-                && client.outbound_flush.pending() == 0
-        })
-        .await;
-        assert_eq!(transport.failed_sends(), 1);
-        let frames = crate::test_utils::decrypt_wire_frames(&transport.sent(), &[0; 32]);
-        assert_eq!(frames.len(), 1, "only the second chunk was sent");
-        let node = wacore_binary::marshal::unmarshal_packed_ref(&frames[0]).unwrap();
-        assert_eq!(node.get_attr("id").unwrap().as_str(), "FLUSH256");
-        let buffered: Vec<String> = client
-            .offline_receipt_buffer
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|info| info.id.to_string())
-            .collect();
-        assert_eq!(buffered.first().map(String::as_str), Some("FLUSH000"));
-        assert_eq!(buffered.last().map(String::as_str), Some("FLUSH255"));
     }
 
     #[tokio::test]

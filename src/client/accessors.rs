@@ -89,6 +89,53 @@ impl Client {
         self.core.event_bus.subscribe_handler(handler)
     }
 
+    /// Drain a guaranteed event section, returning whether every retained
+    /// event was accepted. `false` means terminal shutdown abandoned the
+    /// drain: the caller must not acknowledge the stanza (or report the
+    /// sync complete) on the strength of events nobody accepted. Retained
+    /// events stay queued for a later drain either way.
+    ///
+    /// Handlers that signal freed space wake the drain directly; only a
+    /// host-owned receiver (no signal) falls back to a short timer retry,
+    /// and only while such an event is actually retained.
+    pub(crate) async fn drain_guaranteed_section(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+    ) -> bool {
+        let shutdown = self.shutdown_signal();
+        if shutdown.is_fired() {
+            return false;
+        }
+        if self.core.event_bus.captured_pending() == 0 {
+            // Warm path: nothing was refused, so there is nothing to wait
+            // for and no timer or listener is armed.
+            return section.drain().await;
+        }
+        loop {
+            let drain = section.drain().fuse();
+            let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+            futures::pin_mut!(drain, terminal);
+            let drained = futures::select_biased! {
+                _ = terminal => return false,
+                drained = drain => drained,
+            };
+            if drained {
+                return true;
+            }
+            // The head retained event waits on a host-owned receiver that
+            // cannot signal freed space; a short timer retry is what
+            // observes the freed slot. Signalled handlers never take this
+            // path: their drain waits internally and returns true.
+            let retry = self.runtime.sleep(Duration::from_millis(10)).fuse();
+            let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+            futures::pin_mut!(retry, terminal);
+            futures::select_biased! {
+                _ = terminal => return false,
+                _ = retry => {}
+            }
+        }
+    }
+
     /// Acquire raw decoded stanza forwarding for one consumer.
     ///
     /// `Event::RawNode` remains enabled until every acquired lease is dropped.
@@ -666,11 +713,6 @@ impl Client {
             history_sync_payload_bytes_peak: history_sync_activity.payload_bytes_peak as u64,
             inbound_commit_batch,
             offline_receipt_buffer,
-            app_state_dispatch_journal: self
-                .app_state_dispatch_journal
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .stats(),
             msg_secret_buffer,
             pending_device_sync,
             pending_group_device_resync,

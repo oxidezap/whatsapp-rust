@@ -127,11 +127,10 @@ pub struct SessionStats {
     frames_received: AtomicU64,
     messages_sent: AtomicU64,
     messages_received: AtomicU64,
-    /// Lossy events dropped because a consumer's bounded delivery mailbox was
-    /// full (bounded callback adapters). Guaranteed events are retained past
-    /// capacity instead, so a drop here is a superseded observation — and
-    /// still proof the consumer is behind. Counts per adapter, not unique
-    /// protocol facts. ChannelEventHandler keeps its own counters.
+    /// Inbound events dropped because a consumer's bounded delivery mailbox was
+    /// full (bounded callback adapters). Counts per adapter, not unique protocol
+    /// facts. ChannelEventHandler keeps its own counters. This is observer loss,
+    /// not a durability-hook failure and does not imply server redelivery.
     events_dropped: AtomicU64,
     /// Attempts to obtain key material for one device that failed, split by
     /// [`UnkeyableDevice`].
@@ -228,14 +227,6 @@ impl StatsSnapshot {
     /// Every keying attempt this client lost, whatever the reason. A rising
     /// value is participants going quiet; the individual fields say why. See
     /// [`UnkeyableDevice`] for what one count is and is not.
-    /// Degraded once any bounded consumer mailbox has shed an event: the
-    /// ack/cursor for it already advanced, so nothing will redeliver it and
-    /// the consumer's state can be permanently behind. This is the health
-    /// signal a host alerts on, not a counter to discover after the fact.
-    pub fn event_delivery_health(&self) -> crate::types::events::EventDeliveryHealth {
-        crate::types::events::EventDeliveryHealth::from_dropped(self.events_dropped)
-    }
-
     pub fn devices_unkeyed_total(&self) -> u64 {
         self.devices_unkeyed_no_bundle
             + self.devices_unkeyed_session_setup
