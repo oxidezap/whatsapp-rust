@@ -809,6 +809,10 @@ impl Client {
             app_state_key_requests: Mutex::new(HashMap::new()),
             app_state_syncing: SyncInFlight::new(),
             app_state_send_lock: Mutex::new(()),
+            app_state_dispatch_journal: std::sync::Mutex::new(
+                app_state::UndispatchedAppState::default(),
+            ),
+            app_state_dispatch_lock: Mutex::new(()),
             #[cfg(test)]
             app_state_send_wait_checkpoint: std::sync::Mutex::new(None),
             catalog_owner_token: std::sync::OnceLock::new(),

@@ -666,6 +666,11 @@ impl Client {
             history_sync_payload_bytes_peak: history_sync_activity.payload_bytes_peak as u64,
             inbound_commit_batch,
             offline_receipt_buffer,
+            app_state_dispatch_journal: self
+                .app_state_dispatch_journal
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .stats(),
             msg_secret_buffer,
             pending_device_sync,
             pending_group_device_resync,
