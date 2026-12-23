@@ -150,7 +150,16 @@ pub fn is_opus_dtx_payload(payload: &[u8]) -> bool {
 }
 
 fn is_mlow_dtx_payload(payload: &[u8]) -> bool {
-    payload.first().is_some_and(|byte| byte & 0xC0 == 0x80)
+    let Some(&byte) = payload.first() else {
+        return false;
+    };
+    // MLow multiframe envelopes deliberately reuse the unreachable SID+FEC TOC
+    // indicator `(b & 0xC0) != 0xC0 && (b & 0x82) == 0x82` with at least two bytes
+    // (indicator + count), so they must not be classified as DTX/SID frames.
+    if payload.len() >= 2 && (byte & 0xC0) != 0xC0 && (byte & 0x82) == 0x82 {
+        return false;
+    }
+    byte & 0xC0 == 0x80
 }
 
 /// mlow speech frame (20 ms `0x48..0x4f` or 60 ms `0x50..0x57`).
@@ -1498,5 +1507,42 @@ mod tests {
 
         assert!(!next.marker);
         assert_eq!(next.extension_word, None);
+    }
+
+    #[test]
+    fn mlow_multiframe_envelope_is_not_classified_as_dtx() {
+        // Two 60 ms MLow speech sub-frames packed in a multiframe envelope
+        // (indicator 0x92 = 0x82 | (0x50 & 0x39), count 2, sub-frame len 3).
+        let multiframe = [0x92, 0x02, 0x03, 0x50, 0x11, 0x22, 0x50, 0x33, 0x44];
+        assert!(!is_mlow_dtx_payload(&multiframe));
+        assert!(!is_mlow_dtx_payload(&[0x82, 0x01, 0x48, 0x00]));
+        assert!(!is_mlow_dtx_payload(&[0xBB, 0x02, 0x01, 0x79, 0x79]));
+        // Real SID frames and 1-byte truncated indicators still classify as DTX.
+        assert!(is_mlow_dtx_payload(&[0x90]));
+        assert!(is_mlow_dtx_payload(&OPUS_PRIMING_FRAME_2));
+        assert!(is_mlow_dtx_payload(&[0x92]));
+
+        let mut stream = RtpStream::new(0xabcd, 5_760, false);
+        let first = stream.next_packet(&multiframe, false);
+        assert!(
+            first.marker,
+            "first multiframe speech packet must set marker"
+        );
+        assert_eq!(first.extension_word, None);
+
+        let second = stream.next_packet(&multiframe, false);
+        assert!(!second.marker);
+        assert_eq!(second.extension_word, None);
+
+        let dtx = stream.next_packet(&[0x90], false);
+        assert!(!dtx.marker);
+        assert_eq!(dtx.extension_word, Some(WHATSAPP_RTP_EXTENSION_DTX_WORD));
+
+        let resumed = stream.next_packet(&multiframe, false);
+        assert!(
+            resumed.marker,
+            "multiframe speech after DTX must re-arm marker"
+        );
+        assert_eq!(resumed.extension_word, None);
     }
 }
