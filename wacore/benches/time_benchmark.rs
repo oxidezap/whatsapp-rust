@@ -107,7 +107,7 @@ fn serialize_message_info(bencher: Bencher) {
 }
 
 fn reading_typed<C: Clock>(clock: &C) {
-    black_box(clock.reading());
+    let _ = black_box(clock.reading());
 }
 
 #[divan::bench]
@@ -115,7 +115,7 @@ fn clock_reading_dyn_global(bencher: Bencher) {
     let clock: std::sync::Arc<dyn Clock> = std::sync::Arc::new(GlobalClock);
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            black_box(clock.reading());
+            let _ = black_box(clock.reading());
         }
     });
 }
@@ -135,7 +135,7 @@ fn clock_reading_anyclock_global(bencher: Bencher) {
     let clock = AnyClock::global();
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            black_box(black_box(&clock).reading());
+            let _ = black_box(black_box(&clock).reading());
         }
     });
 }
@@ -146,7 +146,7 @@ fn clock_reading_dyn_virtual(bencher: Bencher) {
         std::sync::Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            black_box(clock.reading());
+            let _ = black_box(clock.reading());
         }
     });
 }
@@ -168,7 +168,7 @@ fn clock_reading_anyclock_virtual(bencher: Bencher) {
     ));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
-            black_box(black_box(&clock).reading());
+            let _ = black_box(black_box(&clock).reading());
         }
     });
 }

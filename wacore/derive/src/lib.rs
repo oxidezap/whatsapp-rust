@@ -590,10 +590,10 @@ fn extract_protocol_config(
                 }
                 Ok(())
             })?;
-            if tag.is_some() {
+            if let Some(tag) = tag {
                 let error_ty =
                     error_ty.unwrap_or_else(|| quote!(::wacore::protocol::ProtocolNodeError));
-                return Ok(Some((tag.unwrap(), error_ty, empty_children)));
+                return Ok(Some((tag, error_ty, empty_children)));
             }
         }
     }
