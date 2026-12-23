@@ -2518,9 +2518,12 @@ impl GroupMetadataGuard<'_> {
         }
         // PN fallback requires confirmed absence. An unreadable or quarantined
         // copy might still describe a LID group.
-        let warm_rejected = recovery_state::warm_rejected_contains(self.client, self.jid);
-        if (warm_rejected && !addressing_only)
-            || recovery_state::blob_contains(self.client, self.jid)
+        let expected = match recovery_state::rejection(self.client, self.jid) {
+            None => None,
+            Some(recovery_state::Rejection::Persisted(id)) if addressing_only => Some(id),
+            Some(_) => return Err(RetryPrepareError::GroupRoutingUnavailable),
+        };
+        if recovery_state::blob_contains(self.client, self.jid)
             || !matches!(
                 self.client
                     .get_group_cache()
@@ -2532,10 +2535,12 @@ impl GroupMetadataGuard<'_> {
             return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
         let persisted = self
-            .read_routing_blob()
+            .read_persisted()
             .await
             .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)?;
-        if warm_rejected && persisted.is_none() {
+        if let Some(expected) = expected
+            && !persisted.as_ref().is_some_and(|(_, id)| *id == expected)
+        {
             return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
         Ok(persisted.map(|(info, _)| Arc::new(info)))
@@ -2564,20 +2569,6 @@ impl GroupMetadataGuard<'_> {
                 _ => LoadedGroupMetadata::DiskOnly(info),
             },
         ))
-    }
-
-    async fn read_routing_blob(
-        &self,
-    ) -> Result<Option<(GroupRoutingInfo, BlobId)>, GroupMetadataStoreError> {
-        let expected = match recovery_state::rejection(self.client, self.jid) {
-            None => None,
-            Some(recovery_state::Rejection::Persisted(id)) => Some(id),
-            Some(recovery_state::Rejection::Blocked) => return Ok(None),
-        };
-        Ok(self
-            .read_persisted()
-            .await?
-            .filter(|(_, id)| expected.is_none_or(|expected| expected == *id)))
     }
 
     async fn read_persisted(
@@ -4183,7 +4174,13 @@ impl<'a> Groups<'a> {
                         drop(metadata);
                         continue;
                     }
-                    let persisted = metadata.read_routing_blob().await.ok().flatten();
+                    // The linked-device exception proves addressing only. A
+                    // participant hash cannot validate the announcement flag.
+                    let persisted = if recovery_state::warm_rejected_contains(self.client, jid) {
+                        None
+                    } else {
+                        metadata.read_persisted().await.ok().flatten()
+                    };
                     (persisted, Some(metadata))
                 };
                 let phash = cached
@@ -13568,29 +13565,32 @@ mod tests {
         assert_eq!(transport.sent_count(), 1);
     }
 
-    #[tokio::test]
-    async fn own_retry_recovers_verified_disk_only_after_stale_cache_expiry() {
-        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
-        let (client, transport) = failed_group_cache_client(&store).await;
+    async fn bulk_with_failed_eviction(
+        store: &Arc<crate::test_utils::FailingCacheStore>,
+        group: &Jid,
+        members: &[Jid],
+    ) -> (
+        Arc<Client>,
+        Arc<crate::transport::mock::CapturingMockTransport>,
+    ) {
+        let (client, transport) = failed_group_cache_client(store).await;
         client.enter_live_mode_for_tests();
-        let group: Jid = "120363000000000269@g.us".parse().unwrap();
         let stale = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
         let key = ("group".to_owned(), group.to_string());
         store
             .map
             .lock()
             .unwrap()
-            .insert(key.clone(), serde_json::to_vec(&stale).unwrap());
+            .insert(key, serde_json::to_vec(&stale).unwrap());
         store
             .fail_delete
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let members = vec![Jid::pn("1555000598")];
         let refresh = spawn_bulk_refresh(&client);
         let (id, _) = bulk_sent_frame(&transport, 0).await;
         crate::test_utils::answer_iq(
             &client,
             &id,
-            &bulk_groups_result(&id, vec![bulk_full_group_node(&group, &members)]),
+            &bulk_groups_result(&id, vec![bulk_full_group_node(group, members)]),
         )
         .await;
         assert!(matches!(
@@ -13598,9 +13598,75 @@ mod tests {
             Err(GroupRefreshError::Incomplete(_))
         ));
         assert_eq!(
-            bulk_persisted_participants(&client, &group).await,
-            Some(members.clone())
+            bulk_persisted_participants(&client, group).await,
+            Some(members.to_vec())
         );
+        (client, transport)
+    }
+
+    #[tokio::test]
+    async fn failed_eviction_requires_full_announcement_metadata_with_unchanged_members() {
+        use wacore_binary::builder::NodeBuilder;
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let group: Jid = "120363000000000270@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000598")];
+        let (client, transport) = bulk_with_failed_eviction(&store, &group, &members).await;
+        let (announcement, conditional) =
+            tokio::join!(client.is_community_announce_group(&group), async {
+                let id = pending_group_query(&transport, 1).await;
+                let sent = crate::test_utils::decode_sent_iq(&transport, 1).await;
+                let conditional = sent
+                    .get()
+                    .get_optional_child("query")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("phash")
+                    .is_some();
+                let response = if conditional {
+                    iq_result(&id, &group)
+                } else {
+                    NodeBuilder::new("iq")
+                        .attr("id", &id)
+                        .attr("type", "result")
+                        .attr("from", &group)
+                        .children([NodeBuilder::new("group")
+                            .attr("id", group.to_string())
+                            .children([
+                                NodeBuilder::new("participant")
+                                    .attr("jid", &members[0])
+                                    .build(),
+                                NodeBuilder::new("default_sub_group").build(),
+                            ])
+                            .build()])
+                        .build()
+                };
+                crate::test_utils::answer_iq(&client, &id, &response).await;
+                conditional
+            });
+        assert!(
+            announcement.unwrap(),
+            "a participant hash cannot confirm the announcement flag"
+        );
+        assert!(!conditional);
+        assert_eq!(transport.sent_count(), 2);
+
+        // The full reply also failed to enter the cache. A subsequent
+        // NotModified cannot stand in for the required metadata.
+        let (result, ()) = tokio::join!(client.is_community_announce_group(&group), async {
+            let id = pending_group_query(&transport, 2).await;
+            crate::test_utils::answer_iq(&client, &id, &iq_result(&id, &group)).await;
+        });
+        assert!(result.is_err());
+        assert_eq!(transport.sent_count(), 3);
+    }
+
+    #[tokio::test]
+    async fn own_retry_recovers_verified_disk_only_after_stale_cache_expiry() {
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let group: Jid = "120363000000000269@g.us".parse().unwrap();
+        let members = vec![Jid::pn("1555000598")];
+        let (client, _) = bulk_with_failed_eviction(&store, &group, &members).await;
+        let key = ("group".to_owned(), group.to_string());
         assert!(
             client
                 .groups()
