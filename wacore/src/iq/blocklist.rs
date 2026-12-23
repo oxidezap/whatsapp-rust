@@ -132,21 +132,7 @@ impl IqSpec for GetBlocklistSpec {
     }
 
     fn parse_response(&self, response: &NodeRef<'_>) -> Result<Self::Response, Self::Error> {
-        // BlocklistResponse checks for a <list> child or direct <item> children
-        let entries = if let Some(list) = response.get_optional_child("list") {
-            list.get_children_by_tag("item")
-        } else {
-            response.get_children_by_tag("item")
-        }
-        .filter_map(|item| match BlocklistEntry::try_from_node_ref(item) {
-            Ok(entry) => Some(entry),
-            Err(e) => {
-                warn!(target: "blocklist", "Failed to parse blocklist entry: {e}");
-                None
-            }
-        })
-        .collect();
-        Ok(entries)
+        Ok(BlocklistResponse::try_from_node_ref(response)?.entries)
     }
 }
 
