@@ -2122,7 +2122,7 @@ enum RetirementPreservation {
 // Store identities are only compared while their clients hold the backing Arcs.
 // Registrations are weak so a cancelled waiter never pins a group or a store.
 mod publication {
-    use super::{Client, GroupMetadataRegistry, Jid};
+    use super::{Client, GroupMetadataRegistry, GroupRoutingInfo, Jid, same_routing_snapshot};
     use async_lock::{Mutex as Lane, MutexGuardArc};
     use std::hash::{BuildHasher, RandomState};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2144,7 +2144,8 @@ mod publication {
         fn of(client: &Client) -> Self {
             Self {
                 backend: Store::Backend(
-                    Arc::as_ptr(&client.persistence_manager.backend()).cast::<()>() as usize,
+                    std::ptr::from_ref(client.persistence_manager.backend_ref()).cast::<()>()
+                        as usize,
                 ),
                 cache: client
                     .get_group_cache()
@@ -2154,6 +2155,7 @@ mod publication {
         }
     }
 
+    #[derive(Clone, Copy)]
     pub(super) enum Change {
         Roster,
         CacheOnly,
@@ -2213,6 +2215,7 @@ mod publication {
     struct Registration {
         key: Key,
         revision: AtomicUsize,
+        published: Mutex<Option<Arc<GroupRoutingInfo>>>,
         lock: Arc<Lane<()>>,
     }
 
@@ -2229,6 +2232,25 @@ mod publication {
     impl Registration {
         fn begin_change(&self) {
             self.revision.fetch_or(1, Ordering::Relaxed);
+            self.set_publication(None);
+        }
+
+        fn set_publication(&self, info: Option<&Arc<GroupRoutingInfo>>) {
+            *self.published.lock().unwrap_or_else(|p| p.into_inner()) = info.cloned();
+        }
+
+        fn matches(&self, before: usize, after: usize, info: &Arc<GroupRoutingInfo>) -> bool {
+            let current = self.revision.load(Ordering::Relaxed);
+            if current == before {
+                return true;
+            }
+            // An odd sample includes the writer still finishing the read's
+            // publication. Never accept a later mutation or a disk-only patch.
+            if current != after.wrapping_add(after & 1) {
+                return false;
+            }
+            let published = self.published.lock().unwrap_or_else(|p| p.into_inner());
+            same_routing_snapshot(Some(info), published.as_ref())
         }
 
         fn finish_change(&self) {
@@ -2264,6 +2286,7 @@ mod publication {
         let lane = Arc::new(Registration {
             key: key.clone(),
             revision: AtomicUsize::new(0),
+            published: Mutex::new(None),
             lock: Arc::new(Lane::new(())),
         });
         lanes.push((key, Arc::downgrade(&lane)));
@@ -2285,30 +2308,54 @@ mod publication {
             }
         }
 
-        fn revisions(&self) -> (usize, Option<usize>) {
+        fn revisions(&self) -> Revisions {
             (
                 self.backend.revision.load(Ordering::Relaxed),
                 self.cache
                     .as_ref()
-                    .map(|store| store.revision.load(Ordering::Relaxed)),
+                    .map_or(0, |store| store.revision.load(Ordering::Relaxed)),
             )
         }
     }
 
-    // Hold the registrations, not their locks, across IQ and session waits.
-    // A reader compares the revisions while holding both publication locks.
+    type Revisions = (usize, usize);
+
+    // Hold registrations across IQ and session waits. Only an ordinary cache
+    // read can observe the publication of a new roster during the read.
     #[derive(Debug)]
-    pub(super) struct Checkpoint(Shared, (usize, Option<usize>));
+    pub(super) struct Checkpoint {
+        stores: Shared,
+        before: Revisions,
+        after: Revisions,
+    }
 
     impl Checkpoint {
-        pub(super) fn capture(client: &Client, jid: &Jid) -> Self {
-            let stores = Shared::new(client, jid);
-            let revisions = stores.revisions();
-            Self(stores, revisions)
+        fn new(stores: Shared) -> Self {
+            let before = stores.revisions();
+            Self {
+                stores,
+                before,
+                after: before,
+            }
         }
 
-        pub(super) fn unchanged(&self) -> bool {
-            self.0.revisions() == self.1
+        pub(super) fn capture(client: &Client, jid: &Jid) -> Self {
+            Self::new(Shared::new(client, jid))
+        }
+
+        pub(super) fn finish_read(&mut self) {
+            self.after = self.stores.revisions();
+        }
+
+        pub(super) fn matches(&self, info: &Arc<GroupRoutingInfo>) -> bool {
+            self.stores
+                .backend
+                .matches(self.before.0, self.after.0, info)
+                && self
+                    .stores
+                    .cache
+                    .as_ref()
+                    .is_none_or(|cache| cache.matches(self.before.1, self.after.1, info))
         }
     }
 
@@ -2329,7 +2376,16 @@ mod publication {
 
         pub(super) fn checkpoint(&self) -> Checkpoint {
             self.finish_changes();
-            Checkpoint(self.stores.clone(), self.stores.revisions())
+            Checkpoint::new(self.stores.clone())
+        }
+
+        pub(super) fn published(&self, change: Change, info: &Arc<GroupRoutingInfo>) {
+            if matches!(change, Change::Roster) {
+                self.stores.backend.set_publication(Some(info));
+            }
+            if let Some(cache) = &self.stores.cache {
+                cache.set_publication(Some(info));
+            }
         }
     }
 
@@ -2562,7 +2618,7 @@ impl GroupMetadataGuard<'_> {
         if !same_routing_snapshot(Some(&expected.info), self.current().await.as_ref()) {
             return false;
         }
-        if !expected.checkpoint.unchanged() {
+        if !expected.checkpoint.matches(&expected.info) {
             // A peer changed storage without replacing our private cache.
             recovery_state::warm_rejected_remember(self.client, self.jid);
             return false;
@@ -2708,7 +2764,7 @@ impl GroupMetadataGuard<'_> {
             return Ok(None);
         }
         let jid_str = self.jid.to_string();
-        let backend = self.client.persistence_manager.backend();
+        let backend = self.client.persistence_manager.backend_ref();
         match backend.get_group_metadata(&jid_str).await {
             Ok(Some(blob)) => {
                 let info: GroupRoutingInfo = serde_json::from_slice(&blob).map_err(|e| {
@@ -2765,11 +2821,16 @@ impl GroupMetadataGuard<'_> {
         self.client
             .group_metadata_inflight
             .drop_group_server_refresh(self.jid);
-        self.client
+        let installed = self
+            .client
             .get_group_cache()
-            .try_insert(self.jid.clone(), info)
+            .try_insert(self.jid.clone(), Arc::clone(&info))
             .await
-            .is_ok()
+            .is_ok();
+        if installed {
+            self._guard.published(change, &info);
+        }
+        installed
     }
 
     async fn cache(&self, info: Arc<GroupRoutingInfo>, source: CacheSource<'_>) {
@@ -2841,7 +2902,7 @@ impl GroupMetadataGuard<'_> {
         matches!(
             self.client
                 .persistence_manager
-                .backend()
+                .backend_ref()
                 .get_group_metadata(&self.jid.to_string())
                 .await,
             Ok(Some(bytes)) if bytes.as_slice() == expected
@@ -2948,7 +3009,7 @@ impl GroupMetadataGuard<'_> {
     async fn write_blob(&self, blob: &[u8]) -> Result<(), GroupMetadataStoreError> {
         self.client
             .persistence_manager
-            .backend()
+            .backend_ref()
             .put_group_metadata(&self.jid.to_string(), blob)
             .await
             .map_err(|error| GroupMetadataStoreError::Persist {
@@ -2984,7 +3045,7 @@ impl GroupMetadataGuard<'_> {
         &self,
         context: &str,
     ) -> Result<Option<Vec<u8>>, wacore::store::error::StoreError> {
-        let backend = self.client.persistence_manager.backend();
+        let backend = self.client.persistence_manager.backend_ref();
         match backend.get_group_metadata(&self.jid.to_string()).await {
             Ok(blob) => Ok(blob),
             Err(error) => {
@@ -3189,7 +3250,7 @@ impl GroupMetadataGuard<'_> {
         match self
             .client
             .persistence_manager
-            .backend()
+            .backend_ref()
             .group_retirement_intent(&self.jid.to_string())
             .await
         {
@@ -3217,7 +3278,7 @@ impl GroupMetadataGuard<'_> {
         match self
             .client
             .persistence_manager
-            .backend()
+            .backend_ref()
             .put_group_retirement_intent(&self.jid.to_string(), &token)
             .await
         {
@@ -3284,7 +3345,7 @@ impl GroupMetadataGuard<'_> {
                     match self
                         .client
                         .persistence_manager
-                        .backend()
+                        .backend_ref()
                         .clear_group_retirement_intent(&group_jid, &token)
                         .await
                     {
@@ -3565,7 +3626,7 @@ impl GroupMetadataGuard<'_> {
         match self
             .client
             .persistence_manager
-            .backend()
+            .backend_ref()
             .delete_group_metadata(&self.jid.to_string())
             .await
         {
@@ -3605,13 +3666,7 @@ impl GroupMetadataGuard<'_> {
         &self,
         mode: InvalidateMode,
     ) -> Result<(), GroupMetadataStoreError> {
-        let backend = self.client.persistence_manager.backend();
-        let readback = wacore::runtime::timeout(
-            &*self.client.runtime,
-            crate::send::OWNED_MARKING_WAIT,
-            backend.get_group_metadata(&self.jid.to_string()),
-        )
-        .await;
+        let readback = self.client.groups().read_group_blob_bounded(self.jid).await;
         match readback {
             Ok(Ok(None)) => {
                 recovery_state::blob_forget(self.client, self.jid);
@@ -3784,14 +3839,6 @@ mod recovery_state {
 
     static WARM_STATE: Mutex<Option<WarmEntries>> = Mutex::new(None);
 
-    fn warm_key(client: &Client) -> WarmKey {
-        let cache = client.get_group_cache();
-        match cache.custom_store_identity() {
-            Some((store, namespace)) => WarmKey::Custom(store, namespace),
-            None => WarmKey::Local(Arc::downgrade(cache)),
-        }
-    }
-
     fn warm_with<R>(f: impl FnOnce(&mut Option<WarmEntries>) -> R) -> R {
         let mut guard = WARM_STATE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entries) = guard.as_mut() {
@@ -3812,6 +3859,7 @@ mod recovery_state {
     /// next operation instead of leaking or transferring.
     static STATE: Mutex<Option<Entries>> = Mutex::new(None);
 
+    #[inline(never)]
     fn backend(client: &Client) -> BackendWeak {
         Arc::downgrade(&client.persistence_manager.backend())
     }
@@ -3829,12 +3877,6 @@ mod recovery_state {
         f(&mut guard)
     }
 
-    fn position(entries: &Entries, backend: &BackendWeak, jid: &Jid) -> Option<usize> {
-        entries.iter().position(|(entry_backend, entry_jid, _)| {
-            entry_backend.ptr_eq(backend) && entry_jid == jid
-        })
-    }
-
     #[derive(Clone, Copy)]
     enum FlagOp {
         Set,
@@ -3844,35 +3886,32 @@ mod recovery_state {
 
     fn flag_op(client: &Client, jid: &Jid, flag: u8, op: FlagOp) -> bool {
         with(|state| {
-            let backend = backend(client);
-            match op {
-                FlagOp::Has => state.as_ref().is_some_and(|entries| {
-                    position(entries, &backend, jid)
-                        .is_some_and(|index| entries[index].2 & flag != 0)
-                }),
-                FlagOp::Set => {
-                    let entries = state.get_or_insert_default();
-                    match position(entries, &backend, jid) {
-                        Some(index) => entries[index].2 |= flag,
-                        None => entries.push((backend, jid.clone(), flag)),
-                    }
-                    true
-                }
-                FlagOp::Clear => {
-                    if let Some(entries) = state {
-                        if let Some(index) = position(entries, &backend, jid) {
-                            entries[index].2 &= !flag;
-                            if entries[index].2 == 0 {
-                                entries.remove(index);
-                            }
+            if let Some(entries) = state
+                && let Some(i) = entries.iter().position(|(writer, group, _)| {
+                    std::ptr::addr_eq(writer.as_ptr(), client.persistence_manager.backend_ref())
+                        && group == jid
+                })
+            {
+                let flags = &mut entries[i].2;
+                match op {
+                    FlagOp::Has => return *flags & flag != 0,
+                    FlagOp::Set => *flags |= flag,
+                    FlagOp::Clear => {
+                        *flags &= !flag;
+                        if *flags == 0 {
+                            entries.swap_remove(i);
                         }
                         if entries.is_empty() {
                             *state = None;
                         }
                     }
-                    true
                 }
+            } else if matches!(op, FlagOp::Set) {
+                state
+                    .get_or_insert_default()
+                    .push((backend(client), jid.clone(), flag));
             }
+            !matches!(op, FlagOp::Has)
         })
     }
 
@@ -3899,8 +3938,15 @@ mod recovery_state {
     }
 
     fn warm_op(client: &Client, jid: &Jid, op: WarmOp) -> Option<Rejection> {
-        let key = warm_key(client);
+        let cache = client.get_group_cache();
         warm_with(|state| {
+            if state.is_none() && !matches!(op, WarmOp::Remember(_)) {
+                return None;
+            }
+            let key = match cache.custom_store_identity() {
+                Some((store, namespace)) => WarmKey::Custom(store, namespace),
+                None => WarmKey::Local(Arc::downgrade(cache)),
+            };
             let index = state.as_ref().and_then(|entries| {
                 entries
                     .iter()
@@ -3909,11 +3955,12 @@ mod recovery_state {
             match op {
                 WarmOp::Remember(rejection) => {
                     let entries = state.get_or_insert_default();
+                    let writer = backend(client);
                     if let Some(i) = index {
-                        entries[i].2 = backend(client);
+                        entries[i].2 = writer;
                         entries[i].3 = rejection;
                     } else {
-                        entries.push((key, jid.clone(), backend(client), rejection));
+                        entries.push((key, jid.clone(), writer, rejection));
                     }
                 }
                 WarmOp::Forget => {
@@ -3925,11 +3972,16 @@ mod recovery_state {
                 }
                 WarmOp::Read => {
                     let (_, _, writer, rejection) = &state.as_ref()?[index?];
-                    return Some(if writer.ptr_eq(&backend(client)) {
-                        *rejection
-                    } else {
-                        Rejection::Blocked
-                    });
+                    return Some(
+                        if std::ptr::addr_eq(
+                            writer.as_ptr(),
+                            client.persistence_manager.backend_ref(),
+                        ) {
+                            *rejection
+                        } else {
+                            Rejection::Blocked
+                        },
+                    );
                 }
             }
             None
@@ -4010,9 +4062,52 @@ impl<'a> Groups<'a> {
         (!recovery_state::warm_rejected_contains(self.client, jid)).then_some(info)
     }
 
+    #[inline(never)]
+    async fn read_group_blob_bounded(
+        &self,
+        jid: &Jid,
+    ) -> Result<Result<Option<Vec<u8>>, wacore::store::error::StoreError>, wacore::runtime::Elapsed>
+    {
+        let backend = self.client.persistence_manager.backend_ref();
+        wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            backend.get_group_metadata(&jid.to_string()),
+        )
+        .await
+    }
+
+    // A peer can commit a removal before the retry starts observing revisions.
+    // A saved roster may veto a warm hit, but can never authorize a cache miss.
+    pub(crate) async fn retry_membership_agrees(
+        &self,
+        jid: &Jid,
+        mode: AddressingMode,
+        member: &Jid,
+    ) -> bool {
+        if recovery_state::blob_contains(self.client, jid) {
+            return false;
+        }
+        match self.read_group_blob_bounded(jid).await {
+            Ok(Ok(Some(bytes))) => {
+                serde_json::from_slice::<GroupRoutingInfo>(&bytes).is_ok_and(|stored| {
+                    stored.addressing_mode == mode
+                        && stored
+                            .participants
+                            .iter()
+                            .any(|jid| same_participant_jid(jid, member))
+                })
+            }
+            // Cache-only backends implement the optional read as Ok(None).
+            Ok(Ok(None)) => true,
+            _ => false,
+        }
+    }
+
     pub(crate) async fn retry_roster(&self, jid: &Jid) -> Option<RetrySnapshot> {
-        let checkpoint = publication::Checkpoint::capture(self.client, jid);
+        let mut checkpoint = publication::Checkpoint::capture(self.client, jid);
         let info = self.routing_snapshot(jid).await?;
+        checkpoint.finish_read();
         Some(RetrySnapshot { info, checkpoint })
     }
 
@@ -4917,9 +5012,9 @@ impl<'a> Groups<'a> {
         }
         let cache_absent_unconfirmed = cached.is_none();
         let client = self.client;
-        let backend = self.client.persistence_manager.backend();
+        let backend = self.client.persistence_manager.backend_ref();
         let jid_string = jid.to_string();
-        let cache = self.client.get_group_cache().clone();
+        let cache = self.client.get_group_cache();
         let verification = async {
             let blob_matches = matches!(
                 backend.get_group_metadata(&jid_string).await,
@@ -5026,8 +5121,8 @@ impl<'a> Groups<'a> {
             // the durable blob count, and a blob an invalidation marked
             // rejected is not retained however well its bytes match.
             let expected = GroupMetadataGuard::serialize(info.as_ref(), jid)?;
-            let cache = self.client.get_group_cache().clone();
-            let backend = self.client.persistence_manager.backend();
+            let cache = self.client.get_group_cache();
+            let backend = self.client.persistence_manager.backend_ref();
             let jid_string = jid.to_string();
             let verification = async {
                 let confirmed_absent = matches!(cache.contains_key_checked(jid).await, Ok(false));
@@ -13157,6 +13252,106 @@ mod tests {
             Some(members)
         );
         client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn retry_membership_fails_closed_on_unreadable_or_incompatible_storage() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let failed = Arc::new(AtomicBool::new(true));
+        probe.fail_before_method = Some(("get_group_metadata", failed.clone()));
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000277@g.us".parse().unwrap();
+        let member = Jid::pn("1555000597");
+        let groups = client.groups();
+        let check = || groups.retry_membership_agrees(&group, AddressingMode::Pn, &member);
+        assert!(!check().await);
+        failed.store(false, Ordering::SeqCst);
+        let backend = client.persistence_manager.backend();
+        let key = group.to_string();
+        backend.put_group_metadata(&key, b"invalid").await.unwrap();
+        assert!(!check().await);
+        for mode in [AddressingMode::Lid, AddressingMode::Pn] {
+            let data = GroupRoutingInfo::new(vec![member.clone()], mode);
+            backend
+                .put_group_metadata(&key, &serde_json::to_vec(&data).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(check().await, mode == AddressingMode::Pn);
+        }
+        recovery_state::blob_remember(&client, &group);
+        assert!(!check().await);
+    }
+
+    #[tokio::test]
+    async fn retry_read_crossing_a_shared_cache_publish_keeps_the_new_roster() {
+        check_read_during_publication(false, false).await;
+        check_read_during_publication(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn retry_read_crossing_a_publish_rejects_a_store_that_kept_the_old_roster() {
+        check_read_during_publication(false, true).await;
+    }
+
+    async fn check_read_during_publication(hold_writer: bool, stale: bool) {
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, _) = iq_client_with_group_store(store.clone()).await;
+        let (peer, _) = iq_client_with_group_store(store.clone()).await;
+        let group: Jid = "120363000000000274@g.us".parse().unwrap();
+        let old = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("1555000597")],
+            AddressingMode::Pn,
+        ));
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .publish(old.clone())
+                .await
+        );
+        let fresh = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("1555000598")],
+            AddressingMode::Pn,
+        ));
+        let (entered, reading) = async_channel::bounded(1);
+        let (resume, paused) = async_channel::bounded(1);
+        *store.pause_read.lock().unwrap() = Some((entered, paused));
+        let groups = client.groups();
+        let (snapshot, writer) = tokio::join!(groups.retry_roster(&group), async {
+            reading.recv().await.unwrap();
+            let writer = peer.lock_group_metadata(&group).await;
+            assert!(writer.publish(fresh.clone()).await);
+            if stale {
+                store.entries.lock().unwrap().insert(
+                    ("group".to_owned(), group.to_string()),
+                    serde_json::to_vec(&old).unwrap(),
+                );
+            }
+            let held = hold_writer.then_some(writer);
+            resume.send(()).await.unwrap();
+            held
+        });
+        drop(writer);
+        let snapshot = snapshot.unwrap();
+        let guard = client.lock_group_metadata(&group).await;
+        if stale {
+            assert_eq!(snapshot.publication_identity(), old.publication_identity());
+            assert!(!guard.matches_retry_snapshot(&snapshot).await);
+            assert!(peer.groups().routing_snapshot(&group).await.is_none());
+            return;
+        }
+        assert_eq!(
+            snapshot.publication_identity(),
+            fresh.publication_identity()
+        );
+        assert!(guard.matches_retry_snapshot(&snapshot).await);
+        assert!(!recovery_state::warm_rejected_contains(&peer, &group));
+        assert!(same_routing_snapshot(
+            Some(&fresh),
+            peer.groups().routing_snapshot(&group).await.as_ref()
+        ));
     }
 
     #[tokio::test]
