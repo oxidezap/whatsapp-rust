@@ -9065,11 +9065,12 @@ impl Client {
                 }
                 return false;
             }
-            if self.core.event_bus.captured_pending() == 0 {
-                self.app_state_dispatch
-                    .acceptance_owed
-                    .store(false, Ordering::Release);
-            }
+            // This section's drain delivered through its target,
+            // which covers any earlier owed event; unrelated events
+            // retained after it do not keep the requirement alive.
+            self.app_state_dispatch
+                .acceptance_owed
+                .store(false, Ordering::Release);
         }
         let batch = guard.batch.take().expect("batch present until complete");
         if batch.collection == WAPatchName::Regular {
