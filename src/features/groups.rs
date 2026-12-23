@@ -9,6 +9,7 @@ use crate::features::group_history::{
 };
 use crate::features::mex::{MexError, mex_request};
 use crate::request::{IqError, RejectionStanza};
+use crate::retry::RetryPrepareError;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::Write;
@@ -2311,25 +2312,28 @@ impl GroupMetadataGuard<'_> {
         confirmed
     }
 
-    async fn retry_snapshot(&self) -> Option<Arc<GroupRoutingInfo>> {
-        if recovery_state::warm_rejected_contains(self.client, self.jid) {
-            return None;
-        }
+    async fn retry_snapshot(&self) -> Result<Option<Arc<GroupRoutingInfo>>, RetryPrepareError> {
         if let Some(info) = self.current().await {
-            return Some(info);
+            return Ok(Some(info));
         }
-        // A decode or backend error also looks like a miss. Only a confirmed
-        // absence allows addressing or comparison with an already verified roster.
-        if self
-            .client
-            .get_group_cache()
-            .contains_key_checked(self.jid)
-            .await
-            .ok()?
+        // PN fallback requires confirmed absence. An unreadable or quarantined
+        // copy might still describe a LID group.
+        if recovery_state::warm_rejected_contains(self.client, self.jid)
+            || recovery_state::blob_contains(self.client, self.jid)
+            || !matches!(
+                self.client
+                    .get_group_cache()
+                    .contains_key_checked(self.jid)
+                    .await,
+                Ok(false)
+            )
         {
-            return None;
+            return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
-        self.read_persisted().await.ok()?.map(Arc::new)
+        self.read_persisted()
+            .await
+            .map(|info| info.map(Arc::new))
+            .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)
     }
 
     pub(crate) async fn current_or_persisted(
@@ -3606,16 +3610,17 @@ impl<'a> Groups<'a> {
     pub(crate) async fn retry_routing_for_own_device(
         &self,
         jid: &Jid,
-    ) -> Option<Arc<GroupRoutingInfo>> {
-        let (_, info) = self.lock_retry_routing(jid, true).await?;
-        Some(info)
+    ) -> Result<Option<Arc<GroupRoutingInfo>>, RetryPrepareError> {
+        self.lock_retry_routing(jid, true)
+            .await
+            .map(|(_, info)| info)
     }
 
     async fn lock_retry_routing<'g>(
         &self,
         jid: &'g Jid,
         allow_disk: bool,
-    ) -> Option<(GroupMetadataGuard<'g>, Arc<GroupRoutingInfo>)>
+    ) -> Result<(GroupMetadataGuard<'g>, Option<Arc<GroupRoutingInfo>>), RetryPrepareError>
     where
         'a: 'g,
     {
@@ -3627,14 +3632,36 @@ impl<'a> Groups<'a> {
                 let info = if allow_disk {
                     guard.retry_snapshot().await?
                 } else {
-                    guard.current().await?
+                    guard.current().await
                 };
-                Some((guard, info))
+                Ok((guard, info))
             },
         )
         .await
-        .ok()
-        .flatten()
+        .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)?
+    }
+
+    pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) {
+        let pending = async {
+            let guard = self.client.lock_group_metadata(jid).await;
+            (recovery_state::rotation_contains(self.client, jid)
+                || guard.retirement_intent_pending().await)
+                .then_some(guard)
+        };
+        if let Ok(Some(guard)) = wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            pending,
+        )
+        .await
+            && let Err(error) = guard.force_retire_sender_key_on_remove().await
+        {
+            log::warn!(
+                "Pending sender-key retirement failed for {}: {}",
+                jid.observe(),
+                sender_key_failure_reason(&error)
+            );
+        }
     }
 
     /// Only a caller explicitly requesting Refresh takes this path. A cache
@@ -3733,8 +3760,8 @@ impl<'a> Groups<'a> {
     where
         'a: 'g,
     {
-        let (guard, current) = self.lock_retry_routing(jid, allow_disk).await?;
-        same_routing_snapshot(Some(expected), Some(&current)).then_some(guard)
+        let (guard, current) = self.lock_retry_routing(jid, allow_disk).await.ok()?;
+        same_routing_snapshot(Some(expected), current.as_ref()).then_some(guard)
     }
 
     /// Routing view of a group using the requested cache freshness policy.
