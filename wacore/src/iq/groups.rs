@@ -823,8 +823,8 @@ impl ProtocolNode for GroupParticipantResponse {
 ///
 /// Stays hand-written. The derive reads a non-numeric bound as absent, but
 /// group metadata must reject malformed settings with `InvalidInteger` and
-/// preserve the configured maximum on overflow (see
-/// [`optional_bounded_u32_attr`], shared with the size and evolution reads).
+/// preserve the configured maximum on overflow (see the
+/// `optional_bounded_u32_attr` helper, shared with the size and evolution reads).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GroupEphemeralSettings {
     pub expiration: Option<u32>,
