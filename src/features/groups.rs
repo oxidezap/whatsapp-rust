@@ -2283,15 +2283,21 @@ pub(crate) enum LoadedGroupMetadata {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct BlobId([u8; 32]);
+struct BlobId {
+    digest: [u8; 32],
+    mode: AddressingMode,
+}
 
 impl BlobId {
     // Legacy records have no unique token. Bind the exception to the
     // stored bytes before PN enrichment or a new cache token changes them.
     #[inline(never)]
-    fn new(bytes: &[u8]) -> Self {
+    fn new(bytes: &[u8], mode: AddressingMode) -> Self {
         use sha2::Digest as _;
-        Self(sha2::Sha256::digest(bytes).into())
+        Self {
+            digest: sha2::Sha256::digest(bytes).into(),
+            mode,
+        }
     }
 }
 
@@ -2583,13 +2589,13 @@ impl GroupMetadataGuard<'_> {
         let backend = self.client.persistence_manager.backend();
         match backend.get_group_metadata(&jid_str).await {
             Ok(Some(blob)) => {
-                let info = serde_json::from_slice(&blob).map_err(|e| {
+                let info: GroupRoutingInfo = serde_json::from_slice(&blob).map_err(|e| {
                     GroupMetadataStoreError::Corrupt {
                         jid: self.jid.clone(),
                         source: e,
                     }
                 })?;
-                let id = BlobId::new(&blob);
+                let id = BlobId::new(&blob, info.addressing_mode);
                 Ok(Some((info, id)))
             }
             Ok(None) => Ok(None),
@@ -2644,11 +2650,23 @@ impl GroupMetadataGuard<'_> {
             CacheSource::Write(_) => publication::Change::Roster,
             CacheSource::Promotion(_) => publication::Change::CacheOnly,
         };
+        let mode = info.addressing_mode;
         if self.install_cache(info, change).await {
             recovery_state::warm_rejected_forget(self.client, self.jid);
         } else {
             let persisted = match source {
-                CacheSource::Write(blob) => blob.map(BlobId::new),
+                CacheSource::Write(Some(blob)) => Some(BlobId::new(blob, mode)),
+                CacheSource::Write(None) => {
+                    // A failed replacement proves no new bytes. Keep an existing
+                    // exception only for the same backend and addressing mode.
+                    if let Some(recovery_state::Rejection::Persisted(prior)) =
+                        recovery_state::rejection(self.client, self.jid)
+                        && prior.mode == mode
+                    {
+                        return;
+                    }
+                    None
+                }
                 CacheSource::Promotion(id) => Some(id),
             };
             recovery_state::reject_cache(self.client, self.jid, persisted);
@@ -2870,7 +2888,11 @@ impl GroupMetadataGuard<'_> {
                 }
                 let blob = self.write_snapshot_blob(&info).await?;
                 if confirmed {
-                    recovery_state::reject_cache(self.client, self.jid, Some(BlobId::new(&blob)));
+                    recovery_state::reject_cache(
+                        self.client,
+                        self.jid,
+                        Some(BlobId::new(&blob, info.addressing_mode)),
+                    );
                 }
                 recovery_state::blob_forget(self.client, self.jid);
                 Ok(())
@@ -4811,7 +4833,7 @@ impl<'a> Groups<'a> {
             recovery_state::reject_cache(
                 self.client,
                 jid,
-                blob_matches.then(|| BlobId::new(written_blob)),
+                blob_matches.then(|| BlobId::new(written_blob, info.addressing_mode)),
             );
             metadata.evict_cache().await.map_err(|_| {
                 GroupRefreshError::Incomplete("stale cached roster could not be evicted")
@@ -12618,7 +12640,10 @@ mod tests {
             metadata
                 .cache(
                     Arc::clone(&promoted),
-                    CacheSource::Promotion(BlobId::new(&serde_json::to_vec(&published).unwrap())),
+                    CacheSource::Promotion(BlobId::new(
+                        &serde_json::to_vec(&published).unwrap(),
+                        published.addressing_mode,
+                    )),
                 )
                 .await;
         }
@@ -13456,6 +13481,86 @@ mod tests {
             config,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn failed_routing_republish_keeps_only_confirmed_linked_device_addressing() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let fail = Arc::new(AtomicBool::new(false));
+        probe.fail_before_method = Some(("put_group_metadata", fail.clone()));
+        let store = Arc::new(crate::test_utils::FailingCacheStore::default());
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.cache_stores.group_cache = Some(store.clone());
+        let (client, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            Arc::new(probe),
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let group: Jid = "120363000000000271@g.us".parse().unwrap();
+        let member = Jid::lid("100000000000101");
+        let original = Arc::new(GroupRoutingInfo::new(
+            vec![member.clone()],
+            AddressingMode::Lid,
+        ));
+        store.fail_set.store(true, Ordering::SeqCst);
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .publish(original.clone())
+                .await
+        );
+        let groups = client.groups();
+        for (index, mode) in [AddressingMode::Lid, AddressingMode::Pn]
+            .into_iter()
+            .enumerate()
+        {
+            fail.store(true, Ordering::SeqCst);
+            let (result, ()) = tokio::join!(groups.routing_info(&group), async {
+                let id = pending_group_query(&transport, index).await;
+                let sent = crate::test_utils::decode_sent_iq(&transport, index).await;
+                assert!(
+                    sent.get()
+                        .get_optional_child("query")
+                        .unwrap()
+                        .attrs()
+                        .optional_string("phash")
+                        .is_none()
+                );
+                let reply = if mode == AddressingMode::Lid {
+                    let mut reply = routing_full_result(&id, &group, std::slice::from_ref(&member));
+                    let Some(wacore_binary::NodeContent::Nodes(children)) = &mut reply.content
+                    else {
+                        unreachable!()
+                    };
+                    children[0].attrs.insert("addressing_mode", "lid");
+                    reply
+                } else {
+                    routing_full_result(&id, &group, &[Jid::pn("1555000598")])
+                };
+                crate::test_utils::answer_iq(&client, &id, &reply).await;
+            });
+            assert_eq!(result.unwrap().addressing_mode, mode);
+            fail.store(false, Ordering::SeqCst);
+            assert!(groups.routing_snapshot(&group).await.is_none());
+            let retry = groups.retry_routing_for_own_device(&group).await;
+            if mode == AddressingMode::Lid {
+                let recovered = retry.unwrap().unwrap();
+                assert_eq!(
+                    recovered.publication_identity(),
+                    original.publication_identity()
+                );
+                assert_eq!(recovered.addressing_mode, AddressingMode::Lid);
+            } else {
+                assert!(matches!(
+                    retry,
+                    Err(RetryPrepareError::GroupRoutingUnavailable)
+                ));
+            }
+        }
+        assert_eq!(transport.sent_count(), 2);
     }
 
     #[tokio::test]
