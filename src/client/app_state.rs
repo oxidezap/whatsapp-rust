@@ -8787,10 +8787,14 @@ pub(crate) struct DispatchQueueState {
 /// Releases the serializer on drop, including cancellation.
 struct DispatchHolderGuard {
     state: Arc<AppStateDispatchState>,
+    armed: bool,
 }
 
 impl Drop for DispatchHolderGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         self.state
             .queue
             .lock()
@@ -8929,7 +8933,7 @@ impl Client {
         // reports deferred; the holder drains the queue before
         // releasing the serializer, so the batch still dispatches in
         // order once the consumer moves.
-        let _holder = {
+        let mut holder = {
             let mut queue = self
                 .app_state_dispatch
                 .queue
@@ -8948,6 +8952,7 @@ impl Client {
             queue.holder = true;
             DispatchHolderGuard {
                 state: Arc::clone(&self.app_state_dispatch),
+                armed: true,
             }
         };
         // Retained tails replay before this batch when they were
@@ -9048,6 +9053,9 @@ impl Client {
                 return false;
             }
         }
+        // Ownership was released with the empty-queue check; the guard
+        // must not clear a successor's holder flag on drop.
+        holder.armed = false;
         true
     }
 
