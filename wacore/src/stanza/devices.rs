@@ -34,8 +34,8 @@ pub enum DeviceNotificationError {
     KeyIndexTimestampOverflow(u64),
     #[error("device missing required 'jid' attribute")]
     MissingDeviceJid,
-    #[error("device 'key-index' value {0} exceeds u32::MAX")]
-    KeyIndexOverflow(u64),
+    #[error("device '{name}' value exceeds u32::MAX")]
+    KeyIndexOverflow { name: &'static str },
     #[error("device id mismatch between jid ({jid}) and lid ({lid}) attributes")]
     DeviceIdMismatch { jid: u16, lid: u16 },
     #[error("unknown device operation: {0}")]
@@ -50,6 +50,25 @@ pub enum DeviceNotificationError {
     TimestampOverflow(u64),
     #[error("device notification missing required operation (add/remove/update)")]
     MissingOperation,
+    #[error("{0}")]
+    Protocol(#[from] crate::protocol::ProtocolNodeError),
+}
+
+impl crate::protocol::ProtocolNodeErrorFactory for DeviceNotificationError {
+    fn from_node_error(_tag: &'static str, error: crate::protocol::ProtocolNodeError) -> Self {
+        match error {
+            crate::protocol::ProtocolNodeError::MissingAttribute { name } if name == "jid" => {
+                Self::MissingDeviceJid
+            }
+            crate::protocol::ProtocolNodeError::UnexpectedTag { expected, actual } => {
+                Self::UnexpectedTag { expected, actual }
+            }
+            crate::protocol::ProtocolNodeError::AttributeOverflow { name } => {
+                Self::KeyIndexOverflow { name }
+            }
+            other => Self::Protocol(other),
+        }
+    }
 }
 
 /// Device notification operation type.
@@ -139,15 +158,23 @@ impl ProtocolNode for KeyIndexInfo {
 ///
 /// Per WhatsApp Web: if both `jid` and `lid` attributes are present, the device IDs
 /// must match or the notification is rejected.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, crate::ProtocolNode)]
+#[protocol(
+    tag = "device",
+    error = "DeviceNotificationError",
+    validate = "validate"
+)]
 pub struct DeviceElement {
     /// Device JID (contains user and device ID)
+    #[attr(name = "jid", jid)]
     pub jid: Jid,
     /// Optional key index
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "key-index", u32, optional)]
     pub key_index: Option<u32>,
     /// Optional LID (device ID must match jid's device ID if present)
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[attr(name = "lid", jid, optional)]
     pub lid: Option<Jid>,
 }
 
@@ -157,63 +184,17 @@ impl DeviceElement {
     pub fn device_id(&self) -> u32 {
         self.jid.device as u32
     }
-}
 
-impl ProtocolNode for DeviceElement {
-    type Error = DeviceNotificationError;
-
-    fn tag(&self) -> &'static str {
-        "device"
-    }
-
-    fn into_node(self) -> Node {
-        let mut builder = NodeBuilder::new("device").attr("jid", self.jid);
-        if let Some(ki) = self.key_index {
-            builder = builder.attr("key-index", ki);
-        }
-        if let Some(lid) = self.lid {
-            builder = builder.attr("lid", lid);
-        }
-        builder.build()
-    }
-
-    fn try_from_node_ref(node: &NodeRef<'_>) -> Result<Self, Self::Error> {
-        if node.tag != "device" {
-            return Err(DeviceNotificationError::UnexpectedTag {
-                expected: "device",
-                actual: node.tag.to_string(),
+    fn validate(&self) -> Result<(), DeviceNotificationError> {
+        if let Some(lid) = &self.lid
+            && lid.device != self.jid.device
+        {
+            return Err(DeviceNotificationError::DeviceIdMismatch {
+                jid: self.jid.device,
+                lid: lid.device,
             });
         }
-        let mut attrs = node.attrs();
-        let jid = attrs
-            .optional_jid("jid")
-            .ok_or(DeviceNotificationError::MissingDeviceJid)?;
-
-        let key_index = match attrs.optional_u64("key-index") {
-            Some(v) => {
-                Some(u32::try_from(v).map_err(|_| DeviceNotificationError::KeyIndexOverflow(v))?)
-            }
-            None => None,
-        };
-
-        let lid = attrs.optional_jid("lid");
-
-        if let Some(ref lid_jid) = lid {
-            let jid_device_id = jid.device;
-            let lid_device_id = lid_jid.device;
-            if jid_device_id != lid_device_id {
-                return Err(DeviceNotificationError::DeviceIdMismatch {
-                    jid: jid_device_id,
-                    lid: lid_device_id,
-                });
-            }
-        }
-
-        Ok(Self {
-            jid,
-            key_index,
-            lid,
-        })
+        Ok(())
     }
 }
 
