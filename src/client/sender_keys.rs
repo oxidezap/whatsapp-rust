@@ -275,6 +275,18 @@ impl Client {
         Ok(())
     }
 
+    #[inline(never)]
+    fn external_sender_key_devices(&self, devices: &[Jid]) -> Vec<Jid> {
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let mut external = Vec::new();
+        for jid in devices {
+            if !crate::retry::is_own_account_jid(jid, snapshot.pn.as_ref(), snapshot.lid.as_ref()) {
+                external.push(jid.clone());
+            }
+        }
+        external
+    }
+
     /// Mark device JIDs as needing fresh SKDM (has_key = false).
     /// Filters out our own devices (WA Web: `!isMeDevice(e)` check).
     /// Called from handle_retry_receipt for group/status messages.
@@ -300,18 +312,7 @@ impl Client {
             Some(group) => match self.group_distribution_lock_bounded(group).await {
                 Ok(guard) => Some(guard),
                 Err(_) => {
-                    let snapshot = self.persistence_manager.get_device_snapshot();
-                    let owed: Vec<Jid> = device_jids
-                        .iter()
-                        .filter(|jid| {
-                            !snapshot
-                                .lid
-                                .as_ref()
-                                .is_some_and(|own| own.user == jid.user)
-                                && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
-                        })
-                        .cloned()
-                        .collect();
+                    let owed = self.external_sender_key_devices(device_jids);
                     let generation = self
                         .connection_generation
                         .load(std::sync::atomic::Ordering::Acquire);
@@ -379,18 +380,7 @@ impl Client {
         // The landed cold write proves any older owed cleanup for
         // the devices it actually updated; own devices were
         // filtered out of the write and settle nothing.
-        let snapshot = self.persistence_manager.get_device_snapshot();
-        let updated: Vec<Jid> = device_jids
-            .iter()
-            .filter(|jid| {
-                !snapshot
-                    .lid
-                    .as_ref()
-                    .is_some_and(|own| own.user == jid.user)
-                    && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
-            })
-            .cloned()
-            .collect();
+        let updated = self.external_sender_key_devices(device_jids);
         if !updated.is_empty() {
             self.confirm_sender_key_cold(group_jid, &updated);
         }
