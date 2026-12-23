@@ -2358,7 +2358,9 @@ impl Client {
                 let outcome = self
                     .drain_guaranteed_section_bounded_outcome(
                         section,
-                        std::time::Duration::from_secs(5),
+                        // Inside the 2s shutdown flush budget, so a
+                        // graceful disconnect still marshals receipts.
+                        std::time::Duration::from_secs(1),
                         true,
                     )
                     .await;
