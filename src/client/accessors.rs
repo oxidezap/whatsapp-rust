@@ -113,7 +113,7 @@ impl Client {
         section: wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
     ) -> bool {
-        self.drain_guaranteed_section_outcome(section, generation)
+        self.drain_guaranteed_section_outcome(section, generation, false)
             .await
             == wacore::types::events::SectionDrain::Accepted
     }
@@ -125,6 +125,7 @@ impl Client {
         &self,
         mut section: wacore::types::events::GuaranteedSection,
         generation: Option<u64>,
+        ignore_shutdown: bool,
     ) -> wacore::types::events::SectionDrain {
         use wacore::types::events::SectionDrain;
         match section.completed_outcome() {
@@ -139,7 +140,7 @@ impl Client {
         }
         let shutdown = self.shutdown_signal();
         loop {
-            if shutdown.is_fired()
+            if (!ignore_shutdown && shutdown.is_fired())
                 || generation.is_some_and(|generation| {
                     self.connection_generation.load(Ordering::Acquire) != generation
                 })
@@ -156,7 +157,14 @@ impl Client {
             };
             let outcome = {
                 let drain = section.drain().fuse();
-                let terminal = wacore::runtime::wait_for_shutdown(&shutdown).fuse();
+                let terminal = async {
+                    if ignore_shutdown {
+                        futures::future::pending::<()>().await;
+                    } else {
+                        wacore::runtime::wait_for_shutdown(&shutdown).await;
+                    }
+                }
+                .fuse();
                 let tick = self.runtime.sleep(slice).fuse();
                 futures::pin_mut!(drain, terminal, tick);
                 futures::select_biased! {
@@ -203,7 +211,9 @@ impl Client {
         section: wacore::types::events::GuaranteedSection,
         limit: Duration,
     ) -> wacore::types::events::SectionDrain {
-        let drain = self.drain_guaranteed_section_outcome(section, None).fuse();
+        let drain = self
+            .drain_guaranteed_section_outcome(section, None, true)
+            .fuse();
         let tick = self.runtime.sleep(limit).fuse();
         futures::pin_mut!(drain, tick);
         futures::select_biased! {

@@ -2245,7 +2245,7 @@ impl Client {
                 && self
                     .publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
-                    == wacore::types::events::SectionDrain::Dropped
+                    != wacore::types::events::SectionDrain::Accepted
             {
                 // Shutdown abandoned the drain before every mailbox
                 // accepted. The journal rows stay for replay and nothing
@@ -2270,15 +2270,11 @@ impl Client {
         // receipt-scope pending count here, even when this commit does not
         // itself acknowledge (replay): the release is what unblocks a
         // protocol-only sibling's earlier ack request.
-        // Only an actual capture-overflow drop withholds the ACK and
-        // fails receipt scopes. Shutdown/timeout leaves the event
-        // retained for the detached drain, and the receipt must still
-        // marshal during a graceful disconnect drain.
         let accepted = match unpublished {
             Some(items) => {
                 self.publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
-                    != wacore::types::events::SectionDrain::Dropped
+                    == wacore::types::events::SectionDrain::Accepted
             }
             None => true,
         };
