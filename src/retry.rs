@@ -2794,7 +2794,7 @@ impl Client {
     pub(crate) fn spawn_admitted_retry_task<F, Fut>(&self, task: F) -> bool
     where
         F: FnOnce() -> Fut,
-        Fut: std::future::Future<Output = ()> + wacore::runtime::Spawnable,
+        Fut: Future<Output = ()> + wacore::runtime::Spawnable,
     {
         let Some(permit) = self.try_acquire_retry_task_permit() else {
             self.record_retry_task_saturation();

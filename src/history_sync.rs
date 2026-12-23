@@ -1163,6 +1163,17 @@ impl Client {
                 // mailboxes before the new burst consumes their capacity. This
                 // adds no reliability guarantee for an already-full mailbox.
                 for record in sync_result.call_log_records {
+                    // A handler may request shutdown during inline dispatch;
+                    // stop the remaining callbacks and report the existing
+                    // Failed outcome.
+                    if publication
+                        .stopped(|| self.is_shutting_down(), || self.is_permanently_stopped())
+                    {
+                        log::debug!(
+                            "Aborting history sync {message_id} call-log dispatch during shutdown"
+                        );
+                        return HistoryTaskOutcome::Failed;
+                    }
                     let call_creator_jid = record
                         .call_creator_jid
                         .as_deref()
@@ -1884,6 +1895,45 @@ mod tests {
         }
     }
 
+    struct ShutdownOnHistorySync {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownOnHistorySync {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::HistorySync(_))
+                && let Some(client) = self.client.upgrade()
+            {
+                client.signal_shutdown_sync();
+            }
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
+    struct ShutdownAfterFirstCallLog {
+        client: std::sync::Weak<Client>,
+        recorder: Arc<CallHistoryRecorder>,
+    }
+
+    impl wacore::types::events::EventHandler for ShutdownAfterFirstCallLog {
+        fn handle_event(&self, event: Arc<Event>) {
+            let is_call_log = matches!(&*event, Event::CallLogHistory(_));
+            wacore::types::events::EventHandler::handle_event(self.recorder.as_ref(), event);
+            if is_call_log && let Some(client) = self.client.upgrade() {
+                client.signal_shutdown_sync();
+            }
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            wacore::types::events::EventHandler::interest(self.recorder.as_ref())
+        }
+    }
+
     async fn process_call_history_chunk(
         client: &Arc<Client>,
         records: Vec<wa::CallLogRecord>,
@@ -2030,6 +2080,95 @@ mod tests {
         assert_eq!(lazy.chunk_order(), Some(7));
         assert_eq!(lazy.get().unwrap().call_log_records.len(), 2);
         assert_eq!(lazy.get().unwrap().conversations.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn handler_requested_shutdown_stops_remaining_call_log_dispatch() {
+        let client = crate::test_utils::create_test_client_with_name("call_history_shutdown").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownOnHistorySync {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::HistorySync(_)))
+                .count(),
+            1,
+            "the HistorySync event reaches the handler that requests shutdown"
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            0,
+            "no further inline callbacks dispatch after handler-requested shutdown"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_first_call_log_stops_remaining_dispatch() {
+        let client =
+            crate::test_utils::create_test_client_with_name("call_history_shutdown_mid").await;
+        client.set_driver_running_for_test(true, Ordering::Relaxed);
+        let recorder = Arc::new(CallHistoryRecorder(std::sync::Mutex::new(Vec::new())));
+        client
+            .core
+            .event_bus
+            .subscribe_handler(Arc::new(ShutdownAfterFirstCallLog {
+                client: Arc::downgrade(&client),
+                recorder: recorder.clone(),
+            }))
+            .detach();
+
+        let records = vec![
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("placed".into());
+                proto_value
+            },
+            {
+                let mut proto_value = wa::CallLogRecord::default();
+                proto_value.call_id = Some("received".into());
+                proto_value
+            },
+        ];
+        process_call_history_chunk(&client, records, 7).await;
+
+        let events = recorder.0.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(&***event, Event::CallLogHistory(_)))
+                .count(),
+            1,
+            "only the first call-log callback dispatches before shutdown stops the rest"
+        );
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
     }
 
     #[tokio::test]
