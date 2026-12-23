@@ -8777,6 +8777,10 @@ pub(crate) struct AppStateDispatchState {
     /// callers defer instead of waiting (see dispatch_collection_mutations).
     pub(crate) lock: Mutex<()>,
     pub(crate) seq: AtomicU64,
+    /// A mutation drain failed with its event possibly retained in the
+    /// bus; the next dispatch owes that acceptance before reporting
+    /// complete. Unrelated retained events do not set this.
+    pub(crate) acceptance_owed: AtomicBool,
 }
 
 impl AppStateDispatchState {
@@ -8785,6 +8789,7 @@ impl AppStateDispatchState {
             queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
             lock: Mutex::new(()),
             seq: AtomicU64::new(0),
+            acceptance_owed: AtomicBool::new(false),
         }
     }
 }
@@ -8948,7 +8953,12 @@ impl Client {
         // would cover it. Bounded like message publication: this may
         // run inside a consumer callback that must return before the
         // mailbox can move.
-        if self.core.event_bus.captured_pending() > 0 {
+        if self
+            .app_state_dispatch
+            .acceptance_owed
+            .load(Ordering::Acquire)
+            && self.core.event_bus.captured_pending() > 0
+        {
             let section = self.core.event_bus.begin_retained_drain_section();
             if !self
                 .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
@@ -8956,6 +8966,9 @@ impl Client {
             {
                 return false;
             }
+            self.app_state_dispatch
+                .acceptance_owed
+                .store(false, Ordering::Release);
         }
         // Batches retained while this dispatch held the serializer
         // (contended callers above, cancellations) dispatch now, in
@@ -9013,6 +9026,10 @@ impl Client {
                     batch.total,
                 )
             };
+            // Dispatch consumes payload fields via take(); keep an
+            // intact copy so a failed drain replays the real update,
+            // not a hollowed-out mutation.
+            let replay_copy = mutation.clone();
             let section = self.core.event_bus.begin_guaranteed_section();
             self.dispatch_app_state_mutation_inner(
                 &mut mutation,
@@ -9032,9 +9049,12 @@ impl Client {
                 .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
                 .await
             {
+                self.app_state_dispatch
+                    .acceptance_owed
+                    .store(true, Ordering::Release);
                 if let Some(batch) = guard.batch.as_mut() {
                     batch.dispatched = batch.dispatched.saturating_sub(1);
-                    batch.mutations.push_front(mutation);
+                    batch.mutations.push_front(replay_copy);
                 }
                 return false;
             }

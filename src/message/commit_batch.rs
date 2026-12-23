@@ -2352,11 +2352,27 @@ impl Client {
                     .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
                     .await;
                 if !accepted {
-                    let client = Arc::clone(self);
-                    let section = self.core.event_bus.begin_retained_drain_section();
+                    // Weak: a detached drain must not keep the client
+                    // alive past the host dropping its last reference.
+                    let client = Arc::downgrade(self);
                     self.runtime
                         .spawn(Box::pin(async move {
-                            client.drain_guaranteed_section(section).await;
+                            loop {
+                                let Some(client) = client.upgrade() else {
+                                    return;
+                                };
+                                let section = client.core.event_bus.begin_retained_drain_section();
+                                if client
+                                    .drain_guaranteed_section_bounded(
+                                        section,
+                                        std::time::Duration::from_secs(5),
+                                    )
+                                    .await
+                                    || client.core.event_bus.captured_pending() == 0
+                                {
+                                    return;
+                                }
+                            }
                         }))
                         .detach();
                 }

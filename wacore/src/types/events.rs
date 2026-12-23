@@ -1044,6 +1044,7 @@ impl CoreEventBus {
             target: None,
             closed: false,
             final_outcome: None,
+            drain_through_overflow: false,
         }
     }
 
@@ -1074,6 +1075,7 @@ impl CoreEventBus {
             target: None,
             closed: false,
             final_outcome: None,
+            drain_through_overflow: true,
         }
     }
 
@@ -1148,6 +1150,9 @@ pub struct GuaranteedSection {
     /// Set once the outcome is decided; only then may overflow records
     /// for this section's range be pruned.
     final_outcome: Option<SectionDrain>,
+    /// Retained-drain sections deliver the queue even when overflow
+    /// already decided the outcome; ordinary producers exit early.
+    drain_through_overflow: bool,
 }
 
 /// Releases the single-drainer election on drop, including cancellation, and
@@ -1256,7 +1261,7 @@ impl GuaranteedSection {
         // waiting for the retained queue, so a flood of overflowed
         // producers exits instead of piling up behind a stuck consumer.
         // Retained events stay queued for the next drain.
-        if capture.overflowed(self.start_seq, target) {
+        if capture.overflowed(self.start_seq, target) && !self.drain_through_overflow {
             drop(capture);
             return Some(self.finish(SectionDrain::Dropped));
         }
