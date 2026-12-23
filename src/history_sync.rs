@@ -1916,6 +1916,42 @@ mod tests {
         }
     }
 
+    struct PushNameCounter {
+        count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl wacore::types::events::EventHandler for PushNameCounter {
+        fn handle_event(&self, event: Arc<Event>) {
+            if matches!(&*event, Event::SelfPushNameUpdated(_)) {
+                self.count.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn interest(&self) -> wacore::types::events::EventInterest {
+            use wacore::types::events::{EventInterest, EventKind};
+            EventInterest::of(&[EventKind::SelfPushNameUpdated])
+        }
+    }
+
+    fn push_name_chunk_notification() -> HistorySyncNotification {
+        let compressed = compress_history_sync(&{
+            let mut proto_value = wa::HistorySync::default();
+            proto_value.sync_type = wa::history_sync::HistorySyncType::RECENT;
+            proto_value.pushnames = vec![{
+                let mut entry = wa::Pushname::default();
+                entry.id = Some("5511000000001@s.whatsapp.net".into());
+                entry.pushname = Some("Synthetic Name".into());
+                entry
+            }];
+            proto_value
+        });
+        let mut notification = HistorySyncNotification::default();
+        notification.file_length = Some(compressed.len() as u64);
+        notification.sync_type = Some(wa::message::HistorySyncType::RECENT);
+        notification.initial_hist_bootstrap_inline_payload = Some(compressed);
+        notification
+    }
+
     struct HarvestBeforeCallRecorder {
         client: std::sync::Weak<Client>,
         recorder: Arc<CallHistoryRecorder>,
@@ -3349,6 +3385,49 @@ mod tests {
         );
         assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
         assert_eq!(client.history_sync_activity.snapshot().payload_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_after_parse_withholds_push_name_update_and_callback() {
+        // Positive control: a live run updates the push name and notifies once.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        client
+            .process_history_sync_task("HIST_PUSHNAME_LIVE".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            1,
+            "a live run notifies the push-name update once"
+        );
+        assert_eq!(client.push_name(), "Synthetic Name");
+        drop(_subscription);
+
+        // Shutdown lands after parse, before ancillary writes: no update,
+        // no callback.
+        let (client, _transport, _) = history_receipt_client(None).await;
+        let recorder = Arc::new(PushNameCounter {
+            count: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let _subscription = client.core.event_bus.subscribe_handler(recorder.clone());
+        let notification = push_name_chunk_notification();
+        let initial_push_name = client.push_name();
+        assert_ne!(initial_push_name, "Synthetic Name");
+        SHUTDOWN_AFTER_PARSE.with(|requested| requested.set(true));
+        client
+            .process_history_sync_task("HIST_PUSHNAME_SHUTDOWN".to_owned(), notification.into())
+            .await;
+        assert_eq!(
+            recorder.count.load(Ordering::SeqCst),
+            0,
+            "shutdown after parse must withhold the push-name update and its callback"
+        );
+        assert_eq!(client.push_name(), initial_push_name);
+        assert_eq!(client.history_sync_activity.snapshot().tasks, 0);
     }
 
     #[tokio::test]
