@@ -1042,6 +1042,7 @@ impl CoreEventBus {
             start_seq,
             target: None,
             closed: false,
+            final_outcome: None,
         }
     }
 
@@ -1113,6 +1114,9 @@ pub struct GuaranteedSection {
     /// producers cannot extend its acknowledgement boundary.
     target: Option<u64>,
     closed: bool,
+    /// Set once the outcome is decided; only then may overflow records
+    /// for this section's range be pruned.
+    final_outcome: Option<SectionDrain>,
 }
 
 /// Releases the single-drainer election on drop, including cancellation, and
@@ -1147,6 +1151,24 @@ impl GuaranteedSection {
                 .inner
                 .active_sections
                 .fetch_sub(1, Ordering::AcqRel);
+            let capture = self
+                .bus
+                .inner
+                .capture
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.target = capture.next_seq.checked_sub(1);
+        }
+        self.target
+    }
+
+    /// Record the decided outcome and release this section's overflow
+    /// records for pruning. Until here the section's start stays in
+    /// `active_starts`, even after close, so a newer section opening
+    /// cannot prune the evidence this drain still has to report.
+    fn finish(&mut self, outcome: SectionDrain) -> SectionDrain {
+        if self.final_outcome.is_none() {
+            self.final_outcome = Some(outcome);
             let mut capture = self
                 .bus
                 .inner
@@ -1161,9 +1183,8 @@ impl GuaranteedSection {
                 capture.active_starts.swap_remove(position);
             }
             capture.prune_overflow();
-            self.target = capture.next_seq.checked_sub(1);
         }
-        self.target
+        self.final_outcome.expect("just recorded")
     }
 
     fn outcome(&self, capture: &CaptureState, target: u64) -> SectionDrain {
@@ -1179,8 +1200,11 @@ impl GuaranteedSection {
     /// this first, so a section that completed before shutdown fired is
     /// not reported abandoned.
     pub fn completed_outcome(&mut self) -> Option<SectionDrain> {
+        if let Some(outcome) = self.final_outcome {
+            return Some(outcome);
+        }
         let Some(target) = self.close() else {
-            return Some(SectionDrain::Accepted);
+            return Some(self.finish(SectionDrain::Accepted));
         };
         let capture = self
             .bus
@@ -1190,7 +1214,12 @@ impl GuaranteedSection {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let drained = capture.drained_seq.is_some_and(|seq| seq >= target)
             || capture.queue.front().is_none_or(|entry| entry.seq > target);
-        drained.then(|| self.outcome(&capture, target))
+        if !drained {
+            return None;
+        }
+        let outcome = self.outcome(&capture, target);
+        drop(capture);
+        Some(self.finish(outcome))
     }
 
     /// Wait until every event retained up to this section's close has been
@@ -1205,8 +1234,11 @@ impl GuaranteedSection {
     /// shutdown signal. Unsubscribing releases the handler's retained
     /// events as dropped: there is nobody left to guarantee delivery to.
     pub async fn drain(&mut self) -> SectionDrain {
+        if let Some(outcome) = self.final_outcome {
+            return outcome;
+        }
         let Some(target) = self.close() else {
-            return SectionDrain::Accepted;
+            return self.finish(SectionDrain::Accepted);
         };
         let inner = &self.bus.inner;
         loop {
@@ -1221,7 +1253,9 @@ impl GuaranteedSection {
                 if capture.drained_seq.is_some_and(|seq| seq >= target)
                     || capture.queue.front().is_none_or(|entry| entry.seq > target)
                 {
-                    return self.outcome(&capture, target);
+                    let outcome = self.outcome(&capture, target);
+                    drop(capture);
+                    return self.finish(outcome);
                 }
                 if capture.draining {
                     false
@@ -1247,7 +1281,9 @@ impl GuaranteedSection {
                     if capture.drained_seq.is_some_and(|seq| seq >= target)
                         || capture.queue.front().is_none_or(|entry| entry.seq > target)
                     {
-                        return self.outcome(&capture, target);
+                        let outcome = self.outcome(&capture, target);
+                        drop(capture);
+                        return self.finish(outcome);
                     }
                     capture
                         .queue
@@ -1259,8 +1295,15 @@ impl GuaranteedSection {
                         .capture
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    return self.outcome(&capture, target);
+                    let outcome = self.outcome(&capture, target);
+                    drop(capture);
+                    return self.finish(outcome);
                 };
+                // Register the progress listener before checking
+                // subscriptions: an unsubscribe after the snapshot notifies
+                // capture progress, and this same listener is awaited
+                // below, so the wakeup cannot be missed.
+                let progress = inner.capture_progress.listen();
                 // A handler unsubscribed since refusing has nobody left to
                 // guarantee delivery to; release it as dropped instead of
                 // letting a stale entry block every later producer.
@@ -1341,7 +1384,7 @@ impl GuaranteedSection {
                 }
                 // Also wake on capture progress: an unsubscribe notifies it,
                 // and a parked drain must re-check subscription.
-                waiters.push(inner.capture_progress.listen());
+                waiters.push(progress);
                 futures::future::select_all(waiters).await;
             }
         }
@@ -1352,6 +1395,12 @@ impl Drop for GuaranteedSection {
     fn drop(&mut self) {
         if !self.closed {
             self.close();
+        }
+        if self.final_outcome.is_none() {
+            // Abandoned section: its retained events stay queued for the
+            // next drain, and its overflow records may now be pruned —
+            // no producer will report this section's outcome.
+            self.finish(SectionDrain::Dropped);
         }
     }
 }
@@ -5140,6 +5189,30 @@ mod tests {
         assert_eq!(
             futures::executor::block_on(section.drain()),
             SectionDrain::Dropped
+        );
+    }
+
+    #[test]
+    fn overflow_outcome_survives_a_newer_section() {
+        // Section A overflows; section B opens and closes before A drains.
+        // B must not prune A's overflow evidence: A still reports Dropped.
+        let bus = CoreEventBus::new();
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = bus.subscribe_handler(channel.clone());
+        let mut section_a = bus.begin_guaranteed_section();
+        for _ in 0..MAX_CAPTURED_EVENTS + 2 {
+            bus.dispatch(Event::Connected(Connected::builder().build()));
+        }
+        let mut section_b = bus.begin_guaranteed_section();
+        assert_eq!(section_b.completed_outcome(), None);
+        drop(receiver);
+        assert_eq!(
+            futures::executor::block_on(section_a.drain()),
+            SectionDrain::Dropped
+        );
+        assert_eq!(
+            futures::executor::block_on(section_b.drain()),
+            SectionDrain::Accepted
         );
     }
 

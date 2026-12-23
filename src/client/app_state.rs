@@ -8784,6 +8784,26 @@ struct PendingDispatchGuard {
     batch: Option<PendingAppStateDispatch>,
 }
 
+/// Retains an incoming batch behind older pending work on drop, for the
+/// window where its dispatch has not started yet.
+struct IncomingDispatchGuard {
+    queue: Arc<std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>>,
+    batch: Option<PendingAppStateDispatch>,
+}
+
+impl Drop for IncomingDispatchGuard {
+    fn drop(&mut self) {
+        if let Some(batch) = self.batch.take()
+            && !batch.mutations.is_empty()
+        {
+            self.queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push_back(batch);
+        }
+    }
+}
+
 impl Drop for PendingDispatchGuard {
     fn drop(&mut self) {
         if let Some(batch) = self.batch.take()
@@ -8820,6 +8840,23 @@ impl Client {
         event_full_sync: bool,
         log_full_sync: bool,
     ) -> bool {
+        // Guard the incoming batch before any replay that can suspend:
+        // shutdown or cancellation during an older tail's replay retains
+        // this batch behind it instead of dropping mutations whose cursor
+        // already advanced.
+        let total = mutations.len();
+        let mut incoming = IncomingDispatchGuard {
+            queue: Arc::clone(&self.app_state_pending_dispatch),
+            batch: Some(PendingAppStateDispatch {
+                mutations: mutations.into(),
+                collection,
+                version,
+                event_full_sync,
+                log_full_sync,
+                dispatched: 0,
+                total,
+            }),
+        };
         // Retained tails from an abandoned dispatch replay first, in the
         // order they were committed, before any newer batch.
         loop {
@@ -8835,17 +8872,8 @@ impl Client {
                 return false;
             }
         }
-        let total = mutations.len();
-        Box::pin(self.dispatch_mutation_batch(PendingAppStateDispatch {
-            mutations: mutations.into(),
-            collection,
-            version,
-            event_full_sync,
-            log_full_sync,
-            dispatched: 0,
-            total,
-        }))
-        .await
+        let batch = incoming.batch.take().expect("incoming batch present");
+        Box::pin(self.dispatch_mutation_batch(batch)).await
     }
 
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
