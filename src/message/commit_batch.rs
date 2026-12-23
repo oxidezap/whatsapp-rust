@@ -2241,13 +2241,16 @@ impl Client {
             // its dedup claims before the first destructive await: cleanup may
             // partially apply, return an error, or outlive a cancelled caller.
             // ACK remains gated by every conditional deletion succeeding.
-            if let Some(items) = unpublished.take()
-                && !matches!(
+            let publish_outcome = match unpublished.take() {
+                Some(items) => {
                     self.publish_pending_messages_guaranteed(items, origin, hook_committed)
-                        .await,
-                    wacore::types::events::SectionDrain::Accepted
-                )
-                && !self.shutdown_signal().is_fired()
+                        .await
+                }
+                None => wacore::types::events::SectionDrain::Accepted,
+            };
+            if publish_outcome == wacore::types::events::SectionDrain::Dropped
+                || (publish_outcome == wacore::types::events::SectionDrain::Waiting
+                    && !self.shutdown_signal().is_fired())
             {
                 // Shutdown abandoned the drain before every mailbox
                 // accepted. The journal rows stay for replay and nothing
@@ -2279,10 +2282,16 @@ impl Client {
                 // and withholding here only loses the receipt against
                 // the closing socket. Timeout without shutdown still
                 // withholds for redelivery.
-                self.publish_pending_messages_guaranteed(items, origin, hook_committed)
+                match self
+                    .publish_pending_messages_guaranteed(items, origin, hook_committed)
                     .await
-                    == wacore::types::events::SectionDrain::Accepted
-                    || self.shutdown_signal().is_fired()
+                {
+                    wacore::types::events::SectionDrain::Accepted => true,
+                    wacore::types::events::SectionDrain::Waiting => {
+                        self.shutdown_signal().is_fired()
+                    }
+                    wacore::types::events::SectionDrain::Dropped => false,
+                }
             }
             None => true,
         };
@@ -2358,8 +2367,6 @@ impl Client {
                 let outcome = self
                     .drain_guaranteed_section_bounded_outcome(
                         section,
-                        // Inside the 2s shutdown flush budget, so a
-                        // graceful disconnect still marshals receipts.
                         std::time::Duration::from_secs(1),
                         true,
                     )
