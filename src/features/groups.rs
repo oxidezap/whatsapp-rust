@@ -1189,6 +1189,23 @@ pub struct GroupMetadata {
 }
 
 impl GroupMetadata {
+    pub(crate) fn matches_pn_members<'a>(
+        &self,
+        other: impl ExactSizeIterator<Item = &'a Jid>,
+    ) -> bool {
+        if self.participants.len() != other.len() || other.len() == 0 {
+            return false;
+        }
+        // PN membership is per account. Removing each match also rejects duplicates.
+        let mut members = std::collections::HashSet::with_capacity(other.len());
+        self.participants
+            .iter()
+            .all(|p| p.jid.is_pn() && !p.jid.user.is_empty() && members.insert(p.jid.user.as_str()))
+            && other
+                .into_iter()
+                .all(|jid| jid.is_pn() && members.remove(jid.user.as_str()))
+    }
+
     /// Construct a minimal projection for a known group, useful for mocks.
     ///
     /// Optional server observations start absent; participants start empty and
@@ -3751,21 +3768,34 @@ impl<'a> Groups<'a> {
             .ok_or_else(|| GroupError::InvalidRequest("retry roster publication failed".into()))
     }
 
-    /// A confirmed departure still requires retirement after eviction. A
-    /// conflicting roster or failed read cannot confirm that decision.
+    /// Take the lane before the corroborating query. A timeout here can
+    /// defer preparation without losing an already confirmed retirement.
     pub(crate) async fn lock_history_retirement<'g>(
         &self,
         jid: &'g Jid,
-        expected: &GroupRoutingInfo,
-    ) -> Option<GroupMetadataGuard<'g>>
+        expected: &GroupMetadata,
+    ) -> Result<Option<GroupMetadataGuard<'g>>, RetryPrepareError>
     where
         'a: 'g,
     {
-        let (guard, current) = self.lock_retry_routing(jid, true).await.ok()?;
-        current
-            .as_deref()
-            .is_none_or(|info| info.same_roster(expected))
-            .then_some(guard)
+        let guard = self
+            .metadata_guard(jid, true)
+            .await
+            .map_err(|_| RetryPrepareError::HistoryRoutingTimeout)?;
+        let current = wacore::runtime::timeout(
+            &*self.client.runtime,
+            crate::send::OWNED_MARKING_WAIT,
+            guard.retry_snapshot(),
+        )
+        .await
+        .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)??;
+        if let Some(info) = current
+            && (info.addressing_mode != AddressingMode::Pn
+                || !expected.matches_pn_members(info.participants.iter()))
+        {
+            return Ok(None);
+        }
+        Ok(Some(guard))
     }
 
     pub(crate) async fn lock_matching_retry_snapshot<'g>(
@@ -4907,7 +4937,10 @@ impl<'a> Groups<'a> {
     /// Protocol data only: no LID/PN backfill. Call
     /// [`Groups::resolve_participant_addresses`] after this returns when
     /// PN-keyed display data is needed.
-    async fn query_metadata_uncoalesced(&self, jid: &Jid) -> Result<GroupMetadata, GroupError> {
+    pub(crate) async fn query_metadata_uncoalesced(
+        &self,
+        jid: &Jid,
+    ) -> Result<GroupMetadata, GroupError> {
         // No phash is sent, so the server always returns the full group.
         match self.client.execute(GroupQueryIq::new(jid)).await? {
             GroupMetadataOutcome::Full(group) => Ok(GroupMetadata::from(*group)),
@@ -12891,8 +12924,11 @@ mod tests {
     async fn history_retirement_rejects_conflicting_or_unreadable_routing() {
         let (client, _) = crate::test_utils::create_iq_test_client().await;
         let group: Jid = "120363000000000257@g.us".parse().unwrap();
-        let expected = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
-        let mut changed = expected.clone();
+        let mut expected = GroupMetadata::new(group.clone());
+        expected
+            .participants
+            .push(GroupParticipant::new(Jid::pn("1555000597")));
+        let mut changed = GroupRoutingInfo::new(vec![Jid::pn("1555000597")], AddressingMode::Pn);
         changed.participants.push(Jid::pn("1555000598"));
         changed.refresh_publication_token();
         let groups = client.groups();
@@ -12904,6 +12940,7 @@ mod tests {
             groups
                 .lock_history_retirement(&group, &expected)
                 .await
+                .unwrap()
                 .is_none()
         );
         client
@@ -12922,6 +12959,8 @@ mod tests {
                 groups
                     .lock_history_retirement(&group, &expected)
                     .await
+                    .ok()
+                    .flatten()
                     .is_none()
             );
         }
