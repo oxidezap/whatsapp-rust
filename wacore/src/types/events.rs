@@ -1351,6 +1351,7 @@ impl GuaranteedSection {
                 inner: Arc::clone(inner),
                 notify: true,
             };
+            let mut opportunistic_limit: Option<u64> = None;
             loop {
                 // Events retained after this section closed (ordinary
                 // producers queueing behind the capture) have no drainer
@@ -1371,6 +1372,20 @@ impl GuaranteedSection {
                         .queue
                         .front()
                         .is_some_and(|entry| entry.seq > target);
+                    if beyond {
+                        // Fixed tail snapshot: later arrivals belong to
+                        // a separate drain, so this poll stays bounded.
+                        let limit = *opportunistic_limit.get_or_insert(capture.next_seq);
+                        if capture
+                            .queue
+                            .front()
+                            .is_some_and(|entry| entry.seq >= limit)
+                        {
+                            let outcome = self.outcome(&capture, target);
+                            drop(capture);
+                            return self.finish(outcome);
+                        }
+                    }
                     (
                         capture.queue.front().map(|entry| {
                             (entry.seq, Arc::clone(&entry.event), entry.pending.clone())
@@ -5308,7 +5323,7 @@ mod tests {
             bus.dispatch(Event::Connected(Connected::builder().build()));
         }
         let mut section_b = bus.begin_guaranteed_section();
-        assert_eq!(section_b.completed_outcome(), None);
+        assert_eq!(section_b.completed_outcome(), Some(SectionDrain::Accepted));
         drop(receiver);
         assert_eq!(
             futures::executor::block_on(section_a.drain()),
