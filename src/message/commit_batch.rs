@@ -2349,7 +2349,7 @@ impl Client {
             Some(wacore::types::events::SectionDrain::Dropped) => false,
             _ => {
                 let accepted = self
-                    .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                    .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                     .await;
                 if !accepted {
                     // Weak: a detached drain must not keep the client
@@ -2365,7 +2365,7 @@ impl Client {
                                 if client
                                     .drain_guaranteed_section_bounded(
                                         section,
-                                        std::time::Duration::from_secs(5),
+                                        Duration::from_secs(5),
                                     )
                                     .await
                                     || client.core.event_bus.captured_pending() == 0
@@ -3170,7 +3170,7 @@ mod tests {
                     .build()])
                 .build();
             tokio::time::timeout(
-                std::time::Duration::from_secs(5),
+                Duration::from_secs(5),
                 client.process_node(node_to_owned_ref(&node)),
             )
             .await
@@ -3451,7 +3451,7 @@ mod tests {
                 }
             });
             if cancel {
-                tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+                tokio::time::timeout(Duration::from_secs(5), gate.wait())
                     .await
                     .unwrap();
                 worker.abort();
@@ -3566,7 +3566,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+        tokio::time::timeout(Duration::from_secs(5), gate.wait())
             .await
             .unwrap();
         worker.abort();
@@ -3736,7 +3736,7 @@ mod tests {
                         .await
                 }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(5), gate.wait())
+            tokio::time::timeout(Duration::from_secs(5), gate.wait())
                 .await
                 .unwrap();
             worker.abort();

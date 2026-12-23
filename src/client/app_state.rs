@@ -8961,7 +8961,7 @@ impl Client {
         {
             let section = self.core.event_bus.begin_retained_drain_section();
             if !self
-                .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
             {
                 return false;
@@ -9046,7 +9046,7 @@ impl Client {
             // overflow, and the cursor behind it already advanced.
             // Replay is at-least-once if the event was merely retained.
             if !self
-                .drain_guaranteed_section_bounded(section, std::time::Duration::from_secs(5))
+                .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
             {
                 self.app_state_dispatch
