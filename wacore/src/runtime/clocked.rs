@@ -16,11 +16,22 @@ type BlockingJob = Box<dyn FnOnce() + 'static>;
 /// `dyn Clock`, which `Runtime::clock` hands out as `&Arc<dyn Clock>` and
 /// callers compare by identity, so it shares the typed `Arc` instead of
 /// owning a second clock.
-#[derive(Clone)]
 pub struct ClockedRuntime<C: Clock + ?Sized = dyn Clock> {
     inner: Arc<dyn Runtime>,
     clock: Arc<C>,
     erased: Arc<dyn Clock>,
+}
+
+// Manual because every field is an `Arc`: deriving would add a spurious
+// `C: Clone` bound that `VirtualClock` does not satisfy.
+impl<C: Clock + ?Sized> Clone for ClockedRuntime<C> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            clock: Arc::clone(&self.clock),
+            erased: Arc::clone(&self.erased),
+        }
+    }
 }
 
 impl<C: Clock> ClockedRuntime<C> {
@@ -163,5 +174,10 @@ mod tests {
             ),
             "the erased handle must share the typed clock allocation"
         );
+        let cloned = runtime.clone();
+        assert!(Arc::ptr_eq(
+            cloned.clock().expect("cloned runtime keeps the clock"),
+            &erased_expected,
+        ));
     }
 }

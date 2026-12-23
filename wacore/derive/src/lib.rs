@@ -117,7 +117,9 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => &fields.named,
-            Fields::Unit => return generate_empty_impl(name, &tag).into(),
+            Fields::Unit => {
+                return generate_empty_impl(name, &tag, &error_ty, empty_children).into();
+            }
             _ => {
                 return syn::Error::new_spanned(
                     &input.ident,
@@ -242,7 +244,8 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 }
                 (AttrType::String, false, None) => {
                     quote! {
-                        #field_ident: node.attrs().required_string(#attr_name)?.into()
+                        #field_ident: node.attrs().optional_string(#attr_name)
+                            .ok_or(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::MissingAttribute { name: #attr_name }))?.into()
                     }
                 }
                 (AttrType::String, true, Some(default)) => {
@@ -366,7 +369,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         .get_optional_child(#child_name)
                         .map(<#elem_ty as ::wacore::protocol::ProtocolNode>::try_from_node_ref)
                         .transpose()
-                        .map_err(::core::convert::Into::into)?
+                        .map_err(<#error_ty as ::core::convert::From<<#elem_ty as ::wacore::protocol::ProtocolNode>::Error>>::from)?
                 },
                 ChildKind::Text => quote! {
                     #field_ident: ::wacore::protocol::optional_child_text(node, #child_name)
@@ -434,7 +437,7 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         quote! {}
     };
 
-    let into_node_body = if child_fields.is_empty() {
+    let into_node_body = if child_fields.is_empty() && !empty_children {
         quote! {
             let mut builder = ::wacore_binary::builder::NodeBuilder::new(#tag);
             #(#attr_setters)*
@@ -522,28 +525,53 @@ pub fn derive_empty_node(input: TokenStream) -> TokenStream {
         Err(e) => return e.to_compile_error().into(),
     };
 
-    generate_empty_impl(name, &tag).into()
+    generate_empty_impl(
+        name,
+        &tag,
+        &quote!(::wacore::protocol::ProtocolNodeError),
+        false,
+    )
+    .into()
 }
 
-fn generate_empty_impl(name: &syn::Ident, tag: &str) -> proc_macro2::TokenStream {
+fn generate_empty_impl(
+    name: &syn::Ident,
+    tag: &str,
+    error_ty: &proc_macro2::TokenStream,
+    empty_children: bool,
+) -> proc_macro2::TokenStream {
+    let into_node = if empty_children {
+        quote! {
+            ::wacore_binary::builder::NodeBuilder::new(#tag)
+                .children(::core::iter::empty())
+                .build()
+        }
+    } else {
+        quote! {
+            ::wacore_binary::builder::NodeBuilder::new(#tag).build()
+        }
+    };
     quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
-            type Error = ::wacore::protocol::ProtocolNodeError;
+            type Error = #error_ty;
 
             fn tag(&self) -> &'static str {
                 #tag
             }
 
             fn into_node(self) -> ::wacore_binary::node::Node {
-                ::wacore_binary::builder::NodeBuilder::new(#tag).build()
+                #into_node
             }
 
             fn try_from_node_ref(node: &::wacore_binary::node::NodeRef<'_>) -> ::core::result::Result<Self, Self::Error> {
                 if node.tag != #tag {
-                    return Err(::wacore::protocol::ProtocolNodeError::UnexpectedTag {
-                        expected: #tag,
-                        actual: node.tag.as_ref().to_owned(),
-                    });
+                    return Err(<#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(
+                        #tag,
+                        ::wacore::protocol::ProtocolNodeError::UnexpectedTag {
+                            expected: #tag,
+                            actual: node.tag.as_ref().to_owned(),
+                        },
+                    ));
                 }
                 Ok(Self)
             }

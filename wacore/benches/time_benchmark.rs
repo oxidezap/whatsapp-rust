@@ -112,7 +112,7 @@ fn reading_typed<C: Clock>(clock: &C) {
 
 #[divan::bench]
 fn clock_reading_dyn_global(bencher: Bencher) {
-    let clock: std::sync::Arc<dyn Clock> = std::sync::Arc::new(GlobalClock);
+    let clock: std::sync::Arc<dyn Clock> = black_box(std::sync::Arc::new(GlobalClock));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
             let _ = black_box(clock.reading());
@@ -142,8 +142,9 @@ fn clock_reading_anyclock_global(bencher: Bencher) {
 
 #[divan::bench]
 fn clock_reading_dyn_virtual(bencher: Bencher) {
-    let clock: std::sync::Arc<dyn Clock> =
-        std::sync::Arc::new(VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap());
+    let clock: std::sync::Arc<dyn Clock> = black_box(std::sync::Arc::new(
+        VirtualClock::new(1_700_000_000_000, Instant::ZERO).unwrap(),
+    ));
     bencher.counter(ItemsCount::new(BATCH)).bench(|| {
         for _ in 0..BATCH {
             let _ = black_box(clock.reading());
