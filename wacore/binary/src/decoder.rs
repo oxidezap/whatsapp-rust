@@ -47,6 +47,12 @@ static NIBBLE_PAIRS: [[u8; 2]; 256] = {
 /// unbounded `read_node_ref` recursion (real WA trees are well under 20 levels).
 pub(crate) const MAX_NODE_DEPTH: usize = 128;
 
+/// Minimum wire size of a single attribute (1-byte key token + 1-byte value token).
+const MIN_ATTR_WIRE_BYTES: usize = 2;
+
+/// Minimum wire size of a single child node (`LIST_8`, `list_size >= 1`, 1-byte tag token).
+const MIN_CHILD_NODE_WIRE_BYTES: usize = 3;
+
 /// A node's head as [`Decoder::read_node_open`] decodes it, its children left
 /// in the input.
 pub(crate) struct NodeOpen<'a> {
@@ -460,7 +466,9 @@ impl<'a> Decoder<'a> {
         if size == 0 {
             return Ok(AttrsRef::Empty);
         }
-        let mut v = Vec::with_capacity(size);
+        // Bound pre-allocation by the maximum number of attributes the remaining
+        // wire bytes can hold so a truncated LIST_16 cannot reserve megabytes.
+        let mut v = Vec::with_capacity(size.min(self.bytes_left() / MIN_ATTR_WIRE_BYTES));
         for _ in 0..size {
             let Some(key) = self.read_value_as_string()? else {
                 return Err(BinaryError::NonStringKey);
@@ -485,7 +493,8 @@ impl<'a> Decoder<'a> {
 
             token::LIST_8 | token::LIST_16 => {
                 let size = self.read_list_size(tag)?;
-                let mut nodes = Vec::with_capacity(size);
+                let mut nodes =
+                    Vec::with_capacity(size.min(self.bytes_left() / MIN_CHILD_NODE_WIRE_BYTES));
                 for _ in 0..size {
                     nodes.push(self.read_node_ref_at(depth + 1)?);
                 }
@@ -720,7 +729,11 @@ impl<'a> Decoder<'a> {
             OpenContent::None => None,
             OpenContent::Scalar(scalar) => Some(scalar),
             OpenContent::Children(count) => {
-                let mut nodes = Vec::with_capacity(count);
+                // Bound pre-allocation by the maximum number of child nodes the
+                // remaining wire bytes can hold so a truncated LIST_16 cannot
+                // reserve megabytes up front.
+                let mut nodes =
+                    Vec::with_capacity(count.min(self.bytes_left() / MIN_CHILD_NODE_WIRE_BYTES));
                 for _ in 0..count {
                     nodes.push(self.read_node_ref_at(depth + 1)?);
                 }

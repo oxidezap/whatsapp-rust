@@ -134,6 +134,7 @@ impl PendingOffers {
             && let Some(alive) = inner.entries.remove(call_id)
         {
             alive.store(false, Ordering::Release);
+            crate::client::release_after_burst_map(&mut inner.entries);
         }
     }
 
@@ -182,6 +183,9 @@ impl Drop for PendingOffer<'_> {
                 .is_some_and(|current| Arc::ptr_eq(current, &self.alive));
             if current {
                 inner.entries.remove(&self.call_id);
+                // Retain the small table for the next sequential offer;
+                // the helper releases only capacity grown by a burst.
+                crate::client::release_after_burst_map(&mut inner.entries);
             }
         }
     }
@@ -204,6 +208,86 @@ mod tests {
         assert!(!current.is_alive());
         drop(current);
         assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn small_table_is_retained_across_sequential_offers() {
+        let pending = PendingOffers::default();
+        let first = pending.register("CALL-ONE");
+        drop(first);
+        let capacity_after_first = {
+            let guard = pending.inner.lock().unwrap();
+            let inner = guard
+                .as_ref()
+                .expect("the small drained table is retained, not released");
+            inner.entries.capacity()
+        };
+        assert!(capacity_after_first > 0);
+
+        let second = pending.register("CALL-TWO");
+        assert!(second.is_alive());
+        pending.terminate("CALL-TWO");
+        assert!(!second.is_alive());
+        drop(second);
+
+        {
+            let guard = pending.inner.lock().unwrap();
+            let inner = guard.as_ref().expect("table retained across calls");
+            assert_eq!(
+                inner.entries.capacity(),
+                capacity_after_first,
+                "sequential offers reuse the retained small table"
+            );
+        }
+        assert_eq!(pending.len(), 0);
+    }
+
+    #[test]
+    fn burst_drain_releases_entries_capacity() {
+        let pending = PendingOffers::default();
+        let guards: Vec<_> = (0..64)
+            .map(|index| pending.register(&format!("BURST-{index}")))
+            .collect();
+        assert_eq!(pending.len(), 64);
+        let burst_capacity = {
+            let guard = pending.inner.lock().unwrap();
+            guard.as_ref().expect("burst table").entries.capacity()
+        };
+        assert!(burst_capacity >= 64);
+
+        drop(guards);
+        assert_eq!(pending.len(), 0);
+        let drained_capacity = {
+            let guard = pending.inner.lock().unwrap();
+            guard.as_ref().expect("table retained").entries.capacity()
+        };
+        assert!(
+            drained_capacity < burst_capacity,
+            "burst-grown capacity is released on drain"
+        );
+        assert!(drained_capacity <= 32);
+
+        let again = pending.register("AFTER-BURST");
+        assert!(again.is_alive());
+    }
+
+    #[cfg(not(feature = "voip-control"))]
+    #[test]
+    fn stale_claims_survive_offer_drain() {
+        let pending = PendingOffers::default();
+        assert!(pending.claim_stale_offer_notice(7));
+        let offer = pending.register("CALL-CLAIMS");
+        drop(offer);
+
+        assert_eq!(pending.len(), 0);
+        assert!(
+            !pending.claim_stale_offer_notice(7),
+            "live stale claims are preserved across the drain"
+        );
+        assert!(
+            pending.inner.lock().unwrap().is_some(),
+            "the retained table keeps live claims"
+        );
     }
 
     #[test]
