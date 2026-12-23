@@ -199,7 +199,7 @@ async fn test_read_receipt_queued_for_offline_sender() -> anyhow::Result<()> {
             .attr("id", msg_id.to_string())
             .attr("type", "read"),
     );
-    let mut read_ack = client_b.client.wait_for_node(
+    let read_ack = client_b.client.wait_for_node(
         NodeFilter::tag("ack")
             .attr("class", "receipt")
             .attr("id", msg_id.to_string())
@@ -210,6 +210,19 @@ async fn test_read_receipt_queued_for_offline_sender() -> anyhow::Result<()> {
         .mark_as_read(&jid_a, None, &[msg_id.as_str()])
         .await?;
     info!("B marked message as read (A is offline)");
+
+    // Wait for the mock to ack B's read receipt before resuming A, instead
+    // of racing B's local send against A's reconnect. This only orders the
+    // reconnect after the mock has acked the receipt.
+    let ack = tokio::time::timeout(Duration::from_secs(15), read_ack)
+        .await
+        .map_err(|_| anyhow::anyhow!("mock did not ack B's read receipt"))?
+        .map_err(|_| anyhow::anyhow!("read receipt ack waiter was canceled"))?;
+    assert!(
+        ack.get().get_attr("error").is_none(),
+        "mock must not error-ack B's read receipt"
+    );
+    info!("Mock acked B's read receipt while A is offline");
 
     // A reconnects and gets the queued read receipt
     client_a.come_back_online();
@@ -239,7 +252,7 @@ async fn test_read_receipt_queued_for_offline_sender() -> anyhow::Result<()> {
             "offline read trace: sent_read={}, typed_ack={}, raw_read={}, \
              target_delivered={}, target_read={}, target_read_self={}",
             sent_read.try_recv().ok().flatten().is_some(),
-            read_ack.try_recv().ok().flatten().is_some(),
+            true, // typed ack was awaited above, before A resumed
             raw_read.try_recv().ok().flatten().is_some(),
             target_receipts[0],
             target_receipts[1],
