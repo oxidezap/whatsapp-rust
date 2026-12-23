@@ -109,19 +109,24 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
 
     let name = &input.ident;
 
-    let (tag, error_ty, empty_children, custom_error, validate_method) =
-        match extract_protocol_config(&input.attrs) {
-            Ok(Some(config)) => config,
-            Ok(None) => {
-                return syn::Error::new_spanned(
-                    &input.ident,
-                    "ProtocolNode requires #[protocol(tag = \"...\")]",
-                )
-                .to_compile_error()
-                .into();
-            }
-            Err(e) => return e.to_compile_error().into(),
-        };
+    let ProtocolConfig {
+        tag,
+        error_ty,
+        empty_children,
+        custom_error,
+        validate_method,
+    } = match extract_protocol_config(&input.attrs) {
+        Ok(Some(config)) => config,
+        Ok(None) => {
+            return syn::Error::new_spanned(
+                &input.ident,
+                "ProtocolNode requires #[protocol(tag = \"...\")]",
+            )
+            .to_compile_error()
+            .into();
+        }
+        Err(e) => return e.to_compile_error().into(),
+    };
 
     let fields = match &input.data {
         Data::Struct(data) => match &data.fields {
@@ -655,18 +660,15 @@ struct ChildFieldInfo {
     kind: ChildKind,
 }
 
-fn extract_protocol_config(
-    attrs: &[syn::Attribute],
-) -> Result<
-    Option<(
-        String,
-        proc_macro2::TokenStream,
-        bool,
-        bool,
-        Option<syn::Ident>,
-    )>,
-    syn::Error,
-> {
+struct ProtocolConfig {
+    tag: String,
+    error_ty: proc_macro2::TokenStream,
+    empty_children: bool,
+    custom_error: bool,
+    validate_method: Option<syn::Ident>,
+}
+
+fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolConfig>, syn::Error> {
     for attr in attrs {
         if attr.path().is_ident("protocol") {
             let mut tag = None;
@@ -693,13 +695,13 @@ fn extract_protocol_config(
                 let custom_error = error_ty.is_some();
                 let error_ty =
                     error_ty.unwrap_or_else(|| quote!(::wacore::protocol::ProtocolNodeError));
-                return Ok(Some((
+                return Ok(Some(ProtocolConfig {
                     tag,
                     error_ty,
                     empty_children,
                     custom_error,
                     validate_method,
-                )));
+                }));
             }
         }
     }
