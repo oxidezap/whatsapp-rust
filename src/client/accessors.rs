@@ -595,6 +595,7 @@ impl Client {
             .queue
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .batches
             .iter()
             .map(|batch| batch.mutations.len())
             .sum();

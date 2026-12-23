@@ -8767,11 +8767,7 @@ fn log_mutation_dispatched(
 /// Dispatch ordering state, allocated once so `Client` pays one pointer
 /// for the queue, the serializer and the sequence together.
 pub(crate) struct AppStateDispatchState {
-    pub(crate) queue: std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>,
-    /// Serializes mutation dispatch so a retained tail replay cannot be
-    /// overtaken by a newer batch from a concurrent sync. Contended
-    /// callers defer instead of waiting (see dispatch_collection_mutations).
-    pub(crate) lock: Mutex<()>,
+    pub(crate) queue: std::sync::Mutex<DispatchQueueState>,
     pub(crate) seq: AtomicU64,
     /// A mutation drain failed with its event possibly retained in the
     /// bus; the next dispatch owes that acceptance before reporting
@@ -8779,11 +8775,34 @@ pub(crate) struct AppStateDispatchState {
     pub(crate) acceptance_owed: AtomicBool,
 }
 
+/// Retained batches plus the serializer holder flag, under one lock so
+/// a contended caller retaining its batch and the holder's final queue
+/// check cannot interleave into a batch nobody owns.
+#[derive(Default)]
+pub(crate) struct DispatchQueueState {
+    pub(crate) batches: std::collections::VecDeque<PendingAppStateDispatch>,
+    holder: bool,
+}
+
+/// Releases the serializer on drop, including cancellation.
+struct DispatchHolderGuard {
+    state: Arc<AppStateDispatchState>,
+}
+
+impl Drop for DispatchHolderGuard {
+    fn drop(&mut self) {
+        self.state
+            .queue
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .holder = false;
+    }
+}
+
 impl AppStateDispatchState {
     pub(crate) fn new() -> Self {
         Self {
-            queue: std::sync::Mutex::new(std::collections::VecDeque::new()),
-            lock: Mutex::new(()),
+            queue: std::sync::Mutex::new(DispatchQueueState::default()),
             seq: AtomicU64::new(0),
             acceptance_owed: AtomicBool::new(false),
         }
@@ -8819,19 +8838,26 @@ struct IncomingDispatchGuard {
 }
 
 fn retain_pending_dispatch(
-    queue: &std::sync::Mutex<std::collections::VecDeque<PendingAppStateDispatch>>,
+    queue: &std::sync::Mutex<DispatchQueueState>,
     batch: PendingAppStateDispatch,
 ) {
     let mut queue = queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    insert_pending_dispatch(&mut queue.batches, batch);
+}
+
+fn insert_pending_dispatch(
+    batches: &mut std::collections::VecDeque<PendingAppStateDispatch>,
+    batch: PendingAppStateDispatch,
+) {
     // Commit order, not enqueue order: a newer batch retained while an
     // older caller was still waiting must not replay ahead of it.
-    let position = queue
+    let position = batches
         .iter()
         .position(|pending| pending.seq > batch.seq)
-        .unwrap_or(queue.len());
-    queue.insert(position, batch);
+        .unwrap_or(batches.len());
+    batches.insert(position, batch);
 }
 
 impl Drop for IncomingDispatchGuard {
@@ -8903,8 +8929,26 @@ impl Client {
         // reports deferred; the holder drains the queue before
         // releasing the serializer, so the batch still dispatches in
         // order once the consumer moves.
-        let Some(_dispatch_lock) = self.app_state_dispatch.lock.try_lock() else {
-            return false;
+        let _holder = {
+            let mut queue = self
+                .app_state_dispatch
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if queue.holder {
+                // Retain under the same lock the holder's final queue
+                // check takes, so this batch always has an owner.
+                if let Some(batch) = incoming.batch.take()
+                    && !batch.mutations.is_empty()
+                {
+                    insert_pending_dispatch(&mut queue.batches, batch);
+                }
+                return false;
+            }
+            queue.holder = true;
+            DispatchHolderGuard {
+                state: Arc::clone(&self.app_state_dispatch),
+            }
         };
         // Retained tails replay before this batch when they were
         // committed earlier, or when they carry an older version of
@@ -8920,12 +8964,12 @@ impl Client {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                let position = queue.iter().position(|pending| {
+                let position = queue.batches.iter().position(|pending| {
                     pending.seq < incoming_seq
                         || (pending.collection == incoming_collection
                             && pending.version < incoming_version)
                 });
-                position.and_then(|position| queue.remove(position))
+                position.and_then(|position| queue.batches.remove(position))
             };
             let Some(pending) = pending else {
                 break;
@@ -8985,7 +9029,7 @@ impl Client {
                     .queue
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
-                queue.pop_front()
+                queue.batches.pop_front()
             };
             let Some(pending) = pending else {
                 break;
@@ -26349,6 +26393,7 @@ mod critical_bootstrap_tests {
             .queue
             .lock()
             .unwrap()
+            .batches
             .iter()
             .map(|batch| batch.mutations.len())
             .sum();
@@ -26371,7 +26416,13 @@ mod critical_bootstrap_tests {
         assert_eq!(consumer.await.unwrap(), 3);
         assert_eq!(channel.stats().dropped_full, 0);
         assert!(
-            client.app_state_dispatch.queue.lock().unwrap().is_empty(),
+            client
+                .app_state_dispatch
+                .queue
+                .lock()
+                .unwrap()
+                .batches
+                .is_empty(),
             "nothing retained after replay"
         );
     }
