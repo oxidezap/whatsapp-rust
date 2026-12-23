@@ -1775,12 +1775,12 @@ pub(crate) struct PreparedRetransmission {
 pub(crate) enum RetryRoster {
     Public,
     Refreshed {
-        info: Arc<wacore::client::context::GroupRoutingInfo>,
+        info: crate::features::RetrySnapshot,
         generation: u64,
         own_request: bool,
     },
     Receipt {
-        info: Option<Arc<wacore::client::context::GroupRoutingInfo>>,
+        info: Option<crate::features::RetrySnapshot>,
         generation: u64,
     },
 }
@@ -2718,7 +2718,7 @@ impl Client {
     async fn refresh_retry_roster(
         &self,
         chat: &Jid,
-    ) -> Result<Arc<wacore::client::context::GroupRoutingInfo>, RetryPrepareError> {
+    ) -> Result<crate::features::RetrySnapshot, RetryPrepareError> {
         let groups = self.groups();
         match wacore::runtime::timeout(
             &*self.runtime,
@@ -3485,7 +3485,7 @@ impl Client {
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
         let cached_group_info = if info.chat.is_group() && !is_history_bundle {
-            self.groups().routing_snapshot(&info.chat).await
+            self.groups().retry_roster(&info.chat).await
         } else {
             None
         };
@@ -3930,7 +3930,7 @@ impl Client {
         retry_generation: u64,
     ) -> Result<Option<Box<PreparedRetransmission>>, SendError> {
         let mut group_info = None;
-        let mut check_membership = false;
+        let mut admission_snapshot = None;
         let mut alias_check = None;
         let has_any_history_payload =
             wacore::send::contains_group_history_payload(&request.message);
@@ -4044,8 +4044,7 @@ impl Client {
                 return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
             }
             let own_request = own_device_verified(&requesters, own.pn.as_ref(), own.lid.as_ref());
-            check_membership = !own_request;
-            group_info = match roster {
+            let snapshot = match roster {
                 Some(RetryRoster::Receipt { info, generation }) => {
                     if retry_generation != generation {
                         return Err(RetryPrepareError::GroupRecipientUnauthorized.into());
@@ -4062,8 +4061,13 @@ impl Client {
                     }
                     Some(info)
                 }
-                _ => self.groups().routing_snapshot(&chat).await,
+                _ => self.groups().retry_roster(&chat).await,
             };
+            group_info = snapshot.as_ref().map(|s| Arc::clone(&s.info));
+            if !own_request {
+                admission_snapshot =
+                    Some(snapshot.ok_or(RetryPrepareError::GroupRecipientUnauthorized)?);
+            }
             if own_request && group_info.is_none() {
                 group_info = self.groups().retry_routing_for_own_device(&chat).await?;
             }
@@ -4328,16 +4332,13 @@ impl Client {
         } else {
             None
         };
-        if check_membership {
-            let expected = group_info
-                .as_ref()
-                .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
+        if let Some(expected) = admission_snapshot.as_ref() {
             let socket = self.get_noise_socket()?;
             let guard = self
                 .groups()
-                .lock_matching_retry_snapshot(&chat, expected)
+                .metadata_guard(&chat, true)
                 .await
-                .ok_or(RetryPrepareError::GroupRecipientUnauthorized)?;
+                .map_err(|_| RetryPrepareError::GroupRecipientUnauthorized)?;
             let shutdown = self.connection_shutdown_signal();
             let scope = crate::client::NotificationScope::new(retry_generation, &shutdown);
             if !scope.is_current(self) {
@@ -4350,48 +4351,42 @@ impl Client {
             let enqueue = socket.enqueue_send(plaintext.into());
             futures::pin_mut!(enqueue);
             let mut validation = None;
-            let mut roster = None;
-            let mut waited = false;
-            let admission = std::future::poll_fn(|cx| {
-                use std::future::Future;
-                use std::task::Poll;
-                // A pending roster read or enqueue drops this guard. Each
-                // subsequent poll must validate the mapping again.
-                let _mutation = if let Some(alias) = &alias_check {
-                    let check = validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
-                    let result = check.as_mut().poll(cx);
-                    waited |= result.is_pending();
-                    let Some(lock) = std::task::ready!(result) else {
-                        return Poll::Ready(None);
+            let receiver = {
+                let mut roster = std::pin::pin!(guard.matches_retry_snapshot(expected));
+                let admission = std::future::poll_fn(|cx| {
+                    use std::future::Future;
+                    use std::task::Poll;
+                    // A pending roster read or enqueue drops this guard. Each
+                    // subsequent poll must validate the mapping again.
+                    let _mutation = if let Some(alias) = &alias_check {
+                        let check =
+                            validation.get_or_insert_with(|| Box::pin(alias.validate(self)));
+                        let Some(lock) = std::task::ready!(check.as_mut().poll(cx)) else {
+                            return Poll::Ready(None);
+                        };
+                        check.as_mut().set(alias.validate(self));
+                        Some(lock)
+                    } else {
+                        None
                     };
-                    check.as_mut().set(alias.validate(self));
-                    Some(lock)
-                } else {
-                    None
-                };
-                // The group lane serializes writes, but cannot pin a cache
-                // entry. The initial check suffices only until the first wait.
-                if waited {
-                    let check = roster
-                        .get_or_insert_with(|| Box::pin(guard.matches_retry_snapshot(expected)));
-                    if !std::task::ready!(check.as_mut().poll(cx)) {
+                    // The group lane orders removals, but TTL or capacity eviction
+                    // can still occur during marshalling or a capacity wait.
+                    if !std::task::ready!(roster.as_mut().poll(cx)) {
                         return Poll::Ready(None);
                     }
-                    check.as_mut().set(guard.matches_retry_snapshot(expected));
-                }
-                waited = true;
-                enqueue.as_mut().poll(cx).map(Some)
-            });
-            let receiver = wacore::runtime::timeout(
-                &*self.runtime,
-                crate::send::OWNED_MARKING_WAIT,
-                scope.run(self, admission),
-            )
-            .await
-            .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
-            .flatten()
-            .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??;
-            drop(roster);
+                    roster.as_mut().set(guard.matches_retry_snapshot(expected));
+                    enqueue.as_mut().poll(cx).map(Some)
+                });
+                wacore::runtime::timeout(
+                    &*self.runtime,
+                    crate::send::OWNED_MARKING_WAIT,
+                    scope.run(self, admission),
+                )
+                .await
+                .map_err(|_| RetryPrepareError::GroupRetryQueueTimeout)?
+                .flatten()
+                .ok_or(RetryPrepareError::GroupRecipientUnauthorized)??
+            };
             drop(guard);
             crate::socket::NoiseSocket::await_send(receiver).await?;
             return Ok(None);
@@ -7409,6 +7404,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn group_retry_rejects_eviction_during_marshalling_without_a_queue_wait() {
+        use futures::FutureExt as _;
+        use std::task::{Context, Wake, Waker};
+        struct Evict(Arc<Client>, Jid);
+        impl Wake for Evict {
+            fn wake(self: Arc<Self>) {
+                self.0
+                    .get_group_cache()
+                    .try_invalidate(&self.1)
+                    .now_or_never()
+                    .unwrap()
+                    .unwrap();
+            }
+        }
+
+        let f = OwnDeviceRetryFixture::new("retry_immediate").await;
+        let transport = install_capturing_roster_socket(&f);
+        let group: Jid = "120363021033254949@g.us".parse().unwrap();
+        let id = "RETRY-IMMEDIATE";
+        seed_roster_cache(&f, &group, vec![f.peer_pn.clone()]).await;
+        bind_peer(&f, &group, id, &hello()).await;
+        // The sent-node observer runs synchronously before the queue poll.
+        let mut waiter = f
+            .client
+            .wait_for_sent_node(crate::client::NodeFilter::tag("message").attr("id", id));
+        let waker = Waker::from(Arc::new(Evict(f.client.clone(), group.clone())));
+        assert!(
+            Future::poll(
+                std::pin::Pin::new(&mut waiter),
+                &mut Context::from_waker(&waker)
+            )
+            .is_pending()
+        );
+        let result = f
+            .client
+            .retransmit_message(peer_request(&f, &group, hello(), id))
+            .await;
+        assert!(waiter.try_recv().unwrap().is_some());
+        assert!(f.client.get_group_cache().get(&group).await.is_none());
+        assert_eq!(transport.sent_count(), 0);
+        assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+    }
+
+    #[tokio::test]
     async fn group_retry_rechecks_eviction_after_queue_capacity_wait() {
         for (alias, evict) in [(false, true), (true, true), (false, false), (true, false)] {
             let f = OwnDeviceRetryFixture::new("retry_capacity").await;
@@ -7577,7 +7616,18 @@ mod tests {
 
     #[tokio::test]
     async fn group_retry_rechecks_membership_after_session_wait() {
-        for (evict, refresh) in [(false, false), (true, false), (true, true)] {
+        enum Change {
+            Replace,
+            Evict,
+            PeerRemoval,
+        }
+        for (change, refresh) in [
+            (Change::Replace, false),
+            (Change::Evict, false),
+            (Change::Evict, true),
+            (Change::PeerRemoval, true),
+            (Change::PeerRemoval, false),
+        ] {
             let f = OwnDeviceRetryFixture::new("retry_departure").await;
             let transport = install_capturing_roster_socket(&f);
             let group: Jid = "120363021033254949@g.us".parse().unwrap();
@@ -7630,14 +7680,30 @@ mod tests {
             })
             .await
             .unwrap();
-            if evict {
-                f.client
-                    .get_group_cache()
-                    .try_invalidate(&group)
-                    .await
-                    .unwrap();
-            } else {
-                seed_roster_cache(&f, &group, vec![Jid::pn("15550000099")]).await;
+            match change {
+                Change::PeerRemoval => {
+                    let (peer, _) = crate::test_utils::create_iq_test_client_with_backend(
+                        f.client.persistence_manager.backend(),
+                    )
+                    .await;
+                    let metadata = peer.lock_group_membership_change(&group, None, true).await;
+                    let mut loaded = metadata.current_or_persisted().await.unwrap().unwrap();
+                    loaded
+                        .info_mut()
+                        .remove_participants(&[f.peer_pn.user.as_str()]);
+                    assert!(loaded.info().participants.is_empty());
+                    metadata.publish_patch_scoped(loaded, None).await.unwrap();
+                }
+                Change::Evict => {
+                    f.client
+                        .get_group_cache()
+                        .try_invalidate(&group)
+                        .await
+                        .unwrap();
+                }
+                Change::Replace => {
+                    seed_roster_cache(&f, &group, vec![Jid::pn("15550000099")]).await
+                }
             }
             drop(guard);
             assert_retry_prepare_error(

@@ -2125,9 +2125,10 @@ mod publication {
     use super::{Client, GroupMetadataRegistry, Jid};
     use async_lock::{Mutex as Lane, MutexGuardArc};
     use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
     enum Store {
         Backend(usize),
         Cache(usize, &'static str),
@@ -2184,7 +2185,13 @@ mod publication {
         }
     }
 
-    pub(super) fn note_mutation(client: &Client, jid: &Jid, change: Change) {
+    pub(super) fn note_mutation(guards: &Guards, client: &Client, jid: &Jid, change: Change) {
+        if matches!(change, Change::Roster) {
+            guards.stores.backend.begin_change();
+        }
+        if let Some(cache) = &guards.stores.cache {
+            cache.begin_change();
+        }
         let readers = BULK.lock().unwrap_or_else(|p| p.into_inner());
         if readers.is_empty() {
             return;
@@ -2201,8 +2208,13 @@ mod publication {
     }
 
     type Key = (Store, Jid);
-    type Bucket = Mutex<Vec<(Key, Weak<Lane<Registration>>)>>;
-    struct Registration(Key);
+    type Bucket = Mutex<Vec<(Key, Weak<Registration>)>>;
+    #[derive(Debug)]
+    struct Registration {
+        key: Key,
+        revision: AtomicUsize,
+        lock: Arc<Lane<()>>,
+    }
 
     // Buckets hold only active publishers and waiters. Hash collisions share
     // a short registry lookup, never a lock held across I/O.
@@ -2212,19 +2224,35 @@ mod publication {
         &LANES[HASHER.hash_one(key) as usize % LANES.len()]
     }
 
+    // Readers can begin during a write. An odd revision cannot survive
+    // release of the lane, even when the writer was cancelled.
+    impl Registration {
+        fn begin_change(&self) {
+            self.revision.fetch_or(1, Ordering::Relaxed);
+        }
+
+        fn finish_change(&self) {
+            let revision = self.revision.load(Ordering::Relaxed);
+            if revision & 1 != 0 {
+                self.revision
+                    .store(revision.wrapping_add(1), Ordering::Relaxed);
+            }
+        }
+    }
+
     impl Drop for Registration {
         fn drop(&mut self) {
-            let mut lanes = bucket(&self.0).lock().unwrap_or_else(|p| p.into_inner());
+            let mut lanes = bucket(&self.key).lock().unwrap_or_else(|p| p.into_inner());
             if let Some(index) = lanes
                 .iter()
-                .position(|(key, lane)| key == &self.0 && lane.strong_count() == 0)
+                .position(|(key, lane)| key == &self.key && lane.strong_count() == 0)
             {
                 lanes.swap_remove(index);
             }
         }
     }
 
-    fn lane(store: Store, jid: &Jid) -> Arc<Lane<Registration>> {
+    fn lane(store: Store, jid: &Jid) -> Arc<Registration> {
         let key = (store, jid.clone());
         let mut lanes = bucket(&key).lock().unwrap_or_else(|p| p.into_inner());
         if let Some(lane) = lanes
@@ -2233,15 +2261,82 @@ mod publication {
         {
             return lane;
         }
-        let lane = Arc::new(Lane::new(Registration(key.clone())));
+        let lane = Arc::new(Registration {
+            key: key.clone(),
+            revision: AtomicUsize::new(0),
+            lock: Arc::new(Lane::new(())),
+        });
         lanes.push((key, Arc::downgrade(&lane)));
         lane
     }
 
+    #[derive(Clone, Debug)]
+    struct Shared {
+        backend: Arc<Registration>,
+        cache: Option<Arc<Registration>>,
+    }
+
+    impl Shared {
+        fn new(client: &Client, jid: &Jid) -> Self {
+            let stores = Stores::of(client);
+            Self {
+                backend: lane(stores.backend, jid),
+                cache: stores.cache.map(|store| lane(store, jid)),
+            }
+        }
+
+        fn revisions(&self) -> (usize, Option<usize>) {
+            (
+                self.backend.revision.load(Ordering::Relaxed),
+                self.cache
+                    .as_ref()
+                    .map(|store| store.revision.load(Ordering::Relaxed)),
+            )
+        }
+    }
+
+    // Hold the registrations, not their locks, across IQ and session waits.
+    // A reader compares the revisions while holding both publication locks.
+    #[derive(Debug)]
+    pub(super) struct Checkpoint(Shared, (usize, Option<usize>));
+
+    impl Checkpoint {
+        pub(super) fn capture(client: &Client, jid: &Jid) -> Self {
+            let stores = Shared::new(client, jid);
+            let revisions = stores.revisions();
+            Self(stores, revisions)
+        }
+
+        pub(super) fn unchanged(&self) -> bool {
+            self.0.revisions() == self.1
+        }
+    }
+
     pub(super) struct Guards {
         _local: MutexGuardArc<()>,
-        _backend: MutexGuardArc<Registration>,
-        _cache: Option<MutexGuardArc<Registration>>,
+        _backend: MutexGuardArc<()>,
+        _cache: Option<MutexGuardArc<()>>,
+        stores: Shared,
+    }
+
+    impl Guards {
+        fn finish_changes(&self) {
+            self.stores.backend.finish_change();
+            if let Some(cache) = &self.stores.cache {
+                cache.finish_change();
+            }
+        }
+
+        pub(super) fn checkpoint(&self) -> Checkpoint {
+            self.finish_changes();
+            Checkpoint(self.stores.clone(), self.stores.revisions())
+        }
+    }
+
+    impl Drop for Guards {
+        fn drop(&mut self) {
+            self.finish_changes();
+        }
     }
 
     #[inline(never)]
@@ -2249,17 +2344,31 @@ mod publication {
         // Always take distribution, backend, then custom cache. Either store
         // can be shared independently, including by a detached publisher.
         let local = client.group_distribution_lock(jid).await;
-        let stores = Stores::of(client);
-        let backend = lane(stores.backend, jid).lock_arc().await;
-        let cache = match stores.cache {
-            Some(store) => Some(lane(store, jid).lock_arc().await),
+        let stores = Shared::new(client, jid);
+        let backend = stores.backend.lock.lock_arc().await;
+        let cache = match &stores.cache {
+            Some(store) => Some(store.lock.lock_arc().await),
             None => None,
         };
         Guards {
             _local: local,
             _backend: backend,
             _cache: cache,
+            stores,
         }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RetrySnapshot {
+    pub(crate) info: Arc<GroupRoutingInfo>,
+    checkpoint: publication::Checkpoint,
+}
+
+impl std::ops::Deref for RetrySnapshot {
+    type Target = Arc<GroupRoutingInfo>;
+    fn deref(&self) -> &Self::Target {
+        &self.info
     }
 }
 
@@ -2449,8 +2558,16 @@ impl GroupMetadataGuard<'_> {
         self.client.groups().routing_snapshot(self.jid).await
     }
 
-    pub(crate) async fn matches_retry_snapshot(&self, expected: &Arc<GroupRoutingInfo>) -> bool {
-        same_routing_snapshot(Some(expected), self.current().await.as_ref())
+    pub(crate) async fn matches_retry_snapshot(&self, expected: &RetrySnapshot) -> bool {
+        if !same_routing_snapshot(Some(&expected.info), self.current().await.as_ref()) {
+            return false;
+        }
+        if !expected.checkpoint.unchanged() {
+            // A peer changed storage without replacing our private cache.
+            recovery_state::warm_rejected_remember(self.client, self.jid);
+            return false;
+        }
+        true
     }
 
     async fn publish_retry_snapshot(
@@ -2623,7 +2740,12 @@ impl GroupMetadataGuard<'_> {
         if scope.is_some_and(|scope| !scope.is_current(self.client)) {
             return false;
         }
-        publication::note_mutation(self.client, self.jid, publication::Change::Roster);
+        publication::note_mutation(
+            &self._guard,
+            self.client,
+            self.jid,
+            publication::Change::Roster,
+        );
         true
     }
 
@@ -2639,7 +2761,7 @@ impl GroupMetadataGuard<'_> {
         info: Arc<GroupRoutingInfo>,
         change: publication::Change,
     ) -> bool {
-        publication::note_mutation(self.client, self.jid, change);
+        publication::note_mutation(&self._guard, self.client, self.jid, change);
         self.client
             .group_metadata_inflight
             .drop_group_server_refresh(self.jid);
@@ -3888,40 +4010,25 @@ impl<'a> Groups<'a> {
         (!recovery_state::warm_rejected_contains(self.client, jid)).then_some(info)
     }
 
+    pub(crate) async fn retry_roster(&self, jid: &Jid) -> Option<RetrySnapshot> {
+        let checkpoint = publication::Checkpoint::capture(self.client, jid);
+        let info = self.routing_snapshot(jid).await?;
+        Some(RetrySnapshot { info, checkpoint })
+    }
+
     pub(crate) async fn retry_routing_for_own_device(
         &self,
         jid: &Jid,
     ) -> Result<Option<Arc<GroupRoutingInfo>>, RetryPrepareError> {
-        self.lock_retry_routing(jid, None)
-            .await
-            .map(|(_, info)| info)
-    }
-
-    // Only a linked device can use disk for addressing. An external retry
-    // must still see the expected roster in the warm cache at admission.
-    #[inline(never)]
-    async fn lock_retry_routing<'g>(
-        &self,
-        jid: &'g Jid,
-        expected: Option<&Arc<GroupRoutingInfo>>,
-    ) -> Result<(GroupMetadataGuard<'g>, Option<Arc<GroupRoutingInfo>>), RetryPrepareError>
-    where
-        'a: 'g,
-    {
         wacore::runtime::timeout(
             &*self.client.runtime,
             crate::send::OWNED_MARKING_WAIT,
             async {
-                let guard = self.client.lock_group_metadata(jid).await;
-                let info = if let Some(expected) = expected {
-                    if !guard.matches_retry_snapshot(expected).await {
-                        return Err(RetryPrepareError::GroupRecipientUnauthorized);
-                    }
-                    None
-                } else {
-                    guard.retry_snapshot(true).await?
-                };
-                Ok((guard, info))
+                self.client
+                    .lock_group_metadata(jid)
+                    .await
+                    .retry_snapshot(true)
+                    .await
             },
         )
         .await
@@ -3956,7 +4063,7 @@ impl<'a> Groups<'a> {
     pub(crate) async fn refresh_retry_routing(
         &self,
         jid: &Jid,
-    ) -> Result<Arc<GroupRoutingInfo>, GroupError> {
+    ) -> Result<RetrySnapshot, GroupError> {
         let client = self
             .client
             .self_weak
@@ -3966,11 +4073,20 @@ impl<'a> Groups<'a> {
         let generation = client
             .connection_generation
             .load(std::sync::atomic::Ordering::Acquire);
-        let cached = client.get_group_cache().get(jid).await;
-        let cold = if cached.is_none() || recovery_state::warm_rejected_contains(&client, jid) {
-            Some(client.lock_group_metadata(jid).await)
+        enum Start<'g> {
+            Cold(GroupMetadataGuard<'g>),
+            Warm(RetrySnapshot),
+        }
+        let guard = self.client.lock_group_metadata(jid).await;
+        let start = if let Some(cached) = guard.current().await {
+            let checkpoint = guard._guard.checkpoint();
+            drop(guard);
+            Start::Warm(RetrySnapshot {
+                info: cached,
+                checkpoint,
+            })
         } else {
-            None
+            Start::Cold(guard)
         };
         let GroupMetadataOutcome::Full(group) = client.execute(GroupQueryIq::new(jid)).await?
         else {
@@ -3988,11 +4104,11 @@ impl<'a> Groups<'a> {
             info.set_lid_to_pn_map(wire_map.clone());
         }
         self.fill_group_info_pns(&mut info).await;
-        let metadata = match cold {
-            Some(guard) => guard,
-            None => {
-                let guard = client.lock_group_metadata(jid).await;
-                if !same_routing_snapshot(cached.as_ref(), guard.current().await.as_ref()) {
+        let metadata = match start {
+            Start::Cold(guard) => guard,
+            Start::Warm(cached) => {
+                let guard = self.client.lock_group_metadata(jid).await;
+                if !guard.matches_retry_snapshot(&cached).await {
                     return Err(GroupError::InvalidRequest(
                         "group changed during retry".into(),
                     ));
@@ -4036,7 +4152,10 @@ impl<'a> Groups<'a> {
             };
             let info = Arc::new(info);
             let installed = metadata.publish_retry_snapshot(&info, preservation).await;
-            let _ = tx.send(installed.then_some(info));
+            let _ = tx.send(installed.then(|| RetrySnapshot {
+                info,
+                checkpoint: metadata._guard.checkpoint(),
+            }));
         }));
         rx.await
             .ok()
@@ -4072,20 +4191,6 @@ impl<'a> Groups<'a> {
             return Ok(None);
         }
         Ok(Some(guard))
-    }
-
-    pub(crate) async fn lock_matching_retry_snapshot<'g>(
-        &self,
-        jid: &'g Jid,
-        expected: &Arc<GroupRoutingInfo>,
-    ) -> Option<GroupMetadataGuard<'g>>
-    where
-        'a: 'g,
-    {
-        self.lock_retry_routing(jid, Some(expected))
-            .await
-            .ok()
-            .map(|(guard, _)| guard)
     }
 
     /// Routing view of a group using the requested cache freshness policy.
@@ -4144,7 +4249,7 @@ impl<'a> Groups<'a> {
 
     /// Acquire the group metadata lane, optionally bounded. The bounded
     /// form shares the send path's distribution-lock deadline and error.
-    async fn metadata_guard<'g>(
+    pub(crate) async fn metadata_guard<'g>(
         &self,
         jid: &'g Jid,
         bound: bool,
@@ -13052,6 +13157,70 @@ mod tests {
             Some(members)
         );
         client.signal_shutdown_sync();
+    }
+
+    #[tokio::test]
+    async fn retry_started_during_a_peer_disk_patch_cannot_use_the_old_private_roster() {
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, _) =
+            crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+        let (peer, _) = crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        let group: Jid = "120363000000000273@g.us".parse().unwrap();
+        let info = Arc::new(GroupRoutingInfo::new(
+            vec![Jid::pn("1555000598")],
+            AddressingMode::Pn,
+        ));
+        assert!(client.lock_group_metadata(&group).await.publish(info).await);
+        let writer = peer.lock_group_membership_change(&group, None, true).await;
+        let mut loaded = writer.current_or_persisted().await.unwrap().unwrap();
+        loaded.info_mut().remove_participants(&["1555000598"]);
+        let expected = client.groups().retry_roster(&group).await.unwrap();
+        writer.publish_patch_scoped(loaded, None).await.unwrap();
+        drop(writer);
+        let reader = client.lock_group_metadata(&group).await;
+        assert!(!reader.matches_retry_snapshot(&expected).await);
+        assert!(reader.current().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn warm_retry_refresh_cannot_overwrite_a_peer_removal() {
+        let backend = crate::test_utils::create_test_backend().await;
+        let (client, socket) =
+            crate::test_utils::create_iq_test_client_with_backend(backend.clone()).await;
+        let (peer, transport) =
+            crate::test_utils::create_iq_test_client_with_backend(backend).await;
+        let group: Jid = "120363000000000272@g.us".parse().unwrap();
+        let owner = Jid::pn("1555000597");
+        let removed = Jid::pn("1555000598");
+        let old = vec![owner.clone(), removed.clone()];
+        let info = Arc::new(GroupRoutingInfo::new(old.clone(), AddressingMode::Pn));
+        assert!(client.lock_group_metadata(&group).await.publish(info).await);
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group), async {
+            let id = pending_group_query(&socket, 0).await;
+            remove_participants_roundtrip(
+                &peer,
+                &transport,
+                &group,
+                std::slice::from_ref(&removed),
+                &[(removed.clone(), None, None)],
+                0,
+            )
+            .await;
+            assert_eq!(
+                bulk_persisted_participants(&peer, &group).await,
+                Some(vec![owner.clone()])
+            );
+            crate::test_utils::answer_iq(&client, &id, &routing_full_result(&id, &group, &old))
+                .await;
+        });
+        assert!(result.is_err(), "a peer removed a member during the IQ");
+        assert_eq!(
+            bulk_persisted_participants(&peer, &group).await,
+            Some(vec![owner])
+        );
+        assert!(groups.routing_snapshot(&group).await.is_none());
+        assert_eq!(socket.sent_count(), 1);
     }
 
     #[tokio::test]
