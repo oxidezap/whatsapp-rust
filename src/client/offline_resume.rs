@@ -843,7 +843,7 @@ pub(crate) async fn send_first_batch(client: Arc<Client>, total: usize) {
     // One attempt, no retry budget and no failed-pull record: fixtures arm
     // drains on clients with no socket, and the arming is what they are
     // after. Production first batches go through `spawn_first_batch`.
-    let _ = send_batch(&client, BATCH_SIZE).await;
+    let _ = send_batch(&client, generation, BATCH_SIZE).await;
 }
 
 /// WA Web's `ShiftTimer` (`WAWebBlockingOfflineResumeManager.$12`/`$13`): a
@@ -955,9 +955,19 @@ pub(crate) fn on_offline_stanza_arrived(
     (!lane_bound).then(|| pacing.track(Work::Booked))
 }
 
-async fn send_batch(client: &Client, count: u32) -> Result<(), ()> {
+async fn send_batch(client: &Client, generation: u64, count: u32) -> Result<(), ()> {
     let node = build_offline_batch_request(count);
-    if let Err(e) = client.send_node(node).await {
+    // Bind the pull to this generation's socket: capture it first, then
+    // verify the generation, so a reconnect swapping the socket cannot
+    // place a booked pull on the replacement connection.
+    let socket = client.get_noise_socket().map_err(|_| ())?;
+    if client.connection_generation.load(Ordering::Acquire) != generation {
+        return Err(());
+    }
+    if let Err(e) = client
+        .send_node_on_socket_observed(node, None, socket)
+        .await
+    {
         warn!(
             target: "Client/OfflineResume",
             "Failed to send <ib><offline_batch count={}>: {:?}",
@@ -991,7 +1001,7 @@ async fn send_pull_retrying(
         if let Some(pacing) = client.offline_batch.current_pacing(generation) {
             pacing.note_stanza_activity();
         }
-        if send_batch(client, BATCH_SIZE).await.is_ok() {
+        if send_batch(client, generation, BATCH_SIZE).await.is_ok() {
             return;
         }
         if attempt == SEND_ATTEMPTS {
@@ -1024,7 +1034,7 @@ async fn resend_failed_pull(client: &Client, generation: u64) {
     // batch request's does.
     pacing.note_stanza_activity();
     pacing.mark_batch_inflight();
-    if send_batch(client, BATCH_SIZE).await.is_err() {
+    if send_batch(client, generation, BATCH_SIZE).await.is_err() {
         pacing.mark_failed_pull();
     }
 }

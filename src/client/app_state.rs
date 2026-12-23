@@ -6873,7 +6873,7 @@ impl Client {
                     .await;
             }
 
-            Box::pin(self.dispatch_collection_mutations(
+            let dispatched = Box::pin(self.dispatch_collection_mutations(
                 mutations,
                 name,
                 new_state.version,
@@ -6881,6 +6881,11 @@ impl Client {
                 full_sync,
             ))
             .await;
+            if !dispatched {
+                // Abandoned drain: the tail is retained for replay, and
+                // this run reports deferred instead of completed.
+                outcome = SyncOutcome::Deferred;
+            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {
@@ -6968,7 +6973,7 @@ impl Client {
             }
 
             state = new_state;
-            has_more = list.has_more_patches;
+            has_more = list.has_more_patches && dispatched;
             debug!(target: "Client/AppState", "After processing batch name={:?} has_more={has_more} new_version={}", name, state.version);
         }
 
@@ -7666,7 +7671,7 @@ impl Client {
                     // also flushes its pruned comparison durably before
                     // the operation is released below. Event provenance
                     // stays false; log volume follows the snapshot replay.
-                    Box::pin(self.dispatch_collection_mutations(
+                    let dispatched = Box::pin(self.dispatch_collection_mutations(
                         mutations,
                         list.name,
                         new_state.version,
@@ -7674,8 +7679,9 @@ impl Client {
                         replaying_snapshot,
                     ))
                     .await;
-                    let mut finish_ok = true;
-                    if list.name == WAPatchName::Regular
+                    let mut finish_ok = dispatched;
+                    if dispatched
+                        && list.name == WAPatchName::Regular
                         && !list.has_more_patches
                         && list.error.is_none()
                     {
@@ -8009,7 +8015,7 @@ impl Client {
                 // for exactly the recovery path that exists to unstick a
                 // collection. `full_sync = true`: a recovery replaces the
                 // whole collection, so per-mutation lines stay at TRACE.
-                Box::pin(self.dispatch_collection_mutations(
+                let dispatched = Box::pin(self.dispatch_collection_mutations(
                     mutations,
                     patch_name,
                     recovery_version,
@@ -8018,8 +8024,16 @@ impl Client {
                 ))
                 .await;
                 if patch_name == WAPatchName::Regular {
-                    let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
-                    if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
+                    if dispatched {
+                        let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
+                        if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt))
+                            .await
+                        {
+                            self.converge_after_dropped_recovery_weak(patch_name);
+                        }
+                    } else {
+                        // Tail retained for replay; do not finish the
+                        // snapshot over undelivered mutations.
                         self.converge_after_dropped_recovery_weak(patch_name);
                     }
                 }
@@ -8932,7 +8946,7 @@ impl Client {
             unreachable!("checked above")
         };
         let (mutations, state, collection, source) = committed.into_parts();
-        Box::pin(self.dispatch_collection_mutations(
+        let dispatched = Box::pin(self.dispatch_collection_mutations(
             mutations,
             collection,
             state.version,
@@ -8948,7 +8962,7 @@ impl Client {
         // operation or read instead. The ownership gate matches the
         // plain-error branch: a caller that never held the operation
         // for this collection must not settle its markers.
-        if holds_operation && collection == WAPatchName::Regular {
+        if dispatched && holds_operation && collection == WAPatchName::Regular {
             self.chat_assignments()
                 .reconcile_business_assignments()
                 .await;
