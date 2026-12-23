@@ -1090,9 +1090,6 @@ impl CoreEventBus {
             .map(|entry| entry.seq)
     }
 
-    /// Events currently retained for guaranteed sections. Zero on the warm
-    /// path; nonzero means a bounded consumer is behind and a producer is
-    /// (or is about to be) backpressured at its drain.
     /// Next capture sequence a refused guaranteed event will take.
     pub fn captured_next_seq(&self) -> u64 {
         self.inner
@@ -1102,6 +1099,9 @@ impl CoreEventBus {
             .next_seq
     }
 
+    /// Events currently retained for guaranteed sections. Zero on the warm
+    /// path; nonzero means a bounded consumer is behind and a producer is
+    /// (or is about to be) backpressured at its drain.
     pub fn captured_pending(&self) -> usize {
         self.inner
             .capture

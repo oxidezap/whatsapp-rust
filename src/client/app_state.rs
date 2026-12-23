@@ -8965,7 +8965,6 @@ impl Client {
             && self.core.event_bus.captured_pending() > 0
         {
             let section = self.core.event_bus.begin_retained_drain_section();
-            let drain_target = self.core.event_bus.captured_next_seq().saturating_sub(1);
             if !self
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
@@ -9054,6 +9053,7 @@ impl Client {
             // of the retained tail: its event may have been dropped
             // by capture overflow, and the cursor already advanced.
             // Replay is at-least-once if it was merely retained.
+            let drain_target = self.core.event_bus.captured_next_seq().saturating_sub(1);
             if !self
                 .drain_guaranteed_section_bounded(section, Duration::from_secs(5))
                 .await
