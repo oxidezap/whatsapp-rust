@@ -431,7 +431,25 @@ impl Client {
             return InboundCommitState::Durable;
         };
         if info.source.chat.is_newsletter() {
-            let section = self.core.event_bus.begin_guaranteed_section();
+            // The claim is what keeps a redelivery after a withheld ack
+            // from publishing twice when the retained event is accepted
+            // late: probe suppresses a completed claim, and the guard
+            // below completes it only on mailbox acceptance.
+            if matches!(
+                self.probe_message_dispatch(info, &msg, None).await,
+                ProbeOutcome::Suppress { .. }
+            ) {
+                return InboundCommitState::Durable;
+            }
+            let mut publication = PublicationGuard::default();
+            self.admit_message_dispatch(
+                info,
+                false,
+                Some(MessageDispatch::fingerprint(&msg)),
+                false,
+                &mut publication,
+            );
+            let mut section = self.core.event_bus.begin_guaranteed_section();
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()
                     .messages(Arc::from([item]))
@@ -439,14 +457,48 @@ impl Client {
                     .build(),
             ));
             let never = wacore::runtime::ShutdownSignal::never();
-            if !self
-                .drain_guaranteed_section_scoped(section, lane_shutdown.unwrap_or(&never))
+            if self
+                .drain_guaranteed_section_scoped(&mut section, lane_shutdown.unwrap_or(&never))
                 .await
             {
-                self.retry_retained_events_detached();
-                return InboundCommitState::Failed;
+                self.complete_dispatch_publication(publication, [info], false);
+                return InboundCommitState::Durable;
             }
-            return InboundCommitState::Durable;
+            // Connection ended before acceptance: the detached drain
+            // owns the section and the guard, so late acceptance still
+            // completes the claim before any redelivery can republish.
+            let client = Arc::downgrade(self);
+            let info = Arc::clone(info);
+            self.runtime.spawn_detached(Box::pin(async move {
+                let mut section = section;
+                let mut publication = Some(publication);
+                loop {
+                    let Some(client) = client.upgrade() else {
+                        return;
+                    };
+                    let shutdown = client.shutdown_signal().is_fired();
+                    let outcome = client
+                        .drain_guaranteed_section_bounded_outcome(
+                            &mut section,
+                            std::time::Duration::from_secs(5),
+                            shutdown,
+                        )
+                        .await;
+                    if outcome == wacore::types::events::SectionDrain::Accepted {
+                        if let Some(publication) = publication.take() {
+                            client.complete_dispatch_publication(publication, [&info], false);
+                        }
+                        return;
+                    }
+                    if shutdown || outcome == wacore::types::events::SectionDrain::Dropped {
+                        return;
+                    }
+                    let runtime = client.runtime.clone();
+                    drop(client);
+                    runtime.sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }));
+            return InboundCommitState::Failed;
         }
         self.commit_or_batch_pending(
             raw_pending::PendingDelivery {

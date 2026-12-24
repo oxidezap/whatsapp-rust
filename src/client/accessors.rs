@@ -234,13 +234,13 @@ impl Client {
     /// already completed still reports its outcome.
     pub(crate) async fn drain_guaranteed_section_scoped(
         &self,
-        mut section: wacore::types::events::GuaranteedSection,
+        section: &mut wacore::types::events::GuaranteedSection,
         shutdown: &wacore::runtime::ShutdownSignal,
     ) -> bool {
         use wacore::types::events::SectionDrain;
         {
             let drain = self
-                .drain_guaranteed_section_outcome(&mut section, None, false)
+                .drain_guaranteed_section_outcome(section, None, false)
                 .fuse();
             let ended = wacore::runtime::wait_for_shutdown(shutdown).fuse();
             futures::pin_mut!(drain, ended);
