@@ -154,6 +154,12 @@ fn first_link_url(text: &str) -> Option<String> {
     // one cursor advancing past finished spans replaces a fresh lookup
     // from the first span for every candidate.
     let mut span = 0usize;
+    // Bracket depth of the text before the current candidate, advanced
+    // lazily and only forward, so checking whether a closing bracket
+    // closes a group enclosing a rejected token stays linear overall.
+    let mut bracket_cursor = 0usize;
+    let mut bracket_span = 0usize;
+    let mut bracket_depths = [0usize; 3];
     while search_from < bytes.len() {
         // One pass over the remaining bytes finds the next scheme
         // candidate of either form, instead of searching the suffix once
@@ -200,13 +206,38 @@ fn first_link_url(text: &str) -> Option<String> {
         // Skip the whole token: resuming after the scheme would preview a
         // URL nested in its query instead of the next standalone one. The
         // token ends at the same delimiters as a standalone candidate, at
-        // the next excluded span (`bound`), or at a closing bracket with
-        // no opener inside the token: that bracket closes a group opened
-        // before the token, as in `(shttp://a)(https://b)`, so the next
-        // group is a separate link, not part of this token's query.
+        // the next excluded span (`bound`), or at a closing bracket that
+        // closes a group enclosing the token, as in
+        // `(shttp://a)(https://b)`: the next group is a separate link,
+        // not part of this token's query. A closing bracket with no
+        // enclosing opener is literal query text and does not end it.
         if start > 0 {
             let prev = bytes[start - 1];
             if prev.is_ascii_alphanumeric() || prev == b'+' {
+                while bracket_cursor < start {
+                    // Brackets inside excluded spans are quoted or hidden
+                    // text, not grouping around the token.
+                    if let Some((lo, hi)) = excluded.get(bracket_span) {
+                        if bracket_cursor >= *hi {
+                            bracket_span += 1;
+                            continue;
+                        }
+                        if bracket_cursor >= *lo {
+                            bracket_cursor = (*hi).min(start);
+                            continue;
+                        }
+                    }
+                    match bytes[bracket_cursor] {
+                        b'(' => bracket_depths[0] += 1,
+                        b'[' => bracket_depths[1] += 1,
+                        b'{' => bracket_depths[2] += 1,
+                        b')' => bracket_depths[0] = bracket_depths[0].saturating_sub(1),
+                        b']' => bracket_depths[1] = bracket_depths[1].saturating_sub(1),
+                        b'}' => bracket_depths[2] = bracket_depths[2].saturating_sub(1),
+                        _ => {}
+                    }
+                    bracket_cursor += 1;
+                }
                 let mut depths = [0usize; 3];
                 let mut token_len = bound;
                 for (i, c) in rest[..bound].char_indices() {
@@ -221,10 +252,13 @@ fn first_link_url(text: &str) -> Option<String> {
                                 _ => 2,
                             };
                             if depths[kind] == 0 {
-                                token_len = i;
-                                break;
+                                if bracket_depths[kind] > 0 {
+                                    token_len = i;
+                                    break;
+                                }
+                            } else {
+                                depths[kind] -= 1;
                             }
-                            depths[kind] -= 1;
                         }
                         _ if c.is_whitespace()
                             || c.is_control()
@@ -2571,6 +2605,35 @@ mod tests {
             )
             .as_deref(),
             Some("https://example.net/news")
+        );
+        // A closing bracket with no enclosing group is literal query text,
+        // even when an earlier group in the message is already closed or
+        // the opener sits inside a code span.
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "(see docs) git+https://example.com/repo?q=:)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        assert_eq!(
+            first_link_url(
+                "`(` git+https://example.com/repo?q=:)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
+        );
+        // The enclosing group need not wrap only the token itself.
+        assert_eq!(
+            first_link_url("(see shttp://example.com/a)(https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
         );
     }
 
