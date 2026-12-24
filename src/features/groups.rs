@@ -5607,6 +5607,38 @@ impl<'a> Groups<'a> {
                         recovery_state::confirm_aliases(self.client, jid, &wire);
                     }
                 }
+                // Both replacement writes can fail after a full reply that
+                // exactly confirms the saved roster behind a Persisted
+                // rejection. The lane has been held since the reply was
+                // checked, so no removal could have applied in between;
+                // confirm the saved addressing instead of leaving the
+                // write-failure flag to block linked-device retries. A peer
+                // on another lane could have failed a removal meanwhile, so
+                // this stays single-reader only.
+                if written.is_none()
+                    && !pending_aliases
+                    && !recovery_state::has_peer(self.client)
+                    && !recovery_state::blob_contains(self.client, jid)
+                    && scope.is_current(self.client)
+                    && let Some(recovery_state::Rejection::Persisted(expected)) =
+                        recovery_state::rejection(self.client, jid)
+                    && let Some(Ok(Some((saved, id)))) = scope
+                        .run(
+                            self.client,
+                            wacore::runtime::timeout(
+                                &*self.client.runtime,
+                                crate::send::OWNED_MARKING_WAIT,
+                                metadata.read_persisted(),
+                            ),
+                        )
+                        .await
+                    && id == expected
+                    && saved.addressing_mode == info.addressing_mode
+                    && saved.participants == info.participants
+                    && saved.is_community_announce == info.is_community_announce
+                {
+                    recovery_state::confirm_roster(self.client, jid, &info);
+                }
                 if let Some(blob) = written
                     && verify_dirty
                     && registry.has_outstanding_groups_dirty()
