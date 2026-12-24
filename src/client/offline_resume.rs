@@ -896,9 +896,6 @@ pub(crate) fn spawn_inactivity_watchdog(client: Arc<Client>, generation: u64, ti
                     continue;
                 }
                 if !pacing.confirm_inactive_completion() {
-                    // A late preview revoked the claim while admitting its
-                    // backlog; that backlog remains requestable and the
-                    // drain stays open for it.
                     seen = pacing.stanza_activity();
                     continue;
                 }

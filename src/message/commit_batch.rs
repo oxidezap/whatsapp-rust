@@ -397,22 +397,39 @@ impl InboundCommitBatcher {
         let mut state = self.lock();
         if let Some(failed) = state.failed.as_mut() {
             for done in entries {
-                failed.retain(|entry| {
-                    !(entry.origin.map(|origin| origin.position)
-                        == done.origin.map(|origin| origin.position)
-                        && entry.info.id == done.info.id
-                        && entry.info.source.chat == done.info.source.chat
-                        && entry.info.source.sender == done.info.source.sender
-                        && waproto::codec::message_encoded_len(&entry.message)
-                            == waproto::codec::message_encoded_len(&done.message)
-                        && {
-                            let mut left = Vec::new();
-                            let mut right = Vec::new();
-                            waproto::codec::message_encode_into(&entry.message, &mut left);
-                            waproto::codec::message_encode_into(&done.message, &mut right);
-                            left == right
+                let matches: Vec<usize> = failed
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, entry)| {
+                        entry.info.id == done.info.id
+                            && entry.info.source.chat == done.info.source.chat
+                            && entry.info.source.sender == done.info.source.sender
+                            && waproto::codec::message_encoded_len(&entry.message)
+                                == waproto::codec::message_encoded_len(&done.message)
+                            && {
+                                let mut left = Vec::new();
+                                let mut right = Vec::new();
+                                waproto::codec::message_encode_into(&entry.message, &mut left);
+                                waproto::codec::message_encode_into(&done.message, &mut right);
+                                left == right
+                            }
+                    })
+                    .map(|(index, _)| index)
+                    .collect();
+                if matches.len() == 1 {
+                    failed.remove(matches[0]);
+                } else {
+                    let remove: Vec<usize> = matches
+                        .into_iter()
+                        .filter(|&index| {
+                            failed[index].origin.map(|origin| origin.position)
+                                == done.origin.map(|origin| origin.position)
                         })
-                });
+                        .collect();
+                    for index in remove.into_iter().rev() {
+                        failed.remove(index);
+                    }
+                }
             }
             if failed.is_empty() {
                 state.failed = None;
