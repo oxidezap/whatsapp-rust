@@ -2289,8 +2289,6 @@ impl Client {
                     }
                 }
                 if is_drain {
-                    // Only this batch's receipts: newer buffered
-                    // receipts may cover Signal state not yet durable.
                     let infos: Vec<usize> = pending
                         .iter()
                         .map(|item| Arc::as_ptr(&item.info) as usize)

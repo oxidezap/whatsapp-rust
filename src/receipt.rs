@@ -4606,10 +4606,7 @@ mod tests {
             .collect()
     }
 
-    /// A failed stanza requeues exactly its own entries — successes are
-    /// not resent — ahead of anything buffered since, and a second failure
-    /// requeues again instead of losing or duplicating the receipts. A
-    /// transport failure also poisons the sender, so every stanza after
+    /// A transport failure poisons the sender, so every stanza after
     /// the failed one fails locally and requeues with it.
     #[tokio::test]
     async fn a_failed_offline_flush_requeues_only_the_failed_stanzas() {
