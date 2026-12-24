@@ -316,7 +316,8 @@ impl ReceiptScope {
     }
 
     pub fn is_failed(&self) -> bool {
-        lock(&self.state).failed
+        let state = lock(&self.state);
+        state.failed && !state.sent
     }
 
     pub fn delivery_started(&self) {
