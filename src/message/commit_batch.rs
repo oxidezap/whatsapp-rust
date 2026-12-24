@@ -2258,9 +2258,6 @@ impl Client {
                 return PendingCommitOutcome::BUFFERED;
             }
             if publish_outcome == wacore::types::events::SectionDrain::Waiting {
-                // Shutdown flush with the event still retained: keep
-                // the journal rows replayable and fall through to
-                // marshal the receipt against the closing socket.
                 drop(rows);
             } else {
                 self.complete_dispatch_publication(

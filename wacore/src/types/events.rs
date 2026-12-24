@@ -894,10 +894,11 @@ impl CoreEventBus {
             .capture
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Retained events are accounted by their queue slots and pending
-        // handler lists; the payloads themselves ride the same exclusion as
-        // handler closure captures.
+        // Retained events are accounted by queue slots, pending handler
+        // lists, and one event allocation per entry; nested payload heap
+        // rides the same exclusion as handler closure captures.
         let captured_bytes = capture.queue.capacity() * size_of::<CapturedEvent>()
+            + capture.queue.len() * size_of::<Event>()
             + capture
                 .queue
                 .iter()
