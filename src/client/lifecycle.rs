@@ -578,7 +578,7 @@ impl Client {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn crate::transport::TransportFactory>,
-        http_client: Arc<dyn crate::http::HttpClient>,
+        http_client: crate::http::AnyHttpClient,
         override_version: Option<(u32, u32, u32)>,
         cache_config: CacheConfig,
         extensions: ClientExtensions,
@@ -3423,6 +3423,7 @@ mod tests {
             Arc::new(crate::transport::mock::MockTransportFactory::new());
         let http_client: Arc<dyn crate::http::HttpClient> =
             Arc::new(crate::test_utils::MockHttpClient);
+        let http_client = crate::http::AnyHttpClient::erased(http_client);
         let cache_config = CacheConfig::default();
 
         let build = || {

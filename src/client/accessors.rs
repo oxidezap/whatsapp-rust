@@ -37,9 +37,10 @@ impl Client {
     }
 
     /// Reuse the injected HTTP service, for example with an independent
-    /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the original
-    /// host allocation, not the Client; it cannot replace the client's service.
-    pub fn http_client(&self) -> &Arc<dyn crate::http::HttpClient> {
+    /// [`crate::download::MediaDownloader`]. Cloning this handle retains the
+    /// original host allocation and its dispatch arm, not the Client; it
+    /// cannot replace the client's service.
+    pub fn http_client(&self) -> &crate::http::AnyHttpClient {
         &self.http_client
     }
 

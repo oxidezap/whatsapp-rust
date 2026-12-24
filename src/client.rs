@@ -2848,7 +2848,7 @@ pub struct Client {
     pub(crate) synchronous_ack: bool,
 
     /// HTTP client for making HTTP requests (media upload/download, version fetching)
-    pub(crate) http_client: Arc<dyn crate::http::HttpClient>,
+    pub(crate) http_client: crate::http::AnyHttpClient,
 
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,
