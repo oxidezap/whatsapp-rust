@@ -1058,12 +1058,14 @@ impl Client {
         let snapshot_pending = self.link_preview_snapshot_pending();
         let scope = self.sync_scope(None);
         let (outcome, error) = self
-            .sync_collections_batched_with_outcome(
+            .sync_collections_batched_plan_with_outcome(
                 vec![wacore::appstate::patch_decode::WAPatchName::Regular],
                 scope,
-                crate::client::BatchedSyncRequest {
-                    rebuild: !snapshot_pending,
-                    wait_for_holder: true,
+                crate::client::BatchedSyncPlan {
+                    request: crate::client::BatchedSyncRequest {
+                        rebuild: !snapshot_pending,
+                        wait_for_holder: true,
+                    },
                     skip_rebuild_if_link_preview_settled: true,
                 },
             )
