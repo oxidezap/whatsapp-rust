@@ -2426,21 +2426,17 @@ impl Client {
                         .spawn(Box::pin(async move {
                             let mut ack_tx = ack_tx;
                             let mut section = section;
+                            let mut tail = false;
                             loop {
                                 let Some(client) = client.upgrade() else {
                                     return;
                                 };
                                 if client.shutdown_signal().is_fired() {
-                                    // Graceful shutdown still marshals
-                                    // the receipt for the retained event.
                                     if let Some(tx) = ack_tx.take() {
                                         let _ = tx.send(true);
                                     }
                                     return;
                                 }
-                                // The original section: its target is
-                                // fixed, so newer retained work cannot
-                                // extend this acknowledgement boundary.
                                 match client
                                     .drain_guaranteed_section_bounded_outcome(
                                         &mut section,
@@ -2453,13 +2449,27 @@ impl Client {
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(true);
                                         }
-                                        return;
+                                        if client.core.event_bus.captured_pending() == 0 {
+                                            return;
+                                        }
+                                        // Events retained past this
+                                        // section (e.g. offline-sync
+                                        // completion queued behind it)
+                                        // may have no drainer of their own.
+                                        tail = true;
+                                        section =
+                                            client.core.event_bus.begin_retained_drain_section();
                                     }
                                     wacore::types::events::SectionDrain::Dropped => {
                                         if let Some(tx) = ack_tx.take() {
                                             let _ = tx.send(false);
                                         }
-                                        return;
+                                        if tail || client.core.event_bus.captured_pending() == 0 {
+                                            return;
+                                        }
+                                        tail = true;
+                                        section =
+                                            client.core.event_bus.begin_retained_drain_section();
                                     }
                                     wacore::types::events::SectionDrain::Waiting => {}
                                 }
