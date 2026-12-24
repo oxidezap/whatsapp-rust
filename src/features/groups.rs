@@ -2858,11 +2858,19 @@ impl GroupMetadataGuard<'_> {
         addressing_only: bool,
     ) -> Result<Option<Arc<GroupRoutingInfo>>, RetryPrepareError> {
         // A roster saved before a removal that this backend could not
-        // apply is unconfirmed, however exact its blob identity is.
-        if recovery_state::needs_confirmation(self.client, self.jid) {
+        // apply is unconfirmed, however exact its blob identity is. The
+        // one exception is the addressing-only fallback after a full
+        // reply exactly confirmed that saved roster.
+        let needs_confirmation = recovery_state::needs_confirmation(self.client, self.jid);
+        if needs_confirmation
+            && !(addressing_only && recovery_state::saved_roster_confirmed(self.client, self.jid))
+        {
             return Err(RetryPrepareError::GroupRoutingUnavailable);
         }
         if let Some(info) = self.current().await {
+            if needs_confirmation {
+                return Err(RetryPrepareError::GroupRoutingUnavailable);
+            }
             return Ok(Some(info));
         }
         // PN fallback requires confirmed absence. An unreadable or quarantined
@@ -4009,6 +4017,11 @@ mod recovery_state {
     pub(super) const BLOB_SURVIVED: u8 = 1;
     pub(super) const ROTATION_OWED: u8 = 2;
     const WRITE_FAILED: u8 = 4;
+    // A full reply exactly matched the saved roster behind a Persisted
+    // rejection. Narrower than clearing WRITE_FAILED: it only lets the
+    // linked-device retry read that saved roster, and any later
+    // unconfirmed change revokes it.
+    const CONFIRMED_SAVED: u8 = 8;
 
     // Keep the old record readable for notification redelivery. A later
     // partial edit cannot prove that the failed removal was applied.
@@ -4018,6 +4031,7 @@ mod recovery_state {
         fn drop(&mut self) {
             if let Some((client, jid)) = self.0 {
                 recovery_op(client, jid, RecoveryOp::Set(WRITE_FAILED));
+                recovery_op(client, jid, RecoveryOp::Clear(CONFIRMED_SAVED));
             }
         }
     }
@@ -4185,7 +4199,19 @@ mod recovery_state {
         };
         let proof = proof.map(Arc::new);
         observe_caches(client, jid, Event::Verified(proof.as_ref()));
-        recovery_op(client, jid, RecoveryOp::Clear(WRITE_FAILED));
+        recovery_op(
+            client,
+            jid,
+            RecoveryOp::Clear(WRITE_FAILED | CONFIRMED_SAVED),
+        );
+    }
+
+    pub(super) fn confirm_saved_roster(client: &Client, jid: &Jid) {
+        recovery_op(client, jid, RecoveryOp::Set(CONFIRMED_SAVED));
+    }
+
+    pub(super) fn saved_roster_confirmed(client: &Client, jid: &Jid) -> bool {
+        recovery_op(client, jid, RecoveryOp::Has(CONFIRMED_SAVED))
     }
 
     impl PeerProof {
@@ -5610,9 +5636,11 @@ impl<'a> Groups<'a> {
                 // Both replacement writes can fail after a full reply that
                 // exactly confirms the saved roster behind a Persisted
                 // rejection. The lane has been held since the reply was
-                // checked, so no removal could have applied in between;
-                // confirm the saved addressing instead of leaving the
-                // write-failure flag to block linked-device retries. A peer
+                // checked, so no removal could have applied in between.
+                // Record the narrow saved-roster confirmation instead of
+                // clearing the write-failure flag group-wide, which would
+                // also release an older send holding the pre-removal
+                // roster. A peer
                 // on another lane could have failed a removal meanwhile, so
                 // this stays single-reader only.
                 if written.is_none()
@@ -5639,7 +5667,7 @@ impl<'a> Groups<'a> {
                         .is_community_announce
                         .is_none_or(|flag| Some(flag) == info.is_community_announce)
                 {
-                    recovery_state::confirm_roster(self.client, jid, &info);
+                    recovery_state::confirm_saved_roster(self.client, jid);
                 }
                 if let Some(blob) = written
                     && verify_dirty
