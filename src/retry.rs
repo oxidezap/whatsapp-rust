@@ -7746,6 +7746,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retry_refresh_never_inherits_a_phone_assigned_to_another_member() {
+        let f = OwnDeviceRetryFixture::new("wire_phone_owner").await;
+        let socket = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000287@g.us".parse().unwrap();
+        let old = Jid::lid("200000000000099");
+        let new = Jid::lid("200000000000044");
+        let phone = Jid::pn("1555000999");
+        f.add_lid_pn_mapping(&old, &phone).await;
+        let groups = f.client.groups();
+        let (result, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, Some(&f.peer_pn)),
+            answer_group_roster_query(&f.client, &socket, 0, |id| {
+                NodeBuilder::new("iq")
+                    .attr("id", id)
+                    .attr("type", "result")
+                    .attr("from", &group)
+                    .children([NodeBuilder::new("group")
+                        .attr("id", group.to_string())
+                        .attr("subject", "Synthetic group")
+                        .attr("addressing_mode", "lid")
+                        .children([
+                            NodeBuilder::new("participant")
+                                .attr("jid", &f.peer_lid)
+                                .attr("phone_number", &f.peer_pn)
+                                .build(),
+                            NodeBuilder::new("participant")
+                                .attr("jid", &new)
+                                .attr("phone_number", &phone)
+                                .build(),
+                            NodeBuilder::new("participant").attr("jid", &old).build(),
+                        ])
+                        .build()])
+                    .build()
+            })
+        );
+        let info = result.unwrap();
+        assert_eq!(info.phone_jid_for_lid_user(&old.user), None);
+        assert_eq!(info.phone_jid_for_lid_user(&new.user), Some(&phone));
+        assert_eq!(info.lid_user_for_phone_user(&phone.user), Some(&new.user));
+    }
+
+    #[tokio::test]
     async fn retry_refresh_enriches_other_members_without_filling_the_requester() {
         let f = OwnDeviceRetryFixture::new("retry_other_mapping").await;
         let socket = install_capturing_roster_socket(&f);

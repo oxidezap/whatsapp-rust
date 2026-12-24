@@ -4084,29 +4084,40 @@ mod recovery_state {
         }
     }
 
+    pub(super) struct Predecessor {
+        current: BlobId,
+        earlier: Option<(BlobId, Arc<super::GroupRoutingInfo>)>,
+    }
+
+    impl Predecessor {
+        pub(super) fn for_reply(self, next: &super::GroupRoutingInfo) -> BlobId {
+            match self.earlier {
+                Some((previous, cached)) if cached.same_roster(next) => previous,
+                _ => self.current,
+            }
+        }
+    }
+
     pub(super) fn predecessor(
         client: &Client,
         jid: &Jid,
-        cached: &super::GroupRoutingInfo,
-        next: &super::GroupRoutingInfo,
-    ) -> Option<BlobId> {
+        cached: Arc<super::GroupRoutingInfo>,
+    ) -> Option<Predecessor> {
         client.cache_config.group_cache_store.as_ref()?;
-        let current = BlobId::of(cached)?;
+        let current = BlobId::of(&cached)?;
         // The same writer reconfirming an unchanged roster replaces the
         // publication token without changing which private copy it superseded.
-        if cached.same_roster(next) {
-            let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(entry) = replacement(&mut entries, client, jid)
-                && entry.current == current
-                && std::ptr::addr_eq(
-                    entry.writer.as_ptr(),
-                    client.persistence_manager.backend_ref(),
-                )
-            {
-                return Some(entry.previous);
-            }
-        }
-        Some(current)
+        let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
+        let earlier = replacement(&mut entries, client, jid)
+            .filter(|entry| {
+                entry.current == current
+                    && std::ptr::addr_eq(
+                        entry.writer.as_ptr(),
+                        client.persistence_manager.backend_ref(),
+                    )
+            })
+            .map(|entry| (entry.previous, cached));
+        Some(Predecessor { current, earlier })
     }
 
     pub(super) fn record_replacement(
@@ -4571,9 +4582,6 @@ impl<'a> Groups<'a> {
         if !wire_map.is_empty() {
             info.set_lid_to_pn_map(wire_map.clone());
         }
-        if mapping.is_ok() {
-            self.fill_routing_pns(&mut info, required_pn).await;
-        }
         let (metadata, previous) = match start {
             Start::Cold(guard) => (guard, None),
             Start::Warm(cached) => {
@@ -4583,30 +4591,29 @@ impl<'a> Groups<'a> {
                         "group changed during retry".into(),
                     ));
                 }
-                let previous = recovery_state::predecessor(self.client, jid, &cached.info, &info);
+                let previous = recovery_state::predecessor(self.client, jid, cached.info);
                 (guard, previous)
             }
         };
-        if client
-            .connection_generation
-            .load(std::sync::atomic::Ordering::Acquire)
-            != generation
-        {
-            return Err(IqError::NotConnected.into());
-        }
-        let mapping_valid = mapping.inspect_err(|_| metadata.begin_retry_publication())?;
+        let check_generation = || {
+            (client
+                .connection_generation
+                .load(std::sync::atomic::Ordering::Acquire)
+                == generation)
+                .then_some(())
+                .ok_or(IqError::NotConnected)
+        };
+        check_generation()?;
+        // Cancellation during enrichment must release the lane without
+        // making a roster contradicted by this full reply usable again.
+        metadata.begin_retry_publication();
+        let mapping_valid = mapping?;
+        self.fill_routing_pns(&mut info, required_pn).await;
+        let previous = previous.map(|prior| prior.for_reply(&info));
+        check_generation()?;
         self.learn_wire_mappings(&wire_map).await;
         let preservation = metadata.retirement_preservation(info.addressing_mode).await;
-        if client
-            .connection_generation
-            .load(std::sync::atomic::Ordering::Acquire)
-            != generation
-        {
-            return Err(IqError::NotConnected.into());
-        }
-        // Invalidate earlier bulk replies even when persistence fails before
-        // the cache install can record the new publication.
-        metadata.begin_retry_publication();
+        check_generation()?;
         let guard = metadata._guard;
         let jid = jid.clone();
         let (tx, rx) = futures::channel::oneshot::channel();
@@ -5052,6 +5059,7 @@ impl<'a> Groups<'a> {
         }
 
         use futures::StreamExt;
+        let roster = &*info;
         let resolved = futures::stream::iter(pending)
             .map(|lid| async move {
                 self.client
@@ -5061,6 +5069,9 @@ impl<'a> Groups<'a> {
                     .flatten()
                     .filter(|entry| {
                         wire_only.is_none_or(|pn| pn.user.as_str() != entry.phone_number.as_ref())
+                            && roster
+                                .lid_user_for_phone_user(&entry.phone_number)
+                                .is_none()
                     })
                     .map(|entry| (lid, Jid::pn(&*entry.phone_number)))
             })
@@ -14106,6 +14117,98 @@ mod tests {
             resume.send(()).await.unwrap();
         });
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_retry_phone_lookup_cannot_restore_a_departed_member() {
+        check_interrupted_retry_lookup(false).await;
+        check_interrupted_retry_lookup(true).await;
+    }
+
+    async fn check_interrupted_retry_lookup(reconnect: bool) {
+        use wacore_binary::builder::NodeBuilder;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered, reading) = async_channel::bounded(1);
+        let (release, paused) = async_channel::bounded(1);
+        probe.gate_method = "get_lid_mapping";
+        probe.gate_once = true;
+        probe.entered = Some(entered);
+        probe.gate = Some(paused);
+        let (client, socket) =
+            crate::test_utils::create_iq_test_client_with_backend(Arc::new(probe)).await;
+        crate::test_utils::wait_for_lid_pn_startup(&client).await;
+        let group: Jid = "120363000000000286@g.us".parse().unwrap();
+        let member = Jid::lid("100000000000101");
+        let old = Arc::new(GroupRoutingInfo::new(
+            vec![member.clone()],
+            AddressingMode::Lid,
+        ));
+        assert!(
+            client
+                .lock_group_metadata(&group)
+                .await
+                .publish(old.clone())
+                .await
+        );
+        let task = tokio::spawn({
+            let client = client.clone();
+            let group = group.clone();
+            async move {
+                client
+                    .groups()
+                    .refresh_retry_routing(&group, Some(&Jid::pn("1555000111")))
+                    .await
+            }
+        });
+        let id = pending_group_query(&socket, 0).await;
+        let answer = NodeBuilder::new("iq")
+            .attr("id", &id)
+            .attr("type", "result")
+            .attr("from", &group)
+            .children([NodeBuilder::new("group")
+                .attr("id", group.to_string())
+                .attr("subject", "Synthetic group")
+                .attr("addressing_mode", "lid")
+                .children([
+                    NodeBuilder::new("participant")
+                        .attr("jid", "100000000000102@lid")
+                        .attr("phone_number", "1555000111@s.whatsapp.net")
+                        .build(),
+                    NodeBuilder::new("participant")
+                        .attr("jid", "100000000000103@lid")
+                        .build(),
+                ])
+                .build()])
+            .build();
+        crate::test_utils::answer_iq(&client, &id, &answer).await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if reconnect {
+            client.advance_generation_for_test(1, std::sync::atomic::Ordering::AcqRel);
+            release.send(()).await.unwrap();
+            assert!(task.await.unwrap().is_err());
+            assert!(
+                client
+                    .lid_pn_cache
+                    .get_entry_by_phone("1555000111")
+                    .await
+                    .is_none()
+            );
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+        assert!(client.try_group_distribution_lock(&group).await.is_some());
+        assert!(client.groups().retry_roster(&group).await.is_none());
+        assert!(
+            !client
+                .groups()
+                .retry_membership_agrees(&group, &old, &member)
+                .await
+        );
+        assert_eq!(socket.sent_count(), 1);
     }
 
     #[tokio::test]
