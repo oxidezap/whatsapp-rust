@@ -3130,37 +3130,32 @@ impl Client {
                 crate::send::GroupRollbackCompletion::Waiting,
             );
         }
-        let Some(server) = node.get_attr("phash") else {
-            return crate::send::GroupRollbackCompletion::NotRequired;
-        };
-        // An acked group stanza confirms the SKDM delivery its
-        // marking recorded, match or mismatch alike; that is the
-        // settlement an older owed cleanup waits for. A nack code
-        // confirms nothing.
-        if group_devices.is_some()
+        // Acceptance, not phash agreement, admits the addressed
+        // devices for this exact message: the ack's phash only says
+        // whether the server knows of other devices, and WA Web
+        // reads it as optional, so a missing or disagreeing value
+        // must not leave an addressed member unable to retry. The
+        // same ack confirms the SKDM delivery its marking recorded,
+        // the settlement an older owed cleanup waits for. A nack
+        // code confirms and binds nothing.
+        if let Some(sent) = group_devices.as_ref()
             && node.get_attr("code").is_none()
             && node.get_attr("error").is_none()
         {
             self.confirm_sender_key_delivery(
                 &waiter.jid.to_string(),
                 &waiter.ack_devices,
-                group_devices.as_ref().and_then(|group| group.chain),
-                group_devices.as_ref().map_or(0, |group| group.pending_seq),
+                sent.chain,
+                sent.pending_seq,
             );
-        }
-        if server.as_str() == waiter.expected {
-            // An agreeing ack with no error is the only settlement that
-            // admits the addressed devices for this exact message, so
-            // it alone binds their evidence to the retry record. A
-            // rejection, a mismatch, or no ack never reaches this write.
-            if group_devices.is_some()
-                && node.get_attr("code").is_none()
-                && node.get_attr("error").is_none()
-                && let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string())
-            {
-                let sent = group_devices.as_ref().expect("checked above");
+            if let Some(id) = node.get_attr("id").map(|id| id.as_str().to_string()) {
                 self.spawn_audience_bind(sent, &waiter.jid, &id);
             }
+        }
+        let Some(server) = node.get_attr("phash") else {
+            return crate::send::GroupRollbackCompletion::NotRequired;
+        };
+        if server.as_str() == waiter.expected {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let generation = group_devices.as_ref().map_or_else(
@@ -3171,8 +3166,8 @@ impl Client {
             return crate::send::GroupRollbackCompletion::NotRequired;
         }
         let ack_at = self.runtime.monotonic_time();
-        // The record is written only on agreement, so a mismatch
-        // repair falls back to the payload retained in the snapshot.
+        // The record write races this repair, so it falls back to
+        // the payload retained in the snapshot.
         let resend_payload = resend_payload.or_else(|| {
             group_devices
                 .as_ref()

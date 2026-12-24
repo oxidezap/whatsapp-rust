@@ -675,10 +675,10 @@ struct SendBranchOutput {
     dm_unreached: Vec<Jid>,
     /// Group branch only: canonical proto bytes already serialized for
     /// the wire, retained for the phash repair fallback and written
-    /// once as the retry record when the ack agrees.
+    /// once as the retry record when the ack accepts.
     retry_payload: Option<std::sync::Arc<Vec<u8>>>,
     /// Group branch only: capacity reserved before preparation for
-    /// the single audience write on agreeing ack.
+    /// the single audience write on the accepted ack.
     audience_permit: Option<crate::retry::AudiencePermit>,
 }
 
@@ -4676,7 +4676,7 @@ impl Client {
             .message_context_info
             .is_unset()
             .then(|| std::sync::Arc::new(waproto::codec::message_to_vec(message)));
-        // The retry record is written once, by the agreeing ack,
+        // The retry record is written once, by the accepted ack,
         // reusing these already serialized bytes. A borrowed id
         // (edit) keeps the original send's record untouched and
         // reserves nothing.
@@ -5037,7 +5037,7 @@ impl Client {
         };
         let caller_handles_ack = caller_ack.is_some();
         // Capture a scheduled publish's exact stored bytes before
-        // publication; the agreeing ack registers the write handoff
+        // publication; the accepted ack registers the write handoff
         // and transfers ownership to its detached writer.
         let snapshot_payload = if to.is_group()
             && ack_phash.is_some()
@@ -12277,7 +12277,11 @@ mod tests {
             )
             .await;
 
-        for (text, offset) in [("first future", 10u64), ("second future", 12)] {
+        // The second publish is acked without a phash: acceptance
+        // alone must bind, as on the ordinary group path.
+        for (text, offset, ack_phash) in
+            [("first future", 10u64, true), ("second future", 12, false)]
+        {
             let scheduled_at = client.runtime.wall_time_secs_u64() + offset;
             let mut prepared = client
                 .scheduled()
@@ -12296,7 +12300,11 @@ mod tests {
                     .optional_string("phash")
                     .expect("group stanza carries a phash")
                     .into_owned();
-                assert!(fixture.deliver_ack(&id, Some(phash.as_str())).await);
+                assert!(
+                    fixture
+                        .deliver_ack(&id, ack_phash.then_some(phash.as_str()))
+                        .await
+                );
                 (id, stanza)
             });
             let result = result.unwrap();
@@ -12304,7 +12312,7 @@ mod tests {
             let (id, _stanza) = stanza;
             assert!(
                 client.wait_for_audience_commit(&fixture.group, &id).await,
-                "publish {text} must bind audience evidence on its agreeing ack"
+                "publish {text} must bind audience evidence on its accepted ack"
             );
             let bytes = client
                 .recent_message_bytes(&fixture.group, &id)
@@ -12589,6 +12597,51 @@ mod tests {
                 .is_some(),
             "the previous snapshot remains usable until refresh succeeds"
         );
+    }
+
+    /// A member the stanza addressed may ask again whatever the
+    /// ack's phash said: acceptance binds the addressed devices,
+    /// and a disagreeing phash only starts the repair for the
+    /// devices the stanza missed. The second receipt pins that
+    /// serving one retry does not consume the record.
+    async fn resent_after_ack_phash(phash: impl FnOnce(String) -> Option<String>) {
+        let fixture = GroupSendFixture::new().await;
+        let sent = fixture
+            .client
+            .send_message(fixture.group.clone(), wa::Message::text("hello"))
+            .await
+            .unwrap();
+        let id = sent.message_id.as_str().to_owned();
+        let stanza = fixture.stanza(0).await;
+        let ours = attr_value(&stanza, "phash").expect("group stanza carries a phash");
+        assert!(fixture.deliver_ack(&id, phash(ours).as_deref()).await);
+        assert!(
+            fixture
+                .client
+                .wait_for_audience_commit(&fixture.group, &id)
+                .await,
+            "an accepted ack binds the addressed devices"
+        );
+        for _ in 0..2 {
+            let retry =
+                capture_message_retry(&fixture.client, &fixture.group, &fixture.member, &id).await;
+            assert!(retry.get_optional_child("enc").is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_served_after_an_agreeing_ack() {
+        resent_after_ack_phash(Some).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_served_after_an_ack_without_a_phash() {
+        resent_after_ack_phash(|_| None).await;
+    }
+
+    #[tokio::test]
+    async fn a_retry_is_served_after_a_disagreeing_ack() {
+        resent_after_ack_phash(|_| Some("2:AAAAAAAA".to_owned())).await;
     }
 
     /// The repair has to act on the membership the server returns, not on the

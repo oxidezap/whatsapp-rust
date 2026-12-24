@@ -2398,7 +2398,7 @@ impl Client {
         })
     }
 
-    /// Spawn the owning audience writer for one agreeing ack. The
+    /// Spawn the owning audience writer for one accepted ack. The
     /// exclusive claim is taken synchronously here; without it no
     /// writer runs. The permit is held until the store future
     /// completes, so capacity is released only at the real end of

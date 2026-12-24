@@ -82,9 +82,9 @@ pub(crate) struct GroupSendSnapshot {
     pub(crate) pending_seq: u64,
     /// Canonical proto bytes already serialized for this send,
     /// retained for phash repair and for the single retry-record
-    /// write on agreeing ack.
+    /// write on the accepted ack.
     pub(crate) retry_payload: Option<Arc<Vec<u8>>>,
-    /// Capacity permit reserved before publication; the agreeing
+    /// Capacity permit reserved before publication; the accepted
     /// ack transfers it to the single owning writer.
     pub(crate) audience_permit: Option<crate::retry::AudiencePermit>,
 }
