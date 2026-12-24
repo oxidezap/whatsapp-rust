@@ -2506,13 +2506,17 @@ impl Client {
                 let Some(client) = client.upgrade() else {
                     return;
                 };
+                // Acceptance already completed the dispatch claim, so the
+                // retained plaintext copy is spent even when the receipt
+                // below is withheld for a retired connection: leaving it
+                // would replay an accepted message on redelivery.
+                client
+                    .inbound_commit_batch
+                    .clear_failed_publication(&pending);
                 if connection.is_fired() && !client.shutdown_signal().is_fired() {
                     Self::fail_pending_receipt_scopes(&pending);
                     return;
                 }
-                client
-                    .inbound_commit_batch
-                    .clear_failed_publication(&pending);
                 let _children = client.outbound_flush.allow_children();
                 client.acknowledge_pending_batch(&pending, acknowledge);
                 if is_drain {
@@ -4674,6 +4678,92 @@ mod tests {
             client.probe_message_dispatch(&info, &message, None).await,
             ProbeOutcome::Suppress { .. }
         ));
+    }
+
+    /// Late acceptance after a reconnect: the receipt is withheld for
+    /// the retired connection, but acceptance already completed the
+    /// dispatch claim, so the retained failed-publication plaintext is
+    /// spent. Leaving it behind replayed an accepted message when the
+    /// server redelivered the unacked stanza.
+    #[tokio::test]
+    async fn late_acceptance_after_reconnect_clears_failed_publication_copy() {
+        use wacore::types::events::EventInterest;
+
+        let client = create_test_client_with_failing_http("no_journal_late_reconnect").await;
+        assert!(!client.inbound_journal_enabled());
+        let (channel, receiver) = ChannelEventHandler::with_capacity(1);
+        let _subscription = client.core.event_bus.subscribe(EventInterest::ALL, channel);
+        let first = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(item("FIRST"))].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(first.delivered, "first batch fills the mailbox");
+        let late_item = item("LATE");
+        let info = Arc::clone(&late_item.info);
+        let late = client
+            .commit_pending_batch_result(
+                vec![PendingDelivery::from(late_item)].into(),
+                BatchOrigin::Live,
+                None,
+                false,
+            )
+            .await;
+        assert!(!late.delivered, "publication timed out on the full mailbox");
+        let retained = client.inbound_commit_batch.take_failed_publication(&info);
+        assert_eq!(
+            retained.len(),
+            1,
+            "the unaccepted copy is retained for redelivery"
+        );
+        // Taking it above was only the observation; put it back so the
+        // acceptance path below is what has to clear it.
+        client
+            .inbound_commit_batch
+            .retain_failed_publication(&retained);
+        // The reconnect lands before the mailbox frees.
+        client.notify_connection_shutdown();
+        client.reset_connection_shutdown();
+        let event = receiver.recv().await.expect("first event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["FIRST"]
+        );
+        let event = tokio::time::timeout(Duration::from_secs(5), receiver.recv())
+            .await
+            .expect("detached drain delivers after space frees")
+            .expect("late event");
+        assert_eq!(
+            event
+                .messages()
+                .map(|m| m.info.id.as_str())
+                .collect::<Vec<_>>(),
+            ["LATE"]
+        );
+        // The ack task settles after acceptance; its connection check
+        // withholds the receipt, and the copy must already be gone.
+        crate::test_utils::wait_for_outbound_tasks(&client).await;
+        assert!(
+            client
+                .inbound_commit_batch
+                .take_failed_publication(&info)
+                .is_empty(),
+            "accepted plaintext must not replay on redelivery"
+        );
+        assert!(
+            !client.ack_or_replay_to_hook(&info).await,
+            "redelivery acks instead of replaying the accepted copy"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "no duplicate publication on redelivery"
+        );
     }
 
     #[tokio::test]

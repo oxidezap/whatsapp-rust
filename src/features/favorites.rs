@@ -93,7 +93,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_favorites_mutation_outcome(&bus, &mut m.clone(), true);
+        let outcome = dispatch_favorites_mutation_outcome(&bus, &m.clone(), true);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }

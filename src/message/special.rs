@@ -26,6 +26,7 @@ impl Client {
         self: &Arc<Self>,
         node: &NodeRef<'_>,
         info: &Arc<MessageInfo>,
+        lane_shutdown: &wacore::runtime::ShutdownSignal,
     ) -> bool {
         let Some(plaintext_node) = node.get_optional_child_by_tag(&["plaintext"]) else {
             log::warn!(
@@ -45,7 +46,15 @@ impl Client {
                         info.source.chat.observe()
                     );
                     matches!(
-                        self.dispatch_parsed_message(msg, info, false).await,
+                        self.dispatch_shared_message_with_carrier(
+                            Arc::new(msg),
+                            info,
+                            false,
+                            None,
+                            None,
+                            (None, None, Some(lane_shutdown)),
+                        )
+                        .await,
                         InboundCommitState::Durable
                     )
                 }

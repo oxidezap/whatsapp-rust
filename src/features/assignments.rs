@@ -2828,7 +2828,7 @@ mod tests {
             .await
     }
 
-    async fn sync(client: &Client, mut batch: Vec<Mutation>, replace: bool) {
+    async fn sync(client: &Client, batch: Vec<Mutation>, replace: bool) {
         // Mirror the production lifecycle: one operation spans
         // preparation, commit, publication, and dispatch, and its
         // explicit end disarms the slot markers. Without the end, the
@@ -2868,7 +2868,7 @@ mod tests {
             client.chat_assignments().publish_replacement(attempt).await;
         }
         let total = batch.len();
-        for (n, m) in batch.iter_mut().enumerate() {
+        for (n, m) in batch.iter().enumerate() {
             client
                 .dispatch_app_state_mutation(
                     m,

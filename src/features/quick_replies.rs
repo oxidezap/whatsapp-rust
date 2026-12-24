@@ -232,7 +232,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_quick_reply_mutation_outcome(&bus, &m.clone(), false);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn absent_timestamp_uses_the_injected_clock() {
         let now = wacore::time::Timestamp::from_millis(2_000).expect("representable");
-        let mut m = Mutation {
+        let m = Mutation {
             index: vec!["quick_reply".into(), "1700000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
@@ -457,7 +457,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &mut m, false);
+        let outcome = dispatch_quick_reply_mutation_outcome_with_clock(|| now, &bus, &m, false);
         assert_eq!(outcome, AppStateDispatchOutcome::Event("QuickReplyUpdate"));
         match &*rec.events.lock().unwrap()[0] {
             Event::QuickReplyUpdate(u) => {

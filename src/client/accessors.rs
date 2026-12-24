@@ -162,14 +162,6 @@ impl Client {
     /// Handlers that signal freed space wake the drain directly; only a
     /// host-owned receiver (no signal) falls back to a short timer retry,
     /// and only while such an event is actually retained.
-    pub(crate) async fn drain_guaranteed_section(
-        &self,
-        section: wacore::types::events::GuaranteedSection,
-    ) -> bool {
-        self.drain_guaranteed_section_in_generation(section, None)
-            .await
-    }
-
     pub(crate) async fn drain_guaranteed_section_in_generation(
         &self,
         mut section: wacore::types::events::GuaranteedSection,
@@ -215,6 +207,37 @@ impl Client {
                 _ = changed => {}
             }
         }
+    }
+
+    /// Drain variant scoped to one connection's cancellation signal —
+    /// the scope a chat lane queued its stanza under. A pause or
+    /// reconnect fires that signal without firing terminal shutdown, so
+    /// an unscoped drain would hold the lane worker (and every stanza
+    /// queued behind it) until the mailbox frees or the client ends.
+    /// Abandoning reports `false` and leaves the retained events queued
+    /// for a later drain; the caller withholds its acknowledgement, so
+    /// the stanza stays recoverable by redelivery. A section that
+    /// already completed still reports its outcome.
+    pub(crate) async fn drain_guaranteed_section_scoped(
+        &self,
+        mut section: wacore::types::events::GuaranteedSection,
+        shutdown: &wacore::runtime::ShutdownSignal,
+    ) -> bool {
+        use wacore::types::events::SectionDrain;
+        {
+            let drain = self
+                .drain_guaranteed_section_outcome(&mut section, None, false)
+                .fuse();
+            let ended = wacore::runtime::wait_for_shutdown(shutdown).fuse();
+            futures::pin_mut!(drain, ended);
+            futures::select_biased! {
+                outcome = drain => return outcome == SectionDrain::Accepted,
+                _ = ended => {}
+            }
+        }
+        // The scope ended first; acceptance that landed in the same
+        // instant still counts.
+        section.completed_outcome() == Some(SectionDrain::Accepted)
     }
 
     /// Outcome variant: `Waiting` is shutdown, reconnect or timeout

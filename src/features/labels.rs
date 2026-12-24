@@ -907,7 +907,7 @@ mod tests {
         let bus = CoreEventBus::new();
         let rec = Arc::new(Recorder::default());
         bus.subscribe_handler(rec.clone()).detach();
-        let outcome = dispatch_label_mutation_outcome(&bus, &mut m.clone(), false);
+        let outcome = dispatch_label_mutation_outcome(&bus, &m.clone(), false);
         let events = rec.events.lock().unwrap().clone();
         (outcome, events)
     }
@@ -951,7 +951,7 @@ mod tests {
                     ] {
                         mutation.operation = operation;
                         assert_eq!(
-                            dispatch_label_mutation_outcome(&bus, &mut mutation, full_sync),
+                            dispatch_label_mutation_outcome(&bus, &mutation, full_sync),
                             AppStateDispatchOutcome::Event("LabelSublistUpdate")
                         );
                     }
@@ -1127,8 +1127,7 @@ mod tests {
                     let rec = Arc::new(Recorder::default());
                     bus.subscribe_handler(rec.clone()).detach();
                     let before = wacore::time::now_utc();
-                    let outcome =
-                        dispatch_label_mutation_outcome(&bus, &mut mutation, from_full_sync);
+                    let outcome = dispatch_label_mutation_outcome(&bus, &mutation, from_full_sync);
                     let after = wacore::time::now_utc();
                     let events = rec.events.lock().unwrap();
                     assert_eq!(events.len(), 1, "{kind} {raw:?}");

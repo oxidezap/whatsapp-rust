@@ -353,6 +353,9 @@ impl Client {
     }
 
     /// Dispatches a successfully parsed message to the event bus and sends a delivery receipt.
+    /// Test entry point: production dispatch carries the lane's
+    /// cancellation scope through `dispatch_shared_message_with_carrier`.
+    #[cfg(test)]
     #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.recv.dispatch", level = "debug", skip_all, fields(chat = %info.source.chat.observe(), sender = %info.source.sender.observe(), msg_id = %info.id)))]
     pub(crate) async fn dispatch_parsed_message(
         self: &Arc<Self>,
@@ -386,6 +389,7 @@ impl Client {
 
     /// Dispatch an already-shared plaintext, reusing any envelope the duplicate
     /// probe materialized instead of resolving the parent secret a second time.
+    #[cfg(test)]
     pub(crate) async fn dispatch_shared_message_with_decrypted(
         self: &Arc<Self>,
         msg: Arc<wa::Message>,
@@ -399,7 +403,7 @@ impl Client {
             track_commit,
             pre_decrypted,
             None,
-            (None, None),
+            (None, None, None),
         )
         .await
     }
@@ -411,9 +415,12 @@ impl Client {
         track_commit: bool,
         pre_decrypted: Option<Arc<wa::Message>>,
         carrier: Option<(Option<u32>, bytes::Bytes)>,
-        (origin, receipt): (
+        (origin, receipt, lane_shutdown): (
             Option<raw_pending::DeliveryOrigin>,
             Option<Arc<live_retention::ReceiptScope>>,
+            // The cancellation scope the chat lane queued this stanza
+            // under; only the newsletter drain below waits on it.
+            Option<&wacore::runtime::ShutdownSignal>,
         ),
     ) -> InboundCommitState {
         let Some(item) = self
@@ -431,7 +438,15 @@ impl Client {
                     .origin(wacore::types::events::BatchOrigin::Live)
                     .build(),
             ));
-            if !self.drain_guaranteed_section(section).await {
+            // Scoped to the lane's connection, like the receipt and
+            // history drains: a pause or reconnect releases this worker
+            // with the acknowledgement withheld instead of parking it
+            // behind a full mailbox past the connection that owed it.
+            let never = wacore::runtime::ShutdownSignal::never();
+            if !self
+                .drain_guaranteed_section_scoped(section, lane_shutdown.unwrap_or(&never))
+                .await
+            {
                 return InboundCommitState::Failed;
             }
             return InboundCommitState::Durable;

@@ -796,7 +796,7 @@ impl Client {
         // a newsletter only through our own from plus a recipient attr gets
         // no ack, exactly as it got no generic ack before.
         if info.source.chat.is_newsletter() {
-            let acknowledge = self.handle_newsletter_message(nr, &info).await;
+            let acknowledge = self.handle_newsletter_message(nr, &info, &shutdown).await;
             let eligible = Self::should_ack_stanza(
                 wacore::stanza::wire_tags::StanzaTag::try_from(nr.tag.as_ref()).ok(),
                 nr,
@@ -4038,7 +4038,7 @@ impl Client {
                             app_state_key_share_job.is_some(),
                             decrypted,
                             carrier,
-                            (Some(origin), receipt),
+                            (Some(origin), receipt, None),
                         )
                         .await;
                     (matches!(state, InboundCommitState::Durable), Some(state))

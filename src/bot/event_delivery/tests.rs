@@ -101,7 +101,11 @@ async fn guaranteed_section_backpressures_producer_instead_of_dropping() {
                     .core
                     .event_bus
                     .dispatch(Event::Connected(Connected::builder().build()));
-                assert!(client.drain_guaranteed_section(section).await);
+                assert!(
+                    client
+                        .drain_guaranteed_section_in_generation(section, None)
+                        .await
+                );
             }
         })
     };
