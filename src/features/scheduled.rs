@@ -1433,7 +1433,9 @@ impl ScheduledWire {
         key: &ScheduledRevealKey,
     ) -> Result<Node, SendError> {
         let envelope = ScheduledMessage::from_message(message).ok_or_else(|| {
-            SendError::InvalidRequest("scheduled repair needs a reveal envelope".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::RevealEnvelope,
+            ))
         })?;
         Ok(scheduled::schedule_meta(
             self.retry.scheduled_at as u64,

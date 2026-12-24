@@ -48,11 +48,12 @@ pub(crate) mod offline_resume;
 mod sender_keys;
 #[cfg(test)]
 pub(crate) use sender_keys::RetryRecord;
-pub(crate) use sender_keys::SenderKeyResetError;
+pub use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
+pub use sessions::SessionEnsureError;
+pub(crate) use sessions::SessionInstallMode;
 pub use sessions::StartupSyncError;
-pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 pub(crate) mod wasa;
@@ -1500,7 +1501,6 @@ impl std::fmt::Display for ResourceReport {
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
 #[derive(Error)]
-#[non_exhaustive]
 pub enum ClientError {
     #[error("client is not connected")]
     NotConnected,
@@ -1514,11 +1514,6 @@ pub enum ClientError {
     Iq(#[from] crate::request::IqError),
     #[error("the connection bound to this operation has retired")]
     StaleConnectionGeneration,
-    /// Last-resort catch-all for internal failures threaded through `?` that do
-    /// not (yet) have a dedicated variant. Formatting retains known typed
-    /// diagnostics; `source()` preserves the complete error for downcast.
-    #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Debug for ClientError {
@@ -1530,10 +1525,6 @@ impl std::fmt::Debug for ClientError {
             Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
             Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
             Self::StaleConnectionGeneration => f.write_str("StaleConnectionGeneration"),
-            Self::Internal(e) => f
-                .debug_tuple("Internal")
-                .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
-                .finish(),
         }
     }
 }
@@ -1573,7 +1564,6 @@ impl std::fmt::Display for ConnectStage {
 /// Failure modes of [`Client::connect`] and of the readiness waiters
 /// ([`Client::wait_for_socket_ready`], [`Client::wait_for_session_ready`]).
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum ConnectError {
     #[cfg(feature = "mobile-core")]
     #[error("failed to persist mobile credentials before connecting")]
