@@ -8811,6 +8811,331 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_peer_removal_vetoes_matching_old_copies() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        for use_alias in [true, false] {
+            let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+            let failed = Arc::new(AtomicBool::new(false));
+            probe.fail_before_method = Some(("put_group_metadata", failed.clone()));
+            let backend = Arc::new(probe);
+            let sender = crate::test_utils::create_test_client_with_backend(backend.clone()).await;
+            let f = OwnDeviceRetryFixture::with_sender("failed_remove", sender).await;
+            let transport = install_capturing_roster_socket(&f);
+            let group: Jid = "120363000000000301@g.us".parse().unwrap();
+            let member = if use_alias {
+                f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+                crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+                f.peer_lid.clone()
+            } else {
+                f.peer_pn.clone()
+            };
+            let old = if use_alias {
+                wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+                    vec![member.clone()],
+                    wacore::types::message::AddressingMode::Lid,
+                    std::collections::HashMap::from([(member.user.clone(), f.peer_pn.clone())]),
+                )
+            } else {
+                wacore::client::context::GroupRoutingInfo::new(
+                    vec![member.clone()],
+                    wacore::types::message::AddressingMode::Pn,
+                )
+            };
+            assert!(
+                f.client
+                    .lock_group_metadata(&group)
+                    .await
+                    .publish(Arc::new(old))
+                    .await
+            );
+            let peer = crate::test_utils::create_test_client_with_backend(backend).await;
+            let guard = peer.lock_group_membership_change(&group, None, true).await;
+            let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+            loaded
+                .info_mut()
+                .remove_participants(&[member.user.as_str()]);
+            assert!(loaded.info().participants.is_empty());
+            failed.store(true, Ordering::SeqCst);
+            assert!(guard.publish_patch_scoped(loaded, None).await.is_err());
+            drop(guard);
+            drop(peer);
+            failed.store(false, Ordering::SeqCst);
+            let third = crate::test_utils::create_test_client_with_backend(
+                f.client.persistence_manager.backend(),
+            )
+            .await;
+            let update = third.lock_group_membership_change(&group, None, true).await;
+            let mut loaded = update.current_or_persisted().await.unwrap().unwrap();
+            loaded.info_mut().participants.push(if use_alias {
+                Jid::lid("200000000000055")
+            } else {
+                Jid::pn("1555000555")
+            });
+            update.publish_patch_scoped(loaded, None).await.unwrap();
+            drop(update);
+            let key = group.to_string();
+            let device = member.to_string();
+            f.client
+                .persistence_manager
+                .set_sender_key_status(&key, &[(&device, true)])
+                .await
+                .unwrap();
+            for automatic in [false, true] {
+                let id = if automatic {
+                    "FAILED-REMOVE-AUTO"
+                } else {
+                    "FAILED-REMOVE-PUBLIC"
+                };
+                bind_peer(&f, &group, id, &hello()).await;
+                if automatic {
+                    drive_retry(&f.client, &group, Some(&f.peer_pn), id, "1", false, [])
+                        .await
+                        .unwrap();
+                } else {
+                    let result = f
+                        .client
+                        .retransmit_message(peer_request(&f, &group, hello(), id))
+                        .await;
+                    assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+                }
+                assert_eq!(transport.sent_count(), 0);
+                if automatic && use_alias {
+                    // A PN absent from the LID roster still triggers the
+                    // independent unknown-participant rotation.
+                    assert!(
+                        f.client
+                            .persistence_manager
+                            .get_sender_key_devices(&key)
+                            .await
+                            .unwrap()
+                            .is_empty()
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    f.client
+                        .persistence_manager
+                        .get_sender_key_devices(&key)
+                        .await
+                        .unwrap(),
+                    vec![(device.clone(), true)]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pending_alias_during_disk_read_prevents_receipt_repair() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (entered, reading) = async_channel::bounded(1);
+        let (release, paused) = async_channel::bounded(1);
+        let enabled = Arc::new(AtomicBool::new(false));
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate_enabled = Some(enabled.clone());
+        probe.entered = Some(entered);
+        probe.gate = Some(paused);
+        let (lookup, waiting) = async_channel::bounded(1);
+        let (_hold, blocked) = async_channel::bounded(1);
+        let start_lookup = Arc::new(AtomicBool::new(false));
+        probe.second_gate_method = "get_lid_mapping";
+        probe.second_gate_enabled = Some(start_lookup.clone());
+        probe.second_entered = Some(lookup);
+        probe.second_gate = Some(blocked);
+        probe.second_gate_once = true;
+        let (mut tracking, _) = crate::store::release::tests::ProbeBackend::new();
+        let (clearing, rotation) = async_channel::bounded(1);
+        let (finish, hold) = async_channel::bounded(1);
+        tracking.gate_method = "clear_sender_key_devices";
+        tracking.gate_once = true;
+        tracking.entered = Some(clearing);
+        tracking.gate = Some(hold);
+        probe.backend = Arc::new(tracking);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let f = OwnDeviceRetryFixture::with_sender("pending_read", client).await;
+        let socket = install_capturing_roster_socket(&f);
+        let group: Jid = "120363000000000302@g.us".parse().unwrap();
+        f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+        let members = [f.peer_lid.clone(), Jid::lid("200000000000044")];
+        let old = wacore::client::context::GroupRoutingInfo::new(
+            members.to_vec(),
+            wacore::types::message::AddressingMode::Lid,
+        );
+        assert!(
+            f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(old))
+                .await
+        );
+        let id = "PENDING-REPAIR";
+        bind_peer(&f, &group, id, &hello()).await;
+        let key = group.to_string();
+        let device = f.peer_lid.to_string();
+        f.client
+            .persistence_manager
+            .set_sender_key_status(&key, &[(&device, true)])
+            .await
+            .unwrap();
+        enabled.store(true, Ordering::SeqCst);
+        let receipt = tokio::spawn({
+            let client = f.client.clone();
+            let group = group.clone();
+            let pn = f.peer_pn.clone();
+            async move { drive_retry(&client, &group, Some(&pn), id, "1", false, []).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), reading.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        start_lookup.store(true, Ordering::SeqCst);
+        let refresh = tokio::spawn({
+            let client = f.client.clone();
+            let group = group.clone();
+            async move { client.groups().refresh_retry_routing(&group, None).await }
+        });
+        answer_group_roster_query(&f.client, &socket, 0, |id| {
+            lid_routing_reply(id, &group, &members, &[(&f.peer_lid, &f.peer_pn)])
+        })
+        .await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        refresh.abort();
+        assert!(refresh.await.unwrap_err().is_cancelled());
+        release.send(()).await.unwrap();
+        // Inspect the row before the independent unknown-PN rotation clears it.
+        tokio::time::timeout(std::time::Duration::from_secs(5), rotation.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(socket.sent_count(), 1);
+        assert_eq!(
+            f.client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap(),
+            vec![(device, true)]
+        );
+        finish.send(()).await.unwrap();
+        receipt.await.unwrap().unwrap();
+        assert!(
+            f.client
+                .persistence_manager
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(socket.sent_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn shared_refresh_can_replace_a_members_old_phone() {
+        check_shared_phone_change(true).await;
+        check_shared_phone_change(false).await;
+    }
+
+    async fn check_shared_phone_change(supplied: bool) {
+        let mut config = crate::cache_config::CacheConfig::default();
+        config.recent_messages.capacity = 1_000;
+        config.cache_stores.group_cache =
+            Some(Arc::new(crate::test_utils::FailingCacheStore::default()));
+        let sender = crate::test_utils::create_test_client_with_config(
+            "phone_change_sender",
+            Arc::new(MockHttpClient),
+            config.clone(),
+        )
+        .await;
+        let f = OwnDeviceRetryFixture::with_sender("phone_change", sender).await;
+        let socket = install_capturing_roster_socket(&f);
+        let (peer, transport) = crate::test_utils::create_iq_test_client_with_runtime_and_config(
+            crate::test_utils::create_test_backend().await,
+            Arc::new(crate::runtime_impl::TokioRuntime),
+            config,
+        )
+        .await;
+        let group: Jid = "120363000000000303@g.us".parse().unwrap();
+        if !supplied {
+            peer.persistence_manager
+                .backend()
+                .put_lid_mapping(&wacore::store::traits::LidPnMappingEntry {
+                    lid: f.peer_lid.user.to_string(),
+                    phone_number: f.peer_pn.user.to_string(),
+                    created_at: 1,
+                    updated_at: 1,
+                    learning_source: "usync".into(),
+                })
+                .await
+                .unwrap();
+        }
+        let old = wacore::client::context::GroupRoutingInfo::with_lid_to_pn_map(
+            vec![f.peer_lid.clone()],
+            wacore::types::message::AddressingMode::Lid,
+            std::collections::HashMap::from([(f.peer_lid.user.clone(), Jid::pn("1555000999"))]),
+        );
+        assert!(
+            f.client
+                .lock_group_metadata(&group)
+                .await
+                .publish(Arc::new(old))
+                .await
+        );
+        let pairs = [(&f.peer_lid, &f.peer_pn)];
+        let groups = peer.groups();
+        let (reply, ()) = tokio::join!(
+            groups.refresh_retry_routing(&group, None),
+            answer_group_roster_query(&peer, &transport, 0, |id| lid_routing_reply(
+                id,
+                &group,
+                std::slice::from_ref(&f.peer_lid),
+                if supplied { &pairs } else { &[] }
+            ))
+        );
+        assert_eq!(
+            reply.unwrap().phone_jid_for_lid_user(&f.peer_lid.user),
+            Some(&f.peer_pn)
+        );
+        f.add_lid_pn_mapping(&f.peer_lid, &f.peer_pn).await;
+        crate::test_utils::seed_peer_session(&f.client, &f.peer_lid).await;
+        if !supplied {
+            let id = "UNCONFIRMED-PHONE";
+            bind_peer(&f, &group, id, &hello()).await;
+            let result = f
+                .client
+                .retransmit_message(peer_request(&f, &group, hello(), id))
+                .await;
+            assert_retry_prepare_error(&result.unwrap_err(), "not a verified recipient");
+            assert_eq!(socket.sent_count(), 0);
+            return;
+        }
+        for automatic in [false, true] {
+            let id = if automatic {
+                "NEW-PHONE-AUTO"
+            } else {
+                "NEW-PHONE-PUBLIC"
+            };
+            bind_peer(&f, &group, id, &hello()).await;
+            if automatic {
+                drive_retry(&f.client, &group, Some(&f.peer_pn), id, "1", false, [])
+                    .await
+                    .unwrap();
+            } else {
+                f.client
+                    .retransmit_message(peer_request(&f, &group, hello(), id))
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(socket.sent_count(), 2);
+        assert_eq!(count_group_queries(&socket, 0).await, 0);
+    }
+
+    #[tokio::test]
     async fn group_retry_denies_a_peer_removal_committed_before_capture() {
         for (automatic, removed) in [(false, true), (true, true), (false, false), (true, false)] {
             let f = OwnDeviceRetryFixture::new("prior_peer_removal").await;

@@ -2693,6 +2693,7 @@ impl GroupMetadataGuard<'_> {
         info: &Arc<GroupRoutingInfo>,
         preservation: RetirementPreservation,
         previous: Option<BlobId>,
+        wire: &recovery_state::WirePhones,
     ) -> bool {
         if !self.apply_retirement_preservation(preservation).await {
             self.evict_current().await;
@@ -2737,6 +2738,10 @@ impl GroupMetadataGuard<'_> {
                             self.jid,
                             previous,
                             BlobId::new(&blob, info.addressing_mode),
+                            info.participants
+                                .iter()
+                                .map(|p| wire.contains_key(&p.user))
+                                .collect(),
                         );
                     }
                     true
@@ -3084,6 +3089,7 @@ impl GroupMetadataGuard<'_> {
     }
 
     async fn write_blob(&self, blob: &[u8]) -> Result<(), GroupMetadataStoreError> {
+        let mut write = recovery_state::UnconfirmedWrite(Some((self.client, self.jid)));
         self.client
             .persistence_manager
             .backend_ref()
@@ -3092,7 +3098,9 @@ impl GroupMetadataGuard<'_> {
             .map_err(|error| GroupMetadataStoreError::Persist {
                 jid: self.jid.clone(),
                 source: error,
-            })
+            })?;
+        write.0 = None;
+        Ok(())
     }
 
     async fn write_snapshot_blob(
@@ -3145,6 +3153,7 @@ impl GroupMetadataGuard<'_> {
         scope: Option<crate::client::NotificationScope<'_>>,
     ) -> Result<(), GroupMetadataStoreError> {
         let confirmed = matches!(loaded, LoadedGroupMetadata::ConfirmedDiskOnly(_));
+        let mode = loaded.info().addressing_mode;
         match loaded {
             LoadedGroupMetadata::Warm(info) => self.publish_scoped(info, scope).await,
             LoadedGroupMetadata::DiskOnly(info) | LoadedGroupMetadata::ConfirmedDiskOnly(info) => {
@@ -3160,6 +3169,7 @@ impl GroupMetadataGuard<'_> {
                     );
                 }
                 recovery_state::blob_forget(self.client, self.jid);
+                recovery_state::record_patch(self.client, self.jid, mode, &blob);
                 Ok(())
             }
         }
@@ -3183,7 +3193,10 @@ impl GroupMetadataGuard<'_> {
         info: Arc<GroupRoutingInfo>,
         scope: Option<crate::client::NotificationScope<'_>>,
     ) -> Result<(), GroupMetadataStoreError> {
-        self.publish_scoped_with_blob(info, scope).await.map(|_| ())
+        let mode = info.addressing_mode;
+        let blob = self.publish_scoped_with_blob(info, scope).await?;
+        recovery_state::record_patch(self.client, self.jid, mode, &blob);
+        Ok(())
     }
 
     /// Publish and return the blob that was written. The blob comes back
@@ -3860,6 +3873,23 @@ mod recovery_state {
 
     pub(super) const BLOB_SURVIVED: u8 = 1;
     pub(super) const ROTATION_OWED: u8 = 2;
+    const WRITE_FAILED: u8 = 4;
+
+    // Keep the old record readable for notification redelivery. A later
+    // partial edit cannot prove that the failed removal was applied.
+    pub(super) struct UnconfirmedWrite<'a>(pub(super) Option<(&'a Client, &'a Jid)>);
+
+    impl Drop for UnconfirmedWrite<'_> {
+        fn drop(&mut self) {
+            if let Some((client, jid)) = self.0 {
+                recovery_op(client, jid, RecoveryOp::Set(WRITE_FAILED));
+            }
+        }
+    }
+
+    pub(super) fn needs_confirmation(client: &Client, jid: &Jid) -> bool {
+        recovery_op(client, jid, RecoveryOp::Has(WRITE_FAILED))
+    }
     type BackendWeak = Weak<dyn wacore::store::traits::Backend>;
     pub(super) type WirePhones = std::collections::HashMap<wacore_binary::CompactString, Jid>;
     #[derive(Default)]
@@ -3896,7 +3926,7 @@ mod recovery_state {
     struct Reader {
         backend: BackendWeak,
         cache: WarmKey,
-        groups: Vec<(Jid, Option<PeerProof>)>,
+        groups: Vec<(Jid, Option<Arc<PeerProof>>)>,
         allowlist: bool,
     }
 
@@ -3948,23 +3978,24 @@ mod recovery_state {
         }
     }
 
-    #[derive(Clone)]
-    pub(super) struct PeerProof {
-        members: BlobId,
-        roster: Weak<super::GroupRoutingInfo>,
-        routing: BlobId,
-        announcement: Option<bool>,
+    pub(super) enum PeerProof {
+        Patch(BlobId),
+        Full {
+            members: BlobId,
+            roster: Weak<super::GroupRoutingInfo>,
+            routing: BlobId,
+            announcement: Option<bool>,
+        },
     }
 
     pub(super) enum Event<'a> {
         Change,
-        Verified(Option<PeerProof>),
+        Verified(Option<&'a Arc<PeerProof>>),
         Check,
-        Matches(&'a super::GroupRoutingInfo),
-        Alias {
+        Recipient {
             warm: &'a super::GroupRoutingInfo,
-            pair: &'a crate::retry::RetryAlias,
-            durable: bool,
+            alias: Option<&'a crate::retry::RetryAlias>,
+            stored: Option<(&'a super::GroupRoutingInfo, &'a [u8])>,
         },
         Routing(
             Option<&'a super::GroupRoutingInfo>,
@@ -4002,7 +4033,7 @@ mod recovery_state {
         // Compute it outside the registry lock, including on the retry read.
         let proof = if has_peer(client) {
             members(info).and_then(|members| {
-                Some(PeerProof {
+                Some(PeerProof::Full {
                     roster: Arc::downgrade(info),
                     members,
                     routing: if info.addressing_mode == super::AddressingMode::Lid {
@@ -4016,8 +4047,28 @@ mod recovery_state {
         } else {
             None
         };
-        observe_caches(client, jid, Event::Verified(proof));
+        let proof = proof.map(Arc::new);
+        observe_caches(client, jid, Event::Verified(proof.as_ref()));
+        recovery_op(client, jid, RecoveryOp::Clear(WRITE_FAILED));
     }
+
+    // A successful put can be a no-op. The reader must see exactly the bytes
+    // written by the patch before it may use them to corroborate membership.
+    pub(super) fn record_patch(
+        client: &Client,
+        jid: &Jid,
+        mode: super::AddressingMode,
+        blob: &[u8],
+    ) {
+        if has_peer(client) {
+            observe_caches(
+                client,
+                jid,
+                Event::Verified(Some(&Arc::new(PeerProof::Patch(BlobId::new(blob, mode))))),
+            );
+        }
+    }
+
     #[inline(never)]
     pub(super) fn observe_caches(client: &Client, jid: &Jid, event: Event<'_>) -> bool {
         let cache = WarmKey::new(client.get_group_cache());
@@ -4029,9 +4080,12 @@ mod recovery_state {
             let same_cache = reader.cache.matches(&cache);
             match event {
                 Event::Change if same_cache => continue,
-                Event::Check | Event::Matches(_) | Event::Alias { .. } | Event::Routing(..)
-                    if !same_cache =>
+                Event::Verified(Some(proof))
+                    if same_cache && matches!(proof.as_ref(), PeerProof::Patch(_)) =>
                 {
+                    continue;
+                }
+                Event::Check | Event::Recipient { .. } | Event::Routing(..) if !same_cache => {
                     continue;
                 }
                 _ => {}
@@ -4042,38 +4096,68 @@ mod recovery_state {
                 .position(|(g, _)| super::same_exact_jid(g, jid));
             let checking = matches!(
                 event,
-                Event::Check | Event::Matches(_) | Event::Alias { .. } | Event::Routing(..)
+                Event::Check | Event::Recipient { .. } | Event::Routing(..)
             );
             if checking && let Some(expected) = index.and_then(|i| reader.groups[i].1.clone()) {
                 drop(registered);
-                return match event {
-                    Event::Matches(warm) => members(warm) == Some(expected.members),
-                    Event::Alias { warm, pair, .. } => {
-                        // A live peer can corroborate just this pair. Once evicted,
-                        // only an exact routing match can stand in for that read.
-                        match expected.roster.upgrade() {
-                            Some(peer) => pair.confirmed_by(&peer),
-                            None => {
-                                pair.confirmed_by(warm) && routing(warm) == Some(expected.routing)
-                            }
-                        }
+                return match (event, expected.as_ref()) {
+                    (
+                        Event::Recipient {
+                            warm,
+                            alias,
+                            stored: Some((info, bytes)),
+                        },
+                        PeerProof::Patch(id),
+                    ) => {
+                        BlobId::new(bytes, info.addressing_mode) == *id
+                            && alias.is_none_or(|pair| {
+                                pair.confirmed_by(info) && pair.confirmed_by(warm)
+                            })
                     }
-                    Event::Routing(Some(prior), reply) => {
+                    (
+                        Event::Recipient {
+                            warm,
+                            alias,
+                            stored,
+                        },
+                        PeerProof::Full {
+                            members: confirmed,
+                            roster,
+                            routing: digest,
+                            ..
+                        },
+                    ) => {
+                        let current = stored.map_or(warm, |(info, _)| info);
+                        members(current) == Some(*confirmed)
+                            && alias.is_none_or(|pair| match roster.upgrade() {
+                                Some(peer) => pair.confirmed_by(&peer),
+                                None => {
+                                    pair.confirmed_by(current) && routing(current) == Some(*digest)
+                                }
+                            })
+                    }
+                    (
+                        Event::Routing(Some(prior), reply),
+                        PeerProof::Full {
+                            routing: digest,
+                            announcement,
+                            ..
+                        },
+                    ) => {
                         let next = reply.unwrap_or(prior);
                         next.is_community_announce
-                            .is_none_or(|flag| Some(flag) == expected.announcement)
-                            && routing(prior) == Some(expected.routing)
-                            && reply.is_none_or(|info| routing(info) == Some(expected.routing))
+                            .is_none_or(|flag| Some(flag) == *announcement)
+                            && routing(prior) == Some(*digest)
+                            && reply.is_none_or(|info| routing(info) == Some(*digest))
                     }
                     _ => false,
                 };
             }
             if checking {
-                return reader.allowlist == index.is_some()
-                    || matches!(event, Event::Alias { durable: true, .. });
+                return reader.allowlist == index.is_some();
             }
-            let proof = match &event {
-                Event::Verified(proof) if !same_cache => proof.clone(),
+            let proof = match event {
+                Event::Verified(proof) if !same_cache => proof.cloned(),
                 _ => None,
             };
             if proof.is_none() && same_cache != reader.allowlist {
@@ -4160,6 +4244,7 @@ mod recovery_state {
         writer: BackendWeak,
         previous: BlobId,
         current: BlobId,
+        wire_phones: Box<[bool]>,
         valid: bool,
     }
 
@@ -4227,6 +4312,7 @@ mod recovery_state {
         jid: &Jid,
         previous: BlobId,
         current: BlobId,
+        wire_phones: Box<[bool]>,
     ) {
         let Some(store) = &client.cache_config.group_cache_store else {
             return;
@@ -4242,6 +4328,7 @@ mod recovery_state {
             writer: backend(client),
             previous,
             current,
+            wire_phones,
             valid: true,
         });
     }
@@ -4251,11 +4338,13 @@ mod recovery_state {
         jid: &Jid,
         previous: BlobId,
         current: BlobId,
+        changed_phone: Option<usize>,
     ) -> bool {
         let mut entries = REPLACEMENTS.lock().unwrap_or_else(PoisonError::into_inner);
         replacement(&mut entries, client, jid).is_some_and(|entry| {
             entry.previous == previous
                 && entry.current == current
+                && changed_phone.is_none_or(|i| entry.wire_phones.get(i) == Some(&true))
                 && !std::ptr::addr_eq(
                     entry.writer.as_ptr(),
                     client.persistence_manager.backend_ref(),
@@ -4384,6 +4473,10 @@ mod recovery_state {
 
     pub(super) fn blob_contains(client: &Client, jid: &Jid) -> bool {
         recovery_op(client, jid, RecoveryOp::Has(BLOB_SURVIVED))
+    }
+
+    pub(super) fn retry_blocked(client: &Client, jid: &Jid) -> bool {
+        recovery_op(client, jid, RecoveryOp::Has(BLOB_SURVIVED | WRITE_FAILED))
     }
 
     pub(super) fn defer_aliases(client: &Client, jid: &Jid, pending: PendingAliases) {
@@ -4596,64 +4689,70 @@ impl<'a> Groups<'a> {
         member: &Jid,
         alias: Option<&crate::retry::RetryAlias>,
     ) -> bool {
-        if recovery_state::blob_contains(self.client, jid)
-            || alias.is_some_and(|pair| self.retry_alias_pending(jid, pair))
-        {
+        let blocked = || {
+            recovery_state::retry_blocked(self.client, jid)
+                || alias.is_some_and(|pair| self.retry_alias_pending(jid, pair))
+        };
+        if blocked() {
             return false;
         }
-        let peer_agrees = |durable| {
-            alias.is_none_or(|pair| {
-                recovery_state::observe_caches(
+        let Ok(Ok(bytes)) = self.read_group_blob_bounded(jid).await else {
+            return false;
+        };
+        // A refresh may quarantine a phone pair without changing membership
+        // while the read is pending. Reject it before session repair starts.
+        if blocked() {
+            return false;
+        }
+        let peer_agrees = |stored| {
+            recovery_state::observe_caches(
+                self.client,
+                jid,
+                recovery_state::Event::Recipient {
+                    warm,
+                    alias,
+                    stored,
+                },
+            )
+        };
+        let Some(bytes) = bytes else {
+            return peer_agrees(None);
+        };
+        let Ok(stored) = serde_json::from_slice::<GroupRoutingInfo>(&bytes) else {
+            return false;
+        };
+        if stored.addressing_mode != warm.addressing_mode {
+            return false;
+        }
+        if stored
+            .participants
+            .iter()
+            .any(|jid| same_participant_jid(jid, member))
+            && alias.is_none_or(|pair| pair.agrees_with(&stored))
+        {
+            return peer_agrees(Some((&stored, &bytes)));
+        }
+        // An exact, verified replacement can supersede a phone assignment
+        // as well as a pre-join roster. A missing new binding proves neither.
+        let changed_phone = if alias.is_some() && member.is_lid() {
+            warm.participants
+                .iter()
+                .position(|p| same_participant_jid(p, member))
+        } else {
+            None
+        };
+        self.client.get_group_cache().is_custom()
+            && alias.is_none_or(|pair| pair.confirmed_by(warm))
+            && BlobId::of(warm).is_some_and(|current| {
+                recovery_state::replaced_by_peer(
                     self.client,
                     jid,
-                    recovery_state::Event::Alias {
-                        warm,
-                        pair,
-                        durable,
-                    },
+                    BlobId::new(&bytes, stored.addressing_mode),
+                    current,
+                    changed_phone,
                 )
             })
-        };
-        match self.read_group_blob_bounded(jid).await {
-            Ok(Ok(Some(bytes))) => {
-                serde_json::from_slice::<GroupRoutingInfo>(&bytes).is_ok_and(|stored| {
-                    if stored.addressing_mode != warm.addressing_mode {
-                        return false;
-                    }
-                    if stored
-                        .participants
-                        .iter()
-                        .any(|jid| same_participant_jid(jid, member))
-                    {
-                        return alias.is_none_or(|pair| {
-                            pair.agrees_with(&stored)
-                                && peer_agrees(
-                                    pair.confirmed_by(&stored) && pair.confirmed_by(warm),
-                                )
-                        });
-                    }
-                    self.client.get_group_cache().is_custom()
-                        && BlobId::of(warm).is_some_and(|current| {
-                            recovery_state::replaced_by_peer(
-                                self.client,
-                                jid,
-                                BlobId::new(&bytes, stored.addressing_mode),
-                                current,
-                            )
-                        })
-                        && peer_agrees(false)
-                })
-            }
-            // Cache-only backends implement the optional read as Ok(None).
-            Ok(Ok(None)) => {
-                recovery_state::observe_caches(
-                    self.client,
-                    jid,
-                    recovery_state::Event::Matches(warm),
-                ) && peer_agrees(false)
-            }
-            _ => false,
-        }
+            && peer_agrees(None)
     }
 
     pub(crate) async fn retry_roster(&self, jid: &Jid) -> Option<RetrySnapshot> {
@@ -4929,7 +5028,7 @@ impl<'a> Groups<'a> {
             };
             let info = Arc::new(info);
             let installed = metadata
-                .publish_retry_snapshot(&info, preservation, previous)
+                .publish_retry_snapshot(&info, preservation, previous, &wire_map)
                 .await;
             if installed {
                 recovery_state::confirm_aliases(&client, &jid, &wire_map);
@@ -5082,6 +5181,7 @@ impl<'a> Groups<'a> {
                 // after that change. Never clear it from an overlapping warm IQ.
                 let pending_aliases = recovery_state::aliases_pending(self.client, jid, None);
                 let recover = pending_aliases
+                    || recovery_state::needs_confirmation(self.client, jid)
                     || !recovery_state::observe_caches(
                         self.client,
                         jid,
