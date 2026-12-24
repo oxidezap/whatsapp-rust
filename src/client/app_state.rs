@@ -21,6 +21,28 @@ use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
 
+/// A batched sync plus the one decision only the link-preview
+/// backfill takes: with `rebuild`, recheck the bootstrap state after
+/// the collection reservation is held and skip standing `regular`
+/// down if a snapshot applied while waiting already settled it or
+/// left only its incremental tail owed. An explicit snapshot resync
+/// leaves this off and always rebuilds. Kept crate-internal so the
+/// public request shape does not grow a field for one caller.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BatchedSyncPlan {
+    pub(crate) request: BatchedSyncRequest,
+    pub(crate) skip_rebuild_if_link_preview_settled: bool,
+}
+
+impl From<BatchedSyncRequest> for BatchedSyncPlan {
+    fn from(request: BatchedSyncRequest) -> Self {
+        Self {
+            request,
+            skip_rebuild_if_link_preview_settled: false,
+        }
+    }
+}
+
 pub(crate) struct AppStateSyncFailure {
     kind: Box<AppStateSyncFailureKind>,
     // Collections sent on the page a classified global refusal turned
@@ -4812,8 +4834,8 @@ impl Client {
                             BatchedSyncRequest {
                                 rebuild: false,
                                 wait_for_holder: true,
-                                skip_rebuild_if_link_preview_settled: false,
-                            },
+                            }
+                            .into(),
                             Some(shared.as_ref()),
                             Some(&attempt_bound),
                         )
@@ -5507,17 +5529,20 @@ impl Client {
                     .into());
                 }
                 drop(view);
-                let result = Box::pin(self.sync_collections_batched_inner(
-                    vec![name],
-                    scope,
-                    BatchedSyncRequest {
-                        rebuild: true,
-                        ..Default::default()
-                    },
-                    &mut outcome,
-                    Some(&guard.scope),
-                    false,
-                ))
+                let result = Box::pin(
+                    self.sync_collections_batched_inner(
+                        vec![name],
+                        scope,
+                        BatchedSyncRequest {
+                            rebuild: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                        &mut outcome,
+                        Some(&guard.scope),
+                        false,
+                    ),
+                )
                 .await;
                 guard.ensure_current()?;
                 result?;
@@ -5569,7 +5594,7 @@ impl Client {
         &self,
         collections: &mut Vec<WAPatchName>,
         scope: SyncScope,
-        request: BatchedSyncRequest,
+        plan: BatchedSyncPlan,
         scheduler: Option<&RetrySchedulerShared>,
         guard: Option<&BoundConnection<'_>>,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
@@ -5578,7 +5603,7 @@ impl Client {
             Ok(authoritative) => authoritative,
             Err(error) => return (outcome, Some(error)),
         };
-        if authoritative && request.rebuild {
+        if authoritative && plan.request.rebuild {
             return (
                 outcome,
                 Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
@@ -5613,7 +5638,7 @@ impl Client {
         // finding the collection already synced afterwards is the fast case.
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
-        let wait = if request.wait_for_holder {
+        let wait = if plan.request.wait_for_holder {
             // Holders were waited out guard-free below, so reserving does
             // not wait again holding earlier guards. A collection taken
             // back in the gap is reported rather than waited on.
@@ -5631,7 +5656,7 @@ impl Client {
         // join names that arrived during the wait; those wait on their
         // own, guard-free, and re-admit. Each join adds a name from a
         // six-name universe, so the loop is bounded.
-        if request.wait_for_holder {
+        if plan.request.wait_for_holder {
             self.wait_for_contended(collections.as_slice(), scope, guard)
                 .await;
         }
@@ -5734,7 +5759,7 @@ impl Client {
         let inner_result = Box::pin(self.sync_collections_batched_inner(
             reserved,
             scope,
-            request,
+            plan,
             &mut outcome,
             effective_guard,
             true,
@@ -5780,7 +5805,24 @@ impl Client {
         request: BatchedSyncRequest,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
         let mut collections = collections;
-        self.sync_collections_batched_impl_outcome(&mut collections, scope, request, None, None)
+        self.sync_collections_batched_impl_outcome(
+            &mut collections,
+            scope,
+            request.into(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_collections_batched_plan_with_outcome(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+        plan: BatchedSyncPlan,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
+        let mut collections = collections;
+        self.sync_collections_batched_impl_outcome(&mut collections, scope, plan, None, None)
             .await
     }
 
@@ -5848,7 +5890,7 @@ impl Client {
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
-        request: BatchedSyncRequest,
+        plan: BatchedSyncPlan,
         outcome: &mut BatchedSyncOutcome,
         guard: Option<&BoundConnection<'_>>,
         // Peer decode-key recovery stays with the caller that already
@@ -5859,7 +5901,7 @@ impl Client {
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
-        let mut rebuild = request.rebuild;
+        let mut rebuild = plan.request.rebuild;
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
         // is something left to refetch, that collapses to `l < 500` — the `y`
@@ -5924,7 +5966,7 @@ impl Client {
                 // only its tail owed, and standing the collection down
                 // would replay it again instead of resuming.
                 let rebuild = rebuild
-                    && !(request.skip_rebuild_if_link_preview_settled
+                    && !(plan.skip_rebuild_if_link_preview_settled
                         && name == WAPatchName::Regular
                         && (self.link_preview_settings_bootstrapped()
                             || self.link_preview_snapshot_pending()));

@@ -9,8 +9,8 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, global_iq_outcome, redact_jid,
+    BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight,
+    SyncScope, SyncSettles, fingerprint_id, global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{
