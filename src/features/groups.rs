@@ -2496,6 +2496,40 @@ impl std::ops::Deref for RetrySnapshot {
     }
 }
 
+// Run the write in the receipt task. Only an unfinished write needs a
+// separate owner when the receipt times out or is cancelled.
+struct RetryRetirement<'a> {
+    client: &'a Client,
+    pending: Option<wacore::runtime::BoxFuture<'static, ()>>,
+}
+
+impl Future for RetryRetirement<'_> {
+    type Output = ();
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        // Never hand off a future whose poll unwound.
+        let Some(mut write) = self.pending.take() else {
+            return std::task::Poll::Ready(());
+        };
+        let status = write.as_mut().poll(cx);
+        if status.is_pending() {
+            self.pending = Some(write);
+        }
+        status
+    }
+}
+
+impl Drop for RetryRetirement<'_> {
+    fn drop(&mut self) {
+        if let Some(write) = self.pending.take() {
+            self.client.runtime.spawn_detached(write);
+        }
+    }
+}
+
 /// Serializes one group's metadata publication with participant mutations and
 /// sender-key distribution, reusing the client's existing per-group lane.
 /// Keeping the guard in the type prevents persistence and cache publication
@@ -8781,11 +8815,10 @@ impl Client {
             }
         }
         let held = guard._guard;
-        let (done, wait) = futures::channel::oneshot::channel();
         let client = Arc::clone(self);
         let group = jid.clone();
         let permit = Arc::clone(permit);
-        self.runtime.spawn_detached(Box::pin(async move {
+        let write = Box::pin(async move {
             let _permit = permit;
             let guard = GroupMetadataGuard {
                 client: &client,
@@ -8799,10 +8832,12 @@ impl Client {
                     sender_key_failure_reason(&error)
                 );
             }
-            drop(guard);
-            let _ = done.send(());
-        }));
-        let _ = wait.await;
+        });
+        RetryRetirement {
+            client: self,
+            pending: Some(write),
+        }
+        .await;
         true
     }
 
@@ -17012,32 +17047,32 @@ mod tests {
             fail.store(false, Ordering::SeqCst);
             assert!(groups.routing_snapshot(&group).await.is_none());
             let retry = groups.retry_routing_for_own_device(&group).await;
-            if mode == AddressingMode::Lid {
-                let recovered = retry.unwrap().unwrap();
-                assert_eq!(
-                    recovered.publication_identity(),
-                    original.publication_identity()
-                );
-                assert_eq!(recovered.addressing_mode, AddressingMode::Lid);
-                if let Some(peer) = &peer {
-                    assert!(peer.lock_group_metadata(&group).await.invalidate().await);
-                    assert!(matches!(
-                        peer.groups().retry_routing_for_own_device(&group).await,
-                        Err(RetryPrepareError::GroupRoutingUnavailable)
-                    ));
-                    assert!(
-                        client
-                            .lock_group_metadata(&group)
-                            .await
-                            .publish(original.clone())
-                            .await
-                    );
-                }
-            } else {
+            if mode != AddressingMode::Lid {
                 assert!(matches!(
                     retry,
                     Err(RetryPrepareError::GroupRoutingUnavailable)
                 ));
+                continue;
+            }
+            let recovered = retry.unwrap().unwrap();
+            assert_eq!(
+                recovered.publication_identity(),
+                original.publication_identity()
+            );
+            assert_eq!(recovered.addressing_mode, AddressingMode::Lid);
+            if let Some(peer) = &peer {
+                assert!(peer.lock_group_metadata(&group).await.invalidate().await);
+                assert!(matches!(
+                    peer.groups().retry_routing_for_own_device(&group).await,
+                    Err(RetryPrepareError::GroupRoutingUnavailable)
+                ));
+                assert!(
+                    client
+                        .lock_group_metadata(&group)
+                        .await
+                        .publish(original.clone())
+                        .await
+                );
             }
         }
         assert_eq!(transport.sent_count(), 2);

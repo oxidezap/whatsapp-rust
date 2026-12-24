@@ -9513,6 +9513,11 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_receipt_hands_off_only_its_pending_write() {
+        check_denied_receipt_storage(ReceiptStorageFailure::CancelledWrite).await;
+    }
+
+    #[tokio::test]
     async fn denied_receipt_does_not_rotate_again_behind_a_slow_retirement() {
         check_denied_receipt_storage(ReceiptStorageFailure::IntentWriteWithDeparture).await;
     }
@@ -9521,6 +9526,7 @@ pub(crate) mod tests {
         TrackingRead,
         IntentRead,
         IntentWrite,
+        CancelledWrite,
         IntentWriteWithDeparture,
     }
 
@@ -9538,6 +9544,7 @@ pub(crate) mod tests {
             }
             ReceiptStorageFailure::TrackingRead
             | ReceiptStorageFailure::IntentWrite
+            | ReceiptStorageFailure::CancelledWrite
             | ReceiptStorageFailure::IntentWriteWithDeparture => {
                 probe.gate_method = if matches!(failure, ReceiptStorageFailure::TrackingRead) {
                     "get_sender_key_devices"
@@ -9550,7 +9557,9 @@ pub(crate) mod tests {
             }
         }
         let departed = matches!(failure, ReceiptStorageFailure::IntentWriteWithDeparture);
-        let blocked_write = departed || matches!(failure, ReceiptStorageFailure::IntentWrite);
+        let cancel = matches!(failure, ReceiptStorageFailure::CancelledWrite);
+        let blocked_write =
+            departed || cancel || matches!(failure, ReceiptStorageFailure::IntentWrite);
         if departed {
             probe.fail_before_method =
                 Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
@@ -9586,12 +9595,21 @@ pub(crate) mod tests {
             .map(|_| client.try_acquire_retry_task_permit().unwrap())
             .collect();
         tokio::time::pause();
-        tokio::time::timeout(
-            crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
-            drive_group_retry(&client, &group, participant, id, false),
-        )
-        .await
-        .expect("denied receipt must finish");
+        let mut receipt = Box::pin(drive_group_retry(&client, &group, participant, id, false));
+        if blocked_write {
+            assert!(futures::poll!(&mut receipt).is_pending());
+            assert!(!seen.is_empty(), "the receipt itself must start the write");
+        }
+        if cancel {
+            drop(receipt);
+        } else {
+            tokio::time::timeout(
+                crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
+                receipt,
+            )
+            .await
+            .expect("denied receipt must finish");
+        }
         tokio::time::resume();
         assert_eq!(client.pending_retries.lock().unwrap().len(), 0);
         if !matches!(failure, ReceiptStorageFailure::IntentRead) {
