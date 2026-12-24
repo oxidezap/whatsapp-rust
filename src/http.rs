@@ -71,7 +71,8 @@ impl std::fmt::Debug for ProfiledHttpClient {
 /// implementation and the builder erases it into [`AnyHttpClient::Erased`],
 /// which keeps paying the vtable and the `async_trait` future box by design.
 /// The ureq adapter this crate ships by default gets a typed variant instead,
-/// dispatched by match with no vtable hop and no boxed future, and the mobile
+/// dispatched by match with no vtable hop (the ureq arm's future is boxed
+/// once, at the dispatch point, to keep caller frames small), and the mobile
 /// media profile wraps either other arm behind one erased wrapper stored
 /// in the erased arm. Internal callers use the
 /// inherent methods, which mirror the trait one for one; the trait impl below
@@ -146,8 +147,13 @@ impl AnyHttpClient {
     /// Executes a given HTTP request and returns the response, non-2xx included.
     pub async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         match self {
+            // Boxed once: inlining this future into every caller's frame
+            // pushed the download frame over the 2048 B heap-block gate
+            // (future_layout_tests), so the typed arm trades one small
+            // allocation -- spawn_blocking already allocates per execute --
+            // for a fat-pointer state.
             #[cfg(feature = "ureq-client")]
-            Self::Ureq(client) => client.execute_typed(request).await,
+            Self::Ureq(client) => Box::pin(client.execute_typed(request)).await,
             Self::Erased(client) => client.execute(request).await,
         }
     }
@@ -253,7 +259,7 @@ impl From<UreqHttpClient> for AnyHttpClient {
 
 /// The erased boundary, forwarded to the inherent dispatch above. Crossing it
 /// costs the trait object's vtable hop and one boxed future for `execute`;
-/// internal callers use the inherent methods and pay neither.
+/// internal callers use the inherent methods and pay no vtable hop.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 impl HttpClient for AnyHttpClient {
