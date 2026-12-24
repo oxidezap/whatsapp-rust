@@ -66,9 +66,20 @@ pub fn verify_generated_protobuf(input: TokenStream) -> TokenStream {
 /// - `#[attr(name = "attrname", u64)]` - Marks a u64 numeric attribute.
 /// - `#[attr(name = "attrname", u32)]` - Marks a u32 numeric attribute.
 ///   Numeric fields can also be `Option<u64>` / `Option<u32>` for optional attributes.
+///   A required numeric field with `default = "0"` reads the default when the
+///   attribute is missing or does not parse, matching the `unwrap_or(0)` reads
+///   this crate already had in hand-written parsers. For a `u32` field a value
+///   that parses as `u64` but exceeds `u32::MAX` is still an overflow error,
+///   not the default. The default only covers a missing attribute or a value
+///   that does not parse as `u64` at all.
 /// - `#[protocol(tag = "...", error = "ParseError")]` - Use a custom error type.
 ///   It must implement `ProtocolNodeErrorFactory`, plus `From` for each child
 ///   error type.
+/// - `#[protocol(tag = "...", validate = "method")]` - Call `method` on the
+///   parsed value before returning it. The method takes `&self` and returns
+///   `Result<(), Error>`. This is where a type keeps validation that depends
+///   on more than one field, so the wire mapping stays derived and the rule
+///   stays in one named method instead of moving into a hand-written parser.
 /// - `#[protocol(tag = "...", empty_children)]` - Always emit a children list,
 ///   even when no child field produced a node. Without it, an all-empty child
 ///   set emits no content, matching a node built without `.children(...)`.
@@ -101,8 +112,13 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
 
     let name = &input.ident;
 
-    let (tag, error_ty, empty_children, custom_error) = match extract_protocol_config(&input.attrs)
-    {
+    let ProtocolConfig {
+        tag,
+        error_ty,
+        empty_children,
+        custom_error,
+        validate_method,
+    } = match extract_protocol_config(&input.attrs) {
         Ok(Some(config)) => config,
         Ok(None) => {
             return syn::Error::new_spanned(
@@ -119,7 +135,14 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
         Data::Struct(data) => match &data.fields {
             Fields::Named(fields) => &fields.named,
             Fields::Unit => {
-                return generate_empty_impl(name, &tag, &error_ty, empty_children).into();
+                return generate_empty_impl(
+                    name,
+                    &tag,
+                    &error_ty,
+                    empty_children,
+                    validate_method.as_ref(),
+                )
+                .into();
             }
             _ => {
                 return syn::Error::new_spanned(
@@ -293,6 +316,12 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     }
                 }
                 // Numeric types
+                (AttrType::U64, false, Some(default)) => {
+                    quote! {
+                        #field_ident: node.attrs().optional_u64(#attr_name)
+                            .unwrap_or_else(|| #default.parse().expect("invalid default for u64 attribute"))
+                    }
+                }
                 (AttrType::U64, false, _) => {
                     quote! {
                         #field_ident: node.attrs().optional_u64(#attr_name)
@@ -302,6 +331,15 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                 (AttrType::U64, true, _) => {
                     quote! {
                         #field_ident: node.attrs().optional_u64(#attr_name)
+                    }
+                }
+                (AttrType::U32, false, Some(default)) => {
+                    quote! {
+                        #field_ident: node.attrs().optional_u64(#attr_name)
+                            .map(|v| u32::try_from(v))
+                            .transpose()
+                            .map_err(|_| <#error_ty as ::wacore::protocol::ProtocolNodeErrorFactory>::from_node_error(#tag, ::wacore::protocol::ProtocolNodeError::AttributeOverflow { name: #attr_name }))?
+                            .unwrap_or_else(|| #default.parse().expect("invalid default for u32 attribute"))
                     }
                 }
                 (AttrType::U32, false, _) => {
@@ -418,6 +456,12 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                     (AttrType::StringEnum, false, None) => {
                         quote! { #field_ident: ::core::default::Default::default() }
                     }
+                    (AttrType::U64, false, Some(default)) => {
+                        quote! { #field_ident: #default.parse().expect("invalid default for u64 attribute") }
+                    }
+                    (AttrType::U32, false, Some(default)) => {
+                        quote! { #field_ident: #default.parse().expect("invalid default for u32 attribute") }
+                    }
                     _ => unreachable!("all_have_defaults check should prevent this branch"),
                 }
             })
@@ -466,6 +510,11 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
     // groups when both are present; an empty group expands to nothing.
     let all_field_parsers: Vec<_> = field_parsers.iter().chain(child_parsers.iter()).collect();
 
+    let validate_call = match &validate_method {
+        Some(method) => quote! { value.#method()?; },
+        None => quote! {},
+    };
+
     let expanded = quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
             type Error = #error_ty;
@@ -488,9 +537,11 @@ pub fn derive_protocol_node(input: TokenStream) -> TokenStream {
                         },
                     ));
                 }
-                Ok(Self {
+                let value = Self {
                     #(#all_field_parsers),*
-                })
+                };
+                #validate_call
+                Ok(value)
             }
         }
 
@@ -537,6 +588,7 @@ pub fn derive_empty_node(input: TokenStream) -> TokenStream {
         &tag,
         &quote!(::wacore::protocol::ProtocolNodeError),
         false,
+        None,
     )
     .into()
 }
@@ -546,6 +598,7 @@ fn generate_empty_impl(
     tag: &str,
     error_ty: &proc_macro2::TokenStream,
     empty_children: bool,
+    validate_method: Option<&syn::Ident>,
 ) -> proc_macro2::TokenStream {
     let into_node = if empty_children {
         quote! {
@@ -557,6 +610,10 @@ fn generate_empty_impl(
         quote! {
             ::wacore_binary::builder::NodeBuilder::new(#tag).build()
         }
+    };
+    let validate_call = match validate_method {
+        Some(method) => quote! { value.#method()?; },
+        None => quote! {},
     };
     quote! {
         impl ::wacore::protocol::ProtocolNode for #name {
@@ -580,7 +637,9 @@ fn generate_empty_impl(
                         },
                     ));
                 }
-                Ok(Self)
+                let value = Self;
+                #validate_call
+                Ok(value)
             }
         }
 
@@ -604,14 +663,21 @@ struct ChildFieldInfo {
     kind: ChildKind,
 }
 
-fn extract_protocol_config(
-    attrs: &[syn::Attribute],
-) -> Result<Option<(String, proc_macro2::TokenStream, bool, bool)>, syn::Error> {
+struct ProtocolConfig {
+    tag: String,
+    error_ty: proc_macro2::TokenStream,
+    empty_children: bool,
+    custom_error: bool,
+    validate_method: Option<syn::Ident>,
+}
+
+fn extract_protocol_config(attrs: &[syn::Attribute]) -> Result<Option<ProtocolConfig>, syn::Error> {
     for attr in attrs {
         if attr.path().is_ident("protocol") {
             let mut tag = None;
             let mut error_ty: Option<proc_macro2::TokenStream> = None;
             let mut empty_children = false;
+            let mut validate_method: Option<syn::Ident> = None;
             attr.parse_nested_meta(|meta| {
                 if meta.path.is_ident("tag") {
                     let value: syn::LitStr = meta.value()?.parse()?;
@@ -622,6 +688,9 @@ fn extract_protocol_config(
                     error_ty = Some(quote!(#path));
                 } else if meta.path.is_ident("empty_children") {
                     empty_children = true;
+                } else if meta.path.is_ident("validate") {
+                    let value: syn::LitStr = meta.value()?.parse()?;
+                    validate_method = Some(value.parse()?);
                 }
                 Ok(())
             })?;
@@ -629,7 +698,13 @@ fn extract_protocol_config(
                 let custom_error = error_ty.is_some();
                 let error_ty =
                     error_ty.unwrap_or_else(|| quote!(::wacore::protocol::ProtocolNodeError));
-                return Ok(Some((tag, error_ty, empty_children, custom_error)));
+                return Ok(Some(ProtocolConfig {
+                    tag,
+                    error_ty,
+                    empty_children,
+                    custom_error,
+                    validate_method,
+                }));
             }
         }
     }
@@ -820,6 +895,31 @@ fn extract_attr_info(field: &syn::Field) -> Result<Option<AttrFieldInfo>, syn::E
                     } else {
                         AttrType::String
                     };
+
+                    // A numeric default is parsed again in generated code, so
+                    // reject a literal that cannot parse here, at the attribute.
+                    // The generated `expect` then only fires on a macro bug.
+                    if let Some(literal) = &default {
+                        match &attr_type {
+                            AttrType::U64 => {
+                                literal.parse::<u64>().map_err(|_| {
+                                    syn::Error::new_spanned(
+                                        attr,
+                                        format!("default `{literal}` is not a valid u64"),
+                                    )
+                                })?;
+                            }
+                            AttrType::U32 => {
+                                literal.parse::<u32>().map_err(|_| {
+                                    syn::Error::new_spanned(
+                                        attr,
+                                        format!("default `{literal}` is not a valid u32"),
+                                    )
+                                })?;
+                            }
+                            _ => {}
+                        }
+                    }
 
                     // Determine if optional: either explicit marker or Option<T> type
                     let optional = explicit_optional || is_optional;

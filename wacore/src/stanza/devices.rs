@@ -139,6 +139,10 @@ impl ProtocolNode for KeyIndexInfo {
 ///
 /// Per WhatsApp Web: if both `jid` and `lid` attributes are present, the device IDs
 /// must match or the notification is rejected.
+// Stays hand-written. The derive factory receives only the attribute name on
+// overflow, so `KeyIndexOverflow` would lose the offending value it carries
+// today. Keeping the published error payload intact is worth more than the
+// derivation here.
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceElement {
     /// Device JID (contains user and device ID)
