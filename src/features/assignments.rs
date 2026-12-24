@@ -636,10 +636,162 @@ fn parse(m: &Mutation) -> Option<Change> {
 /// hosts that need the directory itself should use the `*_if_complete`
 /// reads, which evaluate completeness inside the same lock hold as the
 /// read instead of asking callers to revalidate across two calls.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ChatAssignmentsReadiness {
     Complete,
     Incomplete,
+}
+
+/// One chat's persisted assignment to a business agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ChatAssignment {
+    pub chat_jid: Jid,
+    /// The owning agent's ID, or `None` for an explicit clear
+    /// (unassignment). A clear is kept, not dropped: recorded under
+    /// one alias form, it can supersede an older assignment under
+    /// the other form, and dropping it would report that older
+    /// owner as current. The agent record itself may not have
+    /// synced yet, so an ID here is not guaranteed to appear in
+    /// [`ChatAssignmentsView::agents`].
+    pub agent_id: Option<String>,
+    /// Orders competing alias forms (PN and LID) of the same chat:
+    /// when both forms carry an entry, the higher sequence is the
+    /// later one. Only relative order within one view matters.
+    pub sequence: u64,
+}
+
+/// The persisted business agents directory, read without a live
+/// [`Client`]: the agents and chat assignments a store holds for a
+/// paused or logged-out account, an export, or an admin view.
+///
+/// `readiness` is always [`ChatAssignmentsReadiness::Incomplete`]
+/// here: completeness is earned only by an in-session snapshot
+/// discharge (see [`ChatAssignmentsReadiness`]), and no durable row
+/// proves it, so a persisted view never claims the collection is
+/// whole. Agents include soft-deleted records, sorted by ID, with
+/// `is_me` and the primary agent's name resolved from the stored
+/// device exactly as [`ChatAssignments::agents`] resolves them.
+/// Assignments are sorted lexically by chat JID and include
+/// explicit clears; both alias forms of a chat may appear, with
+/// [`ChatAssignment::sequence`] ordering them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
+pub struct ChatAssignmentsView {
+    pub readiness: ChatAssignmentsReadiness,
+    pub agents: Vec<BusinessAgent>,
+    pub assignments: Vec<ChatAssignment>,
+}
+
+impl ChatAssignmentsView {
+    /// Read the persisted directory from `backend`, without a live
+    /// [`Client`]. `Ok(None)` means the store holds no directory
+    /// row: the collection never synced into this store, or the
+    /// backend does not persist the directory. A row that cannot be
+    /// decoded is a typed [`StoreError::Serialization`], the same
+    /// error the live reads report for it.
+    pub async fn read_persisted<B: wacore::store::traits::Backend + ?Sized>(
+        backend: &B,
+    ) -> StoreResult<Option<Self>> {
+        let Some(bytes) = backend.read_business_directory().await? else {
+            return Ok(None);
+        };
+        let directory = decode_directory(&bytes)?;
+        // The device only resolves agent presentation (`is_me`, the
+        // primary agent's name); a store whose device row is gone
+        // still yields its directory, unresolved.
+        let device = backend.load().await?;
+        Ok(Some(Self::from_directory(&directory, device.as_ref())?))
+    }
+
+    fn from_directory(
+        directory: &Directory,
+        device: Option<&wacore::store::Device>,
+    ) -> StoreResult<Self> {
+        Ok(Self {
+            readiness: ChatAssignmentsReadiness::Incomplete,
+            agents: directory
+                .sorted_agents()
+                .into_iter()
+                .map(|(id, agent)| describe_agent(id, agent, device))
+                .collect(),
+            assignments: directory
+                .sorted_chats()
+                .into_iter()
+                .map(|(key, entry)| {
+                    Ok(ChatAssignment {
+                        chat_jid: parse_persisted_chat_key(key)?,
+                        agent_id: (!entry.agent.is_empty()).then(|| entry.agent.clone()),
+                        sequence: entry.sequence & !LIVE_ORDER_TAG,
+                    })
+                })
+                .collect::<StoreResult<Vec<_>>>()?,
+        })
+    }
+}
+
+/// Decode one persisted directory row. Pending comparisons are flat
+/// by invariant; a nested one is corruption, reported typed like
+/// any other unreadable row. The live loader and the persisted view
+/// share this so both reject exactly the same rows.
+fn decode_directory(bytes: &[u8]) -> StoreResult<Directory> {
+    let directory: Directory =
+        serde_json::from_slice(bytes).map_err(|e| StoreError::Serialization(Box::new(e)))?;
+    if let Some(pending) = directory.pending.as_ref()
+        && (pending.previous.is_some() || pending.pending.is_some())
+    {
+        return Err(StoreError::Serialization(Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "nested pending directory comparison",
+        ))));
+    }
+    // Chat keys deserialize as plain strings; sync only ever writes
+    // JIDs, so a key that is not one is corruption, reported typed
+    // instead of silently dropping that assignment from every read.
+    for key in directory.chats.keys().chain(
+        directory
+            .pending
+            .iter()
+            .flat_map(|pending| pending.chats.keys()),
+    ) {
+        parse_persisted_chat_key(key)?;
+    }
+    Ok(directory)
+}
+
+fn parse_persisted_chat_key(key: &str) -> StoreResult<Jid> {
+    key.parse::<Jid>()
+        .ok()
+        .filter(|jid| !jid.user.is_empty())
+        .ok_or_else(|| {
+            StoreError::Serialization(Box::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "persisted assignment key is not a JID",
+            )))
+        })
+}
+
+/// Present one stored agent record. With the account's device, the
+/// primary agent takes the device push name and `is_me` marks the
+/// agent on this device; without it, the stored name stands and no
+/// agent is `is_me`.
+fn describe_agent(id: &str, a: &Agent, me: Option<&wacore::store::Device>) -> BusinessAgent {
+    let name = match me {
+        Some(me) if a.device_id == Some(0) && !me.push_name.is_empty() => &me.push_name,
+        _ => &a.name,
+    };
+    BusinessAgent::builder()
+        .id(id.to_owned())
+        .name(name.clone())
+        .maybe_device_id(a.device_id)
+        .deleted(a.deleted)
+        .is_me(me.is_some_and(|me| {
+            me.pn
+                .as_ref()
+                .or(me.lid.as_ref())
+                .is_some_and(|jid| Some(i32::from(jid.device)) == a.device_id)
+        }))
+        .build()
 }
 
 /// Linked agents and chat ownership on a WhatsApp Business account with
@@ -674,23 +826,7 @@ impl ChatAssignments<'_> {
 
     fn describe(&self, id: &str, a: &Agent) -> BusinessAgent {
         let me = self.0.persistence_manager.get_device_snapshot();
-        let name = if a.device_id == Some(0) && !me.push_name.is_empty() {
-            &me.push_name
-        } else {
-            &a.name
-        };
-        BusinessAgent::builder()
-            .id(id.to_owned())
-            .name(name.clone())
-            .maybe_device_id(a.device_id)
-            .deleted(a.deleted)
-            .is_me(
-                me.pn
-                    .as_ref()
-                    .or(me.lid.as_ref())
-                    .is_some_and(|jid| Some(i32::from(jid.device)) == a.device_id),
-            )
-            .build()
+        describe_agent(id, a, Some(&me.core))
     }
 
     #[inline(never)]
@@ -704,20 +840,8 @@ impl ChatAssignments<'_> {
         else {
             return Ok(None);
         };
-        let directory: Directory =
-            serde_json::from_slice(&bytes).map_err(|e| StoreError::Serialization(Box::new(e)))?;
-        let directory = Some(directory);
-        // Pending comparisons are flat by invariant; a nested one is
-        // corruption, reported typed like any other unreadable row.
-        if let Some(pending) = directory.as_ref().and_then(|d| d.pending.as_ref())
-            && (pending.previous.is_some() || pending.pending.is_some())
-        {
-            return Err(StoreError::Serialization(Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "nested pending directory comparison",
-            ))));
-        }
-        Ok(directory.map(|directory| (bytes, directory)))
+        let directory = decode_directory(&bytes)?;
+        Ok(Some((bytes, directory)))
     }
 
     #[cfg(test)]
@@ -2991,6 +3115,138 @@ mod tests {
         );
         assert_eq!(api.agents_if_complete().await.unwrap(), Some(vec![]));
         assert!(api.agents().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn persisted_view_reads_the_directory_without_a_client() {
+        let client = crate::test_utils::create_test_client().await;
+        let backend = client.persistence_manager.backend();
+        let api = client.chat_assignments();
+        sync(
+            &client,
+            vec![
+                agent("b", Some(2), true),
+                agent("a", Some(0), false),
+                chat("peer@lid", Some("a")),
+                chat("peer@s.whatsapp.net", Some("b")),
+                chat("alpha@s.whatsapp.net", None),
+                chat("ghost@s.whatsapp.net", Some("missing")),
+            ],
+            true,
+        )
+        .await;
+        finish_current(&api).await;
+        assert_eq!(
+            api.readiness().await.unwrap(),
+            ChatAssignmentsReadiness::Complete
+        );
+        // The stored device resolves the primary agent exactly as the
+        // live read does, even with no client holding the store.
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetId(Some(
+                "owner@s.whatsapp.net".parse().unwrap(),
+            )))
+            .await;
+        client
+            .persistence_manager
+            .process_command(DeviceCommand::SetPushName("Owner".into()))
+            .await;
+        // Commands only mark the snapshot dirty; flush so the read
+        // below sees the device as persisted, not as cached.
+        client.persistence_manager.flush().await.unwrap();
+        drop(client);
+
+        let view = ChatAssignmentsView::read_persisted(&*backend)
+            .await
+            .unwrap()
+            .expect("the synced directory row is persisted");
+        // A durable row never proves completeness: the in-session
+        // discharge that earned `Complete` above does not persist.
+        assert_eq!(view.readiness, ChatAssignmentsReadiness::Incomplete);
+        assert_eq!(
+            view.agents
+                .iter()
+                .map(|agent| (
+                    agent.id.as_str(),
+                    agent.name.as_str(),
+                    agent.deleted,
+                    agent.is_me
+                ))
+                .collect::<Vec<_>>(),
+            vec![("a", "Owner", false, true), ("b", "b", true, false)],
+            "agents sort by ID, keep soft deletes, and resolve is_me"
+        );
+        assert_eq!(
+            view.assignments
+                .iter()
+                .map(|assignment| (
+                    assignment.chat_jid.to_string(),
+                    assignment.agent_id.as_deref()
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("alpha@s.whatsapp.net".to_owned(), None),
+                ("ghost@s.whatsapp.net".to_owned(), Some("missing")),
+                ("peer@lid".to_owned(), Some("a")),
+                ("peer@s.whatsapp.net".to_owned(), Some("b")),
+            ],
+            "clears stay visible and an unsynced agent stays referenced"
+        );
+        let lid = &view.assignments[2];
+        let pn = &view.assignments[3];
+        assert!(
+            lid.sequence < pn.sequence,
+            "sequence orders the alias forms: the later assignment wins"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_view_is_none_without_a_row_and_typed_on_corruption() {
+        let backend = Arc::new(wacore::store::InMemoryBackend::new());
+        assert_eq!(
+            ChatAssignmentsView::read_persisted(&*backend)
+                .await
+                .unwrap(),
+            None,
+            "no directory row is absence, not an empty directory"
+        );
+
+        // Seed rows the live loader would reject: undecodable bytes,
+        // a nested pending comparison, and a chat key that is not a
+        // JID.
+        for bytes in [
+            b"not json".to_vec(),
+            br#"{"agents":{},"chats":{},"pending":{"agents":{},"chats":{},"pending":{"agents":{},"chats":{}}}}"#
+                .to_vec(),
+            br#"{"agents":{},"chats":{"not-a-jid":"a"}}"#.to_vec(),
+        ] {
+            let state = wacore::appstate::hash::HashState {
+                version: 1,
+                hash: [1; 128],
+                bootstrapped: true,
+                ..Default::default()
+            };
+            commit_prepared(
+                &(backend.clone() as Arc<dyn wacore::store::traits::Backend>),
+                state,
+                wacore::appstate_sync::PreparedBusinessAssignments {
+                    bytes,
+                    attempt: 0,
+                    replace: true,
+                    lease: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(
+                matches!(
+                    ChatAssignmentsView::read_persisted(&*backend).await,
+                    Err(StoreError::Serialization(_))
+                ),
+                "a corrupt row is a typed error, never an empty view"
+            );
+        }
     }
 
     #[tokio::test]
