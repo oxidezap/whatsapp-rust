@@ -2806,6 +2806,7 @@ impl Client {
     /// transport. The original message ID and retry count are preserved.
     /// A scheduled retransmission uses the cached classification and requires
     /// the original sealed envelope under the same chat and message ID.
+    /// A history routing timeout returns an error without scheduling a resend.
     pub async fn retransmit_message(
         &self,
         request: MessageRetransmission,
@@ -2984,12 +2985,9 @@ impl Client {
                 Some(RetryRoster::Refreshed { info, generation })
             }
         } else {
-            ordinary_group.then_some(RetryRoster::Public)
+            matches!(route, RetransmissionRoute::Group).then_some(RetryRoster::Public)
         };
-        if !ordinary_group
-            && route.uses_sender_key()
-            && request.message.message_history_bundle.is_unset()
-        {
+        if matches!(route, RetransmissionRoute::Status) {
             let chat_key = request.chat.to_string();
             self.mark_forget_sender_key(&chat_key, std::slice::from_ref(&encryption_jid))
                 .await?;
@@ -3997,8 +3995,8 @@ impl Client {
         Ok(())
     }
 
-    /// Return the intact request only on a history lane timeout. No other
-    /// result may be replayed, especially after encryption or queue admission.
+    /// Only automatic receipts can defer a history routing timeout. Public
+    /// callers need the error so they can decide whether to retry.
     #[inline(never)]
     async fn retransmit_message_prepared_inner(
         &self,
@@ -4058,10 +4056,11 @@ impl Client {
             {
                 Ok(authorization) => authorization,
                 Err(SendError::Internal(source))
-                    if matches!(
-                        source.downcast_ref::<RetryPrepareError>(),
-                        Some(RetryPrepareError::HistoryRoutingTimeout)
-                    ) =>
+                    if matches!(request.group_info, Some(RetryRoster::Receipt { .. }))
+                        && matches!(
+                            source.downcast_ref::<RetryPrepareError>(),
+                            Some(RetryPrepareError::HistoryRoutingTimeout)
+                        ) =>
                 {
                     return Ok(Some(Box::new(request)));
                 }
@@ -4088,6 +4087,14 @@ impl Client {
             pre_encoded,
             audience_envelope,
         } = request;
+        let public_group = matches!(
+            roster,
+            Some(
+                RetryRoster::Public
+                    | RetryRoster::Refreshed { .. }
+                    | RetryRoster::OwnRefresh { .. }
+            )
+        );
         if matches!(route, RetransmissionRoute::Group) && !history {
             // The single record unit carries both payload and
             // evidence: it counts only when its payload is this exact
@@ -4110,14 +4117,6 @@ impl Client {
             // Receipts already checked the stored roster before session repair.
             // Explicit refresh verified its own write under the publication lock.
             let check_stored = matches!(roster, None | Some(RetryRoster::Public));
-            let public = matches!(
-                roster,
-                Some(
-                    RetryRoster::Public
-                        | RetryRoster::Refreshed { .. }
-                        | RetryRoster::OwnRefresh { .. }
-                )
-            );
             let requesters = [wire_requester.clone(), encryption_jid.clone()];
             if requesters.iter().any(|jid| jid.is_hosted())
                 || history_requester_is_sending_device(
@@ -4193,13 +4192,10 @@ impl Client {
                     alias
                 }
             };
-            if public {
-                self.mark_forget_sender_key(
-                    &chat.to_string(),
-                    std::slice::from_ref(&encryption_jid),
-                )
+        }
+        if public_group && message.message_history_bundle.is_unset() {
+            self.mark_forget_sender_key(&chat.to_string(), std::slice::from_ref(&encryption_jid))
                 .await?;
-            }
         }
 
         if matches!(route, RetransmissionRoute::Status) {
@@ -9515,6 +9511,84 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Acquire),
         });
         request
+    }
+
+    #[tokio::test]
+    async fn public_history_routing_timeout_returns_an_error_without_deferring() {
+        for kind in [HistoryPayloadKind::Bundle, HistoryPayloadKind::Notice] {
+            let (client, transport, owner) = setup_history_retry_contract_client(true).await;
+            let group: Jid = "120363021033254949@g.us".parse().unwrap();
+            let requester = Jid::pn("15550000022");
+            let id = "HISTORY-PUBLIC-TIMEOUT";
+            let now = client.runtime.wall_time_secs_u64();
+            let message = match kind {
+                HistoryPayloadKind::Bundle => {
+                    synthetic_history_bundle_message(&requester, 1, (now - 60) as i64)
+                }
+                HistoryPayloadKind::Notice => synthetic_history_notice_message(&requester),
+            };
+            client.note_history_payload(
+                group.clone(),
+                id.into(),
+                kind,
+                crate::features::GroupHistoryShareKind::PostJoin {
+                    newest_timestamp: std::num::NonZeroU64::new(now - 60).unwrap(),
+                },
+                &message,
+            );
+            let key = group.to_string();
+            let device = requester.to_string();
+            client
+                .persistence_manager
+                .set_sender_key_status(&key, &[(&device, true)])
+                .await
+                .unwrap();
+            let request = MessageRetransmission::new(
+                group.clone(),
+                requester.clone(),
+                message,
+                crate::MessageId::new(id).unwrap(),
+                1,
+            );
+            let sender = client.clone();
+            let task = tokio::spawn(async move { sender.retransmit_message(request).await });
+            answer_history_iq(&client, &transport, 0, |id| {
+                synthetic_history_group_query_response(
+                    id,
+                    &group,
+                    &owner,
+                    true,
+                    (&requester, Some(now - 30)),
+                )
+            })
+            .await;
+            let guard = client.lock_group_metadata(&group).await;
+            tokio::time::pause();
+            answer_history_iq(
+                &client,
+                &transport,
+                1,
+                synthetic_history_group_props_response,
+            )
+            .await;
+            let result = task.await.unwrap();
+            tokio::time::resume();
+            assert_retry_prepare_error(
+                &result.unwrap_err(),
+                &RetryPrepareError::HistoryRoutingTimeout.to_string(),
+            );
+            assert_eq!(client.pending_retries.lock().unwrap().len(), 0);
+            drop(guard);
+            assert_eq!(transport.sent_count(), 2);
+            assert_eq!(
+                client
+                    .persistence_manager
+                    .get_sender_key_devices(&key)
+                    .await
+                    .unwrap(),
+                vec![(device, true)]
+            );
+        }
     }
 
     #[tokio::test]
