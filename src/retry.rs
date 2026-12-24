@@ -3688,16 +3688,26 @@ impl Client {
                 _ if is_peer => true,
                 Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
                 None if !authorized => {
-                    let devices = self.skdm_device_map(&group_jid).await;
-                    let tracked = [&info.requester, &resolved_jid]
-                        .iter()
-                        .any(|jid| devices.device_has_key(&jid.user, jid.device()).is_some());
-                    if tracked {
-                        self.groups()
-                            .finish_pending_retry_retirement(&info.chat)
-                            .await;
+                    // The withheld warm roster still says who is a
+                    // member for rotation purposes; tracking alone
+                    // cannot distinguish a departed device from a
+                    // current member whose write failed.
+                    if let Some(hint) = self.groups().retry_membership_hint(&info.chat).await {
+                        hint.participants
+                            .iter()
+                            .any(|p| p.user == info.requester.user)
+                    } else {
+                        let devices = self.skdm_device_map(&group_jid).await;
+                        let tracked = [&info.requester, &resolved_jid]
+                            .iter()
+                            .any(|jid| devices.device_has_key(&jid.user, jid.device()).is_some());
+                        if tracked {
+                            self.groups()
+                                .finish_pending_retry_retirement(&info.chat)
+                                .await;
+                        }
+                        tracked
                     }
-                    tracked
                 }
                 None => true,
             };

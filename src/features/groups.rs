@@ -2455,11 +2455,26 @@ pub(crate) struct RetrySnapshot {
 pub(crate) struct SendRouting {
     pub(crate) info: Arc<GroupRoutingInfo>,
     checkpoint: publication::Checkpoint,
+    verified: bool,
 }
 
 impl SendRouting {
     fn new(info: Arc<GroupRoutingInfo>, checkpoint: publication::Checkpoint) -> Self {
-        Self { info, checkpoint }
+        Self {
+            info,
+            checkpoint,
+            verified: false,
+        }
+    }
+
+    // A full reply verified this roster under the lane; a failed write
+    // behind it does not make it stale for this send.
+    fn verified(info: Arc<GroupRoutingInfo>, checkpoint: publication::Checkpoint) -> Self {
+        Self {
+            info,
+            checkpoint,
+            verified: true,
+        }
     }
 
     // A queued send must not distribute to a member removed while it
@@ -2467,7 +2482,8 @@ impl SendRouting {
     // roster this routing was read from, shared cache included.
     #[inline(never)]
     pub(crate) fn can_distribute(&self, client: &Client, jid: &Jid) -> bool {
-        self.checkpoint.matches(&self.info) && client.groups().can_distribute(jid, &self.info)
+        self.checkpoint.matches(&self.info)
+            && (self.verified || client.groups().can_distribute(jid, &self.info))
     }
 }
 
@@ -4969,6 +4985,16 @@ impl<'a> Groups<'a> {
             && peer_agrees(None)
     }
 
+    /// Membership hint for sender-key rotation only: the warm roster
+    /// retry_roster withholds while confirmation is owed. It never
+    /// authorizes a resend.
+    pub(crate) async fn retry_membership_hint(&self, jid: &Jid) -> Option<Arc<GroupRoutingInfo>> {
+        if !self.retry_needs_confirmation(jid) {
+            return None;
+        }
+        self.routing_snapshot(jid).await
+    }
+
     pub(crate) fn retry_needs_confirmation(&self, jid: &Jid) -> bool {
         recovery_state::needs_confirmation(self.client, jid)
     }
@@ -5667,7 +5693,7 @@ impl<'a> Groups<'a> {
                     // when persistence failed. Keep the retry veto and reject
                     // the reply if either store changes before distribution.
                     if written.is_none() {
-                        return Ok(SendRouting::new(info, metadata._guard.checkpoint()));
+                        return Ok(SendRouting::verified(info, metadata._guard.checkpoint()));
                     }
                     recovery_state::confirm_roster(self.client, jid, &info);
                     if let Some(wire) = supplied {
@@ -5725,7 +5751,7 @@ impl<'a> Groups<'a> {
                         Arc::downgrade(&info),
                     );
                 }
-                return Ok(SendRouting::new(info, metadata._guard.checkpoint()));
+                return Ok(SendRouting::verified(info, metadata._guard.checkpoint()));
             }
         })
     }
