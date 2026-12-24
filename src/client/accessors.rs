@@ -89,6 +89,51 @@ impl Client {
         self.core.event_bus.subscribe_handler(handler)
     }
 
+    /// Dispatch a terminal event that must not sit retained behind a
+    /// full mailbox on an idle connection: if it queues, a detached
+    /// drain retries until its sequence leaves the capture queue.
+    pub(crate) fn dispatch_guaranteed_detached(&self, event: Event) {
+        let mut section = self.core.event_bus.begin_guaranteed_section();
+        self.core.event_bus.dispatch(event);
+        let Some(target) = section.target_seq() else {
+            return;
+        };
+        if section.completed_outcome() == Some(wacore::types::events::SectionDrain::Accepted) {
+            return;
+        }
+        let Some(client) = self.self_weak.get().and_then(|w| w.upgrade()) else {
+            return;
+        };
+        let client = Arc::downgrade(&client);
+        self.runtime
+            .spawn(Box::pin(async move {
+                loop {
+                    let Some(client) = client.upgrade() else {
+                        return;
+                    };
+                    if client.shutdown_signal().is_fired()
+                        || client
+                            .core
+                            .event_bus
+                            .oldest_captured_seq()
+                            .is_none_or(|seq| seq > target)
+                    {
+                        return;
+                    }
+                    client
+                        .drain_guaranteed_section_bounded(
+                            client.core.event_bus.begin_retained_drain_section(),
+                            Duration::from_secs(5),
+                        )
+                        .await;
+                    let runtime = client.runtime.clone();
+                    drop(client);
+                    runtime.sleep(Duration::from_millis(50)).await;
+                }
+            }))
+            .detach();
+    }
+
     /// Drain a guaranteed event section, returning whether every retained
     /// event was accepted. `false` means terminal shutdown, a reconnect
     /// past `generation`, or capture overflow abandoned the drain: the

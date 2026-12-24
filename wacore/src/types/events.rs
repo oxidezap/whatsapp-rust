@@ -1180,11 +1180,6 @@ pub struct GuaranteedSection {
 /// wakes producers waiting to take over or observe progress.
 struct DrainerGuard {
     inner: Arc<CoreEventBusInner>,
-    /// Suppressed only when the drain returns to retry on a timer: waking
-    /// every waiter then would make each one re-elect, fail the same head
-    /// event, and wake the rest again. Cancellation keeps the wakeup, so a
-    /// waiter can take over from an abandoned drain.
-    notify: bool,
 }
 
 impl Drop for DrainerGuard {
@@ -1194,9 +1189,7 @@ impl Drop for DrainerGuard {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .draining = false;
-        if self.notify {
-            self.inner.capture_progress.notify(usize::MAX);
-        }
+        self.inner.capture_progress.notify(usize::MAX);
     }
 }
 
@@ -1217,6 +1210,11 @@ impl GuaranteedSection {
             self.target = capture.next_seq.checked_sub(1);
         }
         self.target
+    }
+
+    /// Last sequence this section waits for, fixing its close first.
+    pub fn target_seq(&mut self) -> Option<u64> {
+        self.close()
     }
 
     /// Record the decided outcome and release this section's overflow
@@ -1352,7 +1350,6 @@ impl GuaranteedSection {
             }
             let _guard = DrainerGuard {
                 inner: Arc::clone(inner),
-                notify: true,
             };
             let mut opportunistic_limit: Option<u64> = None;
             loop {

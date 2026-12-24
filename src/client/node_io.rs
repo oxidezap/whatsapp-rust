@@ -526,13 +526,7 @@ impl Client {
                         self.stats
                             .mark_recv_activity_at(self.runtime.monotonic_time());
                     }
-                    // Ack-bearing stanzas wait on consumer acceptance at
-                    // their drain, but never on this reader: a callback
-                    // awaiting an IQ response needs the reader live to
-                    // deliver it. Waiting tasks are bounded by the event
-                    // capture cap — overflowed sections report Dropped
-                    // immediately instead of piling up behind a stuck
-                    // consumer.
+                    // Ack-bearing stanzas never wait on this reader.
                     if self.processes_inline(node.get()) {
                         self.process_decrypted_node_scoped(node, shutdown).await;
                     } else {

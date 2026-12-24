@@ -1611,7 +1611,7 @@ impl Client {
 
         // Dispatch after cleanup so handlers see cleared connection state.
         if let Some(reason) = unexpected_disconnect.clone() {
-            self.core.event_bus.dispatch(Event::Disconnected(
+            self.dispatch_guaranteed_detached(Event::Disconnected(
                 crate::types::events::Disconnected::builder()
                     .reason(reason)
                     .build(),
