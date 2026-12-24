@@ -4052,7 +4052,7 @@ mod recovery_state {
     pub(super) enum Event<'a> {
         Change,
         Verified(Option<&'a Arc<PeerProof>>),
-        Check,
+        Check(Option<&'a super::GroupRoutingInfo>),
         Recipient {
             warm: &'a super::GroupRoutingInfo,
             alias: Option<&'a crate::retry::RetryAlias>,
@@ -4173,7 +4173,7 @@ mod recovery_state {
             let same_cache = reader.cache.matches(&cache);
             match event {
                 Event::Change if same_cache => continue,
-                Event::Check | Event::Recipient { .. } | Event::Routing(..) if !same_cache => {
+                Event::Check(_) | Event::Recipient { .. } | Event::Routing(..) if !same_cache => {
                     continue;
                 }
                 _ => {}
@@ -4196,11 +4196,12 @@ mod recovery_state {
             }
             let checking = matches!(
                 event,
-                Event::Check | Event::Recipient { .. } | Event::Routing(..)
+                Event::Check(_) | Event::Recipient { .. } | Event::Routing(..)
             );
             if checking && let Some(expected) = index.and_then(|i| reader.groups[i].1.clone()) {
                 drop(registered);
                 return match (event, expected.as_ref()) {
+                    (Event::Check(Some(info)), proof) => proof.matches_base(info, None),
                     (
                         Event::Recipient {
                             warm,
@@ -5208,6 +5209,18 @@ impl<'a> Groups<'a> {
         self.routing_info_inner(jid, freshness, true).await
     }
 
+    // A peer can retire the sender key without replacing our private roster.
+    // Recheck the original roster before distributing a new key to its devices.
+    #[inline(never)]
+    pub(crate) fn can_distribute(&self, jid: &Jid, info: &GroupRoutingInfo) -> bool {
+        !recovery_state::needs_confirmation(self.client, jid)
+            && recovery_state::observe_caches(
+                self.client,
+                jid,
+                recovery_state::Event::Check(Some(info)),
+            )
+    }
+
     #[inline(never)]
     async fn routing_info_inner(
         &self,
@@ -5227,6 +5240,7 @@ impl<'a> Groups<'a> {
         }
         if freshness == crate::cache::Freshness::CachePreferred
             && let Some(cached) = cached.take()
+            && (!bound_metadata_lock || self.can_distribute(jid, &cached))
         {
             return Ok(cached);
         }
@@ -5297,7 +5311,7 @@ impl<'a> Groups<'a> {
                         || !recovery_state::observe_caches(
                             self.client,
                             jid,
-                            recovery_state::Event::Check,
+                            recovery_state::Event::Check(None),
                         );
                     if cold_metadata.is_some() || !recover {
                         break (pending, recover);

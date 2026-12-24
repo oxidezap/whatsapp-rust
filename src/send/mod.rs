@@ -155,6 +155,8 @@ pub(crate) enum SendInternalError {
     MissingOwnLidForGroup,
     #[error("connection changed while preparing group message")]
     ConnectionChangedDuringGroupPrepare,
+    #[error("group membership changed before sender key distribution")]
+    GroupMembershipChanged,
     #[error("group-direct audience must contain user JIDs")]
     InvalidGroupDirectAudience,
     #[error("group-direct recipient is no longer a group member")]
@@ -375,7 +377,7 @@ impl wacore::socket::noise_socket::SendObserver for HistoryDeadlineObserver {
 fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> Result<(), SendError> {
     if requested.iter().any(|user| {
         !devices.iter().any(|device| {
-            !device.is_hosted() && device.user == user.user && device.server == user.server
+            !device.is_hosted() && crate::features::same_participant_jid(device, user)
         })
     }) {
         return Err(SendInternalError::HistoryDeviceResolutionIncomplete.into());
@@ -773,10 +775,9 @@ fn group_distribution_targets(devices: &wacore::send::ResolvedGroupDevices, own:
 /// warm-send steady state — not a cold-group signal.
 fn skdm_needs_only_own_devices(needs: &[Jid], own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
     !needs.is_empty()
-        && needs.iter().all(|j| {
-            own_pn.is_some_and(|p| j.is_same_user_as(p))
-                || own_lid.is_some_and(|l| j.is_same_user_as(l))
-        })
+        && needs
+            .iter()
+            .all(|j| crate::retry::is_own_account_jid(j, own_pn, own_lid))
 }
 
 const RESERVED_EXTRA_STANZA_CHILDREN: &[&str] =
@@ -5571,6 +5572,11 @@ impl Client {
                     targets
                 }
             };
+            if !skdm_target_devices.is_empty()
+                && !self.groups().can_distribute(to, &group_info_for_memo)
+            {
+                return Err(SendInternalError::GroupMembershipChanged.into());
+            }
             // Top up the reservation to the final addressed set
             // before preparation. The set may have changed since
             // admission; growing is the only permitted direction.
@@ -5671,14 +5677,19 @@ impl Client {
                             None
                         };
                         let (retry_force, retry_targets, retry_addressed) = match warm_targets {
-                            Some((all, needs)) => (false, Some(needs), all),
+                            Some((all, needs)) => (false, needs, all),
                             None => {
                                 self.reset_sender_key_device_tracking(&to_str).await?;
                                 let targets =
                                     group_distribution_targets(&addressed, &own_sending_jid);
-                                (true, Some(targets), addressed)
+                                (true, targets, addressed)
                             }
                         };
+                        if !retry_targets.is_empty()
+                            && !self.groups().can_distribute(to, &group_info_for_memo)
+                        {
+                            return Err(SendInternalError::GroupMembershipChanged.into());
+                        }
                         // The recovery snapshot can charge more than
                         // the admission snapshot; top up before the
                         // recovery preparation encrypts anything.
@@ -5705,7 +5716,7 @@ impl Client {
                                     message,
                                     message_id: request_id,
                                     force_distribution: retry_force,
-                                    distribution_targets: retry_targets,
+                                    distribution_targets: Some(retry_targets),
                                     distribution_policy:
                                         wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                                     phash_devices: Some(&retry_addressed),
@@ -10371,6 +10382,118 @@ mod tests {
         let repeat = repeat_unschedule(&client, &peer_sender_target, "test-key").await;
         assert_eq!(repeat.send.message_id, first.send.message_id);
         assert_eq!(unschedule_cancel_frames(&transport).await, 1);
+    }
+
+    #[tokio::test]
+    async fn queued_distribution_rechecks_a_peer_removal_before_preparing_the_stanza() {
+        let fixture = GroupSendFixture::new().await;
+        let group = &fixture.group;
+        let client = &fixture.client;
+        let peer = crate::test_utils::create_test_client_with_backend(
+            client.persistence_manager.backend(),
+        )
+        .await;
+        let warm = client.get_group_cache().get(group).await.unwrap();
+        peer.get_group_cache().insert(group.clone(), warm).await;
+        let held = client.group_distribution_lock(group).await;
+        let lock = client.group_distribution_locks.get(group).await.unwrap();
+        let baseline = Arc::strong_count(&lock);
+        let send = client.send_message(group.clone(), wa::Message::text("queued"));
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("send finished before the lock was released: {result:?}"),
+            _ = wait_for_lock_waiter(&lock, baseline) => {}
+        }
+        {
+            let guard = peer.lock_group_membership_change(group, None, true).await;
+            let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+            loaded
+                .info_mut()
+                .remove_participants(&[fixture.member.user.as_str()]);
+            guard.publish_patch_scoped(loaded, None).await.unwrap();
+        }
+        drop(held);
+        let error = send.await.unwrap_err();
+        assert!(
+            matches!(error, SendError::Internal(ref source) if matches!(
+                source.downcast_ref::<SendInternalError>(), Some(SendInternalError::GroupMembershipChanged)
+            )),
+            "{error:?}"
+        );
+        assert_eq!(fixture.transport.sent_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn group_send_after_peer_remove_timeout_excludes_the_departed_device() {
+        use crate::test_utils::{
+            answer_iq, create_iq_test_client_with_backend, routing_full_result,
+        };
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, seen) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+        let backend = Arc::new(probe);
+        let fixture = GroupSendFixture::with_probe_backend(backend.clone()).await;
+        let group = &fixture.group;
+        let warm = fixture.client.get_group_cache().get(group).await.unwrap();
+        let remaining = warm.participants[1].clone();
+        fixture
+            .client
+            .lock_group_metadata(group)
+            .await
+            .publish_scoped(warm, None)
+            .await
+            .unwrap();
+        let (peer, transport) = create_iq_test_client_with_backend(backend).await;
+        let removal = NodeBuilder::new("notification")
+            .attr("type", "w:gp2")
+            .attr("from", group)
+            .attr("id", "peer-removal")
+            .children([NodeBuilder::new("remove")
+                .children([NodeBuilder::new("participant")
+                    .attr("jid", &fixture.member)
+                    .build()])
+                .build()])
+            .build();
+        tokio::time::pause();
+        peer.process_node(crate::test_utils::node_to_owned_ref(&removal))
+            .await;
+        tokio::time::resume();
+        seen.try_recv().expect("the cold reader reached storage");
+        assert!(transport.sent().is_empty());
+        let ((), stanza) = tokio::join!(fixture.send_text("after removal"), async {
+            let first = fixture.stanza(0).await;
+            if first.get().tag == "message" {
+                return first;
+            }
+            let id = crate::test_utils::pending_group_query(&fixture.transport, 0).await;
+            assert!(
+                first
+                    .get()
+                    .get_optional_child("query")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("phash")
+                    .is_none()
+            );
+            let reply = routing_full_result(&id, group, std::slice::from_ref(&remaining));
+            answer_iq(&fixture.client, &id, &reply).await;
+            fixture.stanza(1).await
+        });
+        let recipients: Vec<_> = stanza
+            .get()
+            .get_optional_child("participants")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|target| target.attrs().optional_jid("jid").unwrap())
+            .collect();
+        assert_eq!(recipients, vec![remaining]);
+        assert_eq!(fixture.transport.sent_count(), 2);
     }
 
     #[tokio::test]
