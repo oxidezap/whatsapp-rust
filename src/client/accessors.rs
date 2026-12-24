@@ -131,11 +131,6 @@ impl Client {
         use wacore::types::events::SectionDrain;
         match section.completed_outcome() {
             Some(SectionDrain::Accepted) => return SectionDrain::Accepted,
-            // Overflow already dropped this producer's event; waiting
-            // behind the same stuck queue would pile up one task per
-            // stanza. Retained events drain on the next section, and
-            // the withheld acknowledgement brings the redelivery that
-            // opens it.
             Some(SectionDrain::Dropped) => return SectionDrain::Dropped,
             _ => {}
         }

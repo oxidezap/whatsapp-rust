@@ -1166,10 +1166,7 @@ impl Client {
     /// `outbound_flush` task so shutdown flushes it like any other receipt
     /// (issue #571). A stanza whose send fails requeues exactly its own
     /// entries for the next flush (the next drain snapshot, or the
-    /// teardown/shutdown drain); successes are never resent. The requeue is
-    /// fenced by the buffer epoch and the flush scope, so a failure landing
-    /// after a connection reset or during teardown drops instead — the
-    /// server redelivers those messages and they are re-acked fresh.
+    /// teardown/shutdown drain); successes are never resent.
     pub(crate) fn flush_offline_receipts(&self) {
         let (epoch, infos) = self
             .offline_receipt_buffer
@@ -1256,9 +1253,6 @@ impl Client {
             .offline_receipt_buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // A closed scope is teardown: its drain already decided these stay
-        // unacked for redelivery, and reopening belongs to a new connection
-        // whose reset clears the buffer anyway.
         if self.outbound_flush.is_closed() || !buffer.requeue(epoch, failed) {
             debug!(
                 target: "Client/Receipt",

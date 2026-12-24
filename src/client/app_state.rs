@@ -9062,9 +9062,6 @@ impl Client {
     #[inline(never)]
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
         wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
-        // The guard retains the undispatched tail on every exit that does
-        // not complete the batch — shutdown return, cancellation and panic
-        // alike — because the cursor behind it has already advanced.
         let mut guard = PendingDispatchGuard {
             state: Arc::clone(&self.app_state_dispatch),
             batch: Some(batch),
