@@ -5171,11 +5171,7 @@ mod tests {
             "the drain batch must commit durably"
         );
         assert!(
-            client
-                .offline_receipt_buffer
-                .lock()
-                .expect("buf")
-                .is_empty(),
+            client.offline_receipt_buffer_len() == 0,
             "a durable drain commit flushes the buffered offline receipts per snapshot"
         );
     }

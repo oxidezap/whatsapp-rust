@@ -9694,7 +9694,6 @@ async fn offline_resume_inactivity_timeout_completes_the_drain() {
     let (handler, rx) = ChannelEventHandler::new();
     client.core.event_bus.subscribe_handler(handler).detach();
 
-    // Fully booked: nothing unbooked holds the drain open.
     arm_offline_drain(&client, 5, 5).await;
     let generation = client.connection_generation.load(Ordering::Acquire);
     offline_resume::spawn_inactivity_watchdog(

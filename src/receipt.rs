@@ -5237,11 +5237,7 @@ mod tests {
         assert!(client.try_buffer_offline_receipt(&straggler));
         client.clear_offline_receipt_buffer();
         assert!(
-            client
-                .offline_receipt_buffer
-                .lock()
-                .expect("buffer")
-                .is_empty(),
+            client.offline_receipt_buffer_len() == 0,
             "connection reset must drop stale buffered receipts"
         );
     }

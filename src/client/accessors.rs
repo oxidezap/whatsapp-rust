@@ -724,7 +724,8 @@ impl Client {
             let (len, bytes) = buffer.as_ref().map_or((0, 0), |buffer| {
                 (
                     buffer.len(),
-                    buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
+                    size_of::<crate::receipt::OfflineReceiptBuffer>()
+                        + buffer.capacity() * size_of::<Arc<crate::types::message::MessageInfo>>()
                         + buffer
                             .iter()
                             .map(|info| {
