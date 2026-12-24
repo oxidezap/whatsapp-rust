@@ -1783,6 +1783,12 @@ impl SyncRegistryEntries {
         self.0.iter().map(|(_, entry)| entry)
     }
 
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    #[cfg(test)]
     fn iter(&self) -> impl Iterator<Item = (&SyncRegistryKey, &SyncRegistryEntry)> {
         self.0.iter().map(|(key, entry)| (key, entry))
     }
@@ -26773,15 +26779,9 @@ mod critical_bootstrap_tests {
         );
         assert_eq!(consumer.await.unwrap(), 3);
         assert_eq!(channel.stats().dropped_full, 0);
-        assert!(
-            client
-                .app_state_syncing
-                .dispatch
-                .queue
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_none_or(|queue| queue.batches.is_empty()),
+        assert_eq!(
+            client.app_state_syncing.pending_dispatch_mutations(),
+            0,
             "nothing retained after replay"
         );
     }
