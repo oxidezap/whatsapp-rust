@@ -3401,7 +3401,7 @@ impl GroupMetadataGuard<'_> {
         participants: &[GroupParticipantInfo],
     ) -> Result<(), crate::client::SenderKeyResetError> {
         if recovery_state::rotation_contains(self.client, self.jid)
-            || self.retirement_intent_pending().await
+            || self.retirement_intent_pending().await.unwrap_or(true)
         {
             return self.force_retire_sender_key_on_remove().await;
         }
@@ -3452,11 +3452,9 @@ impl GroupMetadataGuard<'_> {
         }
     }
 
-    /// Whether a durable retirement intent is recorded for this group.
-    /// Unsupported stores read as not pending. Any other read failure
-    /// also reads as pending, so the caller rotates conservatively
-    /// instead of mistaking a failed read for confirmed absence.
-    async fn retirement_intent_pending(&self) -> bool {
+    /// A removal must rotate on a read error. A denied receipt may only
+    /// finish a recorded obligation, so it needs to distinguish that error.
+    async fn retirement_intent_pending(&self) -> Option<bool> {
         match self
             .client
             .persistence_manager
@@ -3464,29 +3462,17 @@ impl GroupMetadataGuard<'_> {
             .group_retirement_intent(&self.jid.to_string())
             .await
         {
-            Ok(Some(_)) => true,
-            Ok(None) => false,
-            Err(error) if intent_unsupported(&error) => false,
+            Ok(token) => Some(token.is_some()),
+            Err(error) if intent_unsupported(&error) => Some(false),
             Err(error) => {
                 log::warn!(
                     "Failed to read group retirement intent for {}: {}",
                     self.jid.observe(),
                     store_failure_reason(&error)
                 );
-                true
+                None
             }
         }
-    }
-
-    async fn retirement_intent_confirmed(&self) -> bool {
-        matches!(
-            self.client
-                .persistence_manager
-                .backend_ref()
-                .group_retirement_intent(&self.jid.to_string())
-                .await,
-            Ok(Some(_))
-        )
     }
 
     /// Record the retirement intent under a fresh token. Returns the
@@ -5067,39 +5053,42 @@ impl<'a> Groups<'a> {
     }
 
     pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) {
-        // Bounded end to end: a stalled store must not hold the denied
-        // receipt's permit. Cancellation is safe because the duty and
-        // durable intent are recorded before any key state changes.
-        // Only a confirmed intent retires here; an unreadable intent
-        // read must not delete a current member's key.
-        let finish = async {
-            let guard = self.client.lock_group_metadata(jid).await;
-            if recovery_state::rotation_contains(self.client, jid)
-                || guard.retirement_intent_confirmed().await
-            {
-                guard.force_retire_sender_key_on_remove().await
-            } else {
-                Ok(())
-            }
-        };
-        match wacore::runtime::timeout(
-            &*self.client.runtime,
-            crate::send::OWNED_MARKING_WAIT,
-            finish,
-        )
-        .await
+        // The receipt bounds this whole operation. Only the admitted write
+        // outlives that deadline, retaining the same group lock.
+        let guard = self.client.lock_group_metadata(jid).await;
+        if !recovery_state::rotation_contains(self.client, jid)
+            && guard.retirement_intent_pending().await != Some(true)
         {
-            Ok(Ok(())) => {}
-            Ok(Err(error)) => log::warn!(
-                "Pending sender-key retirement failed for {}: {}",
-                jid.observe(),
-                sender_key_failure_reason(&error)
-            ),
-            Err(_) => log::warn!(
-                "Pending sender-key retirement timed out for {}",
-                jid.observe()
-            ),
+            return;
         }
+        let Some(client) = self
+            .client
+            .self_weak
+            .get()
+            .and_then(std::sync::Weak::upgrade)
+        else {
+            return;
+        };
+        let held = guard._guard;
+        let group = jid.clone();
+        let (done, wait) = futures::channel::oneshot::channel();
+        self.client.runtime.spawn_detached(Box::pin(async move {
+            let guard = GroupMetadataGuard {
+                client: &client,
+                jid: &group,
+                _guard: held,
+            };
+            if let Err(error) = guard.force_retire_sender_key_on_remove().await {
+                log::warn!(
+                    "Pending sender-key retirement failed for {}: {}",
+                    group.observe(),
+                    sender_key_failure_reason(&error)
+                );
+            }
+            drop(guard);
+            let _ = done.send(());
+        }));
+        let _ = wait.await;
     }
 
     /// Only a caller explicitly requesting Refresh takes this path. A cache

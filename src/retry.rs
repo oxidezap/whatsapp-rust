@@ -9467,6 +9467,94 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn denied_receipt_bounds_a_stalled_tracking_read() {
+        check_denied_receipt_storage(ReceiptStorageFailure::TrackingRead).await;
+    }
+
+    #[tokio::test]
+    async fn denied_receipt_cannot_infer_retirement_from_a_read_error() {
+        check_denied_receipt_storage(ReceiptStorageFailure::IntentRead).await;
+    }
+
+    #[tokio::test]
+    async fn denied_receipt_releases_its_claim_while_admitted_retirement_finishes() {
+        check_denied_receipt_storage(ReceiptStorageFailure::IntentWrite).await;
+    }
+
+    enum ReceiptStorageFailure {
+        TrackingRead,
+        IntentRead,
+        IntentWrite,
+    }
+
+    async fn check_denied_receipt_storage(failure: ReceiptStorageFailure) {
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, seen) = async_channel::bounded(1);
+        match failure {
+            ReceiptStorageFailure::IntentRead => {
+                probe.fail_before_method =
+                    Some(("group_retirement_intent", Arc::new(AtomicBool::new(true))));
+            }
+            ReceiptStorageFailure::TrackingRead | ReceiptStorageFailure::IntentWrite => {
+                probe.gate_method = if matches!(failure, ReceiptStorageFailure::TrackingRead) {
+                    "get_sender_key_devices"
+                } else {
+                    "put_group_retirement_intent"
+                };
+                probe.gate_once = true;
+                probe.gate = Some(parked);
+                probe.entered = Some(entered);
+            }
+        }
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group: Jid = "120363000000000328@g.us".parse().unwrap();
+        let participant = "1555000597@s.whatsapp.net";
+        let id = "DENIED-STORAGE";
+        let key = group.to_string();
+        client.add_recent_message(&group, id, &hello(), None).await;
+        raw.set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        if matches!(failure, ReceiptStorageFailure::IntentWrite) {
+            raw.put_group_retirement_intent(&key, &[5; 16])
+                .await
+                .unwrap();
+        }
+        tokio::time::pause();
+        tokio::time::timeout(
+            crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
+            drive_group_retry(&client, &group, participant, id, false),
+        )
+        .await
+        .expect("denied receipt must finish");
+        tokio::time::resume();
+        assert_eq!(client.pending_retries.lock().unwrap().len(), 0);
+        if !matches!(failure, ReceiptStorageFailure::IntentRead) {
+            seen.try_recv().expect("the storage call reached the gate");
+        }
+        if matches!(failure, ReceiptStorageFailure::IntentWrite) {
+            assert!(client.try_group_distribution_lock(&group).await.is_none());
+            unpark.send(()).await.unwrap();
+            drop(
+                tokio::time::timeout(Duration::from_secs(5), client.lock_group_metadata(&group))
+                    .await
+                    .unwrap(),
+            );
+            assert!(raw.get_sender_key_devices(&key).await.unwrap().is_empty());
+        } else {
+            assert_eq!(
+                raw.get_sender_key_devices(&key).await.unwrap(),
+                vec![(participant.into(), true)]
+            );
+        }
+        assert!(raw.group_retirement_intent(&key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn tracked_device_does_not_suppress_pending_retirement_on_cold_retry() {
         let client = retry_repair_client("tracked_pending_retirement").await;
         let group: Jid = "120363021033254949@g.us".parse().unwrap();

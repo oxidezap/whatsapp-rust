@@ -391,6 +391,7 @@ impl ShutdownSignal {
 /// races the subscription either sets the flag we then observe or wakes the
 /// listener we just registered. Call this directly inside the select arm, not
 /// earlier in the function, to keep the race window closed.
+#[inline(never)]
 pub fn wait_for_shutdown(signal: &ShutdownSignal) -> impl Future<Output = ()> + use<> {
     let (fired, listener) = match signal.inner.as_ref() {
         Some(inner) => {

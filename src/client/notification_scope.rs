@@ -30,12 +30,7 @@ impl<'a> NotificationScope<'a> {
             && client.connection_generation.load(Ordering::Acquire) == self.generation
     }
 
-    // Share listener setup and polling across all the futures passed to run.
-    #[inline(never)]
-    fn listener(self) -> impl Future<Output = ()> + use<> {
-        wait_for_shutdown(self.shutdown)
-    }
-
+    // Share the listener poll across all the futures passed to run.
     #[inline(never)]
     fn cancelled(
         self,
@@ -51,7 +46,7 @@ impl<'a> NotificationScope<'a> {
     /// this wrapper; dropping them can leave routing inconsistent with storage.
     pub(crate) async fn run<F: Future>(self, client: &Client, future: F) -> Option<F::Output> {
         let mut future = pin!(future);
-        let mut shutdown = pin!(self.listener());
+        let mut shutdown = pin!(wait_for_shutdown(self.shutdown));
         poll_fn(|cx| {
             if self.cancelled(client, shutdown.as_mut(), cx) {
                 Poll::Ready(None)
