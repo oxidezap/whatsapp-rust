@@ -154,10 +154,11 @@ impl PackedCloseCause {
 
     fn stream_error(code: Option<u16>) -> Self {
         match code {
-            // The offset keeps small codes clear of the sentinels above;
-            // CLOSE_SOCKET codes are three digits, far from saturation.
-            Some(code) => Self(code.saturating_add(3)),
-            None => Self::STREAM_ERROR_NO_CODE,
+            // The offset keeps codes clear of the sentinels above.
+            Some(code) if code <= u16::MAX - 3 => Self(code + 3),
+            // A code past the packed range is dropped, never changed into
+            // a different code: the close still reports a stream error.
+            Some(_) | None => Self::STREAM_ERROR_NO_CODE,
         }
     }
 
@@ -948,7 +949,9 @@ impl Lifecycle {
 
     /// The stream error is the specific reason this socket was retired, so
     /// it upgrades a watchdog mark; a second stream error in the same batch
-    /// does not replace the one that retired the socket.
+    /// does not replace the one that retired the socket. A code above
+    /// `u16::MAX - 3` does not fit the packed storage and is reported
+    /// without a code rather than as a different one.
     pub fn mark_stream_error_close(&mut self, code: Option<u16>) {
         if self.snapshot.close_cause.stream_error_code().is_none() {
             self.snapshot.close_cause = PackedCloseCause::stream_error(code);
@@ -1340,6 +1343,21 @@ mod tests {
         state.mark_stream_error_close(Some(503));
         state.begin_attempt().unwrap();
         assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+    }
+
+    #[test]
+    fn an_unpackable_stream_error_code_is_dropped_not_changed() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(u16::MAX - 3));
+        assert_eq!(
+            state.snapshot().stream_error_code(),
+            Some(Some(u16::MAX - 3))
+        );
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+
+        state.mark_stream_error_close(Some(u16::MAX));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
     }
 
     #[test]
