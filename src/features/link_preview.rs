@@ -977,6 +977,30 @@ impl Client {
             .is_some_and(|settings| settings.link_preview_bootstrapped())
     }
 
+    fn link_preview_snapshot_pending(&self) -> bool {
+        self.persistence_manager
+            .link_preview_settings_snapshot()
+            .is_some_and(|settings| settings.link_preview_snapshot_pending())
+    }
+
+    /// A whole `regular` replay applied its snapshot but later pages
+    /// are still owed. Recorded so settling at first use only syncs
+    /// incrementally to the head instead of replaying the snapshot
+    /// again, while the bootstrapped mark itself waits for the final
+    /// page that can still carry a newer setting.
+    pub(crate) async fn note_regular_snapshot_page_applied(&self) {
+        if self.link_preview_settings_bootstrapped() || self.link_preview_snapshot_pending() {
+            return;
+        }
+        if let Err(error) = self
+            .persistence_manager
+            .mark_link_preview_snapshot_pending()
+            .await
+        {
+            debug!("Link-preview snapshot-pending mark failed; first use will replay: {error}");
+        }
+    }
+
     /// A whole `regular` snapshot has been applied, so the settings it
     /// carries (or their absence) are already persisted and no backfill
     /// replay is owed. Called by every snapshot-apply path; the check
@@ -1017,13 +1041,17 @@ impl Client {
         if account.is_empty() || !self.can_reach_server() {
             return false;
         }
+        // A snapshot already applied with pages still owed only needs
+        // the incremental tail; rebuilding would replay what was
+        // already delivered.
+        let snapshot_pending = self.link_preview_snapshot_pending();
         let scope = self.sync_scope(None);
         let (outcome, error) = self
             .sync_collections_batched_with_outcome(
                 vec![wacore::appstate::patch_decode::WAPatchName::Regular],
                 scope,
                 crate::client::BatchedSyncRequest {
-                    rebuild: true,
+                    rebuild: !snapshot_pending,
                     wait_for_holder: true,
                     skip_rebuild_if_link_preview_bootstrapped: true,
                 },
@@ -1035,6 +1063,11 @@ impl Client {
             // from settling another that paired in between.
             if Self::account_label(&self.persistence_manager.get_device_snapshot()) != account {
                 return false;
+            }
+            if snapshot_pending {
+                // The snapshot was already applied and this sync
+                // reached the head, so the settings are settled.
+                self.note_regular_snapshot_applied().await;
             }
             // A patches-only answer to the snapshot request synced
             // without replaying the settings, so it leaves the mark
@@ -2974,6 +3007,27 @@ mod tests {
         assert!(asked_for_snapshot(&collection));
         ensure.await.expect("ensure task");
         assert!(client.link_preview_settings_bootstrapped());
+    }
+
+    #[tokio::test]
+    async fn a_pending_snapshot_settles_incrementally_without_replaying() {
+        let (client, transport) = reachable_client_with_regular_version(Some(42)).await;
+        client.note_regular_snapshot_page_applied().await;
+        assert!(!client.link_preview_settings_bootstrapped());
+        assert!(client.link_preview_snapshot_pending());
+
+        let ensure = {
+            let client = Arc::clone(&client);
+            tokio::spawn(async move { client.ensure_link_preview_settings().await })
+        };
+        let collection = answer_regular_sync(&client, &transport, 0).await;
+        assert!(
+            !asked_for_snapshot(&collection),
+            "the snapshot already applied; only the tail is owed"
+        );
+        ensure.await.expect("ensure task");
+        assert!(client.link_preview_settings_bootstrapped());
+        assert!(!client.link_preview_snapshot_pending());
     }
 
     #[tokio::test]

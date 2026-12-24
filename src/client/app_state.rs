@@ -6457,6 +6457,13 @@ impl Client {
                 // Check if this collection needs more patches
                 if full_sync
                     && name == WAPatchName::Regular
+                    && list.has_more_patches
+                    && regular_whole_replay_served
+                {
+                    self.note_regular_snapshot_page_applied().await;
+                }
+                if full_sync
+                    && name == WAPatchName::Regular
                     && !list.has_more_patches
                     && (regular_whole_replay_served || new_state.version == 0)
                 {
@@ -6926,6 +6933,13 @@ impl Client {
                 full_sync,
             ))
             .await;
+            if name == WAPatchName::Regular
+                && baseline_established
+                && list.has_more_patches
+                && list.error.is_none()
+            {
+                self.note_regular_snapshot_page_applied().await;
+            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {
