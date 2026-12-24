@@ -1187,13 +1187,15 @@ impl Client {
 
     /// Flush only the named buffered receipts, leaving newer entries
     /// buffered until their own durable boundary.
-    pub(crate) fn flush_offline_receipts_for(&self, infos: &[usize]) {
+    pub(crate) fn flush_offline_receipts_for(&self, infos: &[usize]) -> bool {
         let (epoch, infos) = self
             .offline_receipt_buffer
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take_matching(infos);
+        let flushed = !infos.is_empty();
         self.flush_offline_receipt_batch(epoch, infos);
+        flushed
     }
 
     fn flush_offline_receipt_batch(&self, epoch: u64, infos: Vec<Arc<MessageInfo>>) {
