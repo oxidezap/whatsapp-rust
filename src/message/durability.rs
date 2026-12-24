@@ -170,11 +170,7 @@ impl Client {
                         return false;
                     }
                 };
-                let delivered = self.replay_pending_batch(retained.into(), true).await;
-                if delivered {
-                    self.ack_received_message(info);
-                }
-                return delivered;
+                return self.replay_pending_batch(retained.into(), true).await;
             }
             match self.read_pending_for_replay(info).await {
                 Ok(Some((sender, record))) => {
