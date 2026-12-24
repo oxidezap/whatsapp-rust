@@ -270,8 +270,6 @@ impl CallbackEventHandler {
                                     _ = terminal => break,
                                     result = receive => match result { Ok(event) => event, Err(_) => break },
                                 };
-                                // The dequeue freed a mailbox slot; wake any
-                                // guaranteed producer retrying a refused event.
                                 space.notify(usize::MAX);
                                 if cancelled.is_fired() || shutdown.is_fired() { break; }
                                 if !run_queued_event(&weak, &handlers, queued, &counters, &cancelled, &shutdown).await {
@@ -303,8 +301,6 @@ impl CallbackEventHandler {
         if let Delivery::Queued(tx) = &self.delivery {
             tx.close();
         }
-        // A guaranteed producer waiting for space must wake and observe the
-        // closed mailbox instead of stalling behind a cancelled adapter.
         self.space.notify(usize::MAX);
         for worker in &self.workers {
             worker.abort();

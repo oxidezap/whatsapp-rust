@@ -569,10 +569,6 @@ impl EventHandler for ChannelEventHandler {
                 self.enqueued.fetch_add(1, Ordering::Relaxed);
                 true
             }
-            // Refusal is not a drop yet: a guaranteed section retains the
-            // event and retries once the host receiver frees a slot. The
-            // receiver is host-owned, so no space listener exists and the
-            // producer's timer retry is what observes the freed slot.
             Err(async_channel::TrySendError::Full(_)) => false,
             Err(async_channel::TrySendError::Closed(_)) => {
                 self.closed.fetch_add(1, Ordering::Relaxed);
