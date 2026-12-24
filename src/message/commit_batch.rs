@@ -2236,6 +2236,11 @@ impl Client {
         }
         let items = retained.map(Arc::from).unwrap_or(items);
         let mut unpublished = Some(items);
+        if is_drain {
+            // Schedule buffered delivery receipts before the synchronous
+            // event callback can block or panic.
+            self.flush_offline_receipts();
+        }
         if let Some(rows) = cleanup {
             // The hook has committed the complete batch. Publish and finalize
             // its dedup claims before the first destructive await: cleanup may
