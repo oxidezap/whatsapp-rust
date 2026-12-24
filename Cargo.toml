@@ -525,6 +525,14 @@ name = "jid_keyed_cache"
 harness = false
 required-features = ["bench-harness"]
 
+# Closed-enum vs trait-object HTTP dispatch (capability queries and a
+# network-free execute). Select bench-harness explicitly, as the CodSpeed
+# client shard does; the ureq arms compile only with the default adapter.
+[[bench]]
+name = "http_dispatch"
+harness = false
+required-features = ["bench-harness"]
+
 # USync normalization + spec build: pure `wacore`/`wacore-binary` calls, no
 # runtime or `bench-harness`; this remains available in plain `cargo bench`.
 [[bench]]
