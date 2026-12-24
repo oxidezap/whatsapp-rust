@@ -200,6 +200,8 @@ pub enum SendInternalError {
     MissingOwnLidForGroup,
     #[error("connection changed while preparing group message")]
     ConnectionChangedDuringGroupPrepare,
+    #[error("group membership changed before sender key distribution")]
+    GroupMembershipChanged,
     #[error("group-direct audience must contain user JIDs")]
     InvalidGroupDirectAudience,
     #[error("group-direct recipient is no longer a group member")]
@@ -416,12 +418,19 @@ impl wacore::socket::noise_socket::SendObserver for HistoryDeadlineObserver {
 fn require_history_device_coverage(requested: &[Jid], devices: &[Jid]) -> Result<(), SendError> {
     if requested.iter().any(|user| {
         !devices.iter().any(|device| {
-            !device.is_hosted() && device.user == user.user && device.server == user.server
+            !device.is_hosted() && crate::features::same_participant_jid(device, user)
         })
     }) {
         return Err(SendInternalError::HistoryDeviceResolutionIncomplete.into());
     }
     Ok(())
+}
+
+#[inline(never)]
+pub(crate) fn includes_sender(participants: &[Jid], sender: &Jid) -> bool {
+    participants
+        .iter()
+        .any(|participant| participant.is_same_user_as(sender))
 }
 
 /// Returns a `GroupRoutingInfo` whose participant list is guaranteed to contain our own
@@ -431,11 +440,7 @@ fn ensure_self_in_group(
     info: std::sync::Arc<wacore::client::context::GroupRoutingInfo>,
     own_sending_jid: &Jid,
 ) -> std::sync::Arc<wacore::client::context::GroupRoutingInfo> {
-    if info
-        .participants
-        .iter()
-        .any(|participant| participant.is_same_user_as(own_sending_jid))
-    {
+    if includes_sender(&info.participants, own_sending_jid) {
         info
     } else {
         let mut owned = (*info).clone();
@@ -477,7 +482,7 @@ pub(crate) fn skdm_memo_entry_stale_term(
     if *memo_generation != cached_map_generation {
         return Some(Term::MissMapGeneration);
     }
-    if memo_sender != own_sending_jid {
+    if !crate::features::same_exact_jid(memo_sender, own_sending_jid) {
         return Some(Term::MissSender);
     }
     None
@@ -814,10 +819,9 @@ fn group_distribution_targets(devices: &wacore::send::ResolvedGroupDevices, own:
 /// warm-send steady state — not a cold-group signal.
 fn skdm_needs_only_own_devices(needs: &[Jid], own_pn: Option<&Jid>, own_lid: Option<&Jid>) -> bool {
     !needs.is_empty()
-        && needs.iter().all(|j| {
-            own_pn.is_some_and(|p| j.is_same_user_as(p))
-                || own_lid.is_some_and(|l| j.is_same_user_as(l))
-        })
+        && needs
+            .iter()
+            .all(|j| crate::retry::is_own_account_jid(j, own_pn, own_lid))
 }
 
 const RESERVED_EXTRA_STANZA_CHILDREN: &[&str] =
@@ -2675,11 +2679,7 @@ impl Client {
         // participant list and expect self present. Done after SKDM resolution
         // to preserve the prior ordering (resolve ran without self appended).
         let own_status_base = own_lid.to_non_ad();
-        if !group_info
-            .participants
-            .iter()
-            .any(|participant| participant.is_same_user_as(&own_status_base))
-        {
+        if !includes_sender(&group_info.participants, &own_status_base) {
             group_info.participants.push(own_status_base);
         }
 
@@ -2900,7 +2900,7 @@ impl Client {
                 if device.is_hosted() {
                     return false;
                 }
-                if device.user == own_sending_jid.user && device.device == own_sending_jid.device {
+                if crate::retry::same_user_device(device, own_sending_jid) {
                     return false;
                 }
                 // WA Web parity (ParticipantStore.js skDistribList): a device is
@@ -2971,8 +2971,7 @@ impl Client {
                 } else if let Some(cached_map) = cached_map {
                     devices.retain(|device| {
                         !(device.is_hosted()
-                            || (device.user == own_sending_jid.user
-                                && device.device == own_sending_jid.device)
+                            || crate::retry::same_user_device(device, own_sending_jid)
                             || cached_map.device_and_primary_warm(&device.user, device.device))
                     });
                 }
@@ -4087,11 +4086,11 @@ impl Client {
             // Our own companion needs the chat named as the recipient, or the
             // copy it receives has no destination to file itself under; a peer
             // device is its own routing identity.
-            let is_own = device.user == own_jid.user
-                || device_snapshot
-                    .lid
-                    .as_ref()
-                    .is_some_and(|lid| device.user == lid.user);
+            let is_own = crate::retry::is_own_account_jid(
+                &device,
+                Some(own_jid),
+                device_snapshot.lid.as_ref(),
+            );
             // Straight to the prepared form rather than through
             // `retransmit_message`: its validation guards a caller-supplied
             // request, and every jid here was built from our own resolved
@@ -5431,10 +5430,11 @@ impl Client {
 
             // No send-level lock: encrypt_group_message serializes the
             // sender-key chain advance per (group, sender) at the cipher.
-            let group_info = self
+            let routing = self
                 .groups()
-                .routing_info_with_freshness_bounded(to, group_metadata_freshness)
+                .routing_for_send(to, group_metadata_freshness)
                 .await?;
+            let group_info = std::sync::Arc::clone(&routing.info);
 
             // Borrow from the held snapshot: no field clones, the Arc keeps it alive.
             let device_snapshot = self.persistence_manager.get_device_snapshot();
@@ -5460,11 +5460,10 @@ impl Client {
             // a fresh GroupRoutingInfo whenever self is absent from the snapshot, which
             // would make the memo miss on every send to such groups. The memoized
             // resolver applies the same self-append internally.
-            let group_info_for_memo = std::sync::Arc::clone(&group_info);
             let refreshed_devices = if device_freshness == crate::cache::Freshness::Refresh {
                 Some(
                     self.resolve_group_devices_uncached(
-                        &group_info_for_memo,
+                        &routing.info,
                         &own_sending_jid,
                         crate::cache::Freshness::Refresh,
                     )
@@ -5525,6 +5524,9 @@ impl Client {
                 expected_chain = chain_identity;
                 force_skdm = !key_exists || needs_rotation;
                 if force_skdm {
+                    if !routing.can_distribute(self, to) {
+                        return Err(SendInternalError::GroupMembershipChanged.into());
+                    }
                     self.reset_sender_key_device_tracking(&to_str).await?;
                     if needs_rotation {
                         log::info!(
@@ -5565,12 +5567,7 @@ impl Client {
                         Some((all, needs))
                     }
                     None => self
-                        .resolve_skdm_targets_memoized(
-                            to,
-                            &to_str,
-                            &group_info_for_memo,
-                            &own_sending_jid,
-                        )
+                        .resolve_skdm_targets_memoized(to, &to_str, &routing.info, &own_sending_jid)
                         .await
                         .map(|(all, needs)| (GroupDeviceSnapshot::Shared(all), needs)),
                 };
@@ -5602,7 +5599,7 @@ impl Client {
                             .resolve_skdm_targets_memoized(
                                 to,
                                 &to_str,
-                                &group_info_for_memo,
+                                &routing.info,
                                 &own_sending_jid,
                             )
                             .await
@@ -5669,6 +5666,9 @@ impl Client {
                     targets
                 }
             };
+            if !skdm_target_devices.is_empty() && !routing.can_distribute(self, to) {
+                return Err(SendInternalError::GroupMembershipChanged.into());
+            }
             // Top up the reservation to the final addressed set
             // before preparation. The set may have changed since
             // admission; growing is the only permitted direction.
@@ -5723,7 +5723,7 @@ impl Client {
                         .then(|| {
                             Box::new(SkdmUpdate {
                                 topology_generation,
-                                group_info: std::sync::Arc::clone(&group_info_for_memo),
+                                group_info: std::sync::Arc::clone(&routing.info),
                                 to_str,
                                 devices,
                                 stale_users: prepared.stale_device_users,
@@ -5761,7 +5761,7 @@ impl Client {
                             self.resolve_skdm_targets_memoized(
                                 to,
                                 &to_str,
-                                &group_info_for_memo,
+                                &routing.info,
                                 &own_sending_jid,
                             )
                             .await
@@ -5769,14 +5769,20 @@ impl Client {
                             None
                         };
                         let (retry_force, retry_targets, retry_addressed) = match warm_targets {
-                            Some((all, needs)) => (false, Some(needs), all),
+                            Some((all, needs)) => (false, needs, all),
                             None => {
+                                if !routing.can_distribute(self, to) {
+                                    return Err(SendInternalError::GroupMembershipChanged.into());
+                                }
                                 self.reset_sender_key_device_tracking(&to_str).await?;
                                 let targets =
                                     group_distribution_targets(&addressed, &own_sending_jid);
-                                (true, Some(targets), addressed)
+                                (true, targets, addressed)
                             }
                         };
+                        if !retry_targets.is_empty() && !routing.can_distribute(self, to) {
+                            return Err(SendInternalError::GroupMembershipChanged.into());
+                        }
                         // The recovery snapshot can charge more than
                         // the admission snapshot; top up before the
                         // recovery preparation encrypts anything.
@@ -5803,7 +5809,7 @@ impl Client {
                                     message,
                                     message_id: request_id,
                                     force_distribution: retry_force,
-                                    distribution_targets: retry_targets,
+                                    distribution_targets: Some(retry_targets),
                                     distribution_policy:
                                         wacore::send::SenderKeyDistributionPolicy::PrimaryRequired,
                                     phash_devices: Some(&retry_addressed),
@@ -5829,7 +5835,7 @@ impl Client {
 
                         skdm_update = Some(Box::new(SkdmUpdate {
                             topology_generation,
-                            group_info: std::sync::Arc::clone(&group_info_for_memo),
+                            group_info: std::sync::Arc::clone(&routing.info),
                             to_str,
                             devices: retry_prepared.skdm_devices,
                             stale_users: retry_prepared.stale_device_users,
@@ -6651,7 +6657,7 @@ impl Client {
                 group_info
                     .participants
                     .iter()
-                    .find(|member| member.user == jid.user && member.server == jid.server)
+                    .find(|member| crate::features::same_participant_jid(member, jid))
             };
             let member = match find_member(requested) {
                 Some(member) => Some(member),
@@ -6663,7 +6669,10 @@ impl Client {
             }
             .ok_or(SendInternalError::GroupDirectRecipientNotMember)?;
             let member = member.to_non_ad();
-            if !group_recipients.contains(&member) {
+            if !group_recipients
+                .iter()
+                .any(|entry| crate::features::same_exact_jid(entry, &member))
+            {
                 group_recipients.push(member);
             }
         }
@@ -10469,6 +10478,165 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queued_distribution_rechecks_a_peer_removal_before_preparing_the_stanza() {
+        let fixture = GroupSendFixture::new().await;
+        let group = &fixture.group;
+        let client = &fixture.client;
+        let peer = crate::test_utils::create_test_client_with_backend(
+            client.persistence_manager.backend(),
+        )
+        .await;
+        let warm = client.get_group_cache().get(group).await.unwrap();
+        let retained = warm.participants[1].to_string();
+        client
+            .persistence_manager
+            .set_sender_key_status(&group.to_string(), &[(&retained, true)])
+            .await
+            .unwrap();
+        peer.get_group_cache().insert(group.clone(), warm).await;
+        let held = client.group_distribution_lock(group).await;
+        let lock = client.group_distribution_locks.get(group).await.unwrap();
+        let baseline = Arc::strong_count(&lock);
+        let send = client.send_message(group.clone(), wa::Message::text("queued"));
+        tokio::pin!(send);
+        tokio::select! {
+            result = &mut send => panic!("send finished before the lock was released: {result:?}"),
+            _ = wait_for_lock_waiter(&lock, baseline) => {}
+        }
+        {
+            let guard = peer.lock_group_membership_change(group, None, true).await;
+            let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+            loaded
+                .info_mut()
+                .remove_participants(&[fixture.member.user.as_str()]);
+            guard.publish_patch_scoped(loaded, None).await.unwrap();
+        }
+        drop(held);
+        let error = send.await.unwrap_err();
+        assert!(
+            matches!(error, SendError::Preparation(ref source) if matches!(
+                source.as_ref(), SendInternalError::GroupMembershipChanged
+            )),
+            "{error:?}"
+        );
+        assert_eq!(fixture.transport.sent_count(), 0);
+        assert_eq!(
+            client
+                .persistence_manager
+                .get_sender_key_devices(&group.to_string())
+                .await
+                .unwrap(),
+            vec![(retained, true)]
+        );
+    }
+
+    #[tokio::test]
+    async fn group_send_after_peer_remove_timeout_excludes_the_departed_device() {
+        check_distribution_after_timeout(false).await;
+    }
+
+    #[tokio::test]
+    async fn group_send_uses_the_full_reply_when_storage_cannot_retain_it() {
+        check_distribution_after_timeout(true).await;
+    }
+
+    async fn check_distribution_after_timeout(fail_write: bool) {
+        use crate::test_utils::{
+            answer_iq, create_iq_test_client_with_backend, routing_full_result,
+        };
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let failing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        probe.fail_before_method = Some(("put_group_metadata", failing.clone()));
+        let (_release, gate) = async_channel::bounded(1);
+        let (entered, seen) = async_channel::bounded(1);
+        probe.gate_method = "get_group_metadata";
+        probe.gate_once = true;
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+        let backend = Arc::new(probe);
+        let fixture = GroupSendFixture::with_probe_backend(backend.clone()).await;
+        let group = &fixture.group;
+        let warm = fixture.client.get_group_cache().get(group).await.unwrap();
+        let remaining = warm.participants[1].clone();
+        fixture
+            .client
+            .lock_group_metadata(group)
+            .await
+            .publish_scoped(warm, None)
+            .await
+            .unwrap();
+        let (peer, transport) = create_iq_test_client_with_backend(backend).await;
+        let removal = NodeBuilder::new("notification")
+            .attr("type", "w:gp2")
+            .attr("from", group)
+            .attr("id", "peer-removal")
+            .children([NodeBuilder::new("remove")
+                .children([NodeBuilder::new("participant")
+                    .attr("jid", &fixture.member)
+                    .build()])
+                .build()])
+            .build();
+        tokio::time::pause();
+        peer.process_node(crate::test_utils::node_to_owned_ref(&removal))
+            .await;
+        tokio::time::resume();
+        seen.try_recv().expect("the cold reader reached storage");
+        assert!(transport.sent().is_empty());
+        failing.store(fail_write, std::sync::atomic::Ordering::Release);
+        let ((), stanza) = tokio::join!(fixture.send_text("after removal"), async {
+            let first = fixture.stanza(0).await;
+            if first.get().tag == "message" {
+                return first;
+            }
+            let id = crate::test_utils::pending_group_query(&fixture.transport, 0).await;
+            assert!(
+                first
+                    .get()
+                    .get_optional_child("query")
+                    .unwrap()
+                    .attrs()
+                    .optional_string("phash")
+                    .is_none()
+            );
+            let reply = routing_full_result(&id, group, std::slice::from_ref(&remaining));
+            answer_iq(&fixture.client, &id, &reply).await;
+            fixture.stanza(1).await
+        });
+        let recipients: Vec<_> = stanza
+            .get()
+            .get_optional_child("participants")
+            .unwrap()
+            .children()
+            .unwrap()
+            .iter()
+            .map(|target| target.attrs().optional_jid("jid").unwrap())
+            .collect();
+        assert_eq!(recipients, vec![remaining]);
+        assert_eq!(fixture.transport.sent_count(), 2);
+        if fail_write {
+            let groups = fixture.client.groups();
+            let current = groups.routing_snapshot(group).await.unwrap();
+            assert!(
+                !groups
+                    .retry_membership_agrees(group, &current, &current.participants[0])
+                    .await
+            );
+            let (routing, ()) = tokio::join!(
+                groups.routing_for_send(group, crate::cache::Freshness::CachePreferred),
+                async {
+                    let id = crate::test_utils::pending_group_query(&fixture.transport, 2).await;
+                    let reply = routing_full_result(&id, group, &current.participants);
+                    answer_iq(&fixture.client, &id, &reply).await;
+                }
+            );
+            let routing = routing.unwrap();
+            assert!(routing.can_distribute(&fixture.client, group));
+            drop(peer.lock_group_membership_change(group, None, true).await);
+            assert!(!routing.can_distribute(&fixture.client, group));
+        }
+    }
+
+    #[tokio::test]
     async fn cleared_sender_key_recreates_distribution_on_normal_group_send() {
         use wacore::libsignal::store::sender_key_name::SenderKeyName;
         for fixture in [
@@ -10978,6 +11146,11 @@ mod tests {
                 .handle_retry_receipt(&receipt, &crate::test_utils::node_to_owned_ref(&node))
                 .await
                 .unwrap();
+            assert_eq!(
+                fixture.transport.sent_count(),
+                3,
+                "both retries use local group data"
+            );
             for index in [1, 2] {
                 let retried = fixture.stanza(index).await;
                 let retried = retried.get();

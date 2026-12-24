@@ -5111,6 +5111,241 @@ async fn modify_warm_pn_patch_avoids_query() {
 }
 
 #[tokio::test]
+async fn failed_modify_read_blocks_peer_retries() {
+    check_failed_peer_read(PeerReadFailure::Modify).await;
+}
+
+#[tokio::test]
+async fn failed_remove_read_retires_before_redelivery() {
+    check_failed_peer_read(PeerReadFailure::Remove).await;
+}
+
+#[tokio::test]
+async fn stalled_peer_read_releases_the_lane_and_retires_on_remove() {
+    check_failed_peer_read(PeerReadFailure::StalledRemove).await;
+}
+
+#[tokio::test]
+async fn cold_remove_timeout_retires_and_keeps_the_peer_veto_after_an_add() {
+    check_failed_peer_read(PeerReadFailure::ColdTimeout).await;
+}
+
+#[tokio::test]
+async fn retiring_during_a_peer_read_leaves_the_sender_key_untouched() {
+    check_failed_peer_read(PeerReadFailure::RetiredRemove).await;
+}
+
+#[tokio::test]
+async fn cancelled_peer_read_keeps_removal_pending_across_an_add() {
+    check_failed_peer_read(PeerReadFailure::CancelledRemove).await;
+}
+
+enum PeerReadFailure {
+    Modify,
+    Remove,
+    StalledRemove,
+    CancelledRemove,
+    RetiredRemove,
+    ColdTimeout,
+}
+
+async fn check_failed_peer_read(failure: PeerReadFailure) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+    let failing = Arc::new(AtomicBool::new(false));
+    let (release, gate) = async_channel::bounded(1);
+    let (entered, seen) = async_channel::bounded(1);
+    let stall = matches!(
+        failure,
+        PeerReadFailure::StalledRemove | PeerReadFailure::ColdTimeout
+    );
+    let retire = matches!(failure, PeerReadFailure::RetiredRemove);
+    let cold = matches!(failure, PeerReadFailure::ColdTimeout);
+    if stall || retire || matches!(failure, PeerReadFailure::CancelledRemove) {
+        probe.gate_method = "get_group_metadata";
+        probe.gate_enabled = Some(failing.clone());
+        probe.gate_once = true;
+        probe.gate = Some(gate);
+        probe.entered = Some(entered);
+    } else {
+        probe.fail_before_method = Some(("get_group_metadata", failing.clone()));
+    }
+    let backend = Arc::new(probe);
+    let (client, transport) = create_iq_test_client_with_backend(backend.clone()).await;
+    let peer = crate::test_utils::create_test_client_with_backend(backend).await;
+    let group: Jid = GROUP.parse().unwrap();
+    let member: Jid = MODIFY_OLD.parse().unwrap();
+    let other: Jid = MODIFY_OTHER.parse().unwrap();
+    let old = Arc::new(GroupRoutingInfo::new(
+        vec![member.clone(), other.clone()],
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, old.clone(), !cold).await;
+    peer.get_group_cache()
+        .insert(group.clone(), old.clone())
+        .await;
+    seed_own_sender_key(&client, GROUP, &member).await;
+    let warm = if cold {
+        old
+    } else {
+        let guard = peer.lock_group_membership_change(&group, None, true).await;
+        let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+        loaded
+            .info_mut()
+            .remove_participants(&[other.user.as_str()]);
+        guard.publish_patch_scoped(loaded, None).await.unwrap();
+        guard.current().await.unwrap()
+    };
+    assert!(
+        peer.groups()
+            .retry_membership_agrees(&group, &warm, &member)
+            .await
+    );
+    let notification = if matches!(failure, PeerReadFailure::Modify) {
+        node_to_owned_ref(&modify_notification(
+            GROUP,
+            "migration",
+            Some(MODIFY_OLD),
+            None,
+            false,
+            &[(MODIFY_NEW, None)],
+            None,
+        ))
+    } else {
+        Arc::new(participant_action_notification(
+            GROUP,
+            "departure",
+            "remove",
+            &[(MODIFY_OLD, None, None)],
+            None,
+        ))
+    };
+    failing.store(true, Ordering::Release);
+    if retire || matches!(failure, PeerReadFailure::CancelledRemove) {
+        let task = tokio::spawn({
+            let client = client.clone();
+            async move { client.process_node(notification).await }
+        });
+        tokio::time::timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if retire {
+            client.advance_generation_for_test(1, Ordering::AcqRel);
+            release.send(()).await.unwrap();
+            task.await.unwrap();
+            assert!(
+                client
+                    .persistence_manager
+                    .get_sender_key_devices(GROUP)
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|(_, warm)| *warm)
+            );
+            assert!(
+                client
+                    .persistence_manager
+                    .backend()
+                    .group_retirement_intent(GROUP)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        } else {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        }
+    } else {
+        tokio::time::pause();
+        tokio::time::timeout(
+            crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
+            client.process_node(notification),
+        )
+        .await
+        .expect("the patch read must release the group lock");
+        if stall {
+            seen.try_recv().expect("storage read reached the gate");
+        }
+        tokio::time::resume();
+        assert_own_sender_key_rotated(&client, GROUP).await;
+    }
+    failing.store(false, Ordering::Release);
+    assert!(transport.sent().is_empty());
+    assert!(
+        !peer
+            .groups()
+            .retry_membership_agrees(&group, &warm, &member)
+            .await
+    );
+    let guard = client
+        .lock_group_membership_change(&group, None, true)
+        .await;
+    assert!(guard.current().await.is_none());
+    let mut base = guard.current_or_persisted().await.unwrap().unwrap();
+    base.info_mut()
+        .add_participants([(&Jid::pn("1555000601"), None)]);
+    guard.publish_patch_scoped(base, None).await.unwrap();
+    drop(guard);
+    assert!(
+        !peer
+            .groups()
+            .retry_membership_agrees(&group, &warm, &member)
+            .await,
+        "an unrelated addition cannot confirm the outstanding membership change"
+    );
+}
+
+#[tokio::test]
+async fn modify_preserves_a_removal_committed_by_another_client() {
+    use wacore::client::context::GroupRoutingInfo;
+    use wacore::types::message::AddressingMode;
+
+    let backend = crate::test_utils::create_test_backend().await;
+    let (client, transport) = create_iq_test_client_with_backend(backend.clone()).await;
+    let peer = crate::test_utils::create_test_client_with_backend(backend).await;
+    let group: Jid = GROUP.parse().unwrap();
+    let old = Arc::new(GroupRoutingInfo::new(
+        jids(&[MODIFY_OLD, MODIFY_OTHER]),
+        AddressingMode::Pn,
+    ));
+    seed_snapshot(&client, &group, old, true).await;
+    seed_own_sender_key(&client, GROUP, &MODIFY_OLD.parse().unwrap()).await;
+    {
+        let guard = peer.lock_group_membership_change(&group, None, true).await;
+        let mut loaded = guard.current_or_persisted().await.unwrap().unwrap();
+        let other: Jid = MODIFY_OTHER.parse().unwrap();
+        loaded
+            .info_mut()
+            .remove_participants(&[other.user.as_str()]);
+        guard.publish_patch_scoped(loaded, None).await.unwrap();
+    }
+    assert_eq!(
+        persisted_routing(&client, &group)
+            .await
+            .unwrap()
+            .participants,
+        jids(&[MODIFY_OLD])
+    );
+    let notif = modify_notification(
+        GROUP,
+        "modify-peer",
+        Some(MODIFY_OLD),
+        None,
+        false,
+        &[(MODIFY_NEW, None)],
+        None,
+    );
+    client.process_node(node_to_owned_ref(&notif)).await;
+    assert_single_ack(&transport, "modify-peer").await;
+    assert_roster(&client, &group, &[MODIFY_NEW]).await;
+    assert_own_sender_key_rotated(&client, GROUP).await;
+}
+
+#[tokio::test]
 async fn modify_cold_snapshot_is_invalidated_not_promoted() {
     use wacore::client::context::GroupRoutingInfo;
     use wacore::types::message::AddressingMode;
