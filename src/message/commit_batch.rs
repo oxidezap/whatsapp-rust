@@ -2265,6 +2265,7 @@ impl Client {
                 let Some(client) = client.upgrade() else {
                     return;
                 };
+                let _children = client.outbound_flush.allow_children();
                 match &*pending {
                     [] => {}
                     [item] => client.acknowledge_pending_delivery(item, acknowledge, &mut None),

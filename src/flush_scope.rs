@@ -36,6 +36,23 @@ const CLOSED: usize = 1;
 /// be a window between the two operations, and that window is the whole bug.
 const ONE_TRACKED: usize = 2;
 
+thread_local! {
+    /// Scope whose already-tracked parent may spawn child work during a
+    /// synchronous section, even after `close`: the parent guard keeps
+    /// `flush` waiting, so children tracked before it drops are inside
+    /// the drain window the close was meant to bound.
+    static CHILD_SCOPE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Synchronous section where tracked child work may spawn after close.
+pub struct ChildScope(usize);
+
+impl Drop for ChildScope {
+    fn drop(&mut self) {
+        CHILD_SCOPE.set(self.0);
+    }
+}
+
 pub struct FlushScope {
     state: AtomicUsize,
     idle: event_listener::Event,
@@ -88,7 +105,9 @@ impl FlushScope {
         if self
             .state
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |state| {
-                if state & CLOSED != 0 {
+                if state & CLOSED != 0
+                    && CHILD_SCOPE.get() != std::ptr::from_ref(self.as_ref()) as usize
+                {
                     return None;
                 }
                 state.checked_add(ONE_TRACKED)
@@ -102,6 +121,12 @@ impl FlushScope {
         Some(FlushGuard {
             scope: Arc::clone(self),
         })
+    }
+
+    /// Allow child tracking from an already-tracked parent for a
+    /// synchronous section. The caller must hold a live guard.
+    pub fn allow_children(self: &Arc<Self>) -> ChildScope {
+        ChildScope(CHILD_SCOPE.replace(std::ptr::from_ref(self.as_ref()) as usize))
     }
 
     /// Spawn a tracked task. The counter decrements on completion OR if the
