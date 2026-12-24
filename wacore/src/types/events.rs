@@ -1294,14 +1294,15 @@ impl GuaranteedSection {
         if self.final_outcome.is_none() {
             self.final_outcome = Some(outcome);
             let mut guard = self.bus.inner.lock_capture();
-            if let Some(capture) = guard.as_deref_mut() {
-                if let Some(position) = capture
+            if let Some(capture) = guard.as_deref_mut()
+                && let Some(position) = capture
                     .active_starts
                     .iter()
                     .position(|&start| start == self.start_seq)
-                {
-                    capture.active_starts.swap_remove(position);
-                }
+            {
+                capture.active_starts.swap_remove(position);
+            }
+            if let Some(capture) = guard.as_deref_mut() {
                 capture.prune_overflow();
             }
             CoreEventBusInner::release_capture_if_idle(&mut guard);

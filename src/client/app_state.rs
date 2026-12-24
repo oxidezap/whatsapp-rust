@@ -9273,12 +9273,6 @@ impl Client {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let queue = guard.get_or_insert_with(Default::default);
                 if queue.batches.is_empty() {
-                    // Release under the same lock that saw the
-                    // queue empty: a contender retaining after
-                    // this point becomes the next holder instead
-                    // of stranding its batch. The queue box goes
-                    // back with it: retained tails are the exception,
-                    // so an idle client keeps no queue storage.
                     queue.holder = false;
                     (None, release_dispatch_queue_if_idle(&mut guard))
                 } else {
@@ -26655,10 +26649,14 @@ mod critical_bootstrap_tests {
             .queue
             .lock()
             .unwrap()
-            .batches
-            .iter()
-            .map(|batch| batch.mutations.len())
-            .sum();
+            .as_ref()
+            .map_or(0, |queue| {
+                queue
+                    .batches
+                    .iter()
+                    .map(|batch| batch.mutations.len())
+                    .sum()
+            });
         assert_eq!(retained, 1, "undispatched tail retained after cancellation");
 
         let consumer = tokio::spawn(async move {
@@ -26684,8 +26682,8 @@ mod critical_bootstrap_tests {
                 .queue
                 .lock()
                 .unwrap()
-                .batches
-                .is_empty(),
+                .as_ref()
+                .is_none_or(|queue| queue.batches.is_empty()),
             "nothing retained after replay"
         );
     }
