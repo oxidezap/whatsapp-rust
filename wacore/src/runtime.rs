@@ -383,6 +383,27 @@ impl ShutdownSignal {
     }
 }
 
+enum ShutdownWait {
+    Fired,
+    Listening(event_listener::EventListener),
+    Never,
+}
+
+impl Future for ShutdownWait {
+    type Output = ();
+
+    // Share the listener poll across the different cancellation races.
+    #[inline(never)]
+    fn poll(self: Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        use std::task::Poll;
+        match self.get_mut() {
+            Self::Fired => Poll::Ready(()),
+            Self::Listening(listener) => Pin::new(listener).poll(cx),
+            Self::Never => Poll::Pending,
+        }
+    }
+}
+
 /// Wait for shutdown, resolving when `ShutdownNotifier::notify` has been
 /// called. Stays `Pending` for signals built via [`ShutdownSignal::never`];
 /// pair with another exit condition in `futures::select!`.
@@ -393,25 +414,14 @@ impl ShutdownSignal {
 /// earlier in the function, to keep the race window closed.
 #[inline(never)]
 pub fn wait_for_shutdown(signal: &ShutdownSignal) -> impl Future<Output = ()> + use<> {
-    let (fired, listener) = match signal.inner.as_ref() {
-        Some(inner) => {
-            let listener = inner.event.listen();
-            // Load AFTER listen so a notify that happens between the two
-            // paths is caught — either the listener wakes or we read the
-            // flag set by the publisher.
-            let fired = inner.fired.load(std::sync::atomic::Ordering::SeqCst);
-            (fired, Some(listener))
-        }
-        None => (false, None),
+    let Some(inner) = &signal.inner else {
+        return ShutdownWait::Never;
     };
-    async move {
-        if fired {
-            return;
-        }
-        match listener {
-            Some(l) => l.await,
-            None => std::future::pending::<()>().await,
-        }
+    let listener = inner.event.listen();
+    if inner.fired.load(std::sync::atomic::Ordering::SeqCst) {
+        ShutdownWait::Fired
+    } else {
+        ShutdownWait::Listening(listener)
     }
 }
 

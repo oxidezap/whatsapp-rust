@@ -118,10 +118,7 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
 
 #[derive(Debug)]
 enum BulkRowError {
-    Conflict(
-        &'static str,
-        Vec<(Jid, Box<recovery_state::PendingAliases>)>,
-    ),
+    Conflict(&'static str),
     Phones(Vec<(Jid, Box<recovery_state::PendingAliases>)>),
 }
 
@@ -133,46 +130,38 @@ fn checked_bulk_rows(
     rows: Vec<RawBatchResult>,
     conflict: &'static str,
 ) -> Result<Vec<RawBatchResult>, BulkRowError> {
-    let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
+    // A conflicting duplicate elsewhere in the batch must not discard
+    // evidence that a later reply could omit.
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
-    // Every group's conflicting pairs are quarantined, not just the
-    // first: a later reply omitting a phone must not restore any of
-    // the contradicted aliases.
     let mut phones: Vec<(Jid, Box<recovery_state::PendingAliases>)> = Vec::new();
-    for row in rows {
-        if let RawBatchResult::Full(info) = &row
+    for row in &rows {
+        if let RawBatchResult::Full(info) = row
             && let Err(pending) = Groups::validate_retry_phones(info)
         {
-            // Duplicate ambiguous rows for one group merge into a
-            // single quarantine so every pair is deferred once.
-            if let Some((_, existing)) = phones
-                .iter_mut()
-                .find(|(jid, _)| same_exact_jid(jid, &info.id))
-            {
+            let first = *first_index.entry(info.id.clone()).or_insert(phones.len());
+            if let Some((_, existing)) = phones.get_mut(first) {
                 existing.lids.extend(pending.lids);
                 existing.phones.extend(pending.phones);
             } else {
                 phones.push((info.id.clone(), pending));
             }
-            continue;
-        }
-        match first_index.get(bulk_result_id(&row)) {
-            Some(&first) => {
-                if !same_bulk_outcome(&deduped[first], &row) {
-                    return Err(BulkRowError::Conflict(conflict, phones));
-                }
-            }
-            None => {
-                first_index.insert(bulk_result_id(&row).clone(), deduped.len());
-                deduped.push(row);
-            }
         }
     }
-    if phones.is_empty() {
-        Ok(deduped)
-    } else {
-        Err(BulkRowError::Phones(phones))
+    if !phones.is_empty() {
+        return Err(BulkRowError::Phones(phones));
     }
+    let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
+    for row in rows {
+        let first = *first_index
+            .entry(bulk_result_id(&row).clone())
+            .or_insert(deduped.len());
+        if first == deduped.len() {
+            deduped.push(row);
+        } else if !same_bulk_outcome(&deduped[first], &row) {
+            return Err(BulkRowError::Conflict(conflict));
+        }
+    }
+    Ok(deduped)
 }
 
 /// Whether two rows for one group agree on everything publication uses:
@@ -5074,69 +5063,6 @@ impl<'a> Groups<'a> {
         .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)?
     }
 
-    pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) -> bool {
-        // The receipt bounds this whole operation. Only the admitted write
-        // outlives that deadline, retaining the same group lock.
-        let guard = self.client.lock_group_metadata(jid).await;
-        if !recovery_state::rotation_contains(self.client, jid)
-            && guard.retirement_intent_pending().await != Some(true)
-        {
-            return false;
-        }
-        let Some(client) = self
-            .client
-            .self_weak
-            .get()
-            .and_then(std::sync::Weak::upgrade)
-        else {
-            return true;
-        };
-        // Detached retirement workers are capped process-wide.
-        static DETACHED_RETIREMENTS: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        struct DetachedPermit;
-        impl Drop for DetachedPermit {
-            fn drop(&mut self) {
-                DETACHED_RETIREMENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
-            }
-        }
-        if DETACHED_RETIREMENTS
-            .try_update(
-                std::sync::atomic::Ordering::AcqRel,
-                std::sync::atomic::Ordering::Acquire,
-                |count| (count < 64).then_some(count + 1),
-            )
-            .is_err()
-        {
-            // No inline write past the cap: it could land after the
-            // lane is released. The recorded duty retries later.
-            return true;
-        }
-        let permit = DetachedPermit;
-        let held = guard._guard;
-        let group = jid.clone();
-        let (done, wait) = futures::channel::oneshot::channel();
-        self.client.runtime.spawn_detached(Box::pin(async move {
-            let _permit = permit;
-            let guard = GroupMetadataGuard {
-                client: &client,
-                jid: &group,
-                _guard: held,
-            };
-            if let Err(error) = guard.force_retire_sender_key_on_remove().await {
-                log::warn!(
-                    "Pending sender-key retirement failed for {}: {}",
-                    group.observe(),
-                    sender_key_failure_reason(&error)
-                );
-            }
-            drop(guard);
-            let _ = done.send(());
-        }));
-        let _ = wait.await;
-        true
-    }
-
     /// Only a caller explicitly requesting Refresh takes this path. A cache
     /// replacement during the query cannot stand in for the requested answer.
     pub(crate) async fn refresh_retry_routing(
@@ -6186,10 +6112,12 @@ impl<'a> Groups<'a> {
         nscope: crate::client::NotificationScope<'_>,
         batch: Option<&[TruncatedRefetch]>,
     ) -> Result<Vec<RawBatchResult>, GroupRefreshError> {
-        let (conflicts, reason) = match checked_bulk_rows(rows, conflict) {
+        let conflicts = match checked_bulk_rows(rows, conflict) {
             Ok(rows) => return Ok(rows),
-            Err(BulkRowError::Conflict(reason, conflicts)) => (conflicts, reason),
-            Err(BulkRowError::Phones(conflicts)) => (conflicts, "ambiguous group phone mapping"),
+            Err(BulkRowError::Conflict(reason)) => {
+                return Err(GroupRefreshError::Incomplete(reason));
+            }
+            Err(BulkRowError::Phones(conflicts)) => conflicts,
         };
         for (jid, pending) in conflicts {
             if batch.is_none_or(|entries| entries.iter().any(|row| same_exact_jid(&row.id, &jid))) {
@@ -6207,7 +6135,9 @@ impl<'a> Groups<'a> {
                 }
             }
         }
-        Err(GroupRefreshError::Incomplete(reason))
+        Err(GroupRefreshError::Incomplete(
+            "ambiguous group phone mapping",
+        ))
     }
 
     /// Publish one refreshed roster unless the group changed after this
@@ -8806,6 +8736,53 @@ impl Client {
             jid,
             _guard: publication::acquire(self, jid).await,
         }
+    }
+
+    /// A recorded duty takes precedence over optional membership evidence.
+    /// At capacity it stays pending for the next receipt or removal.
+    pub(crate) async fn finish_pending_retry_retirement(self: &Arc<Self>, jid: &Jid) -> bool {
+        // Bound only the read. Once a write starts, a late completion must
+        // not fall through to a second rotation against new tracking.
+        let guard = self.lock_group_metadata(jid).await;
+        if !recovery_state::rotation_contains(self, jid)
+            && !matches!(
+                wacore::runtime::timeout(
+                    &*self.runtime,
+                    crate::send::OWNED_MARKING_WAIT * 5 / 6,
+                    guard.retirement_intent_pending(),
+                )
+                .await,
+                Ok(Some(true))
+            )
+        {
+            return false;
+        }
+        let held = guard._guard;
+        let (done, wait) = futures::channel::oneshot::channel();
+        // The write may outlive the receipt, so it owns a slot and the lock.
+        if self.spawn_admitted_retry_task(move || {
+            let client = Arc::clone(self);
+            let group = jid.clone();
+            async move {
+                let guard = GroupMetadataGuard {
+                    client: &client,
+                    jid: &group,
+                    _guard: held,
+                };
+                if let Err(error) = guard.force_retire_sender_key_on_remove().await {
+                    log::warn!(
+                        "Pending sender-key retirement failed for {}: {}",
+                        group.observe(),
+                        sender_key_failure_reason(&error)
+                    );
+                }
+                drop(guard);
+                let _ = done.send(());
+            }
+        }) {
+            let _ = wait.await;
+        }
+        true
     }
 
     /// Lane plus admission journal entry for a membership change, recorded
@@ -13404,6 +13381,25 @@ mod tests {
         ])]);
         assert!(checked_bulk_rows(rows, "conflict").is_err());
 
+        let unrelated = Jid::group("120363000000000061");
+        let rows = parse(vec![
+            container(
+                "groups",
+                bulk_full_group_node(&unrelated, &[Jid::pn("1555000063")]),
+            ),
+            container(
+                "groups",
+                bulk_full_group_node(&unrelated, &[Jid::pn("1555000064")]),
+            ),
+            phone_row(participants),
+            phone_row(["1555000065@s.whatsapp.net", "1555000066@s.whatsapp.net"]),
+        ]);
+        assert!(matches!(
+            checked_bulk_rows(rows, "conflict"),
+            Err(BulkRowError::Phones(conflicts))
+                if conflicts.len() == 1 && conflicts[0].1.phones.len() == 4
+        ));
+
         // Truncated duplicates likewise: order-free size agreement, but a
         // community row and a group row for one id contradict.
         let truncated = |tag: &'static str, item: &'static str| {
@@ -15830,6 +15826,56 @@ mod tests {
         .expect("a stalled hint must release the receipt");
         tokio::time::resume();
         assert!(hint.is_none());
+    }
+
+    #[tokio::test]
+    async fn pending_retirement_precedes_a_stalled_membership_hint() {
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, transport) = iq_client_with_group_store(store.clone()).await;
+        let group: Jid = "120363000000000329@g.us".parse().unwrap();
+        let key = group.to_string();
+        let participant = "1555000597@s.whatsapp.net";
+        let id = "DENIED-PENDING";
+        let mut message = wa::Message::default();
+        message.conversation = Some("hi".into());
+        client.add_recent_message(&group, id, &message, None).await;
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        backend
+            .put_group_retirement_intent(&key, &[5; 16])
+            .await
+            .unwrap();
+        drop(recovery_state::UnconfirmedChange(Some((&client, &group))));
+        let (entered, seen) = async_channel::bounded(1);
+        let (_release, paused) = async_channel::bounded(1);
+        *store.pause_read.lock().unwrap() = Some((entered, paused));
+        tokio::time::pause();
+        tokio::time::timeout(
+            crate::send::OWNED_MARKING_WAIT + std::time::Duration::from_secs(1),
+            crate::retry::tests::drive_group_retry(&client, &group, participant, id, false),
+        )
+        .await
+        .unwrap();
+        tokio::time::resume();
+        assert!(
+            backend
+                .group_retirement_intent(&key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            backend
+                .get_sender_key_devices(&key)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(seen.is_empty());
+        assert_eq!(transport.sent_count(), 0);
     }
 
     #[tokio::test]

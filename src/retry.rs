@@ -3090,6 +3090,7 @@ impl Client {
     /// Non-blocking admission for one detached retry-receipt task. The
     /// caller moves the guard into the spawned future, so capacity is
     /// released when the task ends or is dropped before its first poll.
+    #[inline(never)]
     pub(crate) fn try_acquire_retry_task_permit(&self) -> Option<async_lock::SemaphoreGuardArc> {
         let permit = self.retry_task_permits.try_acquire_arc()?;
         // Diagnostic counter only, never synchronization for other data:
@@ -3137,6 +3138,7 @@ impl Client {
 
     /// Record one saturation rejection. Warns once per saturation episode;
     /// the counter is summarized and reset by the next successful admission.
+    #[cold]
     pub(crate) fn record_retry_task_saturation(&self) {
         let counter = &self.retry_task_saturation_drops;
         let first = loop {
@@ -3684,7 +3686,7 @@ impl Client {
             let group_jid = info.chat.to_string();
             // WAWebApiParticipantStore distinguishes a tracked device from
             // an unknown PN. Tracking alone never grants resend permission.
-            let is_known_participant = match &cached_group_info {
+            let skip_rotation = match &cached_group_info {
                 _ if is_peer => true,
                 Some(g) => g.participants.iter().any(|p| p.user == info.requester.user),
                 None if !authorized => {
@@ -3702,30 +3704,10 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
-                        // Retirement and hint run concurrently, each
-                        // bounded: neither a stalled intent read nor a
-                        // stalled cache read may skip the other check.
-                        // A recorded duty also suppresses the unknown
-                        // rotation below, which would erase state a
-                        // normal send installed after retirement.
-                        let finish = async {
-                            tracked
-                                && matches!(
-                                    wacore::runtime::timeout(
-                                        &*self.runtime,
-                                        crate::send::OWNED_MARKING_WAIT * 5 / 6,
-                                        groups.finish_pending_retry_retirement(&info.chat),
-                                    )
-                                    .await,
-                                    Ok(true)
-                                )
-                        };
-                        let hint = groups.retry_membership_hint(&info.chat);
-                        let (duty, hint) = futures::join!(finish, hint);
-                        if duty {
+                        if tracked && self.finish_pending_retry_retirement(&info.chat).await {
                             return true;
                         }
-                        match hint {
+                        match groups.retry_membership_hint(&info.chat).await {
                             None => tracked,
                             Some(hint) => {
                                 hint.participants
@@ -3748,7 +3730,7 @@ impl Client {
                 None => true,
             };
 
-            if !is_known_participant {
+            if !skip_rotation {
                 log::warn!(
                     "Unknown device {} in group {} — forcing full sender key rotation \
                      (matches WA Web's rotateKey behavior)",
@@ -5600,7 +5582,7 @@ impl Client {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::store::persistence_manager::PersistenceManager;
     use crate::test_utils::MockHttpClient;
@@ -9500,10 +9482,16 @@ mod tests {
         check_denied_receipt_storage(ReceiptStorageFailure::IntentWrite).await;
     }
 
+    #[tokio::test]
+    async fn denied_receipt_does_not_rotate_again_behind_a_slow_retirement() {
+        check_denied_receipt_storage(ReceiptStorageFailure::IntentWriteWithDeparture).await;
+    }
+
     enum ReceiptStorageFailure {
         TrackingRead,
         IntentRead,
         IntentWrite,
+        IntentWriteWithDeparture,
     }
 
     async fn check_denied_receipt_storage(failure: ReceiptStorageFailure) {
@@ -9518,7 +9506,9 @@ mod tests {
                 probe.fail_before_method =
                     Some(("group_retirement_intent", Arc::new(AtomicBool::new(true))));
             }
-            ReceiptStorageFailure::TrackingRead | ReceiptStorageFailure::IntentWrite => {
+            ReceiptStorageFailure::TrackingRead
+            | ReceiptStorageFailure::IntentWrite
+            | ReceiptStorageFailure::IntentWriteWithDeparture => {
                 probe.gate_method = if matches!(failure, ReceiptStorageFailure::TrackingRead) {
                     "get_sender_key_devices"
                 } else {
@@ -9529,20 +9519,42 @@ mod tests {
                 probe.entered = Some(entered);
             }
         }
+        let departed = matches!(failure, ReceiptStorageFailure::IntentWriteWithDeparture);
+        let blocked_write = departed || matches!(failure, ReceiptStorageFailure::IntentWrite);
+        if departed {
+            probe.fail_before_method =
+                Some(("put_group_metadata", Arc::new(AtomicBool::new(true))));
+        }
         let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
         let group: Jid = "120363000000000328@g.us".parse().unwrap();
         let participant = "1555000597@s.whatsapp.net";
         let id = "DENIED-STORAGE";
         let key = group.to_string();
+        if departed {
+            let roster = wacore::client::context::GroupRoutingInfo::new(
+                vec![Jid::pn("1555000598")],
+                wacore::types::message::AddressingMode::Pn,
+            );
+            assert!(
+                !client
+                    .lock_group_metadata(&group)
+                    .await
+                    .publish(Arc::new(roster))
+                    .await
+            );
+        }
         client.add_recent_message(&group, id, &hello(), None).await;
         raw.set_sender_key_status(&key, &[(participant, true)])
             .await
             .unwrap();
-        if matches!(failure, ReceiptStorageFailure::IntentWrite) {
+        if blocked_write {
             raw.put_group_retirement_intent(&key, &[5; 16])
                 .await
                 .unwrap();
         }
+        let _held: Vec<_> = (1..RETRY_TASK_CAPACITY)
+            .map(|_| client.try_acquire_retry_task_permit().unwrap())
+            .collect();
         tokio::time::pause();
         tokio::time::timeout(
             crate::send::OWNED_MARKING_WAIT + Duration::from_secs(1),
@@ -9555,8 +9567,9 @@ mod tests {
         if !matches!(failure, ReceiptStorageFailure::IntentRead) {
             seen.try_recv().expect("the storage call reached the gate");
         }
-        if matches!(failure, ReceiptStorageFailure::IntentWrite) {
+        if blocked_write {
             assert!(client.try_group_distribution_lock(&group).await.is_none());
+            assert!(client.try_acquire_retry_task_permit().is_none());
             unpark.send(()).await.unwrap();
             drop(
                 tokio::time::timeout(Duration::from_secs(5), client.lock_group_metadata(&group))
@@ -9564,6 +9577,7 @@ mod tests {
                     .unwrap(),
             );
             assert!(raw.get_sender_key_devices(&key).await.unwrap().is_empty());
+            assert!(client.try_acquire_retry_task_permit().is_some());
         } else {
             assert_eq!(
                 raw.get_sender_key_devices(&key).await.unwrap(),
@@ -9571,6 +9585,90 @@ mod tests {
             );
         }
         assert!(raw.group_retirement_intent(&key).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn denied_receipt_recovers_a_slow_durable_retirement() {
+        use std::time::Duration;
+        let (mut probe, _) = crate::store::release::tests::ProbeBackend::new();
+        let raw = probe.backend.clone();
+        let (unpark, parked) = async_channel::bounded(1);
+        let (entered, seen) = async_channel::bounded(1);
+        probe.gate_method = "group_retirement_intent";
+        probe.gate_once = true;
+        probe.gate = Some(parked);
+        probe.entered = Some(entered);
+        let client = crate::test_utils::create_test_client_with_backend(Arc::new(probe)).await;
+        let group = Jid::group("120363000000000331");
+        let key = group.to_string();
+        let participant = "1555000597@s.whatsapp.net";
+        let id = "SLOW-INTENT";
+        client.add_recent_message(&group, id, &hello(), None).await;
+        raw.set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        raw.put_group_retirement_intent(&key, &[5; 16])
+            .await
+            .unwrap();
+        tokio::time::pause();
+        tokio::time::timeout(crate::send::OWNED_MARKING_WAIT, async {
+            tokio::join!(
+                drive_group_retry(&client, &group, participant, id, false),
+                async {
+                    seen.recv().await.unwrap();
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    unpark.send(()).await.unwrap();
+                }
+            );
+        })
+        .await
+        .unwrap();
+        tokio::time::resume();
+        assert!(raw.group_retirement_intent(&key).await.unwrap().is_none());
+        assert!(raw.get_sender_key_devices(&key).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn saturated_retry_workers_leave_retirement_pending_for_the_next_receipt() {
+        let client = retry_repair_client("saturated_retirement").await;
+        let group: Jid = "120363000000000330@g.us".parse().unwrap();
+        let key = group.to_string();
+        let participant = "1555000597@s.whatsapp.net";
+        let backend = client.persistence_manager.backend();
+        backend
+            .set_sender_key_status(&key, &[(participant, true)])
+            .await
+            .unwrap();
+        backend
+            .put_group_retirement_intent(&key, &[5; 16])
+            .await
+            .unwrap();
+        let mut held: Vec<_> = (0..RETRY_TASK_CAPACITY)
+            .map(|_| client.try_acquire_retry_task_permit().unwrap())
+            .collect();
+        for id in ["SATURATED", "RECOVERED"] {
+            client.add_recent_message(&group, id, &hello(), None).await;
+            drive_group_retry(&client, &group, participant, id, false).await;
+            let pending = held.len() == RETRY_TASK_CAPACITY;
+            assert_eq!(
+                backend
+                    .group_retirement_intent(&key)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                pending
+            );
+            assert_eq!(
+                backend
+                    .get_sender_key_devices(&key)
+                    .await
+                    .unwrap()
+                    .is_empty(),
+                !pending
+            );
+            assert!(client.try_group_distribution_lock(&group).await.is_some());
+            drop(held.pop());
+        }
     }
 
     #[tokio::test]
@@ -12285,7 +12383,7 @@ mod tests {
     /// Drives one inbound group retry receipt through repair. The resend
     /// itself has no transport to reach, so its error is ignored; callers
     /// assert the repair state.
-    async fn drive_group_retry(
+    pub(crate) async fn drive_group_retry(
         client: &Arc<Client>,
         group: &Jid,
         participant: &str,
