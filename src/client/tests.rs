@@ -10787,9 +10787,6 @@ async fn silence_with_unbooked_backlog_does_not_complete_the_drain() {
     assert!(!client.offline_sync_completed.load(Ordering::Acquire));
 }
 
-/// A booked pull whose send budget was spent is recorded as failed. A silent
-/// watchdog window resends that same booking instead of completing over it,
-/// and books nothing new for the resend.
 #[tokio::test(start_paused = true)]
 async fn a_silent_watchdog_window_resends_a_failed_pull() {
     let (client, _transport) = crate::test_utils::create_iq_test_client().await;

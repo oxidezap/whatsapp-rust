@@ -8796,6 +8796,7 @@ pub(crate) struct AppStateDispatchState {
 pub(crate) struct DispatchQueueState {
     pub(crate) batches: std::collections::VecDeque<PendingAppStateDispatch>,
     holder: bool,
+    dispatched_versions: [u64; 6],
 }
 
 /// Releases the serializer on drop, including cancellation.
@@ -8818,7 +8819,7 @@ impl Drop for DispatchHolderGuard {
         if let Some(batch) = self.batch.take()
             && !batch.mutations.is_empty()
         {
-            insert_pending_dispatch(&mut queue.batches, batch);
+            insert_pending_dispatch(&mut queue, batch);
         }
         if self.armed {
             queue.holder = false;
@@ -8843,7 +8844,7 @@ impl Drop for CommittedDispatchGuard {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         for batch in self.batches.iter_mut().filter_map(Option::take) {
             if !batch.mutations.is_empty() {
-                insert_pending_dispatch(&mut queue.batches, batch);
+                insert_pending_dispatch(&mut queue, batch);
             }
         }
     }
@@ -8894,13 +8895,16 @@ fn retain_pending_dispatch(
     let mut queue = queue
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    insert_pending_dispatch(&mut queue.batches, batch);
+    insert_pending_dispatch(&mut queue, batch);
 }
 
-fn insert_pending_dispatch(
-    batches: &mut std::collections::VecDeque<PendingAppStateDispatch>,
-    batch: PendingAppStateDispatch,
-) {
+fn insert_pending_dispatch(queue: &mut DispatchQueueState, batch: PendingAppStateDispatch) {
+    // A newer version of this collection already dispatched: replaying
+    // this batch would restore stale state.
+    if batch.version < queue.dispatched_versions[batch.collection.reservation_rank() as usize] {
+        return;
+    }
+    let batches = &mut queue.batches;
     // Commit order, not enqueue order: a newer batch retained while an
     // older caller was still waiting must not replay ahead of it.
     let position = batches
@@ -8992,7 +8996,7 @@ impl Client {
                 if let Some(batch) = incoming.batch.take()
                     && !batch.mutations.is_empty()
                 {
-                    insert_pending_dispatch(&mut queue.batches, batch);
+                    insert_pending_dispatch(&mut queue, batch);
                 }
                 return false;
             }
@@ -9104,6 +9108,16 @@ impl Client {
 
     #[inline(never)]
     async fn dispatch_mutation_batch(&self, batch: PendingAppStateDispatch) -> bool {
+        if batch.version
+            < self
+                .app_state_dispatch
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .dispatched_versions[batch.collection.reservation_rank() as usize]
+        {
+            return true;
+        }
         wacore::telemetry::appstate_mutations(batch.mutations.len() as u64);
         let mut guard = PendingDispatchGuard {
             state: Arc::clone(&self.app_state_dispatch),
@@ -9189,6 +9203,15 @@ impl Client {
             }
         }
         let batch = guard.batch.take().expect("batch present until complete");
+        {
+            let mut queue = self
+                .app_state_dispatch
+                .queue
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let slot = &mut queue.dispatched_versions[batch.collection.reservation_rank() as usize];
+            *slot = (*slot).max(batch.version);
+        }
         if batch.collection == WAPatchName::Regular {
             // The batch has dispatched in full, whatever its tail
             // held. Release its committed alias resolutions before
@@ -26351,9 +26374,6 @@ mod critical_bootstrap_tests {
     async fn collection_dispatch_backpressures_volume_past_mailbox_capacity() {
         use wacore::types::events::{ChannelEventHandler, EventInterest};
 
-        // The cursor for these mutations has already advanced by the time
-        // they dispatch, so a mailbox far smaller than the collection must
-        // backpressure the dispatch, never drop a mutation behind it.
         const MUTATIONS: usize = 1_000;
         let client = crate::test_utils::create_test_client().await;
         let (channel, receiver) = ChannelEventHandler::with_capacity(4);
@@ -26402,9 +26422,6 @@ mod critical_bootstrap_tests {
     async fn cancelled_collection_dispatch_retains_and_replays_its_tail() {
         use wacore::types::events::{ChannelEventHandler, EventInterest};
 
-        // The cursor already advanced: cancelling a dispatch parked on a
-        // full mailbox must retain the undispatched tail, and the next
-        // dispatch replays it before newer work instead of losing it.
         let client = crate::test_utils::create_test_client().await;
         let (channel, receiver) = ChannelEventHandler::with_capacity(1);
         let _subscription = client

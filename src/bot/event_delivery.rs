@@ -381,13 +381,9 @@ impl EventHandler for CallbackEventHandler {
                     }
                     Err(error) => {
                         let full = matches!(&error, async_channel::TrySendError::Full(_));
-                        // Rejection is not an accepted-event discard.
                         let mut queued = error.into_inner();
                         queued.event.take();
                         if full {
-                            // Not counted as dropped yet: a guaranteed
-                            // section retains and retries it, and only a
-                            // real drop reaches on_event_dropped.
                             false
                         } else {
                             self.counters.closed.fetch_add(1, Ordering::Relaxed);
