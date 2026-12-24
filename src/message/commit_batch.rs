@@ -396,8 +396,8 @@ impl InboundCommitBatcher {
     pub(super) fn clear_failed_delivered(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
         if let Some(failed) = state.failed.as_mut() {
-            failed.retain(|entry| {
-                !entries.iter().any(|done| {
+            for done in entries {
+                if let Some(position) = failed.iter().position(|entry| {
                     entry.info.id == done.info.id
                         && entry.info.source.chat == done.info.source.chat
                         && entry.info.source.sender == done.info.source.sender
@@ -410,8 +410,10 @@ impl InboundCommitBatcher {
                             waproto::codec::message_encode_into(&done.message, &mut right);
                             left == right
                         }
-                })
-            });
+                }) {
+                    failed.remove(position);
+                }
+            }
             if failed.is_empty() {
                 state.failed = None;
             }
@@ -485,8 +487,7 @@ impl InboundCommitBatcher {
     /// (unacked, so the server redelivers them) and still switch to live mode
     /// — staying active with a widened semaphore would batch live traffic
     /// while flushes hold only 1 of its permits.
-    pub(crate) fn force_live_dropping_entries(&self) {
-        let dropped = self.take().mark_dropped();
+    fn retain_unjournaled(&self, dropped: &[PendingDelivery]) {
         // Journal-backed entries replay from their rows; retaining them
         // here would pin their retention charges forever.
         let unjournaled: Vec<_> = dropped
@@ -495,6 +496,11 @@ impl InboundCommitBatcher {
             .cloned()
             .collect();
         self.retain_failed_publication(&unjournaled);
+    }
+
+    pub(crate) fn force_live_dropping_entries(&self) {
+        let dropped = self.take().mark_dropped();
+        self.retain_unjournaled(&dropped);
         if !dropped.is_empty() {
             log::warn!(
                 "Dropping {} uncommitted inbound messages on forced drain exit; the server will redeliver them",
@@ -515,14 +521,7 @@ impl InboundCommitBatcher {
             .release_requested
             .store(false, Ordering::Release);
         let dropped = self.take().mark_dropped();
-        // Journal-backed entries replay from their rows; retaining them
-        // here would pin their retention charges forever.
-        let unjournaled: Vec<_> = dropped
-            .iter()
-            .filter(|entry| entry.retention.is_none())
-            .cloned()
-            .collect();
-        self.retain_failed_publication(&unjournaled);
+        self.retain_unjournaled(&dropped);
         if !dropped.is_empty() {
             log::debug!(
                 "Dropping {} uncommitted inbound messages; the server will redeliver them",
