@@ -3931,7 +3931,7 @@ fn client_size_pins_runtime_cache_config_saving() {
     expected += size_of::<event_listener::Event>();
     // App-state dispatch ordering state (queue, serializer, sequence)
     // behind one pointer; empty outside an abandoned dispatch.
-    expected += size_of::<Arc<super::app_state::AppStateDispatchState>>();
+    expected += size_of::<Arc<app_state::AppStateDispatchState>>();
     // Offline receipt buffer epoch word.
     expected += size_of::<u64>();
     if cfg!(feature = "client-lifecycle") {

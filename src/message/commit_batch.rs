@@ -4941,7 +4941,7 @@ mod tests {
             if !client.inbound_commit_batch.is_active() {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         assert!(
             !client.inbound_commit_batch.is_active(),
