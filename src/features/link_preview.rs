@@ -143,6 +143,47 @@ fn formatting_marker_opens_span(text: &str, opener: usize) -> bool {
     before.is_whitespace() || matches!(before, '(' | '[' | '{' | '<' | '"' | '\'')
 }
 
+/// Whether the bracketed group opening at byte `opener` contains a
+/// standalone http(s) scheme before its matching closer, searching no
+/// further than byte `limit`. A group like `(x)` inside a rejected
+/// token's query is query text, not a separate link group.
+fn bracket_group_contains_link(bytes: &[u8], opener: usize, limit: usize) -> bool {
+    let (open, close) = match bytes[opener] {
+        b'(' => (b'(', b')'),
+        b'[' => (b'[', b']'),
+        _ => (b'{', b'}'),
+    };
+    let mut depth = 0usize;
+    let mut i = opener;
+    while i < limit {
+        match bytes[i] {
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return false;
+                }
+            }
+            b'h' | b'H' => {
+                let prev = bytes[i - 1];
+                let rest = &bytes[i..limit];
+                let scheme = rest
+                    .get(.."https://".len())
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+                    || rest
+                        .get(.."http://".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"));
+                if scheme && !prev.is_ascii_alphanumeric() && prev != b'+' {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// The first URL worth previewing in `text`: the first `http://` or
 /// `https://` occurrence outside code and spoiler spans, cut at whitespace
 /// and peeled of trailing sentence punctuation.
@@ -253,10 +294,15 @@ fn first_link_url(text: &str) -> Option<String> {
                                 _ => 2,
                             };
                             if depths[kind] == 0 {
-                                let next_opens_group = bytes
+                                let next_group_has_link = bytes
                                     .get(start + i + 1)
-                                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'));
-                                if bracket_depths[kind] > 0 || next_opens_group {
+                                    .is_some_and(|b| matches!(b, b'(' | b'[' | b'{'))
+                                    && bracket_group_contains_link(
+                                        bytes,
+                                        start + i + 1,
+                                        start + bound,
+                                    );
+                                if bracket_depths[kind] > 0 || next_group_has_link {
                                     token_len = i;
                                     break;
                                 }
@@ -2647,6 +2693,19 @@ mod tests {
         assert_eq!(
             first_link_url("shttp://example.com/a](https://example.org/b)").as_deref(),
             Some("https://example.org/b")
+        );
+        assert_eq!(
+            first_link_url("shttp://example.com/a](see https://example.org/b)").as_deref(),
+            Some("https://example.org/b")
+        );
+        // Brackets that both belong to the rejected token's query do not
+        // separate a link group from it.
+        assert_eq!(
+            first_link_url(
+                "git+https://example.com/repo?q=:)(x)&docs=https://example.org/guide https://example.net/news"
+            )
+            .as_deref(),
+            Some("https://example.net/news")
         );
         // A bracket inside an earlier rejected address does not enclose
         // the next rejected token.
