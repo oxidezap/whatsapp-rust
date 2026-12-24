@@ -443,7 +443,7 @@ mod tests {
     #[test]
     fn absent_timestamp_uses_the_injected_clock() {
         let now = wacore::time::Timestamp::from_millis(2_000).expect("representable");
-        let mut m = Mutation {
+        let m = Mutation {
             index: vec!["quick_reply".into(), "1700000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({

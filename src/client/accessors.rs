@@ -162,6 +162,7 @@ impl Client {
     /// Handlers that signal freed space wake the drain directly; only a
     /// host-owned receiver (no signal) falls back to a short timer retry,
     /// and only while such an event is actually retained.
+    #[cfg(test)]
     pub(crate) async fn drain_guaranteed_section(
         &self,
         section: wacore::types::events::GuaranteedSection,

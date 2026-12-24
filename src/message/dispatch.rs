@@ -424,9 +424,7 @@ impl Client {
             return InboundCommitState::Durable;
         };
         if info.source.chat.is_newsletter() {
-            let generation = self
-                .connection_generation
-                .load(std::sync::atomic::Ordering::Acquire);
+            let generation = self.connection_generation.load(Ordering::Acquire);
             let section = self.core.event_bus.begin_guaranteed_section();
             self.core.event_bus.dispatch(Event::Messages(
                 wacore::types::events::MessageBatch::builder()

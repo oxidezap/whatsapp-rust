@@ -241,7 +241,7 @@ mod tests {
         ] {
             let mut value = note_value(Default::default());
             value.timestamp = wire_ts;
-            let mut m = Mutation {
+            let m = Mutation {
                 index: vec!["note_edit".into(), "1700000000000".into()],
                 operation: wa::syncd_mutation::SyncdOperation::Set,
                 action_value: Some(value),

@@ -26027,7 +26027,7 @@ mod critical_bootstrap_tests {
             (Some("100000001@lid"), Some("12025550111:7@s.whatsapp.net")),
             (Some("100000001@lid"), Some("12025550111.1@s.whatsapp.net")),
         ] {
-            let mut mutation = pn_for_lid_mutation(lid, pn);
+            let mutation = pn_for_lid_mutation(lid, pn);
             assert_eq!(
                 client
                     .dispatch_app_state_mutation(&mutation, false, (WAPatchName::Regular, 8, 1, 1))
@@ -26130,7 +26130,7 @@ mod critical_bootstrap_tests {
         let mut value = wa::SyncActionValue::default();
         value.pn_for_lid_chat_action.get_or_insert_default().pn_jid =
             Some("12025550111@s.whatsapp.net".into());
-        let mut mutation = crate::appstate_sync::Mutation {
+        let mutation = crate::appstate_sync::Mutation {
             index: vec!["pnForLidChat".into(), "100000001@lid".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some(value),
@@ -26238,7 +26238,7 @@ mod critical_bootstrap_tests {
             )
             .await
             .unwrap();
-        let mut active_mut = mk_mutation(vec![
+        let active_mut = mk_mutation(vec![
             mk_entry("r-old", 0x11, 2, Some(Status::INACTIVE)),
             mk_entry("", 0x12, 99, Some(Status::ACTIVE)),
             mk_entry("r-unspec", 0x13, 99, None),
@@ -26639,7 +26639,7 @@ mod critical_bootstrap_tests {
                     .get_or_insert_default()
                     .sub_list_id = Some(2);
             }
-            let mut mutation = crate::appstate_sync::Mutation {
+            let mutation = crate::appstate_sync::Mutation {
                 index: vec![
                     "label_sublist".into(),
                     "11".into(),
@@ -26925,7 +26925,7 @@ mod critical_bootstrap_tests {
             .event_bus
             .subscribe_handler(Arc::clone(&recorder) as _);
 
-        let mut mutation = crate::appstate_sync::Mutation {
+        let mutation = crate::appstate_sync::Mutation {
             index: vec!["note_edit".into(), "1700000000000".into()],
             operation: wa::syncd_mutation::SyncdOperation::Set,
             action_value: Some({
@@ -27014,7 +27014,7 @@ mod critical_bootstrap_tests {
                     proto
                 }),
             };
-        let mut mutation = make_mutation(action.clone());
+        let mutation = make_mutation(action.clone());
         client
             .persistence_manager
             .persist_status_privacy(&action)
@@ -27052,7 +27052,7 @@ mod critical_bootstrap_tests {
 
         let unknown = waproto::codec::status_privacy_action_decode(&[0x08, 0x63])
             .expect("decode unknown status privacy mode");
-        let mut unknown_mode = make_mutation(unknown.clone());
+        let unknown_mode = make_mutation(unknown.clone());
         client
             .persistence_manager
             .persist_status_privacy(&unknown)
@@ -27087,7 +27087,7 @@ mod critical_bootstrap_tests {
             }
         }
 
-        let mut missing_mode = make_mutation({
+        let missing_mode = make_mutation({
             let mut proto = wa::sync_action_value::StatusPrivacyAction::default();
             proto.mode = None;
             proto
@@ -27138,7 +27138,7 @@ mod critical_bootstrap_tests {
             .event_bus
             .subscribe_handler(Arc::clone(&recorder) as _);
 
-        let mut m = crate::appstate_sync::Mutation {
+        let m = crate::appstate_sync::Mutation {
             index: vec!["archive".to_string(), "120363000000000042@g.us".to_string()],
             operation: wa::syncd_mutation::SyncdOperation::SET,
             action_value: Some({
