@@ -485,10 +485,10 @@ struct SettingsBackfillGuard {
     gate: Arc<SettingsBackfillGate>,
     claim: u64,
     settled: bool,
-    // Sampled by the caller from the runtime clock at claim time; the
-    // cooldown is measured from the attempt, not from whenever a drop
-    // happens to run.
-    retry_after: wacore::time::Instant,
+    // The cooldown is measured from completion, sampled on the
+    // runtime clock at drop: an attempt that itself outlasts the
+    // cooldown must not wake its waiters into an immediate retry.
+    runtime: Arc<dyn wacore::runtime::Runtime>,
 }
 
 impl SettingsBackfillGuard {
@@ -522,7 +522,7 @@ impl Drop for SettingsBackfillGuard {
                     None
                 } else {
                     inner.last_unsettled_claim = Some(self.claim);
-                    Some(self.retry_after)
+                    Some(self.runtime.monotonic_time() + SETTINGS_BACKFILL_RETRY_COOLDOWN)
                 };
             }
         }
@@ -539,7 +539,11 @@ pub(crate) struct LinkPreviewState {
 }
 
 impl LinkPreviewState {
-    fn claim_settings_backfill(&self, now: wacore::time::Instant) -> SettingsBackfillClaim {
+    fn claim_settings_backfill(
+        &self,
+        now: wacore::time::Instant,
+        runtime: &Arc<dyn wacore::runtime::Runtime>,
+    ) -> SettingsBackfillClaim {
         let mut inner = self
             .settings_backfill
             .inner
@@ -564,7 +568,7 @@ impl LinkPreviewState {
             gate: Arc::clone(&self.settings_backfill),
             claim,
             settled: false,
-            retry_after: now + SETTINGS_BACKFILL_RETRY_COOLDOWN,
+            runtime: Arc::clone(runtime),
         })
     }
 
@@ -1096,7 +1100,7 @@ impl Client {
         loop {
             match self
                 .link_preview_state()
-                .claim_settings_backfill(self.runtime.monotonic_time())
+                .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
             {
                 SettingsBackfillClaim::Run(guard) => {
                     match self.spawn_link_preview_settings_backfill(guard) {
@@ -1126,7 +1130,7 @@ impl Client {
         }
         let SettingsBackfillClaim::Run(guard) = self
             .link_preview_state()
-            .claim_settings_backfill(self.runtime.monotonic_time())
+            .claim_settings_backfill(self.runtime.monotonic_time(), &self.runtime)
         else {
             return;
         };
@@ -3085,17 +3089,22 @@ mod tests {
         );
     }
 
+    fn test_runtime() -> Arc<dyn wacore::runtime::Runtime> {
+        Arc::new(crate::runtime_impl::TokioRuntime)
+    }
+
     #[test]
     fn a_failed_backfill_cools_down_and_a_cancelled_one_releases_the_claim() {
         let state = LinkPreviewState::default();
         let now = wacore::time::Instant::now();
 
-        let SettingsBackfillClaim::Run(guard) = state.claim_settings_backfill(now) else {
+        let SettingsBackfillClaim::Run(guard) = state.claim_settings_backfill(now, &test_runtime())
+        else {
             panic!("first claim runs");
         };
         assert!(
             matches!(
-                state.claim_settings_backfill(now),
+                state.claim_settings_backfill(now, &test_runtime()),
                 SettingsBackfillClaim::Wait(_)
             ),
             "a concurrent claim waits instead of duplicating the replay"
@@ -3104,19 +3113,21 @@ mod tests {
         drop(guard);
         assert!(
             matches!(
-                state.claim_settings_backfill(now),
+                state.claim_settings_backfill(now, &test_runtime()),
                 SettingsBackfillClaim::Skip
             ),
             "the claim is released but the failure cools down"
         );
         let later = now + SETTINGS_BACKFILL_RETRY_COOLDOWN + Duration::from_secs(1);
-        let SettingsBackfillClaim::Run(guard) = state.claim_settings_backfill(later) else {
+        let SettingsBackfillClaim::Run(guard) =
+            state.claim_settings_backfill(later, &test_runtime())
+        else {
             panic!("after the cooldown a later use retries");
         };
         guard.settle(true);
         assert!(
             matches!(
-                state.claim_settings_backfill(later),
+                state.claim_settings_backfill(later, &test_runtime()),
                 SettingsBackfillClaim::Run(_)
             ),
             "a settled backfill leaves no cooldown behind"

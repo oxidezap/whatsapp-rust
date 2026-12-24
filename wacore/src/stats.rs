@@ -1059,6 +1059,16 @@ impl Runtime for InstrumentedRuntime {
         )));
     }
 
+    fn try_spawn_detached(
+        &self,
+        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
+    }
+
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         self.inner.sleep(duration)
     }
@@ -1111,6 +1121,13 @@ impl Runtime for InstrumentedRuntime {
             future,
             self.instrument.clone(),
         )));
+    }
+
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {

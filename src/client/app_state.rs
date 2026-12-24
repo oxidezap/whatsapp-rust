@@ -5878,6 +5878,14 @@ impl Client {
         let mut unserved_snapshot_versions =
             [None; WAPatchName::Unknown.reservation_rank() as usize + 1];
         let mut replaying_snapshot = CollectionSet::default();
+        // Whether any round of this run served a whole `regular`
+        // snapshot, or patches from genesis (v1): either replays the
+        // collection from its start, link-preview settings included.
+        // Tracked across rounds because the mark is only set on the
+        // final page — a later page can still carry the disabling
+        // change, and marking early would let a preview use read the
+        // preference before it lands.
+        let mut regular_whole_replay_served = false;
 
         while !pending.is_empty()
             && let Some(iteration) = pages.next_page()
@@ -6103,11 +6111,6 @@ impl Client {
                 wacore::appstate::patch_decode::iter_sync_patch_lists_ref(resp.get())?;
             let mut patch_lists = Vec::with_capacity(pending.len());
             let mut responded = CollectionSet::default();
-            // Whether this round's answer actually carried a `regular`
-            // snapshot, as opposed to patches answering a snapshot
-            // request. Only the former settles the link-preview
-            // settings; the request alone proves nothing was replayed.
-            let mut regular_snapshot_served = false;
             for entry in parsed_lists {
                 let (mut list, server_version) = entry?;
                 // Only accepted entries may change snapshot recovery state or
@@ -6133,9 +6136,17 @@ impl Client {
                     &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
                 if list.name == WAPatchName::Regular
                     && list.error.is_none()
-                    && (list.snapshot.is_some() || list.snapshot_ref.is_some())
+                    && (list.snapshot.is_some()
+                        || list.snapshot_ref.is_some()
+                        || list.patches.first().is_some_and(|patch| {
+                            patch
+                                .version
+                                .as_option()
+                                .and_then(|version| version.version)
+                                == Some(1)
+                        }))
                 {
-                    regular_snapshot_served = true;
+                    regular_whole_replay_served = true;
                 }
                 let served_data = list.error.is_none()
                     && (list.snapshot.is_some()
@@ -6446,16 +6457,16 @@ impl Client {
                 // Check if this collection needs more patches
                 if full_sync
                     && name == WAPatchName::Regular
-                    && (regular_snapshot_served
-                        || (!list.has_more_patches && new_state.version == 0))
+                    && !list.has_more_patches
+                    && (regular_whole_replay_served || new_state.version == 0)
                 {
-                    // A whole snapshot was just applied (or the
-                    // collection is empty at genesis), link-preview
-                    // settings included; no backfill replay is owed
-                    // for this account, whatever the assignments
-                    // finish below makes of the outcome. Marked on
-                    // the snapshot page itself, not the final page,
-                    // so a resume after a drop does not replay it.
+                    // The whole collection was replayed from a
+                    // snapshot or genesis (or it is empty at
+                    // genesis), link-preview settings included; no
+                    // backfill replay is owed for this account,
+                    // whatever the assignments finish below makes of
+                    // the outcome. A patches-only answer from a saved
+                    // cursor proves no such replay and does not mark.
                     self.note_regular_snapshot_applied().await;
                 }
                 if list.has_more_patches {
@@ -6915,11 +6926,6 @@ impl Client {
                 full_sync,
             ))
             .await;
-            if name == WAPatchName::Regular && baseline_established && list.error.is_none() {
-                // The snapshot (or genesis) page applied; mark now so
-                // a drop before the final page does not replay it.
-                self.note_regular_snapshot_applied().await;
-            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {

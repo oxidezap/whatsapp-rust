@@ -28,6 +28,9 @@ impl Runtime for CryptoRuntime {
     fn spawn_detached(&self, future: BoxFuture<'static, ()>) {
         self.inner.spawn_detached(future)
     }
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.inner.try_spawn_detached(future)
+    }
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         self.inner.sleep(duration)
     }
