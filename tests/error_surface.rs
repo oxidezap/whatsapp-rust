@@ -157,6 +157,14 @@ const CLOSED_OPERATION_ERRORS: &[&str] = &[
     "MediaDownloadError",
     "ClientDownloadError",
     "ClientUploadError",
+    "InvalidSendRequest",
+    "KeyField",
+    "EmptyField",
+    "ChatRequirement",
+    "RecipientRequirement",
+    "MissingMaterial",
+    "InvalidArgument",
+    "GroupHistoryStale",
 ];
 
 #[test]

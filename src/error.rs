@@ -58,6 +58,7 @@
 //! neighbours, rather than joining every node.
 
 use std::error::Error as StdError;
+use thiserror::Error;
 
 use crate::http::HttpStatusError;
 use crate::request::IqError as ClientIqError;
@@ -84,334 +85,221 @@ pub struct ServerRejection<'a> {
 }
 
 /// Which field of a target message key was absent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum KeyField {
+    #[error("target message key missing id")]
     MessageId,
+    #[error("comment thread key has no author")]
     Author,
+    #[error("target message key missing participant for group parent")]
     Participant,
+    #[error("target message key missing remote_jid")]
     RemoteJid,
+    #[error("target message key missing participant and remote_jid")]
     ParticipantAndRemoteJid,
 }
 
-impl std::fmt::Display for KeyField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let field = match self {
-            Self::MessageId => "id",
-            Self::Author => "author",
-            Self::Participant => "participant",
-            Self::RemoteJid => "remote_jid",
-            Self::ParticipantAndRemoteJid => "participant and remote_jid",
-        };
-        f.write_str(field)
+fn key_field_name(field: KeyField) -> &'static str {
+    match field {
+        KeyField::MessageId => "id",
+        KeyField::Author => "author",
+        KeyField::Participant => "participant",
+        KeyField::RemoteJid => "remote_jid",
+        KeyField::ParticipantAndRemoteJid => "participant and remote_jid",
     }
 }
 
 /// A field the caller must supply non-empty for the operation to run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum EmptyField {
+    #[error("message ID must not be empty")]
     MessageId,
+    #[error("status message ID must not be empty")]
     StatusMessageId,
+    #[error("retransmission message ID must not be empty")]
     RetransmissionMessageId,
+    #[error("retransmission JIDs must not be empty")]
     RetransmissionJids,
+    #[error("cannot send status with no recipients")]
     NoStatusRecipients,
+    #[error("event name must not be empty")]
     EventName,
+    #[error("group-direct send requires at least one recipient")]
     NoGroupDirectRecipients,
 }
 
-impl std::fmt::Display for EmptyField {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::MessageId => "message ID must not be empty",
-            Self::StatusMessageId => "status message ID must not be empty",
-            Self::RetransmissionMessageId => "retransmission message ID must not be empty",
-            Self::RetransmissionJids => "retransmission JIDs must not be empty",
-            Self::NoStatusRecipients => "cannot send status with no recipients",
-            Self::EventName => "event name must not be empty",
-            Self::NoGroupDirectRecipients => "group-direct send requires at least one recipient",
-        };
-        f.write_str(text)
-    }
-}
-
 /// The chat shape an operation accepts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum ChatRequirement {
+    #[error("requires an E2E chat")]
     E2eChat,
+    #[error("is only valid for group chats")]
     GroupChat,
+    #[error("is 1:1-only")]
     OneToOneChat,
+    #[error("is not valid for newsletters/channels")]
     NotNewsletter,
+    #[error("does not accept broadcast list JIDs")]
     NotBroadcastList,
+    #[error("requires an individual peer send")]
     PeerSend,
+    #[error("requires a supported chat class")]
     SupportedChatClass,
+    #[error("chat does not match its routing identity")]
     RoutingIdentityMatch,
 }
 
-impl std::fmt::Display for ChatRequirement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::E2eChat => "requires an E2E chat",
-            Self::GroupChat => "is only valid for group chats",
-            Self::OneToOneChat => "is 1:1-only",
-            Self::NotNewsletter => "is not valid for newsletters/channels",
-            Self::NotBroadcastList => "does not accept broadcast list JIDs",
-            Self::PeerSend => "requires an individual peer send",
-            Self::SupportedChatClass => "requires a supported chat class",
-            Self::RoutingIdentityMatch => "chat does not match its routing identity",
-        };
-        f.write_str(text)
-    }
-}
-
 /// The addressing shape a recipient or requester must have.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum RecipientRequirement {
+    #[error("must be a user JID")]
     UserJid,
+    #[error("must be a user device JID")]
     UserDeviceJid,
+    #[error("must be a PN or LID device")]
     PnOrLidDevice,
+    #[error("is only valid for a local device or bot")]
     LocalDeviceOrBot,
-}
-
-impl std::fmt::Display for RecipientRequirement {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::UserJid => "must be a user JID",
-            Self::UserDeviceJid => "must be a user device JID",
-            Self::PnOrLidDevice => "must be a PN or LID device",
-            Self::LocalDeviceOrBot => "is only valid for a local device or bot",
-        };
-        f.write_str(text)
-    }
 }
 
 /// Material the send path needed from the caller or from stored state and
 /// did not have. The refusal lands before publication, but not always
 /// before preparation: comment creation, for one, encrypts the body before
 /// the thread author LID check runs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum MissingMaterial {
+    #[error(
+        "no messageSecret stored for target {target_id}; the parent message was not          captured (received before this session, or msg_secret_policy disabled without          a resolver)"
+    )]
     StoredMessageSecret { target_id: String },
+    #[error(
+        "community announcement group edits require EditRequest::with_secret and the          original message secret"
+    )]
     OriginalMessageSecret,
+    #[error("scheduled repair needs a reveal envelope")]
     RevealEnvelope,
+    #[error("scheduled retransmission must use the original sealed envelope")]
     OriginalSealedEnvelope,
+    #[error("scheduled retransmission requires the original retry record")]
     OriginalRetryRecord,
+    #[error("creation send did not report a sender identity")]
     SenderIdentity,
+    #[error(
+        "cannot send status: device has no LID yet. Finish pairing / LID migration          before posting status."
+    )]
     OwnLid,
+    #[error("no LID for the comment thread author")]
     AuthorLid,
+    #[error("a direct retransmission to another local device requires a recipient")]
     RetransmissionRecipient,
+    #[error(
+        "send_message to status@broadcast requires          reaction_message.key.participant = status author (user JID).          Use client.status() for posting new statuses."
+    )]
     StatusReactionAuthor,
-}
-
-impl std::fmt::Display for MissingMaterial {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::StoredMessageSecret { target_id } => write!(
-                f,
-                "no messageSecret stored for target {target_id}; the parent message was not \
-                 captured (received before this session, or msg_secret_policy disabled without \
-                 a resolver)"
-            ),
-            Self::OriginalMessageSecret => f.write_str(
-                "community announcement group edits require EditRequest::with_secret and the \
-                 original message secret",
-            ),
-            Self::RevealEnvelope => f.write_str("scheduled repair needs a reveal envelope"),
-            Self::OriginalSealedEnvelope => {
-                f.write_str("scheduled retransmission must use the original sealed envelope")
-            }
-            Self::OriginalRetryRecord => {
-                f.write_str("scheduled retransmission requires the original retry record")
-            }
-            Self::SenderIdentity => f.write_str("creation send did not report a sender identity"),
-            Self::OwnLid => f.write_str(
-                "cannot send status: device has no LID yet. Finish pairing / LID migration \
-                 before posting status.",
-            ),
-            Self::AuthorLid => f.write_str("no LID for the comment thread author"),
-            Self::RetransmissionRecipient => {
-                f.write_str("a direct retransmission to another local device requires a recipient")
-            }
-            Self::StatusReactionAuthor => f.write_str(
-                "send_message to status@broadcast requires \
-                 reaction_message.key.participant = status author (user JID). \
-                 Use client.status() for posting new statuses.",
-            ),
-        }
-    }
 }
 
 /// An argument value the send path refused. Most refusals are upfront;
 /// `MessageIdAlreadyPendingAck` is the exception, so this enum as a whole
 /// makes no before-work promise.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum InvalidArgument {
-    MessageSecretLength {
-        got: usize,
-    },
+    #[error("message_secret must be exactly 32 bytes, got {got}")]
+    MessageSecretLength { got: usize },
+    #[error(
+        "retry count must be in 1..{}",
+        wacore::protocol::retry::MAX_RETRY_COUNT
+    )]
     RetryCountOutOfRange,
-    ExtraStanzaChildReserved {
-        tag: String,
-    },
-    ExtraStanzaChildConflicts {
-        tag: String,
-    },
+    #[error("extra stanza child <{tag}> is reserved by the send pipeline")]
+    ExtraStanzaChildReserved { tag: String },
+    #[error(
+        "extra stanza child <{tag}> conflicts with the one this send derives from the          message"
+    )]
+    ExtraStanzaChildConflicts { tag: String },
+    #[error(
+        "status posts do not accept a stanza_id override; revokes/reactions do not          accept a message_id override"
+    )]
     StanzaIdOverrideNotAllowed,
+    #[error("status revoke stanza ID must differ from the revoked message ID")]
     RevokeStanzaIdMustDiffer,
     /// Late refusal, not upfront validation: the stanza is already built
     /// and its state already confirmed when the duplicate ack waiter is
     /// found, so this variant must not be read as "rejected before work".
+    #[error("status message ID is already pending an ack")]
     MessageIdAlreadyPendingAck,
+    #[error("group history retry record exceeds encoding limits")]
     GroupHistoryRetryRecordTooLarge,
+    #[error("recipient is only valid for direct retransmissions")]
     RecipientOnlyForDirectRetransmission,
-}
-
-impl std::fmt::Display for InvalidArgument {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MessageSecretLength { got } => {
-                write!(f, "message_secret must be exactly 32 bytes, got {got}")
-            }
-            Self::RetryCountOutOfRange => write!(
-                f,
-                "retry count must be in 1..{}",
-                wacore::protocol::retry::MAX_RETRY_COUNT
-            ),
-            Self::ExtraStanzaChildReserved { tag } => {
-                write!(
-                    f,
-                    "extra stanza child <{tag}> is reserved by the send pipeline"
-                )
-            }
-            Self::ExtraStanzaChildConflicts { tag } => write!(
-                f,
-                "extra stanza child <{tag}> conflicts with the one this send derives from the \
-                 message"
-            ),
-            Self::StanzaIdOverrideNotAllowed => f.write_str(
-                "status posts do not accept a stanza_id override; revokes/reactions do not \
-                 accept a message_id override",
-            ),
-            Self::RevokeStanzaIdMustDiffer => {
-                f.write_str("status revoke stanza ID must differ from the revoked message ID")
-            }
-            Self::MessageIdAlreadyPendingAck => {
-                f.write_str("status message ID is already pending an ack")
-            }
-            Self::GroupHistoryRetryRecordTooLarge => {
-                f.write_str("group history retry record exceeds encoding limits")
-            }
-            Self::RecipientOnlyForDirectRetransmission => {
-                f.write_str("recipient is only valid for direct retransmissions")
-            }
-        }
-    }
 }
 
 /// Group-history authorization or audience state that changed between the
 /// caller preparing the send and the send publishing it. Re-resolving the
 /// audience and retrying is the remedy; nothing was sent.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum GroupHistoryStale {
+    // The reason stays attached: a lookup outage and an authorization
+    // revocation ask for different retries, and the message alone used to
+    // conflate them.
+    #[error("group history send context unavailable: {0:?}")]
     LookupFailed(crate::GroupHistorySkipReason),
+    #[error("group history expired before publication")]
     AuthorizationExpired,
+    #[error("group history notice recipient is no longer a group member")]
     NoticeRecipientLeftGroup,
+    #[error("group history requires the add-with-history API and its authorized audience")]
     RequiresAddWithHistoryApi,
-}
-
-impl std::fmt::Display for GroupHistoryStale {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            // The reason stays attached: a lookup outage and an authorization
-            // revocation ask for different retries, and the message alone
-            // used to conflate them.
-            Self::LookupFailed(reason) => {
-                write!(f, "group history send context unavailable: {reason:?}")
-            }
-            Self::AuthorizationExpired => f.write_str("group history expired before publication"),
-            Self::NoticeRecipientLeftGroup => {
-                f.write_str("group history notice recipient is no longer a group member")
-            }
-            Self::RequiresAddWithHistoryApi => f.write_str(
-                "group history requires the add-with-history API and its authorized audience",
-            ),
-        }
-    }
 }
 
 /// Why a send request was refused.
 ///
 /// Grouped by the fix the caller has to make. The chat and recipient
 /// variants carry the address they refused, so a caller lines the refusal
-/// up with the input it supplied instead of parsing the message.
-#[derive(Clone, PartialEq, Eq)]
+/// up with the input it supplied instead of parsing the message. Rendering
+/// redacts refused addresses and rejected key-field values through the
+/// observed forms, so phones stay out of logs and traces unless the
+/// tracing-pii feature opts in; the payloads keep the raw values for
+/// matching.
+#[derive(Clone, PartialEq, Eq, Error)]
 pub enum InvalidSendRequest {
+    #[error("{0}")]
     MissingKeyField(KeyField),
-    InvalidKeyFieldValue {
-        field: KeyField,
-        value: String,
-    },
+    #[error(
+        "invalid {} in target key: {}",
+        key_field_name(*field),
+        wacore_binary::jid::observe_str(value)
+    )]
+    InvalidKeyFieldValue { field: KeyField, value: String },
+    #[error("{0}")]
     EmptyField(EmptyField),
+    #[error(
+        "{operation} {required}{}",
+        jid.as_ref()
+            .map(|jid| format!(" (got {})", jid.observe()))
+            .unwrap_or_default()
+    )]
     WrongChatKind {
         operation: &'static str,
         jid: Option<wacore_binary::Jid>,
         required: ChatRequirement,
     },
+    #[error(
+        "invalid recipient{}: {requirement}",
+        jid.as_ref()
+            .map(|jid| format!(" {}", jid.observe()))
+            .unwrap_or_default()
+    )]
     InvalidRecipient {
         jid: Option<wacore_binary::Jid>,
         requirement: RecipientRequirement,
     },
+    #[error("{0}")]
     MissingMaterial(MissingMaterial),
+    #[error("{0}")]
     InvalidArgument(InvalidArgument),
+    #[error("{0}")]
     StaleGroupHistory(GroupHistoryStale),
 }
-
-impl std::fmt::Display for InvalidSendRequest {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::MissingKeyField(field) => match field {
-                KeyField::MessageId => f.write_str("target message key missing id"),
-                KeyField::Author => f.write_str("comment thread key has no author"),
-                KeyField::Participant => {
-                    f.write_str("target message key missing participant for group parent")
-                }
-                KeyField::RemoteJid => f.write_str("target message key missing remote_jid"),
-                KeyField::ParticipantAndRemoteJid => {
-                    f.write_str("target message key missing participant and remote_jid")
-                }
-            },
-            // The payload keeps the rejected input for matching. Rendering
-            // redacts it like a refused address: a malformed JID string can
-            // still carry a phone number.
-            Self::InvalidKeyFieldValue { field, value } => {
-                write!(
-                    f,
-                    "invalid {field} in target key: {}",
-                    wacore_binary::jid::observe_str(value)
-                )
-            }
-            Self::EmptyField(field) => write!(f, "{field}"),
-            // The payload keeps the raw address for matching. Rendering
-            // goes through `observe()` so phones stay out of logs and
-            // traces unless the tracing-pii feature opts in.
-            Self::WrongChatKind {
-                operation,
-                jid,
-                required,
-            } => match jid {
-                Some(jid) => write!(f, "{operation} {required} (got {})", jid.observe()),
-                None => write!(f, "{operation} {required}"),
-            },
-            Self::InvalidRecipient { jid, requirement } => match jid {
-                Some(jid) => write!(f, "invalid recipient {}: {requirement}", jid.observe()),
-                None => write!(f, "invalid recipient: {requirement}"),
-            },
-            Self::MissingMaterial(material) => write!(f, "{material}"),
-            Self::InvalidArgument(argument) => write!(f, "{argument}"),
-            Self::StaleGroupHistory(stale) => write!(f, "{stale}"),
-        }
-    }
-}
-
-impl StdError for InvalidSendRequest {}
 
 // Diagnostics render through Display, which redacts refused addresses. The
 // derived form would print the raw JID payload bypassing that.
