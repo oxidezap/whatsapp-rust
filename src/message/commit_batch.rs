@@ -397,23 +397,44 @@ impl InboundCommitBatcher {
     pub(super) fn clear_failed_delivered(&self, entries: &[PendingDelivery]) {
         let mut state = self.lock();
         if let Some(failed) = state.failed.as_mut() {
+            // Encodings are cached per entry: a batch retained before
+            // publication is compared against its own copy here, and
+            // re-encoding both payloads per pair is quadratic work
+            // under the batch-state lock. Each payload encodes at most
+            // once, and only after the cheap identity checks pass.
+            let mut failed_encodings: Vec<Option<Vec<u8>>> = vec![None; failed.len()];
             for done in entries {
+                let mut done_encoding: Option<Vec<u8>> = None;
                 let matches: Vec<usize> = failed
                     .iter()
                     .enumerate()
-                    .filter(|(_, entry)| {
+                    .filter(|(index, entry)| {
                         entry.info.id == done.info.id
                             && entry.info.source.chat == done.info.source.chat
                             && entry.info.source.sender == done.info.source.sender
-                            && waproto::codec::message_encoded_len(&entry.message)
-                                == waproto::codec::message_encoded_len(&done.message)
-                            && {
-                                let mut left = Vec::new();
-                                let mut right = Vec::new();
-                                waproto::codec::message_encode_into(&entry.message, &mut left);
-                                waproto::codec::message_encode_into(&done.message, &mut right);
-                                left == right
-                            }
+                            && (Arc::ptr_eq(&entry.message, &done.message)
+                                || (waproto::codec::message_encoded_len(&entry.message)
+                                    == waproto::codec::message_encoded_len(&done.message)
+                                    && {
+                                        let left =
+                                            failed_encodings[*index].get_or_insert_with(|| {
+                                                let mut buf = Vec::new();
+                                                waproto::codec::message_encode_into(
+                                                    &entry.message,
+                                                    &mut buf,
+                                                );
+                                                buf
+                                            });
+                                        let right = done_encoding.get_or_insert_with(|| {
+                                            let mut buf = Vec::new();
+                                            waproto::codec::message_encode_into(
+                                                &done.message,
+                                                &mut buf,
+                                            );
+                                            buf
+                                        });
+                                        left == right
+                                    }))
                     })
                     .map(|(index, _)| index)
                     .collect();
@@ -424,6 +445,7 @@ impl InboundCommitBatcher {
                             == done.origin.map(|origin| origin.position))
                 {
                     failed.remove(matches[0]);
+                    failed_encodings.remove(matches[0]);
                 } else {
                     let remove: Vec<usize> = matches
                         .into_iter()
@@ -434,6 +456,7 @@ impl InboundCommitBatcher {
                         .collect();
                     for index in remove.into_iter().rev() {
                         failed.remove(index);
+                        failed_encodings.remove(index);
                     }
                 }
             }
@@ -499,7 +522,13 @@ impl InboundCommitBatcher {
         (
             state.entries.len() + failed.map_or(0, |failed| failed.len()),
             state.bytes
-                + failed.map_or(0, |failed| failed.capacity() * size_of::<PendingDelivery>()),
+                + failed.map_or(0, |failed| {
+                    failed.capacity() * size_of::<PendingDelivery>()
+                        + failed
+                            .iter()
+                            .map(PendingDelivery::retained_wire_bytes)
+                            .sum::<usize>()
+                }),
         )
     }
 
