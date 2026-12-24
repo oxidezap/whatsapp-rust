@@ -124,6 +124,13 @@ const fn version_source() -> VersionSource {
 pub async fn fetch_latest_app_version(
     http_client: &Arc<dyn HttpClient>,
 ) -> Result<(u32, u32, u32), VersionError> {
+    let http_client = crate::http::AnyHttpClient::erased(http_client.clone());
+    fetch_latest_app_version_typed(&http_client).await
+}
+
+async fn fetch_latest_app_version_typed(
+    http_client: &crate::http::AnyHttpClient,
+) -> Result<(u32, u32, u32), VersionError> {
     let source = version_source();
     let mut request = HttpRequest::get(source.url);
     for (key, value) in source.headers {
@@ -219,12 +226,13 @@ pub async fn resolve_and_update_version(
     http_client: &Arc<dyn HttpClient>,
     override_version: Option<(u32, u32, u32)>,
 ) -> Result<Option<AppVersionFallback>, VersionError> {
-    resolve_version_with_runtime(persistence_manager, http_client, override_version, None).await
+    let http_client = crate::http::AnyHttpClient::erased(http_client.clone());
+    resolve_version_with_runtime(persistence_manager, &http_client, override_version, None).await
 }
 
 pub(crate) async fn resolve_and_update_version_on(
     persistence_manager: &Arc<PersistenceManager>,
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &crate::http::AnyHttpClient,
     override_version: Option<(u32, u32, u32)>,
     runtime: &Arc<dyn wacore::runtime::Runtime>,
 ) -> Result<Option<AppVersionFallback>, VersionError> {
@@ -254,7 +262,7 @@ async fn stamp_version(
 
 async fn resolve_version_with_runtime(
     persistence_manager: &Arc<PersistenceManager>,
-    http_client: &Arc<dyn HttpClient>,
+    http_client: &crate::http::AnyHttpClient,
     override_version: Option<(u32, u32, u32)>,
     runtime: Option<&Arc<dyn wacore::runtime::Runtime>>,
 ) -> Result<Option<AppVersionFallback>, VersionError> {
@@ -286,7 +294,7 @@ async fn resolve_version_with_runtime(
 
     if needs_fetch {
         debug!("WhatsApp version is stale or missing, fetching latest...");
-        let fetched = fetch_latest_app_version(http_client).await;
+        let fetched = fetch_latest_app_version_typed(http_client).await;
 
         let (p, s, t) = match fetched {
             Ok(version) => version,

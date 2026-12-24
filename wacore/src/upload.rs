@@ -1,4 +1,4 @@
-use crate::download::{DownloadUtils, MediaType};
+use crate::download::{DownloadUtils, MediaIv, MediaMacKey, MediaType};
 use crate::libsignal::crypto::{CryptographicHash, CryptographicMac};
 use aes::Aes256;
 use aes::cipher::{Block, BlockModeEncrypt, KeyIvInit};
@@ -152,12 +152,15 @@ impl MediaEncryptor {
         media_type: MediaType,
         sidecar: bool,
     ) -> Result<Self, MediaEncryptionError> {
-        let (iv, cipher_key, mac_key) = DownloadUtils::get_media_keys(&media_key, media_type)?;
-        let mut hmac = CryptographicMac::new("HmacSha256", &mac_key)?;
-        hmac.update(&iv);
+        let keys = DownloadUtils::get_media_keys(&media_key, media_type)?;
+        let mut hmac = CryptographicMac::new("HmacSha256", keys.mac_key.as_bytes())?;
+        hmac.update(keys.iv.as_bytes());
 
         Ok(Self {
-            cbc: cbc::Encryptor::<Aes256>::new(&cipher_key.into(), &iv.into()),
+            cbc: cbc::Encryptor::<Aes256>::new(
+                &keys.cipher_key.into_bytes().into(),
+                &keys.iv.into_bytes().into(),
+            ),
             hmac,
             sha256_plain: CryptographicHash::new("SHA-256")?,
             sha256_enc: CryptographicHash::new("SHA-256")?,
@@ -165,7 +168,7 @@ impl MediaEncryptor {
             scratch: Vec::new(),
             media_key,
             file_length: 0,
-            sidecar: sidecar.then(|| SidecarAccumulator::new(mac_key, iv)),
+            sidecar: sidecar.then(|| SidecarAccumulator::new(keys.mac_key, keys.iv)),
         })
     }
 
@@ -428,14 +431,14 @@ struct SidecarAccumulator {
 }
 
 impl SidecarAccumulator {
-    fn new(mac_key: [u8; 32], iv: [u8; 16]) -> Self {
+    fn new(mac_key: MediaMacKey, iv: MediaIv) -> Self {
         // `CryptographicMac::new` only fails on an unknown algorithm name.
-        let mut mac = CryptographicMac::new("HmacSha256", &mac_key)
+        let mut mac = CryptographicMac::new("HmacSha256", mac_key.as_bytes())
             .expect("HmacSha256 is a known MAC algorithm");
-        mac.update(&iv);
+        mac.update(iv.as_bytes());
         Self {
             mac,
-            overlap: iv,
+            overlap: iv.into_bytes(),
             result: Vec::new(),
             in_window: 0,
             err: None,
@@ -1014,20 +1017,22 @@ mod tests {
     /// full encrypted blob, used to pin the incremental accumulator's behaviour:
     /// window `k` is the 16 bytes before `k * 64 KiB` (the IV for the first)
     /// followed by up to 64 KiB of the blob.
-    fn naive_sidecar(enc_full: &[u8], keys: &([u8; 16], [u8; 32])) -> Vec<u8> {
+    fn naive_sidecar(enc_full: &[u8], keys: &(MediaIv, MediaMacKey)) -> Vec<u8> {
         let (iv, mac_key) = keys;
-        let stream = [&iv[..], enc_full].concat();
+        let stream = [&iv.as_bytes()[..], enc_full].concat();
         let mut out = Vec::new();
         for start in (0..enc_full.len()).step_by(SIDECAR_CHUNK) {
             let end = (start + SIDECAR_OVERLAP + SIDECAR_CHUNK).min(stream.len());
-            out.extend_from_slice(&hmac_sha256_trunc10(mac_key, &stream[start..end]).unwrap());
+            out.extend_from_slice(
+                &hmac_sha256_trunc10(mac_key.as_bytes(), &stream[start..end]).unwrap(),
+            );
         }
         out
     }
 
-    fn sidecar_keys(media_key: &[u8; 32], media_type: MediaType) -> ([u8; 16], [u8; 32]) {
-        let (iv, _, mac_key) = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
-        (iv, mac_key)
+    fn sidecar_keys(media_key: &[u8; 32], media_type: MediaType) -> (MediaIv, MediaMacKey) {
+        let keys = DownloadUtils::get_media_keys(media_key, media_type).unwrap();
+        (keys.iv, keys.mac_key)
     }
 
     /// A `Write` that records how many calls it received.
@@ -1202,8 +1207,8 @@ mod tests {
         let sidecar = enc.streaming_sidecar.unwrap();
 
         let first = hmac_sha256_trunc10(
-            &mac_key,
-            &[&iv[..], &enc.data_to_upload[..SIDECAR_CHUNK]].concat(),
+            mac_key.as_bytes(),
+            &[&iv.as_bytes()[..], &enc.data_to_upload[..SIDECAR_CHUNK]].concat(),
         )
         .unwrap();
         assert_eq!(&sidecar[..SIDECAR_MAC_LEN], &first[..]);

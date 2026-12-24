@@ -578,7 +578,7 @@ impl Client {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn crate::transport::TransportFactory>,
-        http_client: Arc<dyn crate::http::HttpClient>,
+        http_client: crate::http::AnyHttpClient,
         override_version: Option<(u32, u32, u32)>,
         cache_config: CacheConfig,
         extensions: ClientExtensions,
@@ -913,6 +913,14 @@ impl Client {
                 .build(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
+            // The erased arm hands back the caller's own Arc, so accessor
+            // identity and single-box dispatch match the pre-typed layout;
+            // only the direct arms need the forwarding wrapper.
+            #[cfg(feature = "ureq-client")]
+            http_client_erased: match &http_client {
+                crate::http::AnyHttpClient::Erased(inner) => inner.clone(),
+                _ => Arc::new(http_client.clone()),
+            },
             http_client,
             override_version,
             app_version_fallback: std::sync::Mutex::new(None),
@@ -3429,6 +3437,7 @@ mod tests {
             Arc::new(crate::transport::mock::MockTransportFactory::new());
         let http_client: Arc<dyn crate::http::HttpClient> =
             Arc::new(crate::test_utils::MockHttpClient);
+        let http_client = crate::http::AnyHttpClient::erased(http_client);
         let cache_config = CacheConfig::default();
 
         let build = || {

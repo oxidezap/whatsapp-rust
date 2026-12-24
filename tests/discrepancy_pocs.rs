@@ -344,18 +344,18 @@ fn build_media_payload(media_key: &[u8; 32], plaintext: &[u8]) -> Vec<u8> {
     type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
     type HmacSha256 = hmac::Hmac<sha2::Sha256>;
 
-    let (iv, cipher_key, mac_key) = wacore::download::DownloadUtils::get_media_keys(
+    let keys = wacore::download::DownloadUtils::get_media_keys(
         media_key,
         wacore::download::MediaType::Image,
     )
     .unwrap();
 
-    let mut ct = Aes256CbcEnc::new_from_slices(&cipher_key, &iv)
+    let mut ct = Aes256CbcEnc::new_from_slices(keys.cipher_key.as_bytes(), keys.iv.as_bytes())
         .unwrap()
         .encrypt_padded_vec::<Pkcs7>(plaintext);
 
-    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(&mac_key).unwrap();
-    mac.update(&iv);
+    let mut mac = <HmacSha256 as hmac::KeyInit>::new_from_slice(keys.mac_key.as_bytes()).unwrap();
+    mac.update(keys.iv.as_bytes());
     mac.update(&ct);
     let tag = mac.finalize().into_bytes();
     ct.extend_from_slice(&tag[..10]);

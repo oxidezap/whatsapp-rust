@@ -54,7 +54,7 @@ impl<'a> Events<'a> {
         let to = &to.into();
         if params.name.trim().is_empty() {
             return Err(SendError::InvalidRequest(
-                "event name must not be empty".into(),
+                crate::error::InvalidSendRequest::EmptyField(crate::error::EmptyField::EventName),
             ));
         }
 

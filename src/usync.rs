@@ -1108,7 +1108,8 @@ fn unsigned_hosted_flip(
 
 /// Group partial success applies only to trust conflicts, never storage faults.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(crate) enum DeviceListIdentityConflict {
+#[non_exhaustive]
+pub enum DeviceListIdentityConflict {
     #[error("conflicting account alias during ADV verification")]
     Alias,
     #[error("conflicting primary identities during ADV verification")]
@@ -1118,14 +1119,15 @@ pub(crate) enum DeviceListIdentityConflict {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum DeviceListIdentityError {
+#[non_exhaustive]
+pub enum DeviceListIdentityError {
     #[error("{0}")]
     Cached(#[from] crate::prekeys::CachedAdvIdentityError),
     #[error("{0}")]
     Conflict(#[from] DeviceListIdentityConflict),
 }
 
-pub(crate) struct DeviceSyncError(Box<DeviceSyncErrorKind>);
+pub struct DeviceSyncError(Box<DeviceSyncErrorKind>);
 
 impl DeviceSyncError {
     pub(crate) fn new(kind: DeviceSyncErrorKind) -> Self {
@@ -1358,7 +1360,8 @@ impl From<DeviceSyncErrorKind> for DeviceSyncError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum AdvIdentityPersistenceError {
+#[non_exhaustive]
+pub enum AdvIdentityPersistenceError {
     #[error("{0}")]
     Account(#[from] DeviceListIdentityError),
     #[error("{0}")]
@@ -1368,7 +1371,8 @@ pub(crate) enum AdvIdentityPersistenceError {
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum AdvBootstrapPersistenceError {
+#[non_exhaustive]
+pub enum AdvBootstrapPersistenceError {
     #[error("client ownership unavailable during bootstrap")]
     ClientOwnershipUnavailable,
     #[error("bootstrap identity worker stopped")]

@@ -1771,6 +1771,11 @@ mod tests {
     struct PendingSleepRuntime;
     #[async_trait]
     impl Runtime for PendingSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -1860,6 +1865,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ReconnectTimeoutRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -2931,6 +2941,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for CloseRelayOnSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -3179,6 +3194,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for VirtualTimeRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -3364,6 +3384,11 @@ mod tests {
     }
     #[async_trait]
     impl Runtime for DrivingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -4207,6 +4232,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ManualDeadlineRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -4888,6 +4918,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for ScheduleRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
@@ -5248,6 +5283,11 @@ mod tests {
 
     #[async_trait]
     impl Runtime for MigrationRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _f: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             AbortHandle::noop()
         }
