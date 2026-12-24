@@ -70,6 +70,9 @@ impl<C: Clock + ?Sized> Runtime for ClockedRuntime<C> {
     fn spawn_detached(&self, future: BoxFuture<'static, ()>) {
         self.inner.spawn_detached(future);
     }
+    fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+        self.inner.try_spawn_detached(future)
+    }
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
         self.clock
             .clone()
@@ -102,6 +105,11 @@ mod tests {
     }
     struct RecordingRuntime(Arc<Calls>);
     impl Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _future: BoxFuture<'static, ()>) -> AbortHandle {
             self.0.spawn.fetch_add(1, Ordering::Relaxed);
             AbortHandle::noop()

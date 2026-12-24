@@ -156,19 +156,50 @@ impl Client {
             .transition(Ordering::SeqCst, |state| state.mark_unexpected_close());
     }
 
-    #[cfg(test)]
-    pub(crate) fn close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
-        use wacore::session_engine::lifecycle::CloseCause;
-        if self.session_state.status.load(Ordering::Acquire) & SessionState::UNEXPECTED_CLOSE != 0 {
-            CloseCause::Unexpected
-        } else {
-            CloseCause::Unmarked
-        }
+    pub(crate) fn mark_stream_error_close(&self, code: Option<u16>) {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            state.mark_stream_error_close(code)
+        });
     }
 
+    #[cfg(test)]
+    pub(crate) fn close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
+        self.session_state
+            .lifecycle_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+            .close_cause()
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_close_cause(&self) -> wacore::session_engine::lifecycle::CloseCause {
         self.session_state
             .transition(Ordering::SeqCst, |state| state.take_close_cause())
+    }
+
+    /// The cause and, when a stream error retired the socket, its code,
+    /// taken in one transition so neither can be stranded or inherited.
+    pub(crate) fn take_close_cause_with_stream_error(
+        &self,
+    ) -> (
+        wacore::session_engine::lifecycle::CloseCause,
+        Option<Option<u16>>,
+    ) {
+        self.session_state.transition(Ordering::SeqCst, |state| {
+            let code = state.snapshot().stream_error_code();
+            (state.take_close_cause(), code)
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stream_error_code(&self) -> Option<Option<u16>> {
+        self.session_state
+            .lifecycle_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .snapshot()
+            .stream_error_code()
     }
 
     pub(crate) fn forfeit_stable_connection(&self) {

@@ -1059,6 +1059,16 @@ impl Runtime for InstrumentedRuntime {
         )));
     }
 
+    fn try_spawn_detached(
+        &self,
+        future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
+    }
+
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         self.inner.sleep(duration)
     }
@@ -1111,6 +1121,13 @@ impl Runtime for InstrumentedRuntime {
             future,
             self.instrument.clone(),
         )));
+    }
+
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.inner.try_spawn_detached(Box::pin(MeteredFuture::new(
+            future,
+            self.instrument.clone(),
+        )))
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
@@ -1421,6 +1438,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for RecordingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.spawns.fetch_add(1, Ordering::Relaxed);
             Self::drive(future);

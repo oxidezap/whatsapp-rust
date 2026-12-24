@@ -140,6 +140,48 @@ pub enum CloseCause {
     Unexpected,
 }
 
+/// The stored form of [`CloseCause`], packed into two bytes so carrying
+/// the stream-error code does not grow `LifecycleSnapshot` past its
+/// alignment boundary inline in the live client. Private: the public
+/// surface is the enum above plus `stream_error_code()` accessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct PackedCloseCause(u16);
+
+impl PackedCloseCause {
+    const UNMARKED: Self = Self(0);
+    const UNEXPECTED: Self = Self(1);
+    const STREAM_ERROR_NO_CODE: Self = Self(2);
+
+    fn stream_error(code: Option<u16>) -> Self {
+        match code {
+            // The offset keeps codes clear of the sentinels above.
+            Some(code) if code <= u16::MAX - 3 => Self(code + 3),
+            // A code past the packed range is dropped, never changed into
+            // a different code: the close still reports a stream error.
+            Some(_) | None => Self::STREAM_ERROR_NO_CODE,
+        }
+    }
+
+    fn close_cause(self) -> CloseCause {
+        if self == Self::UNMARKED {
+            CloseCause::Unmarked
+        } else {
+            CloseCause::Unexpected
+        }
+    }
+
+    /// `Some(code)` when a stream error retired the socket, with the
+    /// stanza's numeric code when it carried one (`xml-not-well-formed`
+    /// has none).
+    fn stream_error_code(self) -> Option<Option<u16>> {
+        match self {
+            Self::UNMARKED | Self::UNEXPECTED => None,
+            Self::STREAM_ERROR_NO_CODE => Some(None),
+            Self(code) => Some(Some(code - 3)),
+        }
+    }
+}
+
 /// Why the reconnect backoff must not be forgiven. Typed because the two
 /// sources re-arm differently: a rate limit is paid once per connection
 /// attempt, while a manual reconnect's penalty only preserves the delay.
@@ -233,7 +275,7 @@ pub struct LifecycleSnapshot {
     penalty: BackoffPenalty,
     ready_reached: bool,
     orphaned: bool,
-    close_cause: CloseCause,
+    close_cause: PackedCloseCause,
 }
 
 impl LifecycleSnapshot {
@@ -280,7 +322,13 @@ impl LifecycleSnapshot {
         self.orphaned
     }
     pub fn close_cause(self) -> CloseCause {
-        self.close_cause
+        self.close_cause.close_cause()
+    }
+
+    /// `Some(code)` when a stream error retired the socket, with the
+    /// stanza's numeric code when it carried one.
+    pub fn stream_error_code(self) -> Option<Option<u16>> {
+        self.close_cause.stream_error_code()
     }
 
     pub fn driving(self) -> bool {
@@ -356,7 +404,7 @@ impl Lifecycle {
                 penalty: BackoffPenalty::None,
                 ready_reached: false,
                 orphaned: false,
-                close_cause: CloseCause::Unmarked,
+                close_cause: PackedCloseCause::UNMARKED,
             },
             next_operation: 0,
             attempt: None,
@@ -518,6 +566,9 @@ impl Lifecycle {
         self.snapshot.authentication = AuthenticationPhase::LoggedOut;
         self.snapshot.ready_reached = false;
         self.snapshot.intent = DisconnectIntent::Unexpected;
+        // A cancelled reader never took the previous connection's cause;
+        // the new attempt must not inherit its disconnect reason.
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         if let DriveState::Supervisor { lease, .. } = self.snapshot.drive {
             self.snapshot.drive = DriveState::Supervisor {
                 lease,
@@ -618,7 +669,7 @@ impl Lifecycle {
             return false;
         }
         self.snapshot.authentication = AuthenticationPhase::Admitted(ticket);
-        self.snapshot.close_cause = CloseCause::Unmarked;
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.connected_at = Some(now);
         self.snapshot.penalty = BackoffPenalty::None;
         true
@@ -873,7 +924,7 @@ impl Lifecycle {
     }
 
     pub fn reset_backoff(&mut self) {
-        self.snapshot.close_cause = CloseCause::Unmarked;
+        self.snapshot.close_cause = PackedCloseCause::UNMARKED;
         self.snapshot.backoff_attempt = 0;
         self.connected_at = None;
         self.backoff = None;
@@ -889,13 +940,28 @@ impl Lifecycle {
     /// watchdog recycling a silenced socket), so the consumer is owed the
     /// `Disconnected` event the expected exit would swallow.
     pub fn mark_unexpected_close(&mut self) {
-        self.snapshot.close_cause = CloseCause::Unexpected;
+        // The watchdog can race a stream error that already retired this
+        // socket; its generic mark must not erase the specific reason.
+        if self.snapshot.close_cause == PackedCloseCause::UNMARKED {
+            self.snapshot.close_cause = PackedCloseCause::UNEXPECTED;
+        }
+    }
+
+    /// The stream error is the specific reason this socket was retired, so
+    /// it upgrades a watchdog mark; a second stream error in the same batch
+    /// does not replace the one that retired the socket. A code above
+    /// `u16::MAX - 3` does not fit the packed storage and is reported
+    /// without a code rather than as a different one.
+    pub fn mark_stream_error_close(&mut self, code: Option<u16>) {
+        if self.snapshot.close_cause.stream_error_code().is_none() {
+            self.snapshot.close_cause = PackedCloseCause::stream_error(code);
+        }
     }
 
     /// Consume the mark at classification time: left standing, the next
     /// connection would inherit this one's close cause.
     pub fn take_close_cause(&mut self) -> CloseCause {
-        std::mem::take(&mut self.snapshot.close_cause)
+        std::mem::take(&mut self.snapshot.close_cause).close_cause()
     }
 
     pub fn forfeit_stability_anchor(&mut self) {
@@ -1246,5 +1312,58 @@ mod tests {
             Err(LifecycleError::GenerationExhausted)
         );
         assert!(WorkerGeneration::new(u64::MAX).is_err());
+    }
+
+    #[test]
+    fn a_stream_error_reason_survives_the_watchdog_in_either_order() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(503));
+        state.mark_unexpected_close();
+        assert_eq!(state.snapshot().stream_error_code(), Some(Some(503)));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+        assert_eq!(state.snapshot().stream_error_code(), None);
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        state.mark_stream_error_close(None);
+        state.mark_stream_error_close(Some(500));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+
+        let mut state = Lifecycle::default();
+        state.mark_unexpected_close();
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+    }
+
+    #[test]
+    fn a_new_attempt_does_not_inherit_the_previous_close_cause() {
+        let mut state = Lifecycle::default();
+        state.start_drive(DriveKind::Supervisor).unwrap();
+        state.mark_stream_error_close(Some(503));
+        state.begin_attempt().unwrap();
+        assert_eq!(state.take_close_cause(), CloseCause::Unmarked);
+    }
+
+    #[test]
+    fn an_unpackable_stream_error_code_is_dropped_not_changed() {
+        let mut state = Lifecycle::default();
+        state.mark_stream_error_close(Some(u16::MAX - 3));
+        assert_eq!(
+            state.snapshot().stream_error_code(),
+            Some(Some(u16::MAX - 3))
+        );
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+
+        state.mark_stream_error_close(Some(u16::MAX));
+        assert_eq!(state.snapshot().stream_error_code(), Some(None));
+        assert_eq!(state.take_close_cause(), CloseCause::Unexpected);
+    }
+
+    #[test]
+    fn the_close_cause_stays_packed_inside_the_snapshot() {
+        assert_eq!(size_of::<PackedCloseCause>(), 2);
+        #[cfg(target_pointer_width = "64")]
+        assert!(size_of::<LifecycleSnapshot>() <= 64);
     }
 }

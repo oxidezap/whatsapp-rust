@@ -21,6 +21,28 @@ use std::borrow::Cow;
 use wacore::appstate::processor::{is_known_app_state_command, sanitize_command};
 use wacore::appstate_sync::{AppStateMutationPersistence, MetadataValidatedPatchList};
 
+/// A batched sync plus the one decision only the link-preview
+/// backfill takes: with `rebuild`, recheck the bootstrap state after
+/// the collection reservation is held and skip standing `regular`
+/// down if a snapshot applied while waiting already settled it or
+/// left only its incremental tail owed. An explicit snapshot resync
+/// leaves this off and always rebuilds. Kept crate-internal so the
+/// public request shape does not grow a field for one caller.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct BatchedSyncPlan {
+    pub(crate) request: BatchedSyncRequest,
+    pub(crate) skip_rebuild_if_link_preview_settled: bool,
+}
+
+impl From<BatchedSyncRequest> for BatchedSyncPlan {
+    fn from(request: BatchedSyncRequest) -> Self {
+        Self {
+            request,
+            skip_rebuild_if_link_preview_settled: false,
+        }
+    }
+}
+
 pub(crate) struct AppStateSyncFailure {
     kind: Box<AppStateSyncFailureKind>,
     // Collections sent on the page a classified global refusal turned
@@ -4812,7 +4834,8 @@ impl Client {
                             BatchedSyncRequest {
                                 rebuild: false,
                                 wait_for_holder: true,
-                            },
+                            }
+                            .into(),
                             Some(shared.as_ref()),
                             Some(&attempt_bound),
                         )
@@ -5506,14 +5529,20 @@ impl Client {
                     .into());
                 }
                 drop(view);
-                let result = Box::pin(self.sync_collections_batched_inner(
-                    vec![name],
-                    scope,
-                    true,
-                    &mut outcome,
-                    Some(&guard.scope),
-                    false,
-                ))
+                let result = Box::pin(
+                    self.sync_collections_batched_inner(
+                        vec![name],
+                        scope,
+                        BatchedSyncRequest {
+                            rebuild: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                        &mut outcome,
+                        Some(&guard.scope),
+                        false,
+                    ),
+                )
                 .await;
                 guard.ensure_current()?;
                 result?;
@@ -5565,7 +5594,7 @@ impl Client {
         &self,
         collections: &mut Vec<WAPatchName>,
         scope: SyncScope,
-        request: BatchedSyncRequest,
+        plan: BatchedSyncPlan,
         scheduler: Option<&RetrySchedulerShared>,
         guard: Option<&BoundConnection<'_>>,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
@@ -5574,7 +5603,7 @@ impl Client {
             Ok(authoritative) => authoritative,
             Err(error) => return (outcome, Some(error)),
         };
-        if authoritative && request.rebuild {
+        if authoritative && plan.request.rebuild {
             return (
                 outcome,
                 Some(AppStateSyncFailureKind::AuthoritativeCannotRestoreSnapshot.into()),
@@ -5609,7 +5638,7 @@ impl Client {
         // finding the collection already synced afterwards is the fast case.
         // Background callers still skip, because for them the in-flight sync
         // genuinely does the work.
-        let wait = if request.wait_for_holder {
+        let wait = if plan.request.wait_for_holder {
             // Holders were waited out guard-free below, so reserving does
             // not wait again holding earlier guards. A collection taken
             // back in the gap is reported rather than waited on.
@@ -5627,7 +5656,7 @@ impl Client {
         // join names that arrived during the wait; those wait on their
         // own, guard-free, and re-admit. Each join adds a name from a
         // six-name universe, so the loop is bounded.
-        if request.wait_for_holder {
+        if plan.request.wait_for_holder {
             self.wait_for_contended(collections.as_slice(), scope, guard)
                 .await;
         }
@@ -5730,7 +5759,7 @@ impl Client {
         let inner_result = Box::pin(self.sync_collections_batched_inner(
             reserved,
             scope,
-            request.rebuild,
+            plan,
             &mut outcome,
             effective_guard,
             true,
@@ -5776,7 +5805,24 @@ impl Client {
         request: BatchedSyncRequest,
     ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
         let mut collections = collections;
-        self.sync_collections_batched_impl_outcome(&mut collections, scope, request, None, None)
+        self.sync_collections_batched_impl_outcome(
+            &mut collections,
+            scope,
+            request.into(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn sync_collections_batched_plan_with_outcome(
+        &self,
+        collections: Vec<WAPatchName>,
+        scope: SyncScope,
+        plan: BatchedSyncPlan,
+    ) -> (BatchedSyncOutcome, Option<AppStateSyncFailure>) {
+        let mut collections = collections;
+        self.sync_collections_batched_impl_outcome(&mut collections, scope, plan, None, None)
             .await
     }
 
@@ -5844,7 +5890,7 @@ impl Client {
         &self,
         mut pending: Vec<WAPatchName>,
         scope: SyncScope,
-        mut rebuild: bool,
+        plan: BatchedSyncPlan,
         outcome: &mut BatchedSyncOutcome,
         guard: Option<&BoundConnection<'_>>,
         // Peer decode-key recovery stays with the caller that already
@@ -5855,6 +5901,7 @@ impl Client {
     ) -> Result<(), AppStateSyncFailure> {
         use wacore::appstate::patch_decode::CollectionSyncError;
         let authoritative = self.authoritative_app_state()?;
+        let mut rebuild = plan.request.rebuild;
         // WA Web's own bound. Its loop reads `(l < y || (i.length > 0 && l < C))`
         // with `y = 5` and `C = 500`, and since the body only runs while there
         // is something left to refetch, that collapses to `l < 500` — the `y`
@@ -5874,6 +5921,14 @@ impl Client {
         let mut unserved_snapshot_versions =
             [None; WAPatchName::Unknown.reservation_rank() as usize + 1];
         let mut replaying_snapshot = CollectionSet::default();
+        // Whether any round of this run served a whole `regular`
+        // snapshot, or patches from genesis (v1): either replays the
+        // collection from its start, link-preview settings included.
+        // Tracked across rounds because the mark is only set on the
+        // final page — a later page can still carry the disabling
+        // change, and marking early would let a preview use read the
+        // preference before it lands.
+        let mut regular_whole_replay_served = false;
 
         while !pending.is_empty()
             && let Some(iteration) = pages.next_page()
@@ -5904,6 +5959,17 @@ impl Client {
             let mut requested = CollectionSet::default();
             let mut requested_snapshots = CollectionSet::default();
             for &name in &pending {
+                // The reservation is already held here, so this recheck
+                // cannot race the snapshot apply it is looking for: a
+                // whole `regular` snapshot that landed while this run
+                // waited for the holder settled the settings or left
+                // only its tail owed, and standing the collection down
+                // would replay it again instead of resuming.
+                let rebuild = rebuild
+                    && !(plan.skip_rebuild_if_link_preview_settled
+                        && name == WAPatchName::Regular
+                        && (self.link_preview_settings_bootstrapped()
+                            || self.link_preview_snapshot_pending()));
                 if rebuild
                     && let StandDown::Declined(lost) = self
                         .stand_collection_down(&*backend, name, scope, guard)
@@ -6113,6 +6179,20 @@ impl Client {
 
                 let remembered =
                     &mut unserved_snapshot_versions[list.name.reservation_rank() as usize];
+                if list.name == WAPatchName::Regular
+                    && list.error.is_none()
+                    && (list.snapshot.is_some()
+                        || list.snapshot_ref.is_some()
+                        || list.patches.first().is_some_and(|patch| {
+                            patch
+                                .version
+                                .as_option()
+                                .and_then(|version| version.version)
+                                == Some(1)
+                        }))
+                {
+                    regular_whole_replay_served = true;
+                }
                 let served_data = list.error.is_none()
                     && (list.snapshot.is_some()
                         || list.snapshot_ref.is_some()
@@ -6420,6 +6500,23 @@ impl Client {
                 // and put the older version back, next to the newer MACs.
 
                 // Check if this collection needs more patches
+                if full_sync
+                    && name == WAPatchName::Regular
+                    && list.has_more_patches
+                    && regular_whole_replay_served
+                {
+                    self.note_regular_snapshot_page_applied().await;
+                }
+                if full_sync
+                    && name == WAPatchName::Regular
+                    && !list.has_more_patches
+                    && (regular_whole_replay_served || new_state.version == 0)
+                {
+                    self.note_regular_snapshot_applied().await;
+                }
+                if name == WAPatchName::Regular && !list.has_more_patches {
+                    self.note_regular_sync_completed().await;
+                }
                 if list.has_more_patches {
                     needs_refetch.push(name);
                 } else if name == WAPatchName::Regular
@@ -6877,6 +6974,13 @@ impl Client {
                 full_sync,
             ))
             .await;
+            if name == WAPatchName::Regular
+                && baseline_established
+                && list.has_more_patches
+                && list.error.is_none()
+            {
+                self.note_regular_snapshot_page_applied().await;
+            }
             if name == WAPatchName::Regular {
                 snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                 if list.has_more_patches {
@@ -7009,6 +7113,12 @@ impl Client {
         // after a replacement connection had already moved the collection,
         // putting the older version back next to the newer MACs. The batched
         // path removed its own copy of this write for exactly that reason.
+        if name == WAPatchName::Regular && full_sync && baseline_established && !has_more {
+            self.note_regular_snapshot_applied().await;
+        }
+        if name == WAPatchName::Regular && !has_more {
+            self.note_regular_sync_completed().await;
+        }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
     }
@@ -8014,6 +8124,7 @@ impl Client {
                 ))
                 .await;
                 if patch_name == WAPatchName::Regular {
+                    self.note_regular_snapshot_applied().await;
                     let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                     if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
                         self.converge_after_dropped_recovery_weak(patch_name);
@@ -17502,6 +17613,11 @@ mod retry_scheduler_coalescing_tests {
 
     #[cfg(all(feature = "tokio-runtime", not(target_arch = "wasm32")))]
     impl Runtime for AdmissionSleepRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(
             &self,
             future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -25583,7 +25699,7 @@ mod critical_bootstrap_tests {
         assert!(
             matches!(
                 hydration_task.await.unwrap(),
-                Err(crate::send::SendError::Internal(_))
+                Err(crate::send::SendError::Preparation(_))
             ),
             "hydration unblocked after revocation must see revoked backend state instead of reviving stale root"
         );

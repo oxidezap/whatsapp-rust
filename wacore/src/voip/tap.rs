@@ -369,6 +369,11 @@ mod tests {
     struct BlockingRuntime;
     #[async_trait]
     impl Runtime for BlockingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             std::thread::spawn(move || futures::executor::block_on(future));
             AbortHandle::new(|| {})

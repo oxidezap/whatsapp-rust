@@ -20,8 +20,8 @@ pub(crate) use groups::GroupHistorySendContext;
 pub(crate) use groups::LoadedGroupMetadata;
 pub(crate) use groups::{
     GroupMetadataGuard, GroupMetadataRegistry, GroupMetadataStoreError, PatchableSnapshot,
-    group_history_audience_is_current, notice_receivers_are_current, publish_failure_reason,
-    sender_key_failure_reason,
+    RetrySnapshot, group_history_audience_is_current, notice_receivers_are_current,
+    publish_failure_reason, sender_key_failure_reason,
 };
 pub(crate) mod assignments;
 pub(crate) mod labels;
@@ -108,7 +108,7 @@ pub use group_history::{GroupHistoryRetryToken, GroupHistoryShareOutcome, GroupH
 pub(crate) use group_history::{GroupHistoryShareKind, group_history_bundle_deadline};
 pub(crate) use groups::{
     account_matches_owner, group_history_post_join_deadline, group_participant_matches_jid,
-    post_join_history_join_deadline,
+    post_join_history_join_deadline, same_exact_jid, same_participant_jid,
 };
 
 pub use groups::{

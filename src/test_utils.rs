@@ -467,6 +467,11 @@ impl GatedSleepRuntime {
 
 #[cfg(test)]
 impl wacore::runtime::Runtime for GatedSleepRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
@@ -686,10 +691,11 @@ use crate::transport::mock::MockTransportFactory;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
 
-/// In-memory cache store with switchable set/delete failures, for
+/// In-memory cache store with switchable read/write/delete failures, for
 /// publish and invalidation failure tests.
 #[derive(Debug, Default)]
 pub struct FailingCacheStore {
+    pub fail_get: AtomicBool,
     pub fail_set: Arc<AtomicBool>,
     pub fail_set_on_call: Option<usize>,
     pub fail_set_for_keys: Arc<Mutex<Vec<String>>>,
@@ -705,6 +711,11 @@ impl crate::cache_store::CacheStore for FailingCacheStore {
         namespace: &str,
         key: &str,
     ) -> crate::cache_store::CacheResult<Option<Vec<u8>>> {
+        if self.fail_get.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::cache_store::CacheError::new(std::io::Error::other(
+                "synthetic cache read failure",
+            )));
+        }
         Ok(self
             .map
             .lock()
@@ -1427,6 +1438,46 @@ pub(crate) async fn decode_sent_iq(
     // The decrypted payload is a packed payload, exactly as the read loop sees it.
     let node_bytes = wacore_binary::util::unpack(&buf).expect("captured frame should unpack");
     Arc::new(OwnedNodeRef::new(node_bytes.into_owned()).expect("captured frame should decode"))
+}
+
+#[cfg(test)]
+pub(crate) async fn pending_group_query(
+    transport: &Arc<crate::transport::mock::CapturingMockTransport>,
+    index: usize,
+) -> String {
+    let node = decode_sent_iq(transport, index).await;
+    let node_ref = node.get();
+    assert!(
+        node_ref.tag == "iq"
+            && node_ref.attrs().optional_string("xmlns").as_deref() == Some("w:g2"),
+        "frame {index} should be a group query"
+    );
+    node_ref
+        .attrs()
+        .optional_string("id")
+        .expect("an IQ carries an id")
+        .to_string()
+}
+
+#[cfg(test)]
+pub(crate) fn routing_full_result(request_id: &str, group: &Jid, participants: &[Jid]) -> Node {
+    use wacore_binary::builder::NodeBuilder;
+
+    NodeBuilder::new("iq")
+        .attr("type", "result")
+        .attr("id", request_id)
+        .attr("from", group)
+        .children([NodeBuilder::new("group")
+            .attr("id", group.to_string())
+            .attr("subject", "Test Group")
+            .attr("addressing_mode", "pn")
+            .children(
+                participants
+                    .iter()
+                    .map(|jid| NodeBuilder::new("participant").attr("jid", jid).build()),
+            )
+            .build()])
+        .build()
 }
 
 /// Deliver `response` to the pending IQ waiter registered under `request_id`, handing back

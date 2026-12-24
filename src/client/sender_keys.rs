@@ -46,7 +46,8 @@ impl RetryRecord {
 }
 
 #[derive(thiserror::Error)]
-pub(crate) enum SenderKeyResetError {
+#[non_exhaustive]
+pub enum SenderKeyResetError {
     #[error("{0}")]
     Store(#[from] wacore::store::error::StoreError),
     #[error("sender-key tracker clear failed ({clear}); fallback read failed: {fallback}")]
@@ -224,19 +225,10 @@ impl Client {
         } else {
             None
         };
-        let own_lid_user = snapshot
-            .as_ref()
-            .and_then(|s| s.lid.as_ref())
-            .map(|j| j.user.as_str());
-        let own_pn_user = snapshot
-            .as_ref()
-            .and_then(|s| s.pn.as_ref())
-            .map(|j| j.user.as_str());
-
         let keep = |jid: &&Jid| {
-            !exclude_own_devices
-                || !(own_lid_user.is_some_and(|user| user == jid.user)
-                    || own_pn_user.is_some_and(|user| user == jid.user))
+            snapshot.as_ref().is_none_or(|own| {
+                !crate::retry::is_own_account_jid(jid, own.pn.as_ref(), own.lid.as_ref())
+            })
         };
         // The retry repair marks exactly one device, and it runs once per inbound
         // retry receipt; inline capacity keeps that case off the heap entirely
@@ -275,15 +267,36 @@ impl Client {
         Ok(())
     }
 
+    #[inline(never)]
+    fn external_sender_key_devices(&self, devices: &[Jid]) -> Vec<Jid> {
+        let snapshot = self.persistence_manager.get_device_snapshot();
+        let mut external = Vec::new();
+        for jid in devices {
+            if !crate::retry::is_own_account_jid(jid, snapshot.pn.as_ref(), snapshot.lid.as_ref()) {
+                external.push(jid.clone());
+            }
+        }
+        external
+    }
+
     /// Mark device JIDs as needing fresh SKDM (has_key = false).
     /// Filters out our own devices (WA Web: `!isMeDevice(e)` check).
     /// Called from handle_retry_receipt for group/status messages.
-    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.mark_forget_sender_key", level = "debug", skip_all, fields(count = device_jids.len()), err(Debug)))]
-    pub(crate) async fn mark_forget_sender_key(
+    pub(crate) fn mark_forget_sender_key(
         &self,
         group_jid: &str,
         device_jids: &[Jid],
-    ) -> Result<(), wacore::store::error::StoreError> {
+    ) -> impl Future<Output = Result<(), crate::send::SendError>> {
+        self.mark_forget_sender_key_scoped(group_jid, device_jids, None)
+    }
+
+    #[cfg_attr(feature = "tracing", tracing::instrument(name = "wa.session.mark_forget_sender_key", level = "debug", skip_all, fields(count = device_jids.len()), err(Debug)))]
+    pub(crate) async fn mark_forget_sender_key_scoped(
+        &self,
+        group_jid: &str,
+        device_jids: &[Jid],
+        history_generation: Option<u64>,
+    ) -> Result<(), crate::send::SendError> {
         if group_jid == Jid::status_broadcast().to_string() {
             self.response_waiters_guard().bump_status_forget_epoch();
         }
@@ -296,22 +309,22 @@ impl Client {
         // the retransmission still redistributes) and a detached
         // continuation lands it under the lane when it frees.
         let group = group_jid.parse::<Jid>().ok();
-        let _distribution_guard = match &group {
-            Some(group) => match self.group_distribution_lock_bounded(group).await {
+        let _distribution_guard = if let Some(group) = &group {
+            let acquired = self.group_distribution_lock_bounded(group).await;
+            // A public notice cannot leave a deferred mark on a replacement connection.
+            if history_generation.is_some_and(|generation| {
+                !super::NotificationScope::new(generation, &self.connection_shutdown_signal())
+                    .is_current(self)
+            }) {
+                return Err(crate::retry::RetryPrepareError::HistoryConnectionChanged.into());
+            }
+            match acquired {
                 Ok(guard) => Some(guard),
+                Err(_) if history_generation.is_some() => {
+                    return Err(crate::retry::RetryPrepareError::HistoryRoutingTimeout.into());
+                }
                 Err(_) => {
-                    let snapshot = self.persistence_manager.get_device_snapshot();
-                    let owed: Vec<Jid> = device_jids
-                        .iter()
-                        .filter(|jid| {
-                            !snapshot
-                                .lid
-                                .as_ref()
-                                .is_some_and(|own| own.user == jid.user)
-                                && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
-                        })
-                        .cloned()
-                        .collect();
+                    let owed = self.external_sender_key_devices(device_jids);
                     let generation = self
                         .connection_generation
                         .load(std::sync::atomic::Ordering::Acquire);
@@ -371,26 +384,16 @@ impl Client {
                     }
                     return Ok(());
                 }
-            },
-            None => None,
+            }
+        } else {
+            None
         };
         self.set_sender_key_status_for_devices(group_jid, device_jids, false, true)
             .await?;
         // The landed cold write proves any older owed cleanup for
         // the devices it actually updated; own devices were
         // filtered out of the write and settle nothing.
-        let snapshot = self.persistence_manager.get_device_snapshot();
-        let updated: Vec<Jid> = device_jids
-            .iter()
-            .filter(|jid| {
-                !snapshot
-                    .lid
-                    .as_ref()
-                    .is_some_and(|own| own.user == jid.user)
-                    && !snapshot.pn.as_ref().is_some_and(|own| own.user == jid.user)
-            })
-            .cloned()
-            .collect();
+        let updated = self.external_sender_key_devices(device_jids);
         if !updated.is_empty() {
             self.confirm_sender_key_cold(group_jid, &updated);
         }

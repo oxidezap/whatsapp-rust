@@ -1037,7 +1037,7 @@ pub(crate) async fn handle_group_notification(
                         );
                     }
                     PatchableSnapshot::RecoveryFailed { .. } => {
-                        debug!(target: "Client/Group", "Stale group metadata delete failed for {}; ACK withheld", notification.group_jid.observe());
+                        debug!(target: "Client/Group", "Group metadata recovery failed for {}; ACK withheld", notification.group_jid.observe());
                         return false;
                     }
                 }
@@ -1089,7 +1089,7 @@ pub(crate) async fn handle_group_notification(
                 else {
                     return false;
                 };
-                if !scope.is_current(client) {
+                if !metadata.note_membership_mutation(Some(scope)) {
                     return false;
                 }
                 let replacement = match (notification.participant.as_ref(), participants.as_slice())
@@ -1105,10 +1105,11 @@ pub(crate) async fn handle_group_notification(
                 let mut publish_err = None;
                 let mut patched = false;
                 if let Some((old, new_participant)) = replacement {
-                    match scope.run(client, metadata.current()).await {
+                    match scope.run(client, metadata.warm_for_patch()).await {
                         None => return false,
-                        Some(None) => {}
-                        Some(Some(info)) => {
+                        Some(Err(error)) => publish_err = Some(error),
+                        Some(Ok(None)) => {}
+                        Some(Ok(Some(info))) => {
                             if !scope.is_current(client) {
                                 return false;
                             }
@@ -1161,7 +1162,7 @@ pub(crate) async fn handle_group_notification(
                         }
                     }
                 }
-                if !patched {
+                if !patched && publish_err.is_none() {
                     debug!(
                         target: "Client/Group",
                         "Group modify (number/LID migration) for {}: invalidating metadata and rotating sender key",
@@ -1642,6 +1643,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl Runtime for SizingRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             self.sizes
                 .lock()

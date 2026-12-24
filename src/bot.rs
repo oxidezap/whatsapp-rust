@@ -76,11 +76,13 @@ fn default_transport_factory() -> Option<Arc<dyn crate::transport::TransportFact
 }
 
 #[cfg(feature = "ureq-client")]
-fn default_http_client() -> Option<Arc<dyn crate::http::HttpClient>> {
-    Some(Arc::new(crate::http::UreqHttpClient::new()))
+fn default_http_client() -> Option<crate::http::AnyHttpClient> {
+    Some(crate::http::AnyHttpClient::ureq(
+        crate::http::UreqHttpClient::new(),
+    ))
 }
 #[cfg(not(feature = "ureq-client"))]
-fn default_http_client() -> Option<Arc<dyn crate::http::HttpClient>> {
+fn default_http_client() -> Option<crate::http::AnyHttpClient> {
     None
 }
 
@@ -796,7 +798,7 @@ impl BotBuilder<MissingBackend, DefaultTransportState, DefaultHttpState, Default
             client_builder = client_builder.with_transport_factory_arc(factory);
         }
         if let Some(http) = default_http_client() {
-            client_builder = client_builder.with_http_client_arc(http);
+            client_builder = client_builder.with_typed_http_client(http);
         }
         if let Some(runtime) = default_runtime() {
             client_builder = client_builder.with_runtime_arc(runtime);
@@ -1042,6 +1044,17 @@ impl<B, T, H, R> BotBuilder<B, T, H, R> {
         client: Arc<dyn crate::http::HttpClient>,
     ) -> BotBuilder<B, T, Provided, R> {
         self.client_builder = self.client_builder.with_http_client_arc(client);
+        self.cast()
+    }
+
+    /// [`BotBuilder::with_http_client`] for an already-closed-dispatch
+    /// [`AnyHttpClient`](crate::http::AnyHttpClient). This is the setter the
+    /// per-bot default uses.
+    pub fn with_typed_http_client(
+        mut self,
+        client: crate::http::AnyHttpClient,
+    ) -> BotBuilder<B, T, Provided, R> {
+        self.client_builder = self.client_builder.with_typed_http_client(client);
         self.cast()
     }
 
@@ -2361,12 +2374,9 @@ mod tests {
         }
 
         assert!(
-            Arc::ptr_eq(&clients[0].http_client, &clients[1].http_client),
-            "both bots must hold the same HTTP client, not a copy each"
-        );
-        assert!(
-            Arc::ptr_eq(&clients[0].http_client, &http),
-            "the client the bots hold must be the one the caller passed in"
+            matches!(&clients[0].http_client, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http))
+                && matches!(&clients[1].http_client, crate::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http)),
+            "both bots must hold the one HTTP client the caller passed in, not a copy each"
         );
     }
 
@@ -2389,8 +2399,13 @@ mod tests {
             );
         }
 
+        let (crate::http::AnyHttpClient::Erased(first), crate::http::AnyHttpClient::Erased(second)) =
+            (&clients[0].http_client, &clients[1].http_client)
+        else {
+            panic!("by-value clients must be held on the erased arm");
+        };
         assert!(
-            !Arc::ptr_eq(&clients[0].http_client, &clients[1].http_client),
+            !Arc::ptr_eq(first, second),
             "with_http_client must keep giving each bot its own client"
         );
     }

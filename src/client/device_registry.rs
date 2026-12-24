@@ -583,11 +583,7 @@ impl Client {
                 jid.to_non_ad()
             })
             .collect();
-        if !group_info
-            .participants
-            .iter()
-            .any(|participant| wacore_binary::JidExt::is_same_user_as(participant, own_sending_jid))
-        {
+        if !crate::send::includes_sender(&group_info.participants, own_sending_jid) {
             let own = if is_lid_mode
                 && own_sending_jid.is_lid()
                 && let Some(pn) = group_info.phone_jid_for_lid_user(&own_sending_jid.user)
@@ -883,8 +879,8 @@ impl Client {
         // Exclude exact sender device (WA Web: isMeDevice in getFanOutList)
         // so ensure_e2e_sessions never creates a self-session
         all_dm_jids.retain(|j| {
-            let is_sender = (j.is_same_user_as(own_jid) && j.device == own_jid.device)
-                || own_lid.is_some_and(|lid| j.is_same_user_as(lid) && j.device == lid.device);
+            let is_sender = crate::retry::same_user_device(j, own_jid)
+                || own_lid.is_some_and(|lid| crate::retry::same_user_device(j, lid));
             !is_sender
         });
 

@@ -37,9 +37,22 @@ impl Client {
     }
 
     /// Reuse the injected HTTP service, for example with an independent
-    /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the original
-    /// host allocation, not the Client; it cannot replace the client's service.
+    /// [`crate::download::MediaDownloader`]. Cloning this Arc retains the
+    /// original host allocation, not the Client; it cannot replace the
+    /// client's service. This handle is erased;
+    /// [`Self::typed_http_client`] returns the closed-dispatch arm.
     pub fn http_client(&self) -> &Arc<dyn crate::http::HttpClient> {
+        #[cfg(feature = "ureq-client")]
+        return &self.http_client_erased;
+        #[cfg(not(feature = "ureq-client"))]
+        return self.http_client.erased_arc();
+    }
+
+    /// The injected HTTP service on its closed-dispatch arm, for example for
+    /// [`crate::download::MediaDownloader::with_default_hosts_typed`].
+    /// Cloning this handle retains the original host allocation, not the
+    /// Client; it cannot replace the client's service.
+    pub fn typed_http_client(&self) -> &crate::http::AnyHttpClient {
         &self.http_client
     }
 
@@ -58,17 +71,22 @@ impl Client {
             .and_then(|caches| caches.group_cache.get())
     }
 
+    #[inline(never)]
     pub(crate) fn get_group_cache(&self) -> &Arc<GroupCache> {
         self.lazy_caches
             .get_or_init(|| Box::new(LazyClientCaches::default()))
             .group_cache
             .get_or_init(|| {
                 debug!("Initializing Group Cache for the first time.");
-                Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
+                let cache = Arc::new(self.cache_config.group_cache.build_typed_ttl_on(
                     self.cache_config.group_cache_store.clone(),
                     "group",
                     &self.runtime,
-                ))
+                ));
+                if !cache.is_custom() {
+                    self.register_local_group_cache(&cache);
+                }
+                cache
             })
     }
 

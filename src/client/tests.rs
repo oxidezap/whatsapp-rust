@@ -3410,8 +3410,8 @@ async fn test_stream_error_429_keeps_reconnect_with_backoff() {
          that may keep answering pings on the logged-out session"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(429)),
         "429 must report as an unexpected disconnect so the reconnect owes its backoff"
     );
     let after = client.reconnect_errors(Ordering::Relaxed);
@@ -3513,8 +3513,15 @@ async fn test_stream_error_neighbours_keep_their_events() {
 
 #[tokio::test]
 async fn test_stream_error_503_keeps_reconnect() {
+    use wacore::types::events::{Event, EventHandler};
+
     let client = create_offline_sync_test_client().await;
     client.set_logged_in_for_test(true, Ordering::Relaxed);
+    let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+    client
+        .subscribe_handler(collector.clone() as Arc<dyn EventHandler>)
+        .detach();
+
     let node = NodeBuilder::new("stream:error").attr("code", "503").build();
     client.handle_stream_error(&node.as_node_ref()).await;
     assert!(
@@ -3535,10 +3542,29 @@ async fn test_stream_error_503_keeps_reconnect() {
          not wait for a teardown that may never come"
     );
     assert_eq!(
-        client.close_cause(),
-        wacore::session_engine::lifecycle::CloseCause::Unexpected,
+        client.stream_error_code(),
+        Some(Some(503)),
         "503 must report as an unexpected disconnect, not swallow the event"
     );
+    let events = collector.events();
+    let stream_errors: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &**event {
+            Event::StreamError(stream_error) => Some(stream_error),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        stream_errors.len(),
+        1,
+        "503 must dispatch exactly one StreamError, got {events:?}"
+    );
+    assert_eq!(stream_errors[0].code, "503");
+    let raw = stream_errors[0]
+        .raw
+        .as_ref()
+        .expect("503 StreamError must include the raw stanza");
+    assert_eq!(raw.tag, "stream:error");
 }
 
 /// Every 5xx outside 515/516 closes the socket; the penalty for a repeated
@@ -4023,6 +4049,13 @@ fn client_size_pins_runtime_cache_config_saving() {
     // Retry admission carries its semaphore and saturation counter inline;
     // derive their cost from the representations rather than raising the base.
     expected += size_of::<Arc<async_lock::Semaphore>>() + size_of::<AtomicUsize>();
+    // With ureq-client the typed slot keeps the old 16 B size and the erased
+    // accessor handle adds another 16 B; charge that handle rather than
+    // raising the base. Without the feature there is no direct arm and no
+    // erased handle field, and the enum occupies the old slot exactly.
+    if cfg!(feature = "ureq-client") {
+        expected += size_of::<crate::http::AnyHttpClient>();
+    }
     eprintln!(
         "Client={} B; retry/decrypt/handler slots={retry_slot}/{decrypt_slot}/{handler_slot} B; previous slots={legacy_slots} B; current slots={slots} B",
         size_of::<Client>()
@@ -4693,6 +4726,11 @@ struct DropSpawnRuntime;
 
 #[async_trait::async_trait]
 impl Runtime for DropSpawnRuntime {
+    #[cfg(not(target_arch = "wasm32"))]
+    fn try_spawn_detached(&self, future: wacore::runtime::BoxFuture<'static, ()>) -> bool {
+        self.spawn_detached(future);
+        true
+    }
     fn spawn(
         &self,
         _future: std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>,

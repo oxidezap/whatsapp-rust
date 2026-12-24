@@ -26,8 +26,8 @@ pub fn independent_downloader(
     client: &Client,
     runtime: Arc<dyn whatsapp_rust::Runtime>,
 ) -> whatsapp_rust::download::MediaDownloader {
-    whatsapp_rust::download::MediaDownloader::with_default_hosts(
-        client.http_client().clone(),
+    whatsapp_rust::download::MediaDownloader::with_default_hosts_typed(
+        client.typed_http_client().clone(),
         runtime,
     )
 }

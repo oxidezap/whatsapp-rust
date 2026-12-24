@@ -133,7 +133,11 @@ impl Client {
                 // Admin revoke requires group context
                 if !to.is_group() {
                     return Err(SendError::InvalidRequest(
-                        "admin revoke is only valid for group chats".into(),
+                        crate::error::InvalidSendRequest::WrongChatKind {
+                            operation: "admin revoke",
+                            jid: Some(to.clone()),
+                            required: crate::error::ChatRequirement::GroupChat,
+                        },
                     ));
                 }
                 // The protocolMessageKey.participant should match the original message's key exactly
