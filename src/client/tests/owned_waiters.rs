@@ -847,7 +847,6 @@ async fn reupload_rejections_preserve_the_full_shared_response_and_raw_code() {
 
 #[test]
 fn reupload_error_debug_hides_opaque_causes_without_losing_downcasts() {
-    use std::error::Error;
     let marker = "signed-url-secret-marker";
     let storage = MediaReuploadError::from(wacore::store::error::StoreError::Database(Box::new(
         std::io::Error::other(marker),
