@@ -2862,11 +2862,6 @@ impl GroupMetadataGuard<'_> {
         // one exception is the addressing-only fallback after a full
         // reply exactly confirmed that saved roster.
         let needs_confirmation = recovery_state::needs_confirmation(self.client, self.jid);
-        if needs_confirmation
-            && !(addressing_only && recovery_state::saved_roster_confirmed(self.client, self.jid))
-        {
-            return Err(RetryPrepareError::GroupRoutingUnavailable);
-        }
         if let Some(info) = self.current().await {
             if needs_confirmation {
                 return Err(RetryPrepareError::GroupRoutingUnavailable);
@@ -2880,6 +2875,15 @@ impl GroupMetadataGuard<'_> {
             Some(recovery_state::Rejection::Persisted(id)) if addressing_only => Some(id),
             Some(_) => return Err(RetryPrepareError::GroupRoutingUnavailable),
         };
+        // The saved-roster confirmation is shared per backend; it only
+        // releases the exact Persisted blob it confirmed, never a reader
+        // with no rejection of its own.
+        if needs_confirmation
+            && !(expected.is_some()
+                && recovery_state::saved_roster_confirmed(self.client, self.jid))
+        {
+            return Err(RetryPrepareError::GroupRoutingUnavailable);
+        }
         if recovery_state::blob_contains(self.client, self.jid)
             || !matches!(
                 self.client
@@ -5060,6 +5064,20 @@ impl<'a> Groups<'a> {
         Ok(())
     }
 
+    /// A rejected ambiguous reply still contradicts the cached alias for
+    /// every pair it carried. Quarantine both ends so a later reply that
+    /// omits the phone cannot restore the contradicted pair from cache.
+    fn quarantine_ambiguous_phones(&self, jid: &Jid, group: &GroupMetadataResponse) {
+        let mut pending = recovery_state::PendingAliases::default();
+        for participant in &group.participants {
+            if let Some(pn) = &participant.phone_number {
+                pending.lids.insert(participant.jid.user.clone());
+                pending.phones.insert(pn.user.clone());
+            }
+        }
+        recovery_state::defer_aliases(self.client, jid, pending);
+    }
+
     // Inspect the independent live alias cache before yielding the lane for
     // enrichment. A busy writer or an unavailable direction cannot prove that
     // the old roster is safe to keep during a cancelled refresh.
@@ -5175,7 +5193,11 @@ impl<'a> Groups<'a> {
                 .ok_or(IqError::NotConnected)
         };
         check_generation()?;
-        validated.inspect_err(|_| metadata.begin_retry_publication())?;
+        if let Err(error) = validated {
+            self.quarantine_ambiguous_phones(jid, &group);
+            metadata.begin_retry_publication();
+            return Err(error);
+        }
         let (mut info, wire_map) = Self::build_routing_info(*group);
         let mode = info.addressing_mode;
         let mapping_valid = required_pn.is_none_or(|pn| {
@@ -5698,7 +5720,10 @@ impl<'a> Groups<'a> {
         group: GroupMetadataResponse,
         pending_aliases: bool,
     ) -> Result<(Arc<GroupRoutingInfo>, Option<recovery_state::WirePhones>), GroupError> {
-        Self::validate_retry_phones(&group)?;
+        if let Err(error) = Self::validate_retry_phones(&group) {
+            self.quarantine_ambiguous_phones(jid, &group);
+            return Err(error);
+        }
         let (mut info, wire_map) = Self::build_routing_info(group);
         self.learn_wire_mappings(&wire_map).await;
         let supplied = pending_aliases.then(|| wire_map.clone());
@@ -6058,6 +6083,7 @@ impl<'a> Groups<'a> {
                 .await
                 .ok_or(GroupRefreshError::StaleScope)?;
             self.check_publishable(&jid, checkpoint, scope, nscope)?;
+            self.quarantine_ambiguous_phones(&jid, &group);
             guard.begin_retry_publication();
             return Err(GroupRefreshError::Incomplete(
                 "ambiguous group phone mapping",
@@ -15567,6 +15593,42 @@ mod tests {
             groups.retry_routing_for_own_device(&group).await,
             Err(RetryPrepareError::GroupRoutingUnavailable)
         ));
+    }
+
+    #[tokio::test]
+    async fn ambiguous_retry_reply_quarantines_its_aliases() {
+        use wacore_binary::builder::NodeBuilder;
+        let store = Arc::new(CountingMapCacheStore::new());
+        let (client, socket) = iq_client_with_group_store(store).await;
+        let group: Jid = "120363000000000317@g.us".parse().unwrap();
+        let phone = Jid::pn("1555000597");
+        let groups = client.groups();
+        let (result, ()) = tokio::join!(groups.refresh_retry_routing(&group, None), async {
+            let id = pending_group_query(&socket, 0).await;
+            let reply = NodeBuilder::new("iq")
+                .attr("type", "result")
+                .attr("id", &id)
+                .attr("from", &group)
+                .children([NodeBuilder::new("group")
+                    .attr("id", group.to_string())
+                    .attr("subject", "Test Group")
+                    .attr("addressing_mode", "lid")
+                    .children(
+                        ["100000000000101", "100000000000102"]
+                            .into_iter()
+                            .map(|lid| {
+                                NodeBuilder::new("participant")
+                                    .attr("jid", Jid::lid(lid))
+                                    .attr("phone_number", &phone)
+                                    .build()
+                            }),
+                    )
+                    .build()])
+                .build();
+            crate::test_utils::answer_iq(&client, &id, &reply).await;
+        });
+        assert!(result.is_err());
+        assert!(recovery_state::aliases_pending(&client, &group, None));
     }
 
     #[tokio::test]
