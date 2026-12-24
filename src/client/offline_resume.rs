@@ -2032,12 +2032,6 @@ mod tests {
         assert_eq!(coord.unbooked(), 0);
     }
 
-    /// S4: a window of silence while we hold the drain open is our own
-    /// backpressure, not the server giving up. Announced backlog that is
-    /// still unbooked holds the drain open the same way, however empty the
-    /// lanes are: completing would suppress its continuation. Silence never
-    /// forgives what the server still owes either: the parked request stays
-    /// parked and nothing more is booked.
     #[tokio::test]
     async fn silence_we_cause_is_not_reported_as_a_stalled_drain() {
         let client = armed_client(7, 1_000).await;

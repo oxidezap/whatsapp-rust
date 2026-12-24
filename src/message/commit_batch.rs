@@ -1491,7 +1491,7 @@ impl Client {
             let outcome = self
                 .commit_pending_deliveries(items.clone(), BatchOrigin::Live, None, true)
                 .await;
-            if durable && !outcome.delivered {
+            if durable && !outcome.persisted {
                 for item in items.iter() {
                     self.inbound_commit_batch
                         .live_retention
@@ -2474,6 +2474,7 @@ impl Client {
                         origin,
                         hook_committed,
                         Some(cleanup_tx),
+                        false,
                     )
                     .await
                 }
@@ -2492,8 +2493,18 @@ impl Client {
                 let pending_share = pending.share();
                 let publication = std::mem::take(&mut publication);
                 let ack_tx = ack_tx.take();
+                let connection = self.connection_shutdown_signal();
                 self.runtime.spawn_detached(Box::pin(async move {
-                    let accepted = cleanup_rx.await.unwrap_or(Some(false));
+                    let accepted = {
+                        use futures::FutureExt as _;
+                        let cleanup = cleanup_rx.fuse();
+                        let ended = wacore::runtime::wait_for_shutdown(&connection).fuse();
+                        futures::pin_mut!(cleanup, ended);
+                        futures::select_biased! {
+                            accepted = cleanup => accepted.unwrap_or(Some(false)),
+                            _ = ended => Some(false),
+                        }
+                    };
                     let Some(client) = client.upgrade() else {
                         if let Some(tx) = ack_tx {
                             let _ = tx.send(Some(false));
@@ -2567,6 +2578,7 @@ impl Client {
                         origin,
                         hook_committed,
                         ack_tx.take(),
+                        true,
                     )
                     .await;
                 ack_tx = tx;
@@ -2650,6 +2662,7 @@ impl Client {
         origin: BatchOrigin,
         hook_committed: bool,
         ack_tx: Option<futures::channel::oneshot::Sender<Option<bool>>>,
+        shutdown_accepts: bool,
     ) -> (
         wacore::types::events::SectionDrain,
         Option<futures::channel::oneshot::Sender<Option<bool>>>,
@@ -2685,7 +2698,7 @@ impl Client {
                                 };
                                 if client.shutdown_signal().is_fired() {
                                     if let Some(tx) = ack_tx.take() {
-                                        let _ = tx.send(Some(true));
+                                        let _ = tx.send(Some(shutdown_accepts));
                                     }
                                     return;
                                 }
