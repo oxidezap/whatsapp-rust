@@ -116,10 +116,14 @@ async fn reenable_does_not_shorten_backoff_or_resurrect_shutdown() {
 async fn injected_http_identity_and_builder_registry_remain_available() {
     let (client, _, http) = client().await;
     assert!(Arc::ptr_eq(client.http_client(), &http));
+    assert!(
+        matches!(client.typed_http_client(), whatsapp_rust::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http)),
+        "the builder must retain the injected allocation"
+    );
     assert!(client.has_enc_handler("custom"));
     assert!(!client.has_enc_handler("missing"));
     assert_eq!(client.memory_report().await.custom_enc_handlers, 1);
-    let retained_http = client.http_client().clone();
+    let retained_http = client.typed_http_client().clone();
     let weak = Arc::downgrade(&client);
     let _ = client.shutdown().await;
     drop(client);
@@ -132,7 +136,10 @@ async fn injected_http_identity_and_builder_registry_remain_available() {
     })
     .await
     .unwrap();
-    assert!(Arc::ptr_eq(&retained_http, &http));
+    assert!(
+        matches!(&retained_http, whatsapp_rust::http::AnyHttpClient::Erased(inner) if Arc::ptr_eq(inner, &http)),
+        "the retained handle must keep the injected allocation"
+    );
 }
 
 #[tokio::test]

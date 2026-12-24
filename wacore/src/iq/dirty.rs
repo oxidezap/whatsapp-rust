@@ -1,7 +1,7 @@
 use crate::WireEnum;
 use crate::iq::spec::IqSpec;
+use crate::protocol::ProtocolNode;
 use crate::request::InfoQuery;
-use wacore_binary::builder::NodeBuilder;
 use wacore_binary::{Jid, Server};
 use wacore_binary::{Node, NodeContent, NodeRef};
 
@@ -31,9 +31,12 @@ pub enum DirtyBitParseError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, crate::ProtocolNode)]
+#[protocol(tag = "clean")]
 pub struct DirtyBit {
+    #[attr(name = "type", string_enum)]
     pub dirty_type: DirtyType,
+    #[attr(name = "timestamp", u64, optional)]
     pub timestamp: Option<u64>,
 }
 
@@ -101,13 +104,8 @@ impl IqSpec for CleanDirtyBitsSpec {
         let children: Vec<Node> = self
             .bits
             .iter()
-            .map(|bit| {
-                let mut builder = NodeBuilder::new("clean").attr("type", bit.dirty_type.as_str());
-                if let Some(ts) = bit.timestamp {
-                    builder = builder.attr("timestamp", ts);
-                }
-                builder.build()
-            })
+            .cloned()
+            .map(ProtocolNode::into_node)
             .collect();
 
         InfoQuery::set(
@@ -126,6 +124,7 @@ impl IqSpec for CleanDirtyBitsSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wacore_binary::builder::NodeBuilder;
 
     #[test]
     fn test_clean_dirty_bits_spec_single() {

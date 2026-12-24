@@ -9,8 +9,8 @@ pub mod bench_retry;
 pub use app_state::prefetch_bench::{PrefetchCompletionGate, PrefetchHarness};
 pub(crate) use app_state::{
     AppStateDispatchOutcome, AppStateDownloads, AppStateSyncFailure, BatchedSyncOutcome,
-    BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight, SyncScope, SyncSettles,
-    fingerprint_id, global_iq_outcome, redact_jid,
+    BatchedSyncPlan, BatchedSyncRequest, CriticalSyncPlan, PatchSendOutcome, SyncInFlight,
+    SyncScope, SyncSettles, fingerprint_id, global_iq_outcome, redact_jid,
 };
 #[cfg(test)]
 pub(crate) use app_state::{
@@ -48,11 +48,12 @@ pub(crate) mod offline_resume;
 mod sender_keys;
 #[cfg(test)]
 pub(crate) use sender_keys::RetryRecord;
-pub(crate) use sender_keys::SenderKeyResetError;
+pub use sender_keys::SenderKeyResetError;
 mod session_state;
 mod sessions;
+pub use sessions::SessionEnsureError;
+pub(crate) use sessions::SessionInstallMode;
 pub use sessions::StartupSyncError;
-pub(crate) use sessions::{SessionEnsureError, SessionInstallMode};
 pub(crate) mod subsystem;
 pub(crate) mod voip;
 pub(crate) mod wasa;
@@ -1521,7 +1522,6 @@ impl std::fmt::Display for ResourceReport {
 /// is NOT an umbrella over the whole API; the per-domain typed errors remain
 /// the public return types.
 #[derive(Error)]
-#[non_exhaustive]
 pub enum ClientError {
     #[error("client is not connected")]
     NotConnected,
@@ -1535,11 +1535,6 @@ pub enum ClientError {
     Iq(#[from] crate::request::IqError),
     #[error("the connection bound to this operation has retired")]
     StaleConnectionGeneration,
-    /// Last-resort catch-all for internal failures threaded through `?` that do
-    /// not (yet) have a dedicated variant. Formatting retains known typed
-    /// diagnostics; `source()` preserves the complete error for downcast.
-    #[error("internal client error: {}", wacore::diagnostics::ErrorSummary(.0.as_ref()))]
-    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl std::fmt::Debug for ClientError {
@@ -1551,10 +1546,6 @@ impl std::fmt::Debug for ClientError {
             Self::EncryptSend(e) => f.debug_tuple("EncryptSend").field(e).finish(),
             Self::Iq(e) => f.debug_tuple("Iq").field(e).finish(),
             Self::StaleConnectionGeneration => f.write_str("StaleConnectionGeneration"),
-            Self::Internal(e) => f
-                .debug_tuple("Internal")
-                .field(&wacore::diagnostics::ErrorSummary(e.as_ref()))
-                .finish(),
         }
     }
 }
@@ -1594,7 +1585,6 @@ impl std::fmt::Display for ConnectStage {
 /// Failure modes of [`Client::connect`] and of the readiness waiters
 /// ([`Client::wait_for_socket_ready`], [`Client::wait_for_session_ready`]).
 #[derive(Debug, Error)]
-#[non_exhaustive]
 pub enum ConnectError {
     #[cfg(feature = "mobile-core")]
     #[error("failed to persist mobile credentials before connecting")]
@@ -2089,7 +2079,7 @@ impl SessionState {
         if snapshot.needs_cleanup() {
             bits |= Self::ORPHANED;
         }
-        if snapshot.close_cause() == wacore::session_engine::lifecycle::CloseCause::Unexpected {
+        if snapshot.close_cause() != wacore::session_engine::lifecycle::CloseCause::Unmarked {
             bits |= Self::UNEXPECTED_CLOSE;
         }
         bits
@@ -2873,7 +2863,17 @@ pub struct Client {
     pub(crate) synchronous_ack: bool,
 
     /// HTTP client for making HTTP requests (media upload/download, version fetching)
-    pub(crate) http_client: Arc<dyn crate::http::HttpClient>,
+    pub(crate) http_client: crate::http::AnyHttpClient,
+
+    /// Erased view of [`Self::http_client`] handed out by
+    /// [`Self::http_client`] accessor. Kept beside the typed field so the
+    /// accessor's `Arc<dyn HttpClient>` signature survives the frozen 0.9.0
+    /// compatibility baseline; internal paths dispatch on the typed field.
+    /// Gated on `ureq-client`: without the bundled adapter the typed field
+    /// cannot hold a direct arm, the accessor reaches the erased Arc through
+    /// it, and the extra slot would grow Client in retention builds.
+    #[cfg(feature = "ureq-client")]
+    pub(crate) http_client_erased: Arc<dyn crate::http::HttpClient>,
 
     /// Version override for testing or manual specification
     pub(crate) override_version: Option<(u32, u32, u32)>,

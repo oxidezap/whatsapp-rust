@@ -2145,7 +2145,9 @@ pub struct StoredLinkPreviewSettings {
     pub disabled_at_ms: i64,
     /// Bit 0 once any flag list has synced, bit 1 when `link_preview`
     /// was present, bit 2 when `link_preview_hq_thumbnail` was present,
-    /// bit 3 once the one-time startup backfill has run.
+    /// bit 3 once a whole `regular` replay has settled the settings,
+    /// bit 4 while such a replay has applied its snapshot but later
+    /// pages are still owed.
     pub flags: u8,
     pub flags_at_ms: i64,
 }
@@ -2181,10 +2183,26 @@ impl StoredLinkPreviewSettings {
     }
 
     pub fn mark_link_preview_bootstrapped(&mut self) -> bool {
-        if self.link_preview_bootstrapped() {
+        if self.link_preview_bootstrapped() && !self.link_preview_snapshot_pending() {
             return false;
         }
-        self.flags |= 0b1000;
+        self.flags = (self.flags & !0b10000) | 0b1000;
+        true
+    }
+
+    /// Whether a whole `regular` replay applied its snapshot but has
+    /// not reached the final page, so a later page can still carry a
+    /// newer setting. Settling then only needs an incremental sync to
+    /// the head, not another replay.
+    pub fn link_preview_snapshot_pending(&self) -> bool {
+        self.flags & 0b10000 != 0
+    }
+
+    pub fn mark_link_preview_snapshot_pending(&mut self) -> bool {
+        if self.link_preview_bootstrapped() || self.link_preview_snapshot_pending() {
+            return false;
+        }
+        self.flags |= 0b10000;
         true
     }
 
@@ -2200,7 +2218,7 @@ impl StoredLinkPreviewSettings {
         if self.flags & 0b001 != 0 && at_ms < self.flags_at_ms {
             return false;
         }
-        self.flags = (self.flags & 0b1000)
+        self.flags = (self.flags & 0b11000)
             | 0b001
             | if link_preview { 0b010 } else { 0 }
             | if hq_thumbnail { 0b100 } else { 0 };

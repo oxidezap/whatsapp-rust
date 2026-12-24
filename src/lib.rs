@@ -535,7 +535,10 @@ pub use wacore::types::link_preview::{
 };
 pub mod download;
 pub mod error;
-pub use error::{ErrorChainExt, ServerRejection, Sources};
+pub use error::{
+    ChatRequirement, EmptyField, ErrorChainExt, GroupHistoryStale, InvalidArgument,
+    InvalidSendRequest, KeyField, MissingMaterial, RecipientRequirement, ServerRejection, Sources,
+};
 pub mod handlers;
 pub use handlers::chatstate::ChatStateEvent;
 pub mod handshake;
@@ -588,9 +591,10 @@ pub use wacore::{
     time::{Clock, ClockError, ClockReading, VirtualClock},
 };
 pub mod send;
+pub use retry::RetryPrepareError;
 pub use send::{
-    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendOptions, SendRequest,
-    SendResult,
+    EditOptions, EditRequest, PinDuration, RevokeType, SendError, SendInternalError, SendOptions,
+    SendRequest, SendResult,
 };
 pub use wacore::send::StanzaType;
 pub mod media;

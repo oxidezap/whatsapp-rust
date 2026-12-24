@@ -327,10 +327,6 @@ pub enum CallError {
     #[cfg(feature = "voip-control")]
     #[error("not an incoming call offer")]
     NotAnOffer,
-    /// `accept().start()` was called without PCM or encoded audio endpoints.
-    #[cfg(feature = "voip-control")]
-    #[error("accept() requires audio(...) or encoded_audio(...) before start()")]
-    MissingAudio,
     /// The selected media profile was not present in the incoming offer.
     #[cfg(feature = "voip-control")]
     #[error("incoming offer does not advertise the selected audio rate {0}")]
@@ -499,7 +495,7 @@ impl Voip<'_> {
     }
 
     /// Begin a native call bound to an existing group. The current roster is resolved at
-    /// [`start`](crate::voip::GroupBoundCall::start), with this account excluded automatically.
+    /// [`start`](crate::voip::ReadyGroupBoundCall::start), with this account excluded automatically.
     /// A two-person group rings its one other member, as WhatsApp's own clients call it.
     #[cfg(feature = "voip-control")]
     pub fn group_call_by_id<'b>(&'b self, group_jid: &'b Jid) -> crate::voip::GroupBoundCall<'b> {

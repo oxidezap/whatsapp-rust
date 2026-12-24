@@ -34,9 +34,10 @@
 //!
 //! Only questions the crate already answers internally are exposed. There is
 //! deliberately no "invalid input", "protocol violation" or "internal" query:
-//! each domain spells those as its own `InvalidRequest(String)`-style variant
-//! with no shared representation, so any such split would be invented here
-//! rather than recovered. [`crate::features::MexError::GraphQl`] is
+//! each domain spells those in its own variant with no shared representation,
+//! so any such split would be invented here rather than recovered. The send
+//! domain spells its invalid requests as [`InvalidSendRequest`], grouped by
+//! the fix the caller has to make. [`crate::features::MexError::GraphQl`] is
 //! likewise not reported as a server rejection: its `code` is a GraphQL
 //! extension code, a different space from the IQ `code` attribute, and merging
 //! the two would make the number meaningless.
@@ -57,6 +58,7 @@
 //! neighbours, rather than joining every node.
 
 use std::error::Error as StdError;
+use thiserror::Error;
 
 use crate::http::HttpStatusError;
 use crate::request::IqError as ClientIqError;
@@ -80,6 +82,229 @@ pub struct ServerRejection<'a> {
     /// Server-directed retry delay in seconds from the `backoff` attribute;
     /// `None` if absent.
     pub backoff: Option<u32>,
+}
+
+/// Which field of a target message key was absent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum KeyField {
+    #[error("target message key missing id")]
+    MessageId,
+    #[error("comment thread key has no author")]
+    Author,
+    #[error("target message key missing participant for group parent")]
+    Participant,
+    #[error("target message key missing remote_jid")]
+    RemoteJid,
+    #[error("target message key missing participant and remote_jid")]
+    ParticipantAndRemoteJid,
+}
+
+fn key_field_name(field: KeyField) -> &'static str {
+    match field {
+        KeyField::MessageId => "id",
+        KeyField::Author => "author",
+        KeyField::Participant => "participant",
+        KeyField::RemoteJid => "remote_jid",
+        KeyField::ParticipantAndRemoteJid => "participant and remote_jid",
+    }
+}
+
+/// A field the caller must supply non-empty for the operation to run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum EmptyField {
+    #[error("message ID must not be empty")]
+    MessageId,
+    #[error("status message ID must not be empty")]
+    StatusMessageId,
+    #[error("retransmission message ID must not be empty")]
+    RetransmissionMessageId,
+    #[error("retransmission JIDs must not be empty")]
+    RetransmissionJids,
+    #[error("cannot send status with no recipients")]
+    NoStatusRecipients,
+    #[error("event name must not be empty")]
+    EventName,
+    #[error("group-direct send requires at least one recipient")]
+    NoGroupDirectRecipients,
+}
+
+/// The chat shape an operation accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum ChatRequirement {
+    #[error("requires an E2E chat")]
+    E2eChat,
+    #[error("is only valid for group chats")]
+    GroupChat,
+    #[error("is 1:1-only")]
+    OneToOneChat,
+    #[error("is not valid for newsletters/channels")]
+    NotNewsletter,
+    #[error("does not accept broadcast list JIDs")]
+    NotBroadcastList,
+    #[error("requires an individual peer send")]
+    PeerSend,
+    #[error("requires a supported chat class")]
+    SupportedChatClass,
+    #[error("chat does not match its routing identity")]
+    RoutingIdentityMatch,
+}
+
+/// The addressing shape a recipient or requester must have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum RecipientRequirement {
+    #[error("must be a user JID")]
+    UserJid,
+    #[error("must be a user device JID")]
+    UserDeviceJid,
+    #[error("must be a PN or LID device")]
+    PnOrLidDevice,
+    #[error("is only valid for a local device or bot")]
+    LocalDeviceOrBot,
+}
+
+/// Material the send path needed from the caller or from stored state and
+/// did not have. The refusal lands before publication, but not always
+/// before preparation: comment creation, for one, encrypts the body before
+/// the thread author LID check runs.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum MissingMaterial {
+    #[error(
+        "no messageSecret stored for target {target_id}; the parent message was not captured (received before this session, or msg_secret_policy disabled without a resolver)"
+    )]
+    StoredMessageSecret { target_id: String },
+    #[error(
+        "community announcement group edits require EditRequest::with_secret and the original message secret"
+    )]
+    OriginalMessageSecret,
+    #[error("scheduled repair needs a reveal envelope")]
+    RevealEnvelope,
+    #[error("scheduled retransmission must use the original sealed envelope")]
+    OriginalSealedEnvelope,
+    #[error("scheduled retransmission requires the original retry record")]
+    OriginalRetryRecord,
+    #[error("creation send did not report a sender identity")]
+    SenderIdentity,
+    #[error(
+        "cannot send status: device has no LID yet. Finish pairing / LID migration before posting status."
+    )]
+    OwnLid,
+    #[error("no LID for the comment thread author")]
+    AuthorLid,
+    #[error("a direct retransmission to another local device requires a recipient")]
+    RetransmissionRecipient,
+    #[error(
+        "send_message to status@broadcast requires reaction_message.key.participant = status author (user JID). Use client.status() for posting new statuses."
+    )]
+    StatusReactionAuthor,
+}
+
+/// An argument value the send path refused. Most refusals are upfront;
+/// `MessageIdAlreadyPendingAck` is the exception, so this enum as a whole
+/// makes no before-work promise.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum InvalidArgument {
+    #[error("message_secret must be exactly 32 bytes, got {got}")]
+    MessageSecretLength { got: usize },
+    #[error(
+        "retry count must be in 1..{}",
+        wacore::protocol::retry::MAX_RETRY_COUNT
+    )]
+    RetryCountOutOfRange,
+    #[error("extra stanza child <{tag}> is reserved by the send pipeline")]
+    ExtraStanzaChildReserved { tag: String },
+    #[error("extra stanza child <{tag}> conflicts with the one this send derives from the message")]
+    ExtraStanzaChildConflicts { tag: String },
+    #[error(
+        "status posts do not accept a stanza_id override; revokes/reactions do not accept a message_id override"
+    )]
+    StanzaIdOverrideNotAllowed,
+    #[error("status revoke stanza ID must differ from the revoked message ID")]
+    RevokeStanzaIdMustDiffer,
+    /// Late refusal, not upfront validation: the stanza is already built
+    /// and its state already confirmed when the duplicate ack waiter is
+    /// found, so this variant must not be read as "rejected before work".
+    #[error("status message ID is already pending an ack")]
+    MessageIdAlreadyPendingAck,
+    #[error("group history retry record exceeds encoding limits")]
+    GroupHistoryRetryRecordTooLarge,
+    #[error("recipient is only valid for direct retransmissions")]
+    RecipientOnlyForDirectRetransmission,
+}
+
+/// Group-history authorization or audience state that changed between the
+/// caller preparing the send and the send publishing it. Re-resolving the
+/// audience and retrying is the remedy; nothing was sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum GroupHistoryStale {
+    // The reason stays attached: a lookup outage and an authorization
+    // revocation ask for different retries, and the message alone used to
+    // conflate them.
+    #[error("group history send context unavailable: {0:?}")]
+    LookupFailed(crate::GroupHistorySkipReason),
+    #[error("group history expired before publication")]
+    AuthorizationExpired,
+    #[error("group history notice recipient is no longer a group member")]
+    NoticeRecipientLeftGroup,
+    #[error("group history requires the add-with-history API and its authorized audience")]
+    RequiresAddWithHistoryApi,
+}
+
+/// Why a send request was refused.
+///
+/// Grouped by the fix the caller has to make. The chat and recipient
+/// variants carry the address they refused, so a caller lines the refusal
+/// up with the input it supplied instead of parsing the message. Rendering
+/// redacts refused addresses and rejected key-field values through the
+/// observed forms, so phones stay out of logs and traces unless the
+/// tracing-pii feature opts in; the payloads keep the raw values for
+/// matching.
+#[derive(Clone, PartialEq, Eq, Error)]
+pub enum InvalidSendRequest {
+    #[error("{0}")]
+    MissingKeyField(KeyField),
+    #[error(
+        "invalid {} in target key: {}",
+        key_field_name(*field),
+        wacore_binary::jid::observe_str(value)
+    )]
+    InvalidKeyFieldValue { field: KeyField, value: String },
+    #[error("{0}")]
+    EmptyField(EmptyField),
+    #[error(
+        "{operation} {required}{}",
+        jid.as_ref()
+            .map(|jid| format!(" (got {})", jid.observe()))
+            .unwrap_or_default()
+    )]
+    WrongChatKind {
+        operation: &'static str,
+        jid: Option<wacore_binary::Jid>,
+        required: ChatRequirement,
+    },
+    #[error(
+        "invalid recipient{}: {requirement}",
+        jid.as_ref()
+            .map(|jid| format!(" {}", jid.observe()))
+            .unwrap_or_default()
+    )]
+    InvalidRecipient {
+        jid: Option<wacore_binary::Jid>,
+        requirement: RecipientRequirement,
+    },
+    #[error("{0}")]
+    MissingMaterial(MissingMaterial),
+    #[error("{0}")]
+    InvalidArgument(InvalidArgument),
+    #[error("{0}")]
+    StaleGroupHistory(GroupHistoryStale),
+}
+
+// Diagnostics render through Display, which redacts refused addresses. The
+// derived form would print the raw JID payload bypassing that.
+impl std::fmt::Debug for InvalidSendRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(self, f)
+    }
 }
 
 /// Iterator over an error and everything reachable from its
@@ -383,5 +608,71 @@ mod boxed_source_tests {
                 .sources()
                 .any(|source| source.is::<crate::ClientError>())
         );
+    }
+    #[test]
+    #[cfg(not(feature = "tracing-pii"))]
+    fn invalid_key_field_value_redacts_the_rejected_input() {
+        let raw = "15550000001@not-a-jid";
+        let reason = crate::error::InvalidSendRequest::InvalidKeyFieldValue {
+            field: crate::error::KeyField::Participant,
+            value: raw.to_owned(),
+        };
+        assert!(!reason.to_string().contains("15550000001"));
+        assert!(!format!("{reason:?}").contains("15550000001"));
+        let error = crate::SendError::InvalidRequest(reason);
+        assert!(!error.to_string().contains("15550000001"));
+        assert!(!format!("{error:?}").contains("15550000001"));
+        assert!(
+            matches!(
+                error,
+                crate::SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::InvalidKeyFieldValue { value, .. }
+                ) if value == raw
+            ),
+            "the payload still carries the rejected input for matching"
+        );
+    }
+    #[test]
+    fn long_refusal_messages_render_with_single_spaces() {
+        use crate::error::{InvalidArgument, MissingMaterial};
+        // The multi-line literals used to join with a backslash
+        // continuation. Pin the exact joined phrases so a formatter or
+        // derive change that reintroduces runs of spaces fails here.
+        let cases: [(String, &str); 6] = [
+            (
+                MissingMaterial::StoredMessageSecret {
+                    target_id: "TARGET".into(),
+                }
+                .to_string(),
+                "was not captured (received before this session, or msg_secret_policy disabled without a resolver)",
+            ),
+            (
+                MissingMaterial::OriginalMessageSecret.to_string(),
+                "require EditRequest::with_secret and the original message secret",
+            ),
+            (
+                MissingMaterial::OwnLid.to_string(),
+                "Finish pairing / LID migration before posting status.",
+            ),
+            (
+                MissingMaterial::StatusReactionAuthor.to_string(),
+                "requires reaction_message.key.participant = status author (user JID). Use client.status() for posting new statuses.",
+            ),
+            (
+                InvalidArgument::ExtraStanzaChildConflicts { tag: "biz".into() }.to_string(),
+                "conflicts with the one this send derives from the message",
+            ),
+            (
+                InvalidArgument::StanzaIdOverrideNotAllowed.to_string(),
+                "revokes/reactions do not accept a message_id override",
+            ),
+        ];
+        for (rendered, phrase) in cases {
+            assert!(
+                rendered.contains(phrase),
+                "expected {phrase:?} in {rendered:?}"
+            );
+            assert!(!rendered.contains("  "), "double space in {rendered:?}");
+        }
     }
 }

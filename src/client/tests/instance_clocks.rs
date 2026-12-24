@@ -66,7 +66,7 @@ async fn client_with_http(
 ) -> Arc<Client> {
     let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
     let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
-    let runtime = ClockedRuntime::new(Arc::new(crate::TokioRuntime), clock);
+    let runtime = ClockedRuntime::new_erased(Arc::new(crate::TokioRuntime), clock);
     Client::builder()
         .with_runtime(runtime)
         .with_persistence_manager(pm)
@@ -225,7 +225,7 @@ async fn instrumented_client_retains_its_instance_clock() {
     let backend = Arc::new(wacore::store::InMemoryBackend::new().with_clock(clock.clone()));
     let pm = Arc::new(PersistenceManager::new(backend).await.unwrap());
     let client = Client::builder()
-        .with_runtime(ClockedRuntime::new(
+        .with_runtime(ClockedRuntime::new_erased(
             Arc::new(crate::TokioRuntime),
             clock.clone(),
         ))

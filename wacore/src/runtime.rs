@@ -48,6 +48,27 @@ pub trait Runtime: MaybeSendSync + 'static {
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
         self.spawn(future).detach();
     }
+
+    /// Best-effort [`Self::spawn_detached`] for synchronous callers that
+    /// may run outside the executor's context: returns `false` instead
+    /// of panicking when no executor is reachable from this thread, and
+    /// the future is dropped unspawned.
+    ///
+    /// Only the runtime knows whether spawning is safe from the
+    /// calling thread, so the default refuses: guessing either
+    /// panics outside the executor (an adapter delegating to an
+    /// executor-bound runtime; unrecoverable under
+    /// `panic = "abort"`) or never spawns inside it. Adapters
+    /// forward to the wrapped runtime and a runtime whose spawn is
+    /// safe from any thread spawns and returns `true`; without an
+    /// override, opportunistic spawns are skipped and callers retry
+    /// from a later call instead of panicking.
+    fn try_spawn_detached(
+        &self,
+        _future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>,
+    ) -> bool {
+        false
+    }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>>;
     fn spawn_blocking(
         &self,
@@ -100,6 +121,13 @@ pub trait Runtime: MaybeSendSync + 'static {
     /// See the native variant: skips building an [`AbortHandle`] nobody keeps.
     fn spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) {
         self.spawn(future).detach();
+    }
+
+    /// See the native variant: best-effort spawn that reports instead
+    /// of panicking when no executor is reachable from this thread.
+    fn try_spawn_detached(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> bool {
+        self.spawn_detached(future);
+        true
     }
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()>>>;
     fn spawn_blocking(&self, f: Box<dyn FnOnce() + 'static>) -> Pin<Box<dyn Future<Output = ()>>>;
@@ -522,6 +550,11 @@ mod tokio_runtime_tests {
 
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: crate::runtime::BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

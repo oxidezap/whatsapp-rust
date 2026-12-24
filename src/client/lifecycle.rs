@@ -578,7 +578,7 @@ impl Client {
         runtime: Arc<dyn Runtime>,
         persistence_manager: Arc<PersistenceManager>,
         transport_factory: Arc<dyn crate::transport::TransportFactory>,
-        http_client: Arc<dyn crate::http::HttpClient>,
+        http_client: crate::http::AnyHttpClient,
         override_version: Option<(u32, u32, u32)>,
         cache_config: CacheConfig,
         extensions: ClientExtensions,
@@ -914,6 +914,14 @@ impl Client {
                 .build(),
             unsupported_ib_warnings: AtomicU8::new(0),
             synchronous_ack: false,
+            // The erased arm hands back the caller's own Arc, so accessor
+            // identity and single-box dispatch match the pre-typed layout;
+            // only the direct arms need the forwarding wrapper.
+            #[cfg(feature = "ureq-client")]
+            http_client_erased: match &http_client {
+                crate::http::AnyHttpClient::Erased(inner) => inner.clone(),
+                _ => Arc::new(http_client.clone()),
+            },
             http_client,
             override_version,
             app_version_fallback: std::sync::Mutex::new(None),
@@ -1536,7 +1544,7 @@ impl Client {
         let intentional = self.consume_intentional_session_disconnect();
         // Consumed on every exit, like intentional above: a close cause left
         // standing would be inherited by the next connection.
-        let close_cause = self.take_close_cause();
+        let (close_cause, stream_error_code) = self.take_close_cause_with_stream_error();
         // Some(reason) = unexpected disconnect worth a `Disconnected` event; the
         // reason distinguishes a routine server recycle from a real failure so
         // consumers don't have to.
@@ -1569,14 +1577,20 @@ impl Client {
         } else {
             match loop_result {
                 Ok(node_io::ReadLoopExit::Expected) => {
-                    if close_cause == wacore::session_engine::lifecycle::CloseCause::Unexpected
+                    if close_cause != wacore::session_engine::lifecycle::CloseCause::Unmarked
                         && !self.expected_session_disconnect(Ordering::Relaxed)
                         && !intentional
                     {
                         // The loop exits through the per-connection shutdown
-                        // the stream-error handler fired, but a 5xx close is
-                        // unexpected: report it instead of swallowing it.
-                        Some(DisconnectReason::Unknown)
+                        // the stream-error handler or watchdog fired, so
+                        // report it instead of swallowing it, with the
+                        // stream error code when that is what retired it.
+                        Some(match stream_error_code {
+                            Some(code) => DisconnectReason::StreamError {
+                                code: code.map(|code| code.to_string()),
+                            },
+                            None => DisconnectReason::Unknown,
+                        })
                     } else {
                         debug!("Message loop exited gracefully (expected disconnect).");
                         None
@@ -3424,6 +3438,7 @@ mod tests {
             Arc::new(crate::transport::mock::MockTransportFactory::new());
         let http_client: Arc<dyn crate::http::HttpClient> =
             Arc::new(crate::test_utils::MockHttpClient);
+        let http_client = crate::http::AnyHttpClient::erased(http_client);
         let cache_config = CacheConfig::default();
 
         let build = || {
@@ -3773,7 +3788,12 @@ mod tests {
         .await
         .expect("a 429 must end the driven connection without waiting for the peer");
 
-        assert_eq!(end.unexpected, Some(DisconnectReason::Unknown));
+        assert_eq!(
+            end.unexpected,
+            Some(DisconnectReason::StreamError {
+                code: Some("429".to_string()),
+            })
+        );
         assert_eq!(end.terminal_reason, None);
         assert!(!client.is_socket_connected(), "cleanup retires the socket");
         assert!(!client.is_logged_in());
@@ -3809,13 +3829,23 @@ mod tests {
             "only the first 429 in the batch is processed, got {events:?}"
         );
         assert_eq!(stream_errors[0].code, "429");
+        let disconnects: Vec<_> = events
+            .iter()
+            .filter_map(|event| match &**event {
+                Event::Disconnected(disconnected) => Some(disconnected),
+                _ => None,
+            })
+            .collect();
         assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(***event, Event::Disconnected(_)))
-                .count(),
+            disconnects.len(),
             1,
             "the driven connection reports its unexpected end once, got {events:?}"
+        );
+        assert_eq!(
+            disconnects[0].reason,
+            DisconnectReason::StreamError {
+                code: Some("429".to_string()),
+            }
         );
         assert!(
             !events
@@ -3823,6 +3853,99 @@ mod tests {
                 .any(|event| matches!(**event, Event::LoggedOut(_) | Event::StreamReplaced(_))),
             "429 is neither a logout nor a replacement, got {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn closing_stream_errors_report_stream_error_disconnect_reason_and_event() {
+        let cases = [
+            (
+                NodeBuilder::new("stream:error").attr("code", "503").build(),
+                "503",
+                Some("503"),
+            ),
+            (
+                NodeBuilder::new("stream:error").attr("code", "500").build(),
+                "500",
+                Some("500"),
+            ),
+            (
+                NodeBuilder::new("stream:error")
+                    .children([NodeBuilder::new("xml-not-well-formed").build()])
+                    .build(),
+                "",
+                None,
+            ),
+        ];
+
+        for (node, expected_event_code, expected_reason_code) in cases {
+            let (client, transport) = crate::test_utils::create_iq_test_client().await;
+            let collector = Arc::new(crate::test_utils::TestEventCollector::default());
+            client
+                .core
+                .event_bus
+                .subscribe_handler(collector.clone())
+                .detach();
+            client.set_logged_in_for_test(true, Ordering::Relaxed);
+            client
+                .send_node(node)
+                .await
+                .expect("stream error fixture frame must reach mock transport");
+            let frame = transport
+                .sent()
+                .into_iter()
+                .next()
+                .expect("mock transport must capture the frame");
+            let (events_tx, receiver) = async_channel::bounded(2);
+            *client.transport_events.lock().await = Some(receiver);
+            events_tx
+                .send(crate::transport::TransportEvent::DataReceived(frame))
+                .await
+                .expect("fixture channel must accept the stream error frame");
+
+            let end = tokio::time::timeout(
+                Duration::from_secs(5),
+                client
+                    .connection_for_test()
+                    .read_until_disconnected_with_outcome(),
+            )
+            .await
+            .expect("closing stream error must end the driven connection");
+
+            let expected_reason = DisconnectReason::StreamError {
+                code: expected_reason_code.map(str::to_string),
+            };
+            assert_eq!(end.unexpected, Some(expected_reason.clone()));
+            assert_eq!(end.terminal_reason, None);
+
+            let events = collector.events();
+            let stream_errors: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::StreamError(stream_error) => Some(stream_error),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                stream_errors.len(),
+                1,
+                "expected one StreamError for {expected_reason_code:?}, got {events:?}"
+            );
+            assert_eq!(stream_errors[0].code, expected_event_code);
+
+            let disconnects: Vec<_> = events
+                .iter()
+                .filter_map(|event| match &**event {
+                    Event::Disconnected(disconnected) => Some(disconnected),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                disconnects.len(),
+                1,
+                "expected one Disconnected for {expected_reason_code:?}, got {events:?}"
+            );
+            assert_eq!(disconnects[0].reason, expected_reason);
+        }
     }
 
     #[tokio::test]

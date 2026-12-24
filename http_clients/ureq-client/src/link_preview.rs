@@ -1,10 +1,10 @@
 //! A link preview fetcher over a dedicated ureq agent.
 //!
-//! This is deliberately not an `HttpClient` method: `HttpClient` is held as
-//! `Arc<dyn HttpClient>`, so a method there would retain this code in every
-//! binary through the vtable. As a concrete type consumed generically by
-//! `Client::generate_link_preview_with`, it is linked only by callers who
-//! construct it.
+//! This is deliberately not an `HttpClient` method: a consumer-supplied
+//! client is held erased (`Arc<dyn HttpClient>`), so a method there would
+//! retain this code in every binary through the vtable. As a concrete type
+//! consumed generically by `Client::generate_link_preview_with`, it is linked
+//! only by callers who construct it.
 //!
 //! Fetching arbitrary URLs is an SSRF surface, so the guard is structural
 //! rather than a check after the fact. The agent resolves names through a

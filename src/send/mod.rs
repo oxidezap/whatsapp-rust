@@ -45,11 +45,12 @@ pub(crate) use tctoken_lifecycle::is_own_identity;
 #[error("audience evidence capacity unavailable; retry the send")]
 pub struct AudienceCapacityUnavailable;
 
-/// Wraps the shared [`ClientError`] (transport/connection/IQ) and surfaces the
-/// actionable send-time failure modes explicitly. `Internal` is the last-resort
-/// catch-all for internal encryption/encoding/resolution failures.
+/// Every failure a send can return, named by the capacity that failed.
+///
+/// There is no catch-all variant. Each wrapping variant keeps its cause in
+/// `source()`, so [`crate::ErrorChainExt`] answers the same questions it
+/// answered through the old boxed catch-all.
 #[derive(Error)]
-#[non_exhaustive]
 pub enum SendError {
     /// Invalid or incomplete target addressing, rejected before sending.
     #[error("{0}")]
@@ -68,10 +69,11 @@ pub enum SendError {
     /// An IQ issued as part of the send (e.g. a group-info query) failed.
     #[error("IQ request failed: {0}")]
     Iq(#[from] IqError),
-    /// The recipient JID or send arguments are invalid for this operation
-    /// (e.g. a newsletter JID on the E2E path, an empty status recipient list).
+    /// The request itself was refused.
+    /// The payload names the refused field, chat, recipient or material, so
+    /// a caller can fix the input instead of parsing the message.
     #[error("invalid send request: {0}")]
-    InvalidRequest(String),
+    InvalidRequest(#[from] crate::error::InvalidSendRequest),
     /// No requested status recipient resolved to an address.
     #[error("{0}")]
     StatusRecipients(#[from] wacore::send::StatusRecipientsError),
@@ -123,11 +125,53 @@ pub enum SendError {
     Addon(#[from] wacore::secret_enc_addon::AddonError),
     #[error("{0}")]
     SignalMaintenance(#[from] crate::client::SignalMaintenanceError),
-    /// Catch-all for internal send failures (Signal encrypt, protobuf, group
-    /// resolution) that have no dedicated variant yet. `Display` forwards to
-    /// the inner error while `source()` still exposes it for downcast.
+    /// Send preparation inside the client failed: proven-peer WASA root
+    /// state, group-direct audience shape, or the group distribution lock.
     #[error("{0}")]
-    Internal(#[source] Box<dyn std::error::Error + Send + Sync>),
+    Preparation(#[source] wacore::error::BoxedErrorSource<SendInternalError>),
+    /// Building a direct-message stanza failed past recipient resolution.
+    #[error("{0}")]
+    DirectStanza(#[source] wacore::error::BoxedErrorSource<wacore::send::DmStanzaError>),
+    /// Building a group stanza failed past required sender-key distribution.
+    #[error("{0}")]
+    GroupStanza(#[source] wacore::error::BoxedErrorSource<wacore::send::GroupStanzaError>),
+    /// Building a peer (own-device) stanza failed.
+    #[error("{0}")]
+    PeerStanza(#[source] wacore::error::BoxedErrorSource<wacore::send::PeerStanzaError>),
+    /// Establishing a Signal session for the send failed.
+    #[error("{0}")]
+    SessionSetup(#[source] wacore::error::BoxedErrorSource<wacore::send::SessionSetupError>),
+    /// A Signal primitive failed while encrypting or distributing keys.
+    #[error("{0}")]
+    Signal(#[source] wacore::error::BoxedErrorSource<SignalProtocolError>),
+    /// The sending device identity could not be proven for this stanza.
+    #[error("{0}")]
+    DeviceIdentity(#[source] wacore::send::DeviceIdentityError),
+    /// Preparing a pairwise retransmission failed.
+    #[error("{0}")]
+    PairwiseRetry(#[source] wacore::error::BoxedErrorSource<wacore::send::PairwiseRetryError>),
+    /// Stored message bytes could not be decoded for the send.
+    #[error("{0}")]
+    Decode(#[source] wacore::error::BoxedErrorSource<waproto::protobuf::DecodeError>),
+    /// A bot-message helper failed while preparing the send.
+    #[error("{0}")]
+    BotMessage(#[source] wacore::error::BoxedErrorSource<wacore::bot_message::BotMessageError>),
+    /// Resolving recipient devices failed outside the IQ layer.
+    #[error("{0}")]
+    DeviceSync(#[source] wacore::error::BoxedErrorSource<crate::usync::DeviceSyncError>),
+    /// Resetting sender-key state failed outside the store layer.
+    #[error("{0}")]
+    SenderKeyReset(#[source] wacore::error::BoxedErrorSource<crate::client::SenderKeyResetError>),
+    /// Preparing a retransmission failed its history or authorization checks.
+    #[error("{0}")]
+    RetryPreparation(#[source] wacore::error::BoxedErrorSource<crate::retry::RetryPrepareError>),
+    /// A group query issued for the send failed outside the IQ layer.
+    #[error("{0}")]
+    GroupQuery(#[source] wacore::error::BoxedErrorSource<GroupError>),
+    /// Ensuring Signal sessions for the send failed outside the prekey IQ
+    /// and primary-rejection layers, which have their own variants above.
+    #[error("{0}")]
+    SessionEnsure(#[source] wacore::error::BoxedErrorSource<crate::client::SessionEnsureError>),
 }
 
 impl std::fmt::Debug for SendError {
@@ -138,7 +182,8 @@ impl std::fmt::Debug for SendError {
 }
 
 #[derive(Error)]
-pub(crate) enum SendInternalError {
+#[non_exhaustive]
+pub enum SendInternalError {
     #[error("proven peer identity is missing")]
     ProvenPeerIdentityMissing,
     #[error("proven peer session is missing")]
@@ -189,7 +234,7 @@ impl std::fmt::Debug for SendInternalError {
 
 impl From<SendInternalError> for SendError {
     fn from(error: SendInternalError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::Preparation(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
@@ -207,7 +252,7 @@ impl From<wacore::send::DmStanzaError> for SendError {
     fn from(error: wacore::send::DmStanzaError) -> Self {
         match error {
             wacore::send::DmStanzaError::NoRecipient(error) => Self::NoRecipientDevice(error),
-            other => Self::Internal(Box::new(other)),
+            other => Self::DirectStanza(wacore::error::BoxedErrorSource::new(other)),
         }
     }
 }
@@ -230,32 +275,32 @@ impl From<wacore::send::GroupStanzaError> for SendError {
             wacore::send::GroupStanzaError::RequiredDistribution(failure) => {
                 Self::RequiredSenderKeyDistribution(failure)
             }
-            other => Self::Internal(Box::new(other)),
+            other => Self::GroupStanza(wacore::error::BoxedErrorSource::new(other)),
         }
     }
 }
 
 impl From<SignalProtocolError> for SendError {
     fn from(error: SignalProtocolError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::Signal(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
 impl From<wacore::send::PeerStanzaError> for SendError {
     fn from(error: wacore::send::PeerStanzaError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::PeerStanza(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
 impl From<wacore::send::SessionSetupError> for SendError {
     fn from(error: wacore::send::SessionSetupError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::SessionSetup(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
 impl From<wacore::send::DeviceIdentityError> for SendError {
     fn from(error: wacore::send::DeviceIdentityError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::DeviceIdentity(error)
     }
 }
 
@@ -267,13 +312,13 @@ impl From<wacore::socket::EncryptSendError> for SendError {
 
 impl From<wacore::send::PairwiseRetryError> for SendError {
     fn from(error: wacore::send::PairwiseRetryError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::PairwiseRetry(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
 impl From<waproto::protobuf::DecodeError> for SendError {
     fn from(error: waproto::protobuf::DecodeError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::Decode(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
@@ -286,14 +331,14 @@ impl From<crate::client::SessionEnsureError> for SendError {
             crate::client::SessionEnsureError::PreKeyFetch(
                 crate::prekeys::PreKeyFetchError::Iq(iq),
             ) => Self::Iq(iq),
-            other => Self::Internal(Box::new(other)),
+            other => Self::SessionEnsure(wacore::error::BoxedErrorSource::new(other)),
         }
     }
 }
 
 impl From<wacore::bot_message::BotMessageError> for SendError {
     fn from(error: wacore::bot_message::BotMessageError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::BotMessage(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
@@ -301,7 +346,7 @@ impl From<crate::usync::DeviceSyncError> for SendError {
     fn from(error: crate::usync::DeviceSyncError) -> Self {
         match error.into_iq() {
             Ok(iq) => Self::Iq(iq),
-            Err(other) => Self::Internal(Box::new(other)),
+            Err(other) => Self::DeviceSync(wacore::error::BoxedErrorSource::new(other)),
         }
     }
 }
@@ -312,14 +357,14 @@ impl From<crate::client::SenderKeyResetError> for SendError {
             crate::client::SenderKeyResetError::Store(store) => {
                 Self::Store(wacore::error::BoxedErrorSource::new(store))
             }
-            other => Self::Internal(Box::new(other)),
+            other => Self::SenderKeyReset(wacore::error::BoxedErrorSource::new(other)),
         }
     }
 }
 
 impl From<crate::retry::RetryPrepareError> for SendError {
     fn from(error: crate::retry::RetryPrepareError) -> Self {
-        Self::Internal(Box::new(error))
+        Self::RetryPreparation(wacore::error::BoxedErrorSource::new(error))
     }
 }
 
@@ -327,13 +372,9 @@ impl From<GroupError> for SendError {
     fn from(err: GroupError) -> Self {
         match err {
             GroupError::Iq(iq) => SendError::Iq(iq),
-            GroupError::InvalidRequest(msg) => SendError::InvalidRequest(msg),
-            GroupError::Internal(e) => SendError::Internal(e),
             // Preserve domain errors without a dedicated send variant as typed
             // sources rather than flattening their Display text.
-            group @ (GroupError::Mex(_)
-            | GroupError::DescriptionConflict
-            | GroupError::EmptyPicture) => SendError::Internal(Box::new(group)),
+            group => SendError::GroupQuery(wacore::error::BoxedErrorSource::new(group)),
         }
     }
 }
@@ -788,10 +829,13 @@ fn validate_extra_stanza_nodes(nodes: &[Node]) -> Result<(), SendError> {
             .iter()
             .any(|reserved| node.tag == *reserved)
     }) {
-        return Err(SendError::InvalidRequest(format!(
-            "extra stanza child <{}> is reserved by the send pipeline",
-            node.tag
-        )));
+        return Err(SendError::InvalidRequest(
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::ExtraStanzaChildReserved {
+                    tag: node.tag.to_string(),
+                },
+            ),
+        ));
     }
     Ok(())
 }
@@ -1690,7 +1734,9 @@ fn status_id_override<'a>(
     if (is_content && options.stanza_id.is_some()) || (!is_content && options.message_id.is_some())
     {
         return Err(SendError::InvalidRequest(
-            "status posts do not accept a stanza_id override; revokes/reactions do not accept a message_id override".into(),
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::StanzaIdOverrideNotAllowed,
+            ),
         ));
     }
     let outer_id = if is_content {
@@ -1711,12 +1757,14 @@ fn validate_status_message_id(
     };
     if outer_id.is_empty() {
         return Err(SendError::InvalidRequest(
-            "status message ID must not be empty".into(),
+            crate::error::InvalidSendRequest::EmptyField(crate::error::EmptyField::StatusMessageId),
         ));
     }
     if wacore::send::status_revoke_target_id(message) == Some(outer_id) {
         return Err(SendError::InvalidRequest(
-            "status revoke stanza ID must differ from the revoked message ID".into(),
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::RevokeStanzaIdMustDiffer,
+            ),
         ));
     }
     Ok(())
@@ -1735,12 +1783,16 @@ enum BizCategory<'a> {
     PaymentSimple(&'a str),
     /// Nested form with `name="mixed"`.
     Mixed,
+    /// Nested form with `v="2" name="send_location"`.
+    SendLocation,
 }
 
 /// Pick the `<biz>` shape for a native-flow message from its first button.
 ///
-/// Only the payment family keeps a literal flow name. Every other name routes
-/// through `mixed`, because live probes (issue #1132: fifteen sends from a
+/// The payment family and `send_location` keep a literal flow name. A location
+/// request sent as `mixed` is acked and never delivered; as `send_location`
+/// with `v="2"` it renders on Android. Every other name routes through
+/// `mixed`, because live probes (issue #1132: fifteen sends from a
 /// Business account to a consumer handset) found that every one of the named
 /// nested shapes is refused — `cta_url`, `call_permission_request` and
 /// `payment_info` with a 473, `open_webview` and `galaxy_message` with a 405 —
@@ -1768,6 +1820,8 @@ fn classify_button(button_name: &str) -> BizCategory<'_> {
         "payment_status" => BizCategory::PaymentSimple("payment_status"),
         "payment_method" => BizCategory::PaymentSimple("payment_method"),
         "payment_reminder" => BizCategory::PaymentSimple("payment_reminder"),
+
+        "send_location" => BizCategory::SendLocation,
 
         _ => BizCategory::Mixed,
     }
@@ -1843,11 +1897,12 @@ fn infer_biz_node(msg: &wa::Message, now_unix_secs: u64) -> Option<Node> {
             .attr("privacy_mode_ts", &privacy_mode_ts)
             .attr("native_flow_name", flow_name)
             .build(),
-        BizCategory::Mixed => build_nested_biz(&privacy_mode_ts, "mixed"),
+        BizCategory::Mixed => build_nested_biz(&privacy_mode_ts, "9", "mixed"),
+        BizCategory::SendLocation => build_nested_biz(&privacy_mode_ts, "2", "send_location"),
     })
 }
 
-fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
+fn build_nested_biz(privacy_mode_ts: &str, version: &str, flow_name: &str) -> Node {
     NodeBuilder::new("biz")
         .attr("actual_actors", "2")
         .attr("host_storage", "2")
@@ -1857,7 +1912,7 @@ fn build_nested_biz(privacy_mode_ts: &str, flow_name: &str) -> Node {
                 .attr("type", "native_flow")
                 .attr("v", "1")
                 .children([NodeBuilder::new("native_flow")
-                    .attr("v", "9")
+                    .attr("v", version)
                     .attr("name", flow_name)
                     .build()])
                 .build(),
@@ -1888,9 +1943,13 @@ fn extract_interactive_message(msg: &wa::Message) -> Option<&wa::message::Intera
 /// delivered and then rendered as nothing.
 fn reject_duplicate_extra_stanza_node(tag: &str, user_nodes: &[Node]) -> Result<(), SendError> {
     if user_nodes.iter().any(|node| node.tag == tag) {
-        return Err(SendError::InvalidRequest(format!(
-            "extra stanza child <{tag}> conflicts with the one this send derives from the message"
-        )));
+        return Err(SendError::InvalidRequest(
+            crate::error::InvalidSendRequest::InvalidArgument(
+                crate::error::InvalidArgument::ExtraStanzaChildConflicts {
+                    tag: tag.to_owned(),
+                },
+            ),
+        ));
     }
     Ok(())
 }
@@ -2282,7 +2341,11 @@ impl Client {
         // remains available through send_message and the newsletter facade.
         if to.is_newsletter() || to.is_broadcast_list() || to.is_status_broadcast() {
             return Err(SendError::InvalidRequest(
-                "creation requires an E2E chat".into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "creation",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::E2eChat,
+                },
             ));
         }
         let mut creator = None;
@@ -2294,7 +2357,9 @@ impl Client {
         ))
         .await?;
         let creator = creator.ok_or_else(|| {
-            SendError::InvalidRequest("creation send did not report a sender identity".into())
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::SenderIdentity,
+            ))
         })?;
         Ok((result, creator.to_non_ad()))
     }
@@ -2483,7 +2548,9 @@ impl Client {
 
         if recipients.is_empty() {
             return Err(SendError::InvalidRequest(
-                "cannot send status with no recipients".into(),
+                crate::error::InvalidSendRequest::EmptyField(
+                    crate::error::EmptyField::NoStatusRecipients,
+                ),
             ));
         }
         validate_extra_stanza_nodes(&options.extra_stanza_nodes)?;
@@ -2506,11 +2573,9 @@ impl Client {
         // a real device LID we can't sign or fan out correctly; refuse rather
         // than silently emit `addressing_mode="lid"` with a PN sender.
         let own_lid = device_snapshot.lid.as_ref().ok_or_else(|| {
-            SendError::InvalidRequest(
-                "cannot send status: device has no LID yet. Finish pairing / LID \
-                 migration before posting status."
-                    .into(),
-            )
+            SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                crate::error::MissingMaterial::OwnLid,
+            ))
         })?;
 
         // Fail fast for any JID that isn't a user (PN or LID). Mirrors WA
@@ -2518,10 +2583,12 @@ impl Client {
         // programming bug, not something to silently drop during resolution.
         for jid in recipients {
             if !(jid.is_pn() || jid.is_lid()) {
-                return Err(SendError::InvalidRequest(format!(
-                    "invalid status recipient {jid}: must be a user JID (PN or LID), \
-                     not a group/broadcast/newsletter/hosted/etc."
-                )));
+                return Err(SendError::InvalidRequest(
+                    crate::error::InvalidSendRequest::InvalidRecipient {
+                        jid: Some(jid.clone()),
+                        requirement: crate::error::RecipientRequirement::UserJid,
+                    },
+                ));
             }
         }
 
@@ -2740,7 +2807,9 @@ impl Client {
             )
         {
             return Err(SendError::InvalidRequest(
-                "status message ID is already pending an ack".into(),
+                crate::error::InvalidSendRequest::InvalidArgument(
+                    crate::error::InvalidArgument::MessageIdAlreadyPendingAck,
+                ),
             ));
         }
         // Published only once the id is reserved: a rejected duplicate must
@@ -4358,9 +4427,20 @@ impl Client {
         message_id: &str,
         mode: crate::features::GroupHistoryShareKind,
     ) -> Result<GroupDirectSendOutcome, GroupDirectSendError> {
-        if !to.is_group() || recipients.is_some_and(|recipients| recipients.is_empty()) {
+        if !to.is_group() {
             return Err(GroupDirectSendError::Send(SendError::InvalidRequest(
-                "group-direct send requires a group and at least one recipient".into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "group-direct send",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::GroupChat,
+                },
+            )));
+        }
+        if recipients.is_some_and(|recipients| recipients.is_empty()) {
+            return Err(GroupDirectSendError::Send(SendError::InvalidRequest(
+                crate::error::InvalidSendRequest::EmptyField(
+                    crate::error::EmptyField::NoGroupDirectRecipients,
+                ),
             )));
         }
         let sent_at = SendInstant::from_runtime(&self.runtime);
@@ -4524,10 +4604,10 @@ impl Client {
         } = groups
             .group_history_send_context(group, mode)
             .await
-            .map_err(|_| {
-                SendError::InvalidRequest(
-                    "group history authorization changed before publication".into(),
-                )
+            .map_err(|reason| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::StaleGroupHistory(
+                    crate::error::GroupHistoryStale::LookupFailed(reason),
+                ))
             })?;
         let now = self.runtime.wall_time_secs_u64();
         if !message.message_history_bundle.is_unset() {
@@ -4557,14 +4637,20 @@ impl Client {
                 }
                 None => return Err(SendInternalError::GroupDirectRecipientNotMember.into()),
             };
-            let history_deadline =
-                crate::features::group_history_bundle_deadline(message, limits, now).ok_or_else(
-                    || SendError::InvalidRequest("group history expired before publication".into()),
-                )?;
+            let history_deadline = crate::features::group_history_bundle_deadline(
+                message, limits, now,
+            )
+            .ok_or_else(|| {
+                SendError::InvalidRequest(crate::error::InvalidSendRequest::StaleGroupHistory(
+                    crate::error::GroupHistoryStale::AuthorizationExpired,
+                ))
+            })?;
             return Ok(Some(history_deadline.min(deadline.unwrap_or(u64::MAX))));
         } else if !crate::features::notice_receivers_are_current(message, &metadata.participants) {
             return Err(SendError::InvalidRequest(
-                "group history notice recipient is no longer a group member".into(),
+                crate::error::InvalidSendRequest::StaleGroupHistory(
+                    crate::error::GroupHistoryStale::NoticeRecipientLeftGroup,
+                ),
             ));
         }
         Ok(None)
@@ -4701,12 +4787,16 @@ impl Client {
         validate_extra_stanza_nodes(&extra_stanza_nodes)?;
         if expected_peer_identity.is_some() && (!peer || to.is_group()) {
             return Err(SendError::InvalidRequest(
-                "expected identity requires an individual peer send".into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "send with expected identity",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::PeerSend,
+                },
             ));
         }
         if request_id_override.is_some_and(str::is_empty) {
             return Err(SendError::InvalidRequest(
-                "message ID must not be empty".into(),
+                crate::error::InvalidSendRequest::EmptyField(crate::error::EmptyField::MessageId),
             ));
         }
         let group_history_notice =
@@ -4721,8 +4811,9 @@ impl Client {
             || (!message.message_history_notice.is_unset() && !group_history_notice)
         {
             return Err(SendError::InvalidRequest(
-                "group history requires the add-with-history API and its authorized audience"
-                    .into(),
+                crate::error::InvalidSendRequest::StaleGroupHistory(
+                    crate::error::GroupHistoryStale::RequiresAddWithHistoryApi,
+                ),
             ));
         }
         if to.is_group()
@@ -4741,9 +4832,11 @@ impl Client {
         // (pin is not a channel op), so reject it.
         if to.is_newsletter() {
             return Err(SendError::InvalidRequest(
-                "newsletter JIDs are not valid on the E2E send path; use \
-                 newsletter().edit_message/revoke_message (pin is unsupported on channels)"
-                    .into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "send",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::NotNewsletter,
+                },
             ));
         }
         // Broadcast list JIDs have no sender in this client. Without this
@@ -4753,7 +4846,11 @@ impl Client {
         // paths below.
         if to.is_broadcast_list() {
             return Err(SendError::InvalidRequest(
-                "broadcast list JIDs are unsupported on the ordinary send path".into(),
+                crate::error::InvalidSendRequest::WrongChatKind {
+                    operation: "send",
+                    jid: Some(to.clone()),
+                    required: crate::error::ChatRequirement::NotBroadcastList,
+                },
             ));
         }
 
@@ -4768,12 +4865,9 @@ impl Client {
                 .and_then(|p| p.parse::<Jid>().ok())
                 .filter(|jid| jid.is_pn() || jid.is_lid())
                 .ok_or_else(|| {
-                    SendError::InvalidRequest(
-                        "send_message to status@broadcast requires \
-                         reaction_message.key.participant = status author (user JID). \
-                         Use client.status() for posting new statuses."
-                            .into(),
-                    )
+                    SendError::InvalidRequest(crate::error::InvalidSendRequest::MissingMaterial(
+                        crate::error::MissingMaterial::StatusReactionAuthor,
+                    ))
                 })?;
             (author, true)
         } else {
@@ -4821,7 +4915,11 @@ impl Client {
         {
             if !to.is_group() {
                 return Err(SendError::InvalidRequest(
-                    "group-direct fanout requires a group JID".into(),
+                    crate::error::InvalidSendRequest::WrongChatKind {
+                        operation: "group-direct fanout",
+                        jid: Some(to.clone()),
+                        required: crate::error::ChatRequirement::GroupChat,
+                    },
                 ));
             }
             (history.prepare_bundle)(
@@ -6781,11 +6879,8 @@ impl Client {
         };
         let not_synced = matches!(
             &error,
-            SendError::Internal(inner)
-                if matches!(
-                    inner.downcast_ref::<SendInternalError>(),
-                    Some(SendInternalError::WasaRootNotSynced(_))
-                )
+            SendError::Preparation(inner)
+                if matches!(inner.as_ref(), SendInternalError::WasaRootNotSynced(_))
         );
         if !not_synced || !self.wasa().claim_resync() {
             return Err(error);
@@ -7266,7 +7361,7 @@ mod tests {
             crate::prekeys::PreKeyFetchError::PrimaryIdentityChanged,
         );
         let mapped = SendError::from(error);
-        assert!(matches!(mapped, SendError::Internal(_)));
+        assert!(matches!(mapped, SendError::SessionEnsure(_)));
         assert!(
             crate::ErrorChainExt::sources(&mapped)
                 .any(|source| source.is::<crate::prekeys::PreKeyFetchError>())
@@ -14431,8 +14526,8 @@ mod tests {
             }
         }
 
-        /// quick_reply / cta_copy / cta_call / single_select / send_location
-        /// and unknown future button names route through `name="mixed"`.
+        /// quick_reply / cta_copy / cta_call / single_select and unknown future
+        /// button names route through `name="mixed"`.
         #[test]
         fn mixed_form_for_dropped_buttons() {
             let cases: &[&str] = &[
@@ -14440,7 +14535,6 @@ mod tests {
                 "cta_copy",
                 "cta_call",
                 "single_select",
-                "send_location",
                 "future_button_xyz",
             ];
             for button in cases {
@@ -14448,6 +14542,25 @@ mod tests {
                     .unwrap_or_else(|| panic!("{button}: should produce biz"));
                 assert_nested_biz(&biz, "mixed", button);
             }
+        }
+
+        /// A location request keeps its own flow name and version.
+        #[test]
+        fn send_location_keeps_its_flow_name() {
+            let biz = infer_biz_node(&msg_with_native_flow_button("send_location"), FIXED_NOW)
+                .expect("send_location should produce biz");
+            assert_biz_common_attrs(&biz, "send_location");
+            let flow = biz
+                .get_optional_child("interactive")
+                .and_then(|node| node.get_optional_child("native_flow"))
+                .expect("missing <native_flow>");
+            let mut attrs = flow.attrs();
+            assert_eq!(attrs.optional_string("v").as_deref(), Some("2"));
+            assert_eq!(
+                attrs.optional_string("name").as_deref(),
+                Some("send_location")
+            );
+            assert!(biz.get_optional_child("quality_control").is_some());
         }
 
         /// Non-interactive messages produce no `<biz>` (no fan-out into the
@@ -19288,7 +19401,7 @@ mod tests {
             "the retry write must be the parked writer"
         );
         match blocked.await.expect("blocked task must not panic") {
-            Err(SendError::Internal(error)) => {
+            Err(SendError::Preparation(error)) => {
                 assert!(
                     error.to_string().contains("distribution lock"),
                     "unexpected blocked-send error: {error}"
@@ -19967,7 +20080,7 @@ mod tests {
             "cold send must fail on the bounded wait"
         );
         match blocked.await.expect("blocked task must not panic") {
-            Err(SendError::Internal(error)) => {
+            Err(SendError::Preparation(error)) => {
                 assert!(
                     error.to_string().contains("distribution lock"),
                     "unexpected cold-send error: {error}"
@@ -20310,11 +20423,21 @@ mod tests {
             blocked.is_finished(),
             "cold send must fail on the bounded routing wait"
         );
+        // The cold path times out in the metadata guard before the send
+        // reaches its own distribution lock, so the refusal arrives typed
+        // as a group-query failure wrapping the lock timeout, not as a
+        // send-preparation failure. Pin that classification.
         match blocked.await.expect("blocked task must not panic") {
-            Err(SendError::Internal(error)) => {
+            Err(SendError::GroupQuery(group)) => {
+                let GroupError::Internal(inner) = group.as_ref() else {
+                    panic!("cold send must fail in the metadata guard, got: {group:?}");
+                };
                 assert!(
-                    error.to_string().contains("distribution lock"),
-                    "unexpected cold-send error: {error}"
+                    matches!(
+                        inner.downcast_ref::<SendInternalError>(),
+                        Some(SendInternalError::GroupDistributionLockTimeout)
+                    ),
+                    "unexpected cold-send error: {inner}"
                 );
             }
             other => panic!("cold send must fail closed, got: {other:?}"),

@@ -1394,6 +1394,7 @@ enum LinkPreviewSettingsWrite {
         at_ms: i64,
     },
     MarkBootstrapped,
+    MarkSnapshotPending,
 }
 
 impl LinkPreviewSettingsWrite {
@@ -1408,6 +1409,7 @@ impl LinkPreviewSettingsWrite {
                 at_ms,
             } => settings.record_primary_link_preview_flags(link_preview, hq_thumbnail, at_ms),
             Self::MarkBootstrapped => settings.mark_link_preview_bootstrapped(),
+            Self::MarkSnapshotPending => settings.mark_link_preview_snapshot_pending(),
         }
     }
 }
@@ -2301,6 +2303,11 @@ impl PersistenceManager {
 
     pub(crate) async fn mark_link_preview_settings_bootstrapped(&self) -> Result<(), StoreError> {
         self.persist_link_preview_settings(LinkPreviewSettingsWrite::MarkBootstrapped)
+            .await
+    }
+
+    pub(crate) async fn mark_link_preview_snapshot_pending(&self) -> Result<(), StoreError> {
+        self.persist_link_preview_settings(LinkPreviewSettingsWrite::MarkSnapshotPending)
             .await
     }
 

@@ -51,6 +51,14 @@ mod local {
     pub struct LocalRuntime(pub Rc<Cell<usize>>);
 
     impl Runtime for LocalRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(
+            &self,
+            future: wacore::runtime::BoxFuture<'static, ()>,
+        ) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) -> AbortHandle {
             // A host may retain a local task or JS cancellation object here.
             let calls = self.0.clone();

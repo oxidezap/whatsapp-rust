@@ -521,6 +521,11 @@ mod mobile_boundary_tests {
 
     struct NoRuntime;
     impl Runtime for NoRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, _: BoxFuture<'static, ()>) -> AbortHandle {
             panic!("rejected handshake must not spawn")
         }
@@ -624,6 +629,11 @@ mod pq_runner_tests {
 
     #[async_trait::async_trait]
     impl Runtime for TokioTestRuntime {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
             let handle = tokio::spawn(future);
             AbortHandle::new(move || handle.abort())

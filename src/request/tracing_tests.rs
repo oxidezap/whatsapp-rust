@@ -388,6 +388,11 @@ async fn ready_review_dropped_cleanup_is_attributed_at_info() {
     use wacore::runtime::{AbortHandle, BoxFuture, Runtime};
     struct DropNextSpawn(AtomicBool);
     impl Runtime for DropNextSpawn {
+        #[cfg(not(target_arch = "wasm32"))]
+        fn try_spawn_detached(&self, future: BoxFuture<'static, ()>) -> bool {
+            self.spawn_detached(future);
+            true
+        }
         fn spawn(&self, future: BoxFuture<'static, ()>) -> AbortHandle {
             if self.0.swap(false, Ordering::SeqCst) {
                 drop(future);
