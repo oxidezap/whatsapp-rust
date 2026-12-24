@@ -119,7 +119,7 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
 #[derive(Debug)]
 enum BulkRowError {
     Conflict(&'static str),
-    Phones(Jid, Box<recovery_state::PendingAliases>),
+    Phones(Vec<(Jid, Box<recovery_state::PendingAliases>)>),
 }
 
 /// Collapse identical duplicate rows to their first occurrence and reject
@@ -132,11 +132,16 @@ fn checked_bulk_rows(
 ) -> Result<Vec<RawBatchResult>, BulkRowError> {
     let mut deduped: Vec<RawBatchResult> = Vec::with_capacity(rows.len());
     let mut first_index: HashMap<Jid, usize> = HashMap::with_capacity(rows.len());
+    // Every group's conflicting pairs are quarantined, not just the
+    // first: a later reply omitting a phone must not restore any of
+    // the contradicted aliases.
+    let mut phones = Vec::new();
     for row in rows {
         if let RawBatchResult::Full(info) = &row
             && let Err(pending) = Groups::validate_retry_phones(info)
         {
-            return Err(BulkRowError::Phones(info.id.clone(), pending));
+            phones.push((info.id.clone(), pending));
+            continue;
         }
         match first_index.get(bulk_result_id(&row)) {
             Some(&first) => {
@@ -150,7 +155,11 @@ fn checked_bulk_rows(
             }
         }
     }
-    Ok(deduped)
+    if phones.is_empty() {
+        Ok(deduped)
+    } else {
+        Err(BulkRowError::Phones(phones))
+    }
 }
 
 /// Whether two rows for one group agree on everything publication uses:
@@ -5069,10 +5078,40 @@ impl<'a> Groups<'a> {
         else {
             return;
         };
+        // Detached retirement workers are capped process-wide; past
+        // the cap the write runs inline under the receipt deadline
+        // and a later receipt retries the recorded duty.
+        static DETACHED_RETIREMENTS: std::sync::atomic::AtomicUsize =
+            std::sync::atomic::AtomicUsize::new(0);
+        struct DetachedPermit;
+        impl Drop for DetachedPermit {
+            fn drop(&mut self) {
+                DETACHED_RETIREMENTS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
+        }
+        if DETACHED_RETIREMENTS
+            .try_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |count| (count < 64).then_some(count + 1),
+            )
+            .is_err()
+        {
+            if let Err(error) = guard.force_retire_sender_key_on_remove().await {
+                log::warn!(
+                    "Pending sender-key retirement failed for {}: {}",
+                    jid.observe(),
+                    sender_key_failure_reason(&error)
+                );
+            }
+            return;
+        }
+        let permit = DetachedPermit;
         let held = guard._guard;
         let group = jid.clone();
         let (done, wait) = futures::channel::oneshot::channel();
         self.client.runtime.spawn_detached(Box::pin(async move {
+            let _permit = permit;
             let guard = GroupMetadataGuard {
                 client: &client,
                 jid: &group,
@@ -6143,17 +6182,19 @@ impl<'a> Groups<'a> {
         match checked_bulk_rows(rows, conflict) {
             Ok(rows) => Ok(rows),
             Err(BulkRowError::Conflict(reason)) => Err(GroupRefreshError::Incomplete(reason)),
-            Err(BulkRowError::Phones(jid, pending)) => {
-                if batch
-                    .is_none_or(|entries| entries.iter().any(|row| same_exact_jid(&row.id, &jid)))
-                {
-                    let guard = nscope
-                        .run(self.client, self.client.lock_group_metadata(&jid))
-                        .await
-                        .ok_or(GroupRefreshError::StaleScope)?;
-                    self.check_publishable(&jid, checkpoint, scope, nscope)?;
-                    recovery_state::defer_aliases(self.client, &jid, *pending);
-                    guard.begin_retry_publication();
+            Err(BulkRowError::Phones(conflicts)) => {
+                for (jid, pending) in conflicts {
+                    if batch.is_none_or(|entries| {
+                        entries.iter().any(|row| same_exact_jid(&row.id, &jid))
+                    }) {
+                        let guard = nscope
+                            .run(self.client, self.client.lock_group_metadata(&jid))
+                            .await
+                            .ok_or(GroupRefreshError::StaleScope)?;
+                        self.check_publishable(&jid, checkpoint, scope, nscope)?;
+                        recovery_state::defer_aliases(self.client, &jid, *pending);
+                        guard.begin_retry_publication();
+                    }
                 }
                 Err(GroupRefreshError::Incomplete(
                     "ambiguous group phone mapping",

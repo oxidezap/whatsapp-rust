@@ -3702,6 +3702,12 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
+                        // Retirement first: a stalled hint read must not
+                        // skip the pending-intent check for a tracked
+                        // requester.
+                        if tracked {
+                            groups.finish_pending_retry_retirement(&info.chat).await;
+                        }
                         let member = match groups.retry_membership_hint(&info.chat).await {
                             None => tracked,
                             Some(hint) => {
@@ -3717,9 +3723,6 @@ impl Client {
                                         ))
                             }
                         };
-                        if member && tracked {
-                            groups.finish_pending_retry_retirement(&info.chat).await;
-                        }
                         member
                     };
                     wacore::runtime::timeout(&*self.runtime, crate::send::OWNED_MARKING_WAIT, check)
