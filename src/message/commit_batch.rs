@@ -2508,6 +2508,10 @@ impl Client {
                 }
             }
         }
+        if !had_cleanup && unpublished.is_some() {
+            self.inbound_commit_batch
+                .retain_failed_publication(&pending);
+        }
         let accepted = match unpublished {
             Some(items) => {
                 // A graceful shutdown flush must still marshal the
@@ -2581,8 +2585,6 @@ impl Client {
                 false,
             );
         } else if !had_cleanup {
-            self.inbound_commit_batch
-                .retain_failed_publication(&pending);
             drop(publication);
         } else {
             // Abandon the publication claims: the event was dropped, the
