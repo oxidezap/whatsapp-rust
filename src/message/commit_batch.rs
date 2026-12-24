@@ -342,10 +342,9 @@ impl InboundCommitBatcher {
             .iter()
             .filter(|entry| {
                 !failed.iter().any(|kept| {
-                    Arc::ptr_eq(&kept.info, &entry.info)
-                        || (kept.info.id == entry.info.id
-                            && kept.info.source.chat == entry.info.source.chat
-                            && kept.info.source.sender == entry.info.source.sender)
+                    (kept.origin.is_some() && kept.origin == entry.origin)
+                        || (Arc::ptr_eq(&kept.info, &entry.info)
+                            && Arc::ptr_eq(&kept.message, &entry.message))
                 })
             })
             .cloned()
@@ -383,10 +382,9 @@ impl InboundCommitBatcher {
         if let Some(failed) = state.failed.as_mut() {
             failed.retain(|entry| {
                 !entries.iter().any(|done| {
-                    Arc::ptr_eq(&entry.info, &done.info)
-                        || (entry.info.id == done.info.id
-                            && entry.info.source.chat == done.info.source.chat
-                            && entry.info.source.sender == done.info.source.sender)
+                    (entry.origin.is_some() && entry.origin == done.origin)
+                        || (Arc::ptr_eq(&entry.info, &done.info)
+                            && Arc::ptr_eq(&entry.message, &done.message))
                 })
             });
             if failed.is_empty() {
