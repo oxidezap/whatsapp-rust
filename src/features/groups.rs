@@ -118,7 +118,10 @@ fn bulk_result_id(result: &RawBatchResult) -> &Jid {
 
 #[derive(Debug)]
 enum BulkRowError {
-    Conflict(&'static str),
+    Conflict(
+        &'static str,
+        Vec<(Jid, Box<recovery_state::PendingAliases>)>,
+    ),
     Phones(Vec<(Jid, Box<recovery_state::PendingAliases>)>),
 }
 
@@ -135,18 +138,28 @@ fn checked_bulk_rows(
     // Every group's conflicting pairs are quarantined, not just the
     // first: a later reply omitting a phone must not restore any of
     // the contradicted aliases.
-    let mut phones = Vec::new();
+    let mut phones: Vec<(Jid, Box<recovery_state::PendingAliases>)> = Vec::new();
     for row in rows {
         if let RawBatchResult::Full(info) = &row
             && let Err(pending) = Groups::validate_retry_phones(info)
         {
-            phones.push((info.id.clone(), pending));
+            // Duplicate ambiguous rows for one group merge into a
+            // single quarantine so every pair is deferred once.
+            if let Some((_, existing)) = phones
+                .iter_mut()
+                .find(|(jid, _)| same_exact_jid(jid, &info.id))
+            {
+                existing.lids.extend(pending.lids);
+                existing.phones.extend(pending.phones);
+            } else {
+                phones.push((info.id.clone(), pending));
+            }
             continue;
         }
         match first_index.get(bulk_result_id(&row)) {
             Some(&first) => {
                 if !same_bulk_outcome(&deduped[first], &row) {
-                    return Err(BulkRowError::Conflict(conflict));
+                    return Err(BulkRowError::Conflict(conflict, phones));
                 }
             }
             None => {
@@ -5061,14 +5074,14 @@ impl<'a> Groups<'a> {
         .map_err(|_| RetryPrepareError::GroupRoutingUnavailable)?
     }
 
-    pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) {
+    pub(crate) async fn finish_pending_retry_retirement(&self, jid: &Jid) -> bool {
         // The receipt bounds this whole operation. Only the admitted write
         // outlives that deadline, retaining the same group lock.
         let guard = self.client.lock_group_metadata(jid).await;
         if !recovery_state::rotation_contains(self.client, jid)
             && guard.retirement_intent_pending().await != Some(true)
         {
-            return;
+            return false;
         }
         let Some(client) = self
             .client
@@ -5076,11 +5089,9 @@ impl<'a> Groups<'a> {
             .get()
             .and_then(std::sync::Weak::upgrade)
         else {
-            return;
+            return true;
         };
-        // Detached retirement workers are capped process-wide; past
-        // the cap the write runs inline under the receipt deadline
-        // and a later receipt retries the recorded duty.
+        // Detached retirement workers are capped process-wide.
         static DETACHED_RETIREMENTS: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         struct DetachedPermit;
@@ -5097,14 +5108,9 @@ impl<'a> Groups<'a> {
             )
             .is_err()
         {
-            if let Err(error) = guard.force_retire_sender_key_on_remove().await {
-                log::warn!(
-                    "Pending sender-key retirement failed for {}: {}",
-                    jid.observe(),
-                    sender_key_failure_reason(&error)
-                );
-            }
-            return;
+            // No inline write past the cap: it could land after the
+            // lane is released. The recorded duty retries later.
+            return true;
         }
         let permit = DetachedPermit;
         let held = guard._guard;
@@ -5128,6 +5134,7 @@ impl<'a> Groups<'a> {
             let _ = done.send(());
         }));
         let _ = wait.await;
+        true
     }
 
     /// Only a caller explicitly requesting Refresh takes this path. A cache
@@ -6179,28 +6186,28 @@ impl<'a> Groups<'a> {
         nscope: crate::client::NotificationScope<'_>,
         batch: Option<&[TruncatedRefetch]>,
     ) -> Result<Vec<RawBatchResult>, GroupRefreshError> {
-        match checked_bulk_rows(rows, conflict) {
-            Ok(rows) => Ok(rows),
-            Err(BulkRowError::Conflict(reason)) => Err(GroupRefreshError::Incomplete(reason)),
-            Err(BulkRowError::Phones(conflicts)) => {
-                for (jid, pending) in conflicts {
-                    if batch.is_none_or(|entries| {
-                        entries.iter().any(|row| same_exact_jid(&row.id, &jid))
-                    }) {
-                        let guard = nscope
-                            .run(self.client, self.client.lock_group_metadata(&jid))
-                            .await
-                            .ok_or(GroupRefreshError::StaleScope)?;
-                        self.check_publishable(&jid, checkpoint, scope, nscope)?;
-                        recovery_state::defer_aliases(self.client, &jid, *pending);
-                        guard.begin_retry_publication();
-                    }
+        let (conflicts, reason) = match checked_bulk_rows(rows, conflict) {
+            Ok(rows) => return Ok(rows),
+            Err(BulkRowError::Conflict(reason, conflicts)) => (conflicts, reason),
+            Err(BulkRowError::Phones(conflicts)) => (conflicts, "ambiguous group phone mapping"),
+        };
+        for (jid, pending) in conflicts {
+            if batch.is_none_or(|entries| entries.iter().any(|row| same_exact_jid(&row.id, &jid))) {
+                let guard = nscope
+                    .run(self.client, self.client.lock_group_metadata(&jid))
+                    .await
+                    .ok_or(GroupRefreshError::StaleScope)?;
+                // One superseded group must not skip later quarantines.
+                if self
+                    .check_publishable(&jid, checkpoint, scope, nscope)
+                    .is_ok()
+                {
+                    recovery_state::defer_aliases(self.client, &jid, *pending);
+                    guard.begin_retry_publication();
                 }
-                Err(GroupRefreshError::Incomplete(
-                    "ambiguous group phone mapping",
-                ))
             }
         }
+        Err(GroupRefreshError::Incomplete(reason))
     }
 
     /// Publish one refreshed roster unless the group changed after this

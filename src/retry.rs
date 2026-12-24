@@ -3702,13 +3702,26 @@ impl Client {
                                 .device_has_key(&info.requester.user, info.requester.device())
                                 .is_some();
                         let groups = self.groups();
-                        // Retirement first: a stalled hint read must not
-                        // skip the pending-intent check for a tracked
-                        // requester.
-                        if tracked {
-                            groups.finish_pending_retry_retirement(&info.chat).await;
+                        // Retirement first, on its own slice of the
+                        // deadline: neither a stalled hint read nor a
+                        // stalled intent read may skip the other check.
+                        // A recorded duty also suppresses the unknown
+                        // rotation below, which would erase state a
+                        // normal send installed after retirement.
+                        if tracked
+                            && matches!(
+                                wacore::runtime::timeout(
+                                    &*self.runtime,
+                                    crate::send::OWNED_MARKING_WAIT / 3,
+                                    groups.finish_pending_retry_retirement(&info.chat),
+                                )
+                                .await,
+                                Ok(true)
+                            )
+                        {
+                            return true;
                         }
-                        let member = match groups.retry_membership_hint(&info.chat).await {
+                        match groups.retry_membership_hint(&info.chat).await {
                             None => tracked,
                             Some(hint) => {
                                 hint.participants
@@ -3722,8 +3735,7 @@ impl Client {
                                             &resolved_jid,
                                         ))
                             }
-                        };
-                        member
+                        }
                     };
                     wacore::runtime::timeout(&*self.runtime, crate::send::OWNED_MARKING_WAIT, check)
                         .await
