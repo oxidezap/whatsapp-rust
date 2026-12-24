@@ -6420,6 +6420,13 @@ impl Client {
                 // and put the older version back, next to the newer MACs.
 
                 // Check if this collection needs more patches
+                if !list.has_more_patches && full_sync && name == WAPatchName::Regular {
+                    // The whole collection was just applied, link-preview
+                    // settings included; no backfill replay is owed for
+                    // this account, whatever the assignments finish below
+                    // makes of the outcome.
+                    self.note_regular_snapshot_applied().await;
+                }
                 if list.has_more_patches {
                     needs_refetch.push(name);
                 } else if name == WAPatchName::Regular
@@ -7009,6 +7016,9 @@ impl Client {
         // after a replacement connection had already moved the collection,
         // putting the older version back next to the newer MACs. The batched
         // path removed its own copy of this write for exactly that reason.
+        if name == WAPatchName::Regular && full_sync && baseline_established && !has_more {
+            self.note_regular_snapshot_applied().await;
+        }
         debug!(target: "Client/AppState", "Finished app state sync for {name:?} as {outcome:?} (final version={})", state.version);
         Ok(outcome)
     }
@@ -8014,6 +8024,7 @@ impl Client {
                 ))
                 .await;
                 if patch_name == WAPatchName::Regular {
+                    self.note_regular_snapshot_applied().await;
                     let snapshot_attempt = self.chat_assignments().snapshot_attempt().await;
                     if !Box::pin(self.chat_assignments().finish_snapshot(snapshot_attempt)).await {
                         self.converge_after_dropped_recovery_weak(patch_name);

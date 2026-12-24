@@ -2167,62 +2167,6 @@ impl Client {
                     warn!("Background init: Failed to prune expired tc_tokens: {e:?}");
                 }
 
-                // One-time backfill for accounts that synced `regular`
-                // before the persisted link-preview settings existed.
-                // Their saved cursor means incremental sync will never
-                // redeliver the unchanged setting or flag list, so replay
-                // the collection snapshot once. Eligibility is the
-                // bootstrapped marker alone: a partially populated record
-                // (flags synced, preference never toggled, or a replay
-                // that failed halfway) still needs the replay, and the
-                // marker stops accounts whose setting was never toggled
-                // from resyncing on every startup.
-                if bg_client.connection_generation.load(Ordering::SeqCst) == bg_generation
-                    && bg_client.is_socket_connected()
-                {
-                    let settings = bg_client
-                        .persistence_manager
-                        .link_preview_settings_snapshot();
-                    if !settings
-                        .as_deref()
-                        .is_some_and(|settings| settings.link_preview_bootstrapped())
-                    {
-                        let has_regular_version = bg_client
-                            .persistence_manager
-                            .backend_lease()
-                            .get_version("regular")
-                            .await
-                            .map(|version| version.is_some())
-                            .unwrap_or(false);
-                        if has_regular_version
-                            && bg_client.connection_generation.load(Ordering::SeqCst)
-                                == bg_generation
-                        {
-                            match bg_client
-                                .resync_app_state_collection(WAPatchName::Regular)
-                                .await
-                            {
-                                Ok(report) if report.all_synced() => {
-                                    if let Err(e) = bg_client
-                                        .persistence_manager
-                                        .mark_link_preview_settings_bootstrapped()
-                                        .await
-                                    {
-                                        debug!(
-                                            "Link-preview settings backfill marker failed; will retry next startup: {e}"
-                                        );
-                                    }
-                                }
-                                Ok(_) => debug!(
-                                    "Link-preview settings backfill still stale; will retry next startup"
-                                ),
-                                Err(e) => debug!(
-                                    "Link-preview settings backfill failed; will retry next startup: {e}"
-                                ),
-                            }
-                        }
-                    }
-                }
             }));
 
             check_generation!();
