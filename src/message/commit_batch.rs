@@ -2346,9 +2346,6 @@ impl Client {
                 }
             }
         }
-        // Every counted delivery releases its receipt-scope pending
-        // count here, even when this commit does not itself acknowledge
-        // (replay).
         let accepted = match unpublished {
             Some(items) => {
                 // A graceful shutdown flush must still marshal the
